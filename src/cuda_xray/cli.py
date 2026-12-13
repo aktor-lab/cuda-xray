@@ -1,0 +1,417 @@
+"""Command-line interface (`cuda-xray`) for CUDA X-Ray."""
+from __future__ import annotations
+
+import argparse
+import json
+from pathlib import Path
+import sys
+from typing import Any, Sequence
+
+from . import __version__
+from .analyzer import analyze_file
+from .capture import (
+    capture_from_command,
+    capture_from_jsonl_file,
+    compile_capture_hook_so,
+    replay_capture,
+)
+from .chip_profiles import TARGET_ARCHS, build_chip_info
+from .diff_tester import run_diff_test
+from .dossier import build_dossier, count_failed_structural_attempts, load_world_model, record_attempt
+from .pick import read_pick, run_pick
+from .profiler import run_profile
+from .toolchain import check_ab_toolchains, detect_toolchain
+
+
+def _emit_json(obj: Any, *, compact: bool = False) -> None:
+    print(json.dumps(obj, indent=None if compact else 2))
+
+
+def _cmd_chip_info(args: argparse.Namespace) -> int:
+    cuda_query_cmd = [args.cuda_query_bin, "--device-info"] if args.cuda_query_bin else None
+    res = build_chip_info(
+        chip=args.chip,
+        arch=args.arch,
+        list_all=args.list_all,
+        live=args.live,
+        cuda_query_cmd=cuda_query_cmd,
+    )
+    _emit_json(res)
+    return 0
+
+
+def _cmd_toolchain(args: argparse.Namespace) -> int:
+    if args.compare_parent and args.compare_candidate:
+        p_tc = json.loads(Path(args.compare_parent).read_text(encoding="utf-8"))
+        c_tc = json.loads(Path(args.compare_candidate).read_text(encoding="utf-8"))
+        res = check_ab_toolchains(p_tc, c_tc, allow_mismatch=args.allow_mismatch)
+        _emit_json(res)
+        return 0 if res["ok"] else 2
+    res = detect_toolchain(sm_arch=args.arch)
+    _emit_json(res)
+    return 0
+
+
+def _cmd_analyze(args: argparse.Namespace) -> int:
+    res = analyze_file(
+        args.input,
+        arch=args.arch,
+        block_threads=args.block_threads,
+        dynamic_smem_bytes=args.dynamic_smem,
+        kernel_filter=args.kernel,
+        include_dirs=args.include_dir,
+        defines=args.define,
+        extra_nvcc_flags=args.nvcc_flag,
+        sass_file=args.sass_file,
+        ptx_file=args.ptx_file,
+        ptxas_log=args.ptxas_log,
+    )
+    if args.out:
+        Path(args.out).parent.mkdir(parents=True, exist_ok=True)
+        Path(args.out).write_text(json.dumps(res, indent=2) + "\n", encoding="utf-8")
+    _emit_json(res)
+    return 0 if res.get("ok") else 2
+
+
+def _cmd_profile(args: argparse.Namespace) -> int:
+    cmd = list(args.cmd) if args.cmd else None
+    if cmd and cmd[0] == "--":
+        cmd = cmd[1:]
+    fallback_cmd = args.fallback_cmd.split() if args.fallback_cmd else None
+    res = run_profile(
+        ncu_csv_path=args.ncu_csv,
+        nsys_csv_path=args.nsys_csv,
+        cmd=cmd,
+        fallback_cmd=fallback_cmd,
+        kernel_filter=args.kernel,
+        chip=args.chip,
+        ideal_bytes=args.ideal_bytes,
+        top_n=args.top_n,
+        ncu_path=args.ncu,
+        nsys_path=args.nsys,
+    )
+    if args.out:
+        Path(args.out).parent.mkdir(parents=True, exist_ok=True)
+        Path(args.out).write_text(json.dumps(res, indent=2) + "\n", encoding="utf-8")
+    _emit_json(res)
+    return 0 if res.get("ok") else 1
+
+
+def _cmd_capture(args: argparse.Namespace) -> int:
+    if args.build_hook_so:
+        res = compile_capture_hook_so(args.build_hook_so)
+        _emit_json(res)
+        return 0 if res["ok"] else 2
+    if args.from_jsonl:
+        res = capture_from_jsonl_file(
+            args.from_jsonl,
+            engine=args.engine,
+            kernel_filter=args.kernel,
+            out_path=args.out,
+        )
+        _emit_json(res)
+        return 0 if res["ok"] else 1
+    cmd = list(args.cmd or [])
+    if cmd and cmd[0] == "--":
+        cmd = cmd[1:]
+    if not cmd:
+        print("capture requires --from-jsonl, --build-hook-so, or a command after --", file=sys.stderr)
+        return 2
+    res = capture_from_command(
+        cmd,
+        engine=args.engine,
+        kernel_filter=args.kernel,
+        ld_preload=args.ld_preload,
+        out_path=args.out,
+    )
+    _emit_json(res)
+    return 0 if res["ok"] else 1
+
+
+def _cmd_replay(args: argparse.Namespace) -> int:
+    tmpl = list(args.replay_cmd or [])
+    if tmpl and tmpl[0] == "--":
+        tmpl = tmpl[1:]
+    if not tmpl:
+        print("replay requires a command template after --", file=sys.stderr)
+        return 2
+    res = replay_capture(
+        args.capture_json,
+        replay_cmd_template=tmpl,
+        kernel_filter=args.kernel,
+        max_shapes=args.max_shapes,
+    )
+    if args.out:
+        Path(args.out).parent.mkdir(parents=True, exist_ok=True)
+        Path(args.out).write_text(json.dumps(res, indent=2) + "\n", encoding="utf-8")
+    _emit_json(res)
+    return 0 if res["ok"] else 1
+
+
+def _cmd_dossier(args: argparse.Namespace) -> int:
+    analysis = json.loads(Path(args.analysis_json).read_text(encoding="utf-8")) if args.analysis_json else None
+    profile = json.loads(Path(args.profile_json).read_text(encoding="utf-8")) if args.profile_json else None
+    res = build_dossier(
+        kernel_name=args.kernel,
+        arch=args.arch,
+        chip=args.chip,
+        analysis=analysis,
+        profile=profile,
+        source_path=args.source,
+        sol_bw_pct=args.sol_bw_pct,
+        sol_compute_pct=args.sol_compute_pct,
+        e2e_share_pct=args.e2e_share_pct,
+        overlap_ratio=args.overlap_ratio,
+        grid_ctas=args.grid_ctas,
+        host_gap_pct=args.host_gap_pct,
+        world_model_path=args.world_model,
+        hypothesis=args.hypothesis,
+        hypothesis_class=args.hypothesis_class,
+        max_bytes=args.max_bytes,
+    )
+    if args.out:
+        Path(args.out).parent.mkdir(parents=True, exist_ok=True)
+        Path(args.out).write_text(res["markdown"], encoding="utf-8")
+    if args.json_out:
+        Path(args.json_out).parent.mkdir(parents=True, exist_ok=True)
+        Path(args.json_out).write_text(json.dumps(res, indent=2) + "\n", encoding="utf-8")
+    if args.as_json:
+        _emit_json(res)
+    else:
+        sys.stdout.write(res["markdown"])
+    return 0 if (res["ok"] or args.force) else 3
+
+
+def _cmd_world_model(args: argparse.Namespace) -> int:
+    if args.wm_cmd == "add":
+        wm = record_attempt(
+            args.file,
+            target=args.target,
+            attempt_id=args.id,
+            kind=args.kind,
+            hypothesis=args.hypothesis,
+            status=args.status,
+            arch=args.arch,
+            delta=args.delta,
+            why=args.why,
+        )
+        _emit_json({
+            "file": str(args.file),
+            "target": wm["target"],
+            "attempts": len(wm["attempts"]),
+            "failed_structural_attempts": count_failed_structural_attempts(wm, target=args.target),
+        })
+        return 0
+    wm = load_world_model(args.file)
+    _emit_json(wm)
+    return 0
+
+
+def _cmd_diff_test(args: argparse.Namespace) -> int:
+    spec = json.loads(Path(args.spec).read_text(encoding="utf-8"))
+    res = run_diff_test(spec, out_path=args.out)
+    _emit_json(res)
+    return 0 if res["ok"] else 2
+
+
+def _cmd_pick(args: argparse.Namespace) -> int:
+    spec = json.loads(Path(args.spec).read_text(encoding="utf-8"))
+    res = run_pick(
+        spec,
+        diff_receipt=args.diff_receipt,
+        rounds=args.rounds,
+        warmup=args.warmup,
+        l2_flush_mib=args.l2_flush_mib,
+        max_clock_drift_pct=args.max_clock_drift_pct,
+        max_power_drift_pct=args.max_power_drift_pct,
+        max_temp_drift_c=args.max_temp_drift_c,
+        max_temp_c=args.max_temp_c,
+        max_timing_drift_pct=args.max_timing_drift_pct,
+        min_speedup_pct=args.min_speedup_pct,
+        cache_path=args.cache,
+        write_cache=not args.no_cache,
+    )
+    if args.out:
+        Path(args.out).parent.mkdir(parents=True, exist_ok=True)
+        Path(args.out).write_text(json.dumps(res, indent=2) + "\n", encoding="utf-8")
+    _emit_json(res)
+    return 0 if res["ok"] else 2
+
+
+def _cmd_read_pick(args: argparse.Namespace) -> int:
+    entry = read_pick(
+        spec_id=args.spec_id,
+        sm_arch=args.sm,
+        shapes_digest=args.shapes_digest,
+        expected_winner_sha256=args.expected_sha256,
+        cache_path=args.cache,
+    )
+    _emit_json({"found": entry is not None, "entry": entry})
+    return 0 if entry is not None else 1
+
+
+def build_parser() -> argparse.ArgumentParser:
+    ap = argparse.ArgumentParser(
+        prog="cuda-xray",
+        description="CUDA X-Ray: offline compiler forensics, Nsight profiling, diff-testing, and ABBA picking.",
+    )
+    ap.add_argument("--version", action="version", version=f"cuda-xray {__version__}")
+    sub = ap.add_subparsers(dest="command", required=True)
+
+    # chip-info
+    p_ci = sub.add_parser("chip-info", help="Show curated verified GPU specs and optional separate live query")
+    p_ci.add_argument("--chip", default=None, help="Curated chip ID or alias (e.g. rtx_5090, gb10, rtx_3090)")
+    p_ci.add_argument("--arch", default=None, choices=TARGET_ARCHS, help="Target SM architecture")
+    p_ci.add_argument("--list", action="store_true", dest="list_all", help="List all curated architectures and chips")
+    p_ci.add_argument("--live", action="store_true", help="Also run separate live nvidia-smi / CUDA device query")
+    p_ci.add_argument("--cuda-query-bin", default=None, help="Optional compiled cuda_xray_runner binary for live CUDA query")
+    p_ci.set_defaults(func=_cmd_chip_info)
+
+    # toolchain
+    p_tc = sub.add_parser("toolchain", help="Inspect discovered CUDA/Nsight tools or compare A/B toolchains")
+    p_tc.add_argument("--arch", default=None)
+    p_tc.add_argument("--compare-parent", default=None)
+    p_tc.add_argument("--compare-candidate", default=None)
+    p_tc.add_argument("--allow-mismatch", action="store_true")
+    p_tc.set_defaults(func=_cmd_toolchain)
+
+    # analyze
+    p_an = sub.add_parser("analyze", help="Offline compiler/SASS/PTX analysis for .cu, .ptx, or .cubin")
+    p_an.add_argument("input", help="Path to .cu, .ptx, or .cubin file")
+    p_an.add_argument("--arch", default="sm_120", choices=TARGET_ARCHS)
+    p_an.add_argument("--block-threads", type=int, default=256)
+    p_an.add_argument("--dynamic-smem", type=int, default=0)
+    p_an.add_argument("--kernel", default=None, help="Regex filter for kernel names")
+    p_an.add_argument("-I", "--include-dir", action="append", default=[])
+    p_an.add_argument("-D", "--define", action="append", default=[])
+    p_an.add_argument("--nvcc-flag", action="append", default=[])
+    p_an.add_argument("--sass-file", default=None, help="Pre-dumped SASS text file")
+    p_an.add_argument("--ptx-file", default=None, help="Pre-dumped PTX text file")
+    p_an.add_argument("--ptxas-log", default=None, help="Pre-saved ptxas -v log")
+    p_an.add_argument("--out", default=None, help="Write JSON report to file")
+    p_an.set_defaults(func=_cmd_analyze)
+
+    # profile
+    p_pr = sub.add_parser("profile", help="Profile via Nsight Compute/Systems or parse logs with ERR_NVGPUCTRPERM fallback")
+    p_pr.add_argument("--ncu-csv", default=None)
+    p_pr.add_argument("--nsys-csv", default=None)
+    p_pr.add_argument("--kernel", default=None)
+    p_pr.add_argument("--chip", default=None)
+    p_pr.add_argument("--ideal-bytes", type=float, default=None)
+    p_pr.add_argument("--top-n", type=int, default=10)
+    p_pr.add_argument("--ncu", default=None)
+    p_pr.add_argument("--nsys", default=None)
+    p_pr.add_argument("--fallback-cmd", default=None, help="CUDA-events runner command on ERR_NVGPUCTRPERM")
+    p_pr.add_argument("--out", default=None)
+    p_pr.add_argument("cmd", nargs=argparse.REMAINDER, help="Command to profile (after --)")
+    p_pr.set_defaults(func=_cmd_profile)
+
+    # capture
+    p_cap = sub.add_parser("capture", help="Capture launch shapes from arbitrary engines or build LD_PRELOAD hook")
+    p_cap.add_argument("--engine", default="arbitrary")
+    p_cap.add_argument("--kernel", default=None)
+    p_cap.add_argument("--from-jsonl", default=None)
+    p_cap.add_argument("--ld-preload", default=None)
+    p_cap.add_argument("--build-hook-so", default=None, help="Compile LD_PRELOAD capture hook shared object to path")
+    p_cap.add_argument("--out", default=None)
+    p_cap.add_argument("cmd", nargs=argparse.REMAINDER)
+    p_cap.set_defaults(func=_cmd_capture)
+
+    # replay
+    p_rep = sub.add_parser("replay", help="Replay captured shapes through an arbitrary engine command template")
+    p_rep.add_argument("capture_json", help="Path to cuda-xray-capture/1 manifest")
+    p_rep.add_argument("--kernel", default=None)
+    p_rep.add_argument("--max-shapes", type=int, default=None)
+    p_rep.add_argument("--out", default=None)
+    p_rep.add_argument("replay_cmd", nargs=argparse.REMAINDER, help="Command template after --")
+    p_rep.set_defaults(func=_cmd_replay)
+
+    # dossier
+    p_dos = sub.add_parser("dossier", help="Build compact kernel optimization dossier with pre-gate and arch stall menu")
+    p_dos.add_argument("--kernel", required=True)
+    p_dos.add_argument("--arch", default="sm_120a", choices=TARGET_ARCHS)
+    p_dos.add_argument("--chip", default=None)
+    p_dos.add_argument("--source", default=None)
+    p_dos.add_argument("--analysis-json", default=None)
+    p_dos.add_argument("--profile-json", default=None)
+    p_dos.add_argument("--sol-bw-pct", type=float, default=None)
+    p_dos.add_argument("--sol-compute-pct", type=float, default=None)
+    p_dos.add_argument("--e2e-share-pct", type=float, default=None)
+    p_dos.add_argument("--overlap-ratio", type=float, default=None)
+    p_dos.add_argument("--grid-ctas", type=int, default=None)
+    p_dos.add_argument("--host-gap-pct", type=float, default=None)
+    p_dos.add_argument("--world-model", default=None)
+    p_dos.add_argument("--hypothesis", default="")
+    p_dos.add_argument("--hypothesis-class", default="structural", choices=("structural", "byte_volume", "algorithmic", "fusion"))
+    p_dos.add_argument("--max-bytes", type=int, default=15000)
+    p_dos.add_argument("--out", default=None)
+    p_dos.add_argument("--json-out", default=None)
+    p_dos.add_argument("--json", action="store_true", dest="as_json")
+    p_dos.add_argument("--force", action="store_true")
+    p_dos.set_defaults(func=_cmd_dossier)
+
+    # world-model
+    p_wm = sub.add_parser("world-model", help="Manage persistent attempt world-model JSON (enforces hard 2-attempt cap)")
+    wm_sub = p_wm.add_subparsers(dest="wm_cmd", required=True)
+    p_wadd = wm_sub.add_parser("add", help="Record an optimization attempt")
+    p_wadd.add_argument("--file", required=True)
+    p_wadd.add_argument("--target", required=True)
+    p_wadd.add_argument("--id", required=True)
+    p_wadd.add_argument("--kind", required=True, choices=("structural", "param"))
+    p_wadd.add_argument("--hypothesis", required=True)
+    p_wadd.add_argument("--status", required=True, choices=("KEEP", "REJECT", "FAIL", "FAILED", "REVERT", "CONDITIONAL", "PENDING"))
+    p_wadd.add_argument("--arch", default="")
+    p_wadd.add_argument("--delta", default="")
+    p_wadd.add_argument("--why", default="")
+    p_wshow = wm_sub.add_parser("show", help="Show world-model JSON")
+    p_wshow.add_argument("--file", required=True)
+    p_wm.set_defaults(func=_cmd_world_model)
+
+    # diff-test
+    p_dt = sub.add_parser("diff-test", help="Mandatory aligned + odd-tail differential test with dual-side canaries")
+    p_dt.add_argument("--spec", required=True, help="Path to diff-test spec JSON")
+    p_dt.add_argument("--out", default=None, help="Write signed diff receipt JSON")
+    p_dt.set_defaults(func=_cmd_diff_test)
+
+    # pick
+    p_pk = sub.add_parser("pick", help="Warm palindromic ABBA variant picker with cold-L2 flush and drift guard")
+    p_pk.add_argument("--spec", required=True)
+    p_pk.add_argument("--diff-receipt", required=True, help="Path to verified diff-test receipt JSON")
+    p_pk.add_argument("--rounds", type=int, default=3)
+    p_pk.add_argument("--warmup", type=int, default=2)
+    p_pk.add_argument("--l2-flush-mib", type=int, default=None)
+    p_pk.add_argument("--max-clock-drift-pct", type=float, default=2.0)
+    p_pk.add_argument("--max-power-drift-pct", type=float, default=10.0)
+    p_pk.add_argument("--max-temp-drift-c", type=float, default=5.0)
+    p_pk.add_argument("--max-temp-c", type=float, default=85.0)
+    p_pk.add_argument("--max-timing-drift-pct", type=float, default=2.0)
+    p_pk.add_argument("--min-speedup-pct", type=float, default=0.0)
+    p_pk.add_argument("--cache", default=None)
+    p_pk.add_argument("--no-cache", action="store_true")
+    p_pk.add_argument("--out", default=None)
+    p_pk.set_defaults(func=_cmd_pick)
+
+    # read-pick
+    p_rp = sub.add_parser("read-pick", help="Query persistent per-SM pick.json winner")
+    p_rp.add_argument("--spec-id", required=True)
+    p_rp.add_argument("--sm", required=True, choices=TARGET_ARCHS)
+    p_rp.add_argument("--shapes-digest", default=None)
+    p_rp.add_argument("--expected-sha256", default=None)
+    p_rp.add_argument("--cache", default=None)
+    p_rp.set_defaults(func=_cmd_read_pick)
+
+    return ap
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    try:
+        return int(args.func(args))
+    except (ValueError, FileNotFoundError, RuntimeError) as exc:
+        print(json.dumps({"ok": False, "error": str(exc)}), file=sys.stderr)
+        return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -1,0 +1,994 @@
+"""Offline CUDA static compiler and SASS/PTX forensics (.cu, .ptx, .cubin).
+
+Uses discovered CUDA toolkit binaries (`nvcc`, `ptxas`, `cuobjdump`) with NO GPU calls
+and NO assumption that `nvdisasm` is installed. When `cuobjdump --dump-sass` succeeds,
+full SASS instructions are analyzed; when `nvdisasm` is absent, the analyzer records an
+explicit limitation and falls back to PTX instruction forensics + `ptxas -v` +
+`cuobjdump --dump-resource-usage`.
+"""
+from __future__ import annotations
+
+import os
+import re
+import subprocess
+import tempfile
+from pathlib import Path
+from typing import Any, Callable, Sequence
+
+from .chip_profiles import (
+    ARCH_SPECS,
+    base_arch,
+    compute_occupancy,
+    get_arch_spec,
+    normalize_arch,
+)
+from .toolchain import discover_cuda_tool
+
+SCHEMA = "cuda-xray-analyze/1"
+SubprocFn = Callable[[list[str]], "tuple[int, str, str]"]
+
+
+def _default_run(cmd: list[str], timeout: int = 120) -> tuple[int, str, str]:
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, check=False)
+        return proc.returncode, proc.stdout or "", proc.stderr or ""
+    except subprocess.TimeoutExpired:
+        return 124, "", f"command timed out after {timeout}s"
+    except OSError as exc:
+        return 127, "", str(exc)
+
+
+# --------------------------------------------------------------------------- Symbol demangling
+
+def demangle_short_name(symbol: str) -> str:
+    """Extract readable kernel identifier from an Itanium-mangled or C++ signature."""
+    s = str(symbol or "").strip()
+    if s.startswith("_ZN"):
+        idx = 3
+        n = len(s)
+        nest = 0
+        top_idents: list[str] = []
+        while idx < n:
+            ch = s[idx]
+            if ch == "I":
+                nest += 1
+                idx += 1
+                continue
+            if ch == "E":
+                if nest > 0:
+                    nest -= 1
+                    idx += 1
+                    continue
+                break
+            if ch == "L":
+                idx += 1
+                continue
+            if ch.isdigit():
+                end = idx
+                while end < n and s[end].isdigit():
+                    end += 1
+                length = int(s[idx:end])
+                ident = s[end : end + length]
+                if nest == 0 and ident and not ident.startswith("_GLOBAL_"):
+                    top_idents.append(ident)
+                idx = end + length
+                continue
+            idx += 1
+        if top_idents:
+            return top_idents[-1]
+    if s.startswith("_Z"):
+        m = re.match(r"^_Z(\d+)([A-Za-z_][A-Za-z0-9_]*)", s)
+        if m:
+            length = int(m.group(1))
+            return s[2 + len(m.group(1)) : 2 + len(m.group(1)) + length]
+    head = s.split("(", 1)[0].strip()
+    head = re.sub(r"<[^>]*>$", "", head).strip()
+    return head.split("::")[-1].split()[-1] if head else s
+
+
+# --------------------------------------------------------------------------- ptxas & resource-usage parsing
+
+_RE_COMPILING = re.compile(r"Compiling entry function\s+'([^']+)'(?:\s+for\s+'([^']+)')?", re.IGNORECASE)
+_RE_PROPS_FOR = re.compile(r"Function properties for\s+(\S+)", re.IGNORECASE)
+_RE_REGS = re.compile(r"Used\s+(\d+)\s+registers", re.IGNORECASE)
+_RE_BARRIERS = re.compile(r"used\s+(\d+)\s+barriers", re.IGNORECASE)
+_RE_SMEM = re.compile(r"(\d+)\s+bytes\s+smem", re.IGNORECASE)
+_RE_CMEM = re.compile(r"(\d+)\s+bytes\s+cmem(?:\[\d+\])?", re.IGNORECASE)
+_RE_LMEM = re.compile(r"(\d+)\s+bytes\s+lmem", re.IGNORECASE)
+_RE_STACK = re.compile(r"(\d+)\s+bytes\s+stack\s+frame", re.IGNORECASE)
+_RE_SPILL_ST = re.compile(r"(\d+)\s+bytes\s+spill\s+stores", re.IGNORECASE)
+_RE_SPILL_LD = re.compile(r"(\d+)\s+bytes\s+spill\s+loads", re.IGNORECASE)
+_RE_CTIME = re.compile(r"Compile time\s*=\s*([0-9.]+)\s*ms", re.IGNORECASE)
+
+
+def parse_ptxas_verbose(text: str) -> list[dict[str, Any]]:
+    """Parse `nvcc -Xptxas=-v` or `ptxas -v` stderr/stdout into per-kernel resource dicts."""
+    entries: list[dict[str, Any]] = []
+    current: dict[str, Any] | None = None
+
+    def _new(name: str, arch: str = "") -> dict[str, Any]:
+        return {
+            "kernel": name,
+            "short_name": demangle_short_name(name),
+            "arch": arch,
+            "registers": 0,
+            "smem_bytes": 0,
+            "cmem_bytes": 0,
+            "local_mem_bytes": 0,
+            "barriers_ptxas": 0,
+            "stack_bytes": 0,
+            "spill_stores": 0,
+            "spill_loads": 0,
+            "compile_time_ms": None,
+            "_has_metrics": False,
+        }
+
+    for line in (text or "").splitlines():
+        m_comp = _RE_COMPILING.search(line)
+        if m_comp:
+            if current and current["_has_metrics"]:
+                entries.append(current)
+            current = _new(m_comp.group(1), m_comp.group(2) or "")
+            continue
+        m_prop = _RE_PROPS_FOR.search(line)
+        if m_prop:
+            pname = m_prop.group(1)
+            if current is None or (current["_has_metrics"] and current["kernel"] != pname):
+                if current and current["_has_metrics"]:
+                    entries.append(current)
+                current = _new(pname)
+            continue
+
+        m_regs = _RE_REGS.search(line)
+        m_bar = _RE_BARRIERS.search(line)
+        m_smem = _RE_SMEM.search(line)
+        m_cmem = _RE_CMEM.findall(line)
+        m_lmem = _RE_LMEM.search(line)
+        m_stack = _RE_STACK.search(line)
+        m_st = _RE_SPILL_ST.search(line)
+        m_ld = _RE_SPILL_LD.search(line)
+        m_ct = _RE_CTIME.search(line)
+
+        if not any((m_regs, m_bar, m_smem, m_cmem, m_lmem, m_stack, m_st, m_ld, m_ct)):
+            continue
+        if current is None:
+            current = _new("<anonymous>")
+        if m_ct:
+            current["compile_time_ms"] = float(m_ct.group(1))
+            continue
+        current["_has_metrics"] = True
+        if m_regs:
+            current["registers"] = max(current["registers"], int(m_regs.group(1)))
+        if m_bar:
+            current["barriers_ptxas"] = max(current["barriers_ptxas"], int(m_bar.group(1)))
+        if m_smem:
+            current["smem_bytes"] = max(current["smem_bytes"], int(m_smem.group(1)))
+        if m_cmem:
+            current["cmem_bytes"] = max(current["cmem_bytes"], sum(int(x) for x in m_cmem))
+        if m_lmem:
+            current["local_mem_bytes"] = max(current["local_mem_bytes"], int(m_lmem.group(1)))
+        if m_stack:
+            current["stack_bytes"] = max(current["stack_bytes"], int(m_stack.group(1)))
+        if m_st:
+            current["spill_stores"] = max(current["spill_stores"], int(m_st.group(1)))
+        if m_ld:
+            current["spill_loads"] = max(current["spill_loads"], int(m_ld.group(1)))
+
+    if current and current["_has_metrics"]:
+        entries.append(current)
+    for e in entries:
+        e.pop("_has_metrics", None)
+    return entries
+
+
+_RE_RU_FN = re.compile(r"^\s*Function\s+(\S+)\s*:\s*$")
+_RE_RU_KV = re.compile(r"([A-Z]+(?:\[\d+\])?):(\d+)")
+
+
+def parse_cuobjdump_resource_usage(text: str) -> dict[str, dict[str, Any]]:
+    """Parse `cuobjdump --dump-resource-usage` output keyed by mangled kernel name."""
+    out: dict[str, dict[str, Any]] = {}
+    cur_fn: str | None = None
+    for line in (text or "").splitlines():
+        m_fn = _RE_RU_FN.match(line)
+        if m_fn:
+            cur_fn = m_fn.group(1)
+            out[cur_fn] = {
+                "kernel": cur_fn,
+                "short_name": demangle_short_name(cur_fn),
+                "registers": 0,
+                "stack_bytes": 0,
+                "cubin_shared_bytes": 0,
+                "local_mem_bytes": 0,
+                "cmem_bytes": 0,
+            }
+            continue
+        if cur_fn is None:
+            continue
+        pairs = _RE_RU_KV.findall(line)
+        if not pairs:
+            continue
+        rec = out[cur_fn]
+        cmem_sum = 0
+        for key, val_s in pairs:
+            val = int(val_s)
+            if key == "REG":
+                rec["registers"] = val
+            elif key == "STACK":
+                rec["stack_bytes"] = val
+            elif key == "SHARED":
+                rec["cubin_shared_bytes"] = val
+            elif key == "LOCAL":
+                rec["local_mem_bytes"] = val
+            elif key.startswith("CONSTANT"):
+                cmem_sum += val
+        if cmem_sum:
+            rec["cmem_bytes"] = max(rec["cmem_bytes"], cmem_sum)
+    return out
+
+
+# --------------------------------------------------------------------------- SASS & PTX instruction parsers
+
+def _empty_inst_stats(source: str = "none") -> dict[str, Any]:
+    return {
+        "source": source,
+        "total_instructions": 0,
+        "bar_sync_count": 0,
+        "bsync_count": 0,
+        "depbar_count": 0,
+        "warpsync_count": 0,
+        "membar_count": 0,
+        "local_loads": 0,
+        "local_stores": 0,
+        "global_loads": {"128b": 0, "64b": 0, "32b": 0, "16b": 0, "8b": 0, "other": 0, "total": 0},
+        "global_stores": {"128b": 0, "64b": 0, "32b": 0, "16b": 0, "8b": 0, "other": 0, "total": 0},
+        "shared_loads": {"128b": 0, "64b": 0, "32b": 0, "16b": 0, "8b": 0, "other": 0, "total": 0},
+        "shared_stores": {"128b": 0, "64b": 0, "32b": 0, "16b": 0, "8b": 0, "other": 0, "total": 0},
+        "async_copy_count": 0,
+        "tma_count": 0,
+        "pdl_count": 0,
+        "shfl_count": 0,
+        "atomic_count": 0,
+        "tensor_ops": {
+            "hmma": 0,
+            "imma": 0,
+            "qmma": 0,
+            "omma": 0,
+            "dmma": 0,
+            "mma_sync": 0,
+            "wgmma": 0,
+            "tcgen05": 0,
+        },
+        "fp8_ops": 0,
+        "nvfp4_ops": 0,
+    }
+
+
+def _sass_width_bucket(opcode: str) -> str:
+    op = opcode.upper()
+    if ".128" in op or ".V4" in op:
+        return "128b"
+    if ".64" in op or ".V2" in op:
+        return "64b"
+    if ".U16" in op or ".S16" in op or ".16" in op:
+        return "16b"
+    if ".U8" in op or ".S8" in op or ".8" in op:
+        return "8b"
+    # Default SASS LDG/STG/LDS/STS without explicit size suffix is 32-bit.
+    return "32b"
+
+
+_RE_SASS_FN = re.compile(r"^\s*Function\s*:\s*(\S+)")
+_RE_SASS_ARCH = re.compile(r"code\s+for\s+(sm_\d+a?)", re.IGNORECASE)
+_RE_SASS_LINE = re.compile(r"^\s*/\*[0-9a-fA-F]+\*/\s+(?:@!?U?P\d+\s+)?([A-Z][A-Z0-9_.]+)")
+
+
+def parse_sass(text: str) -> tuple[str | None, dict[str, dict[str, Any]]]:
+    """Parse `cuobjdump --dump-sass` output into (detected_arch, {kernel_name: inst_stats})."""
+    detected_arch: str | None = None
+    per_fn: dict[str, dict[str, Any]] = {}
+    cur_fn: str | None = None
+
+    for line in (text or "").splitlines():
+        m_arch = _RE_SASS_ARCH.search(line)
+        if m_arch and detected_arch is None:
+            detected_arch = m_arch.group(1).lower()
+            continue
+        m_fn = _RE_SASS_FN.match(line)
+        if m_fn:
+            cur_fn = m_fn.group(1)
+            per_fn[cur_fn] = _empty_inst_stats("sass")
+            continue
+        m_inst = _RE_SASS_LINE.match(line)
+        if not m_inst:
+            continue
+        if cur_fn is None:
+            cur_fn = "<anonymous>"
+            per_fn[cur_fn] = _empty_inst_stats("sass")
+        op = m_inst.group(1).upper()
+        st = per_fn[cur_fn]
+        st["total_instructions"] += 1
+
+        # Barriers & synchronization
+        if op.startswith("BAR.SYNC") or op == "BAR":
+            st["bar_sync_count"] += 1
+        elif op.startswith("BSYNC"):
+            st["bsync_count"] += 1
+        elif op.startswith("DEPBAR"):
+            st["depbar_count"] += 1
+        elif op.startswith("WARPSYNC"):
+            st["warpsync_count"] += 1
+        elif op.startswith("MEMBAR") or op.startswith("FENCE"):
+            st["membar_count"] += 1
+
+        # Local memory (register spills / stack)
+        if op.startswith("LDL"):
+            st["local_loads"] += 1
+        elif op.startswith("STL"):
+            st["local_stores"] += 1
+
+        # Async copy / TMA
+        if op.startswith("LDGSTS"):
+            st["async_copy_count"] += 1
+        elif op.startswith("UTMA") or "TMA" in op:
+            st["tma_count"] += 1
+        elif op.startswith("LDG"):
+            b = _sass_width_bucket(op)
+            st["global_loads"][b] += 1
+            st["global_loads"]["total"] += 1
+        elif op.startswith("STG"):
+            b = _sass_width_bucket(op)
+            st["global_stores"][b] += 1
+            st["global_stores"]["total"] += 1
+
+        # Shared memory
+        if op.startswith("LDS"):
+            b = _sass_width_bucket(op)
+            st["shared_loads"][b] += 1
+            st["shared_loads"]["total"] += 1
+        elif op.startswith("STS"):
+            b = _sass_width_bucket(op)
+            st["shared_stores"][b] += 1
+            st["shared_stores"]["total"] += 1
+
+        # Shuffles & atomics
+        if op.startswith("SHFL"):
+            st["shfl_count"] += 1
+        if op.startswith(("ATOM", "RED")):
+            st["atomic_count"] += 1
+
+        # PDL
+        if "GRIDDEPCONTROL" in op or op.startswith("ERRBAR") or "SYNCS.ARRIVE" in op:
+            if "GRIDDEPCONTROL" in op:
+                st["pdl_count"] += 1
+
+        # Tensor / MMA / FP8 / NVFP4
+        if op.startswith("HMMA"):
+            st["tensor_ops"]["hmma"] += 1
+        elif op.startswith("IMMA"):
+            st["tensor_ops"]["imma"] += 1
+        elif op.startswith("QMMA"):
+            st["tensor_ops"]["qmma"] += 1
+            st["fp8_ops"] += 1
+        elif op.startswith("OMMA"):
+            st["tensor_ops"]["omma"] += 1
+            if "E2M1" in op or "FP4" in op or "F4" in op:
+                st["nvfp4_ops"] += 1
+            if "E4M3" in op or "E5M2" in op or "FP8" in op:
+                st["fp8_ops"] += 1
+        elif op.startswith("DMMA"):
+            st["tensor_ops"]["dmma"] += 1
+        elif op.startswith("GMMA") or op.startswith("WGMMA"):
+            st["tensor_ops"]["wgmma"] += 1
+        elif op.startswith("TCGEN05") or op.startswith("UTCMMA"):
+            st["tensor_ops"]["tcgen05"] += 1
+
+        if any(tok in op for tok in ("E4M3", "E5M2", "FP8", "F2FP.F8")):
+            if not op.startswith(("QMMA", "OMMA")):
+                st["fp8_ops"] += 1
+        if any(tok in op for tok in ("E2M1", "NVF4", "MXF4", "FP4")):
+            if not op.startswith("OMMA"):
+                st["nvfp4_ops"] += 1
+
+    return detected_arch, per_fn
+
+
+def _ptx_width_bucket(op: str) -> str:
+    low = op.lower()
+    vec = 1
+    if ".v4." in low:
+        vec = 4
+    elif ".v2." in low:
+        vec = 2
+    elem_bits = 32
+    if any(t in low for t in (".b64", ".u64", ".s64", ".f64")):
+        elem_bits = 64
+    elif any(t in low for t in (".b16", ".u16", ".s16", ".f16", ".bf16")):
+        elem_bits = 16
+    elif any(t in low for t in (".b8", ".u8", ".s8")):
+        elem_bits = 8
+    elif ".b128" in low:
+        elem_bits = 128
+    bits = vec * elem_bits
+    if bits >= 128:
+        return "128b"
+    if bits == 64:
+        return "64b"
+    if bits == 32:
+        return "32b"
+    if bits == 16:
+        return "16b"
+    if bits == 8:
+        return "8b"
+    return "other"
+
+
+_RE_PTX_TARGET = re.compile(r"^\s*\.target\s+(sm_\d+a?)", re.IGNORECASE)
+_RE_PTX_ENTRY = re.compile(r"^\s*(?:\.visible\s+)?\.entry\s+([A-Za-z0-9_$]+)")
+_RE_PTX_OP = re.compile(r"^\s*(?:@!?%p\d+\s+)?([a-z][a-z0-9_.]+)\b")
+
+
+def parse_ptx(text: str) -> tuple[str | None, dict[str, dict[str, Any]]]:
+    """Parse PTX text into (target_arch, {kernel_name: inst_stats})."""
+    detected_arch: str | None = None
+    per_fn: dict[str, dict[str, Any]] = {}
+    cur_fn: str | None = None
+    in_body = False
+    brace_depth = 0
+
+    for raw_line in (text or "").splitlines():
+        line = raw_line.split("//", 1)[0].strip()
+        if not line:
+            continue
+        m_tgt = _RE_PTX_TARGET.match(line)
+        if m_tgt and detected_arch is None:
+            detected_arch = m_tgt.group(1).lower()
+            continue
+        m_ent = _RE_PTX_ENTRY.match(line)
+        if m_ent:
+            cur_fn = m_ent.group(1)
+            per_fn[cur_fn] = _empty_inst_stats("ptx")
+            in_body = "{" in line
+            brace_depth = line.count("{") - line.count("}")
+            continue
+        if cur_fn is None:
+            continue
+        if not in_body:
+            if "{" in line:
+                in_body = True
+                brace_depth += line.count("{") - line.count("}")
+            continue
+        brace_depth += line.count("{") - line.count("}")
+        if brace_depth <= 0:
+            in_body = False
+            cur_fn = None
+            continue
+        if line.startswith((".", "{", "}", "$")):
+            continue
+        m_op = _RE_PTX_OP.match(line)
+        if not m_op:
+            continue
+        op = m_op.group(1).lower()
+        st = per_fn[cur_fn]
+        st["total_instructions"] += 1
+
+        if op.startswith(("bar.sync", "barrier.sync")):
+            st["bar_sync_count"] += 1
+        elif op.startswith("bar.warp.sync"):
+            st["warpsync_count"] += 1
+        elif op.startswith(("membar", "fence")):
+            st["membar_count"] += 1
+
+        if op.startswith("ld.local"):
+            st["local_loads"] += 1
+        elif op.startswith("st.local"):
+            st["local_stores"] += 1
+        elif op.startswith("cp.async.bulk"):
+            st["tma_count"] += 1
+        elif op.startswith("cp.async"):
+            st["async_copy_count"] += 1
+        elif op.startswith("ld.global"):
+            b = _ptx_width_bucket(op)
+            st["global_loads"][b] += 1
+            st["global_loads"]["total"] += 1
+        elif op.startswith("st.global"):
+            b = _ptx_width_bucket(op)
+            st["global_stores"][b] += 1
+            st["global_stores"]["total"] += 1
+        elif op.startswith("ld.shared"):
+            b = _ptx_width_bucket(op)
+            st["shared_loads"][b] += 1
+            st["shared_loads"]["total"] += 1
+        elif op.startswith("st.shared"):
+            b = _ptx_width_bucket(op)
+            st["shared_stores"][b] += 1
+            st["shared_stores"]["total"] += 1
+        elif op.startswith("shfl"):
+            st["shfl_count"] += 1
+        elif op.startswith(("atom.", "red.")):
+            st["atomic_count"] += 1
+        elif op.startswith("griddepcontrol"):
+            st["pdl_count"] += 1
+        elif op.startswith("mma.sync"):
+            st["tensor_ops"]["mma_sync"] += 1
+            if "e4m3" in op or "e5m2" in op:
+                st["fp8_ops"] += 1
+            if "e2m1" in op or "mxf4" in op or "nvf4" in op:
+                st["nvfp4_ops"] += 1
+        elif op.startswith("wgmma"):
+            st["tensor_ops"]["wgmma"] += 1
+        elif op.startswith("tcgen05"):
+            st["tensor_ops"]["tcgen05"] += 1
+
+        if ("e4m3" in op or "e5m2" in op) and not op.startswith("mma.sync"):
+            st["fp8_ops"] += 1
+        if ("e2m1" in op or "mxf4" in op or "nvf4" in op) and not op.startswith("mma.sync"):
+            st["nvfp4_ops"] += 1
+
+    return detected_arch, per_fn
+
+
+# --------------------------------------------------------------------------- Labeled Heuristics & FP8/NVFP4 Notes
+
+def build_labeled_heuristics(
+    kernel_rec: dict[str, Any],
+    inst: dict[str, Any],
+    arch: str,
+    *,
+    source_text: str | None = None,
+) -> list[dict[str, Any]]:
+    """Generate explicitly labeled static heuristics (local/spill, coalescing, bank conflicts)."""
+    heuristics: list[dict[str, Any]] = []
+    spec = get_arch_spec(arch)
+
+    # 1. Local memory / register spill heuristic
+    spills = int(kernel_rec.get("spill_stores", 0)) + int(kernel_rec.get("spill_loads", 0))
+    stack_b = int(kernel_rec.get("stack_bytes", 0))
+    lmem_b = int(kernel_rec.get("local_mem_bytes", 0))
+    ldl_stl = int(inst.get("local_loads", 0)) + int(inst.get("local_stores", 0))
+    if spills > 0 or stack_b > 0 or lmem_b > 0 or ldl_stl > 0:
+        heuristics.append({
+            "name": "local_memory_spill_heuristic",
+            "kind": "heuristic",
+            "severity": "high" if (spills > 0 or ldl_stl > 0) else "medium",
+            "confidence": "high" if spills > 0 else "medium",
+            "evidence": {
+                "spill_stores_bytes": int(kernel_rec.get("spill_stores", 0)),
+                "spill_loads_bytes": int(kernel_rec.get("spill_loads", 0)),
+                "stack_bytes": stack_b,
+                "local_mem_bytes": lmem_b,
+                "local_load_insts": int(inst.get("local_loads", 0)),
+                "local_store_insts": int(inst.get("local_stores", 0)),
+            },
+            "message": (
+                "Heuristic (local/spill): Kernel emits local-memory traffic or register spills "
+                "(LDL/STL or non-zero ptxas spill/stack bytes). Local memory hits L1/L2/DRAM and hurts latency; "
+                "tighten live ranges, reduce accumulator footprint, or check __launch_bounds__ maxrreg pressure."
+            ),
+        })
+    else:
+        heuristics.append({
+            "name": "local_memory_spill_heuristic",
+            "kind": "heuristic",
+            "severity": "ok",
+            "confidence": "high",
+            "evidence": {"spill_stores_bytes": 0, "spill_loads_bytes": 0, "stack_bytes": 0, "local_load_insts": 0, "local_store_insts": 0},
+            "message": "Heuristic (local/spill): No register spills, stack frame, or LDL/STL local-memory ops detected.",
+        })
+
+    # 2. Global memory coalescing / vectorization heuristic
+    gl = inst.get("global_loads") or {}
+    gs = inst.get("global_stores") or {}
+    tot_g = int(gl.get("total", 0)) + int(gs.get("total", 0))
+    wide_g = int(gl.get("128b", 0)) + int(gs.get("128b", 0)) + int(inst.get("async_copy_count", 0)) + int(inst.get("tma_count", 0))
+    narrow_g = int(gl.get("32b", 0)) + int(gl.get("16b", 0)) + int(gl.get("8b", 0)) + int(gs.get("32b", 0)) + int(gs.get("16b", 0)) + int(gs.get("8b", 0))
+    if tot_g > 0:
+        narrow_ratio = round(narrow_g / float(tot_g), 3)
+        if narrow_ratio >= 0.6 and wide_g == 0:
+            heuristics.append({
+                "name": "global_coalescing_heuristic",
+                "kind": "heuristic",
+                "severity": "medium",
+                "confidence": "medium",
+                "evidence": {
+                    "global_loads": gl,
+                    "global_stores": gs,
+                    "narrow_ratio": narrow_ratio,
+                    "async_copy_count": int(inst.get("async_copy_count", 0)),
+                    "tma_count": int(inst.get("tma_count", 0)),
+                },
+                "message": (
+                    f"Heuristic (coalescing): {int(narrow_ratio * 100)}% of global memory ops are <=32-bit with zero 128-bit/async/TMA transfers. "
+                    + ("Consider vectorized 128-bit loads (float4/int4/ld.global.v4) or TMA cp.async.bulk for contiguous tiles."
+                       if spec.has_tma else
+                       "Consider vectorized 128-bit loads (float4/int4/ld.global.v4) or cp.async (LDGSTS) for contiguous tiles.")
+                ),
+            })
+        else:
+            heuristics.append({
+                "name": "global_coalescing_heuristic",
+                "kind": "heuristic",
+                "severity": "ok",
+                "confidence": "low",
+                "evidence": {"global_loads": gl, "global_stores": gs, "narrow_ratio": narrow_ratio},
+                "message": (
+                    "Heuristic (coalescing): Static instruction widths include wide/vectorized or async transfers; "
+                    "runtime sector efficiency must still be verified with Nsight Compute."
+                ),
+            })
+
+    # 3. Shared-memory bank-conflict heuristic
+    sl = inst.get("shared_loads") or {}
+    ss = inst.get("shared_stores") or {}
+    tot_s = int(sl.get("total", 0)) + int(ss.get("total", 0))
+    smem_b = int(kernel_rec.get("smem_bytes", 0))
+    pow2_stride_hint = False
+    if source_text:
+        # Look for classic power-of-2 2D shared memory arrays like __shared__ float s[32][32] or [64][32]
+        if re.search(r"__shared__[^\n;]*\[\s*\d+\s*\]\[\s*(?:32|64|128|256)\s*\]", source_text):
+            pow2_stride_hint = True
+    if tot_s > 0 or smem_b > 0:
+        total_insts = max(1, int(inst.get("total_instructions", 0)))
+        smem_density = round(tot_s / float(total_insts), 3)
+        narrow_s = int(sl.get("32b", 0)) + int(sl.get("16b", 0)) + int(ss.get("32b", 0)) + int(ss.get("16b", 0))
+        risk = "medium" if (pow2_stride_hint or (smem_density >= 0.20 and narrow_s >= 4)) else "low"
+        msg = (
+            "Heuristic (smem bank conflict): "
+            + ("Detected power-of-2 inner dimension on __shared__ 2D array (high 32-way bank-conflict risk on column access; pad inner dim by +1 word or XOR-swizzle). "
+               if pow2_stride_hint else "")
+            + f"Shared ops={tot_s} ({int(smem_density * 100)}% of {total_insts} insts, static SMEM={smem_b}B). "
+            + "Static analysis cannot prove conflict-free indexing; confirm wavefronts/bank-conflicts in Nsight Compute."
+        )
+        heuristics.append({
+            "name": "smem_bank_conflict_heuristic",
+            "kind": "heuristic",
+            "severity": risk,
+            "confidence": "medium" if pow2_stride_hint else "low",
+            "evidence": {
+                "shared_loads": sl,
+                "shared_stores": ss,
+                "smem_op_density": smem_density,
+                "static_smem_bytes": smem_b,
+                "power_of_two_2d_shared_decl": pow2_stride_hint,
+            },
+            "message": msg,
+        })
+
+    return heuristics
+
+
+def build_fp8_nvfp4_isa_notes(
+    arch: str,
+    inst: dict[str, Any],
+) -> list[dict[str, str]]:
+    """Return architecture-specific FP8 / NVFP4 / Tensor Core ISA notes and mismatch warnings."""
+    norm = normalize_arch(arch)
+    spec = get_arch_spec(norm)
+    notes: list[dict[str, str]] = []
+    for line in spec.isa_notes:
+        notes.append({"level": "info", "topic": "arch_isa", "note": line})
+
+    fp8 = int(inst.get("fp8_ops", 0))
+    fp4 = int(inst.get("nvfp4_ops", 0))
+    tops = inst.get("tensor_ops") or {}
+
+    if fp8 > 0 and not spec.has_native_fp8_mma:
+        notes.append({
+            "level": "warning",
+            "topic": "fp8_unsupported",
+            "note": f"FP8 instructions detected ({fp8}) but {norm} ({spec.family}) has NO native FP8 Tensor Core MMA; target sm_89 or sm_120a/sm_121a.",
+        })
+    if fp4 > 0 and not spec.has_native_nvfp4_mma:
+        notes.append({
+            "level": "warning",
+            "topic": "nvfp4_unsupported",
+            "note": f"NVFP4/FP4 instructions detected ({fp4}) but {norm} ({spec.family}) has NO native NVFP4 block-scaled MMA; target sm_120a or sm_121a.",
+        })
+    if spec.supports_arch_accel_suffix and not norm.endswith("a"):
+        notes.append({
+            "level": "info",
+            "topic": "arch_accel_suffix",
+            "note": (
+                f"Compiled for base `{norm}` (forward-compatible within family). "
+                f"Architecture-accelerated NVFP4 block-scaled mma.sync (m16n8k64 kind::mxf4nvf4) and TMA PTX intrinsics require `{norm}a`."
+            ),
+        })
+    if int(tops.get("wgmma", 0)) > 0 and not spec.has_wgmma:
+        notes.append({
+            "level": "error",
+            "topic": "wgmma_unsupported",
+            "note": f"wgmma detected, but {norm} does NOT support Hopper wgmma; use warp-synchronous mma.sync.",
+        })
+    if int(tops.get("tcgen05", 0)) > 0 and not spec.has_tcgen05_tmem:
+        notes.append({
+            "level": "error",
+            "topic": "tcgen05_unsupported",
+            "note": f"tcgen05/TMEM detected, but {norm} (consumer/workstation Blackwell / GB10) does NOT support datacenter sm_100 tcgen05/TMEM.",
+        })
+    return notes
+
+
+# --------------------------------------------------------------------------- Main Offline Analyzer
+
+def analyze_file(
+    input_path: Path | str,
+    *,
+    arch: str = "sm_120",
+    block_threads: int = 256,
+    dynamic_smem_bytes: int = 0,
+    kernel_filter: str | None = None,
+    include_dirs: Sequence[str | Path] = (),
+    defines: Sequence[str] = (),
+    extra_nvcc_flags: Sequence[str] = (),
+    nvcc_path: str | None = None,
+    ptxas_path: str | None = None,
+    cuobjdump_path: str | None = None,
+    sass_file: Path | str | None = None,
+    ptx_file: Path | str | None = None,
+    ptxas_log: Path | str | None = None,
+    runner: SubprocFn | None = None,
+) -> dict[str, Any]:
+    """Analyze a `.cu`, `.ptx`, or `.cubin` artifact offline (100% CPU-only)."""
+    path = Path(input_path)
+    if not path.is_file():
+        raise FileNotFoundError(f"Input file not found: {path}")
+
+    norm_arch = normalize_arch(arch)
+    ext = path.suffix.lower()
+    if ext not in (".cu", ".ptx", ".cubin"):
+        raise ValueError(f"Unsupported input extension {ext!r}; expected .cu, .ptx, or .cubin")
+
+    run_fn = runner or _default_run
+    nvcc = discover_cuda_tool("nvcc", explicit=nvcc_path)
+    ptxas = discover_cuda_tool("ptxas", explicit=ptxas_path)
+    cuobjdump = discover_cuda_tool("cuobjdump", explicit=cuobjdump_path)
+
+    limitations: list[str] = []
+    commands_run: list[list[str]] = []
+    ptxas_text = ""
+    sass_text = ""
+    ptx_text = ""
+    resource_usage_text = ""
+    source_text: str | None = None
+    sass_available = False
+    ptx_available = False
+
+    if ptxas_log is not None:
+        ptxas_text = Path(ptxas_log).read_text(encoding="utf-8", errors="replace")
+    if sass_file is not None:
+        sass_text = Path(sass_file).read_text(encoding="utf-8", errors="replace")
+        sass_available = bool(sass_text.strip())
+    if ptx_file is not None:
+        ptx_text = Path(ptx_file).read_text(encoding="utf-8", errors="replace")
+        ptx_available = bool(ptx_text.strip())
+
+    with tempfile.TemporaryDirectory(prefix="cuda_xray_analyze_") as tmpdir:
+        tmp = Path(tmpdir)
+        cubin_path: Path | None = None
+
+        if ext == ".cu":
+            source_text = path.read_text(encoding="utf-8", errors="replace")
+            if not nvcc:
+                raise RuntimeError("nvcc not found in PATH or /usr/local/cuda/bin; cannot compile .cu offline.")
+            cubin_path = tmp / f"{path.stem}_{norm_arch}.cubin"
+            common_flags: list[str] = [f"-arch={norm_arch}"]
+            for inc in include_dirs:
+                common_flags.extend(["-I", str(inc)])
+            for d in defines:
+                common_flags.append(f"-D{d}")
+            common_flags.extend(str(f) for f in extra_nvcc_flags)
+
+            cmd_cubin = [nvcc, "-cubin", *common_flags, "-Xptxas=-v", str(path), "-o", str(cubin_path)]
+            commands_run.append(cmd_cubin)
+            rc, out, err = run_fn(cmd_cubin)
+            if rc != 0:
+                return {
+                    "schema": SCHEMA,
+                    "ok": False,
+                    "input": str(path),
+                    "input_kind": "cu",
+                    "arch": norm_arch,
+                    "error": f"nvcc compilation failed (rc={rc}): {(err or out).strip()}",
+                    "commands": commands_run,
+                    "kernels": [],
+                    "limitations": limitations,
+                }
+            if not ptxas_text:
+                ptxas_text = (err or "") + "\n" + (out or "")
+
+            if not ptx_available:
+                ptx_out = tmp / f"{path.stem}_{norm_arch}.ptx"
+                cmd_ptx = [nvcc, "-ptx", *common_flags, str(path), "-o", str(ptx_out)]
+                commands_run.append(cmd_ptx)
+                rc_p, _, err_p = run_fn(cmd_ptx)
+                if rc_p == 0 and ptx_out.is_file():
+                    ptx_text = ptx_out.read_text(encoding="utf-8", errors="replace")
+                    ptx_available = bool(ptx_text.strip())
+                else:
+                    limitations.append(f"nvcc -ptx failed (rc={rc_p}): {err_p.strip()}")
+
+        elif ext == ".ptx":
+            ptx_text = ptx_text or path.read_text(encoding="utf-8", errors="replace")
+            ptx_available = bool(ptx_text.strip())
+            if ptxas:
+                cubin_path = tmp / f"{path.stem}_{norm_arch}.cubin"
+                cmd_ptxas = [ptxas, "-v", f"-arch={norm_arch}", str(path), "-o", str(cubin_path)]
+                commands_run.append(cmd_ptxas)
+                rc, out, err = run_fn(cmd_ptxas)
+                if rc != 0:
+                    return {
+                        "schema": SCHEMA,
+                        "ok": False,
+                        "input": str(path),
+                        "input_kind": "ptx",
+                        "arch": norm_arch,
+                        "error": f"ptxas assembly failed (rc={rc}): {(err or out).strip()}",
+                        "commands": commands_run,
+                        "kernels": [],
+                        "limitations": limitations,
+                    }
+                if not ptxas_text:
+                    ptxas_text = (err or "") + "\n" + (out or "")
+            else:
+                limitations.append("ptxas not found; register/SMEM/spill counts unavailable for .ptx input.")
+
+        elif ext == ".cubin":
+            cubin_path = path
+
+        # Inspect cubin via cuobjdump (resource-usage, sass, ptx) — NO nvdisasm assumed
+        if cubin_path is not None and cubin_path.is_file():
+            if cuobjdump:
+                cmd_ru = [cuobjdump, "--dump-resource-usage", str(cubin_path)]
+                commands_run.append(cmd_ru)
+                rc_ru, out_ru, err_ru = run_fn(cmd_ru)
+                if rc_ru == 0 and out_ru.strip():
+                    resource_usage_text = out_ru
+                else:
+                    limitations.append(f"cuobjdump --dump-resource-usage unavailable (rc={rc_ru}): {err_ru.strip()}")
+
+                if not sass_available:
+                    cmd_sass = [cuobjdump, "--dump-sass", str(cubin_path)]
+                    commands_run.append(cmd_sass)
+                    rc_s, out_s, err_s = run_fn(cmd_sass)
+                    if rc_s == 0 and "Function :" in out_s:
+                        sass_text = out_s
+                        sass_available = True
+                    else:
+                        reason = (err_s or out_s).strip()
+                        if "nvdisasm" in reason.lower():
+                            limitations.append(
+                                "SASS unavailable: cuobjdump --dump-sass requires nvdisasm, which is not installed "
+                                "(falling back to PTX/ptxas/resource-usage analysis)."
+                            )
+                        else:
+                            limitations.append(f"cuobjdump --dump-sass unavailable (rc={rc_s}): {reason or 'no disassembly'}")
+
+                if not ptx_available:
+                    cmd_dptx = [cuobjdump, "--dump-ptx", str(cubin_path)]
+                    commands_run.append(cmd_dptx)
+                    rc_dp, out_dp, _ = run_fn(cmd_dptx)
+                    if rc_dp == 0 and ".entry" in out_dp:
+                        ptx_text = out_dp
+                        ptx_available = True
+            else:
+                limitations.append("cuobjdump not found; cubin SASS/resource-usage extraction skipped.")
+
+    ptxas_entries = parse_ptxas_verbose(ptxas_text)
+    ru_map = parse_cuobjdump_resource_usage(resource_usage_text)
+    sass_arch, sass_map = parse_sass(sass_text) if sass_available else (None, {})
+    ptx_arch, ptx_map = parse_ptx(ptx_text) if ptx_available else (None, {})
+
+    # Collect union of all kernel names discovered
+    ordered_names: list[str] = []
+    seen_names: set[str] = set()
+    for src_names in (
+        [e["kernel"] for e in ptxas_entries],
+        list(ru_map.keys()),
+        list(sass_map.keys()),
+        list(ptx_map.keys()),
+    ):
+        for n in src_names:
+            if n not in seen_names:
+                seen_names.add(n)
+                ordered_names.append(n)
+
+    ptxas_by_name = {e["kernel"]: e for e in ptxas_entries}
+    rx = re.compile(kernel_filter, re.IGNORECASE) if kernel_filter else None
+
+    kernels_out: list[dict[str, Any]] = []
+    for kname in ordered_names:
+        short = demangle_short_name(kname)
+        if rx and not (rx.search(kname) or rx.search(short)):
+            continue
+        pe = ptxas_by_name.get(kname, {})
+        re_ru = ru_map.get(kname, {})
+
+        k_arch_raw = pe.get("arch") or sass_arch or ptx_arch or norm_arch
+        try:
+            k_arch = normalize_arch(k_arch_raw)
+        except ValueError:
+            k_arch = norm_arch
+
+        regs = int(pe.get("registers", re_ru.get("registers", 0)))
+        cubin_shared = re_ru.get("cubin_shared_bytes")
+        # Prefer ptxas user SMEM bytes; if cubin-only, use cubin_shared_bytes (noting sm_120+ includes 1 KiB reserved)
+        if "smem_bytes" in pe:
+            smem_bytes = int(pe["smem_bytes"])
+        elif cubin_shared is not None:
+            smem_bytes = int(cubin_shared)
+        else:
+            smem_bytes = 0
+
+        stack_bytes = max(int(pe.get("stack_bytes", 0)), int(re_ru.get("stack_bytes", 0)))
+        local_mem_bytes = max(int(pe.get("local_mem_bytes", 0)), int(re_ru.get("local_mem_bytes", 0)))
+        spill_stores = int(pe.get("spill_stores", 0))
+        spill_loads = int(pe.get("spill_loads", 0))
+        cmem_bytes = max(int(pe.get("cmem_bytes", 0)), int(re_ru.get("cmem_bytes", 0)))
+        barriers_ptxas = int(pe.get("barriers_ptxas", 0))
+
+        # Prefer SASS instructions when available, supplement/fallback with PTX
+        sass_inst = sass_map.get(kname)
+        ptx_inst = ptx_map.get(kname)
+        if sass_inst is not None:
+            inst = dict(sass_inst)
+            if ptx_inst is not None:
+                inst["source"] = "sass+ptx"
+                # Supplement PTX-only semantic flags (e.g. mma.sync / pdl) if SASS didn't distinguish them
+                inst["tensor_ops"] = dict(sass_inst["tensor_ops"])
+                inst["tensor_ops"]["mma_sync"] = max(inst["tensor_ops"]["mma_sync"], ptx_inst["tensor_ops"]["mma_sync"])
+                inst["pdl_count"] = max(inst["pdl_count"], ptx_inst["pdl_count"])
+                inst["fp8_ops"] = max(inst["fp8_ops"], ptx_inst["fp8_ops"])
+                inst["nvfp4_ops"] = max(inst["nvfp4_ops"], ptx_inst["nvfp4_ops"])
+        elif ptx_inst is not None:
+            inst = dict(ptx_inst)
+        else:
+            inst = _empty_inst_stats("none")
+
+        occ = compute_occupancy(
+            k_arch,
+            registers=regs,
+            smem_bytes=smem_bytes,
+            block_threads=block_threads,
+            dynamic_smem_bytes=dynamic_smem_bytes,
+        )
+
+        k_rec: dict[str, Any] = {
+            "kernel": kname,
+            "short_name": short,
+            "arch": k_arch,
+            "registers": regs,
+            "smem_bytes": smem_bytes,
+            "dynamic_smem_bytes": int(dynamic_smem_bytes),
+            "cubin_shared_bytes": cubin_shared,
+            "cmem_bytes": cmem_bytes,
+            "barriers_ptxas": barriers_ptxas,
+            "bar_sync_count": int(inst["bar_sync_count"]),
+            "stack_bytes": stack_bytes,
+            "spill_stores": spill_stores,
+            "spill_loads": spill_loads,
+            "local_mem_bytes": local_mem_bytes,
+            "compile_time_ms": pe.get("compile_time_ms"),
+            "occupancy": occ,
+            "instructions": inst,
+        }
+        k_rec["heuristics"] = build_labeled_heuristics(k_rec, inst, k_arch, source_text=source_text)
+        k_rec["fp8_nvfp4_isa_notes"] = build_fp8_nvfp4_isa_notes(k_arch, inst)
+        kernels_out.append(k_rec)
+
+    return {
+        "schema": SCHEMA,
+        "ok": True,
+        "input": str(path),
+        "input_kind": ext.lstrip("."),
+        "arch": norm_arch,
+        "base_arch": base_arch(norm_arch),
+        "block_threads": int(block_threads),
+        "dynamic_smem_bytes": int(dynamic_smem_bytes),
+        "sass_available": sass_available,
+        "ptx_available": ptx_available,
+        "tools_used": {"nvcc": nvcc, "ptxas": ptxas, "cuobjdump": cuobjdump},
+        "commands": commands_run,
+        "limitations": limitations,
+        "kernel_count": len(kernels_out),
+        "kernels": kernels_out,
+    }

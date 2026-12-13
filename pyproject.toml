@@ -1,0 +1,25 @@
+[build-system]
+requires = ["setuptools>=64"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "cuda-xray"
+version = "0.1.0"
+description = "Offline compiler forensics, Nsight profiling, differential canary verification, and ABBA variant picking for NVIDIA CUDA kernels (sm_86, sm_89, sm_120/120a, sm_121/121a)."
+readme = "README.md"
+requires-python = ">=3.9"
+license = {text = "MIT"}
+authors = [
+  {name = "aktor-lab"},
+  {name = "Jason Titus (upstream metal-xray concept and architecture)"},
+]
+dependencies = []
+
+[project.scripts]
+cuda-xray = "cuda_xray.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+cuda_xray = ["native/*.cu", "native/*.cuh", "native/*.h", "native/*.c"]
