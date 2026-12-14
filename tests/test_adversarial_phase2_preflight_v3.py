@@ -171,7 +171,7 @@ class TestPreflightV3_P0_1_And_P0_2_WallTimeReceiptAndExclusiveGeometryGate(unit
 
                 # 5. Archived basalt_dense_window.sqlite (PID=2493904, runtime span=941.077 ms):
                 #    Test valid receipt vs wrong PID / wrong UUID / stale timestamp / tampered receipt / conflicting --app-wall-ms!
-                good_rec = _make_wall_receipt(child_pid=2493904, external_wall_ms=1000.0, launch_s=1797221139.4)
+                good_rec = _make_wall_receipt(child_pid=2493904, external_wall_ms=1000.0, launch_s=1797221139.55)
                 tl_ok = parse_nsys_sqlite(dense_db, app_wall_receipt=good_rec)
                 self.assertTrue(tl_ok["whole_application_e2e_established"])
                 self.assertEqual(tl_ok["app_wall_child_pid"], 2493904)
@@ -689,14 +689,14 @@ class TestPreflightV3_FullOfflineMockOrchestrationAndWrapperControls(unittest.Te
                 "    sess_ns = int(time.time() * 1e9)\n"
                 "    rc = subprocess.run(sys.argv[cmd_idx:], check=False).returncode\n"
                 "    rec_p = Path(sys.argv[sys.argv.index('--receipt-out') + 1])\n"
-                "    rec = json.loads(rec_p.read_text()) if rec_p.is_file() else {'child_pid': 1}\n"
-                "    out_base.with_suffix('.nsys-rep').write_text(json.dumps({'pid': rec['child_pid'], 'sess_ns': sess_ns}))\n"
+                "    rec = json.loads(rec_p.read_text()) if rec_p.is_file() else {'child_pid': 1, 'external_launch_epoch_s': sess_ns / 1e9}\n"
+                "    out_base.with_suffix('.nsys-rep').write_text(json.dumps({'pid': rec['child_pid'], 'sess_ns': sess_ns, 'launch_ns': int(float(rec.get('external_launch_epoch_s', sess_ns / 1e9)) * 1e9)}))\n"
                 "    print(f\"Generating '{out_base}.nsys-rep'\")\n"
                 "    sys.exit(rc)\n"
                 "elif sub == 'export':\n"
                 "    sq = Path(sys.argv[sys.argv.index('-o') + 1])\n"
                 "    rep = json.loads(Path(sys.argv[-1]).read_text())\n"
-                "    pid = int(rep['pid']); sess_ns = int(rep['sess_ns'])\n"
+                "    pid = int(rep['pid']); sess_ns = int(rep['sess_ns']); off_ns = max(1_000_000, int(rep.get('launch_ns', sess_ns)) - sess_ns + 2_000_000)\n"
                 "    con = sqlite3.connect(str(sq))\n"
                 "    con.execute('CREATE TABLE StringIds (id INTEGER PRIMARY KEY, value TEXT)')\n"
                 "    con.execute('CREATE TABLE TARGET_INFO_CUDA_DEVICE (gpuId INTEGER, cudaId INTEGER, pid INTEGER)')\n"
@@ -709,14 +709,14 @@ class TestPreflightV3_FullOfflineMockOrchestrationAndWrapperControls(unittest.Te
                 "    con.execute('INSERT INTO TARGET_INFO_CUDA_DEVICE VALUES (0, 0, ?)', (pid,))\n"
                 f"    con.execute('INSERT INTO TARGET_INFO_GPU VALUES (0, \"PRO 6000\", ?)', ({GPU0_UUID.removeprefix('GPU-')!r},))\n"
                 "    con.execute('INSERT INTO TARGET_INFO_SESSION_START_TIME VALUES (?)', (sess_ns,))\n"
-                "    con.execute('INSERT INTO ANALYSIS_DETAILS VALUES (80000000)')\n"
-                "    con.execute('INSERT INTO CUPTI_ACTIVITY_KIND_RUNTIME VALUES (1000000, 50000000, ?)', (pid << 24,))\n"
+                "    con.execute('INSERT INTO ANALYSIS_DETAILS VALUES (?)', (off_ns + 60_000_000,))\n"
+                "    con.execute('INSERT INTO CUPTI_ACTIVITY_KIND_RUNTIME VALUES (?, ?, ?)', (off_ns, off_ns + 50_000_000, pid << 24))\n"
                 "    # 13 exclusive calls at [4352,1,1] totaling 26 ms (~32% of ~80ms wall) + 13 at [1280,1,1] = 13 ms\n"
                 "    for i in range(13):\n"
-                "        s = 2_000_000 + i * 2_000_000\n"
+                "        s = off_ns + 1_000_000 + i * 2_000_000\n"
                 "        con.execute('INSERT INTO CUPTI_ACTIVITY_KIND_KERNEL VALUES (?,?,0,1,?,2,3,1,4352,1,1,32,4,1,0,0,72,NULL)', (s, s + 2_000_000, pid << 24))\n"
                 "    for i in range(13):\n"
-                "        s = 30_000_000 + i * 1_000_000\n"
+                "        s = off_ns + 29_000_000 + i * 1_000_000\n"
                 "        con.execute('INSERT INTO CUPTI_ACTIVITY_KIND_KERNEL VALUES (?,?,0,1,?,2,3,1,1280,1,1,32,4,1,0,0,72,NULL)', (s, s + 1_000_000, pid << 24))\n"
                 "    con.commit(); con.close()\n"
                 "    sys.exit(0)\n",

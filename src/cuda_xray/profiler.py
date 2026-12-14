@@ -35,8 +35,8 @@ from .toolchain import discover_ncu, discover_nsys
 
 SCHEMA = "cuda-xray-profile/1"
 APP_WALL_RECEIPT_SCHEMA = "cuda-xray-app-wall-receipt/1"
-APP_WALL_EPOCH_MONOTONIC_TOLERANCE_MS = 50.0
-APP_WALL_ACTIVITY_WINDOW_TOLERANCE_S = 0.5
+APP_WALL_EPOCH_MONOTONIC_TOLERANCE_MS = 25.0
+APP_WALL_ACTIVITY_WINDOW_TOLERANCE_S = 0.025
 SubprocFn = Callable[[list[str]], "tuple[int, str, str]"]
 
 
@@ -123,7 +123,7 @@ def verify_app_wall_receipt(receipt: dict[str, Any] | Path | str) -> dict[str, A
     ):
         raise ValueError(f"app_wall_receipt invalid external launch/exit window [{t0!r}, {t1!r}]")
     epoch_dur_ms = (float(t1) - float(t0)) * 1000.0
-    tol_ms = max(APP_WALL_EPOCH_MONOTONIC_TOLERANCE_MS, 0.05 * float(ext_ms))
+    tol_ms = max(APP_WALL_EPOCH_MONOTONIC_TOLERANCE_MS, 0.02 * float(ext_ms))
     if abs(epoch_dur_ms - float(ext_ms)) > tol_ms:
         raise ValueError(
             f"Conflicting provenance: app_wall_receipt epoch duration ({epoch_dur_ms:.3f} ms) "
@@ -1187,16 +1187,28 @@ def parse_nsys_sqlite(
             return iv if iv < (1 << 24) else ((iv >> 24) & 0xFFFFFF)
 
         # Read TARGET_INFO_GPU and TARGET_INFO_CUDA_DEVICE FIRST so every launch joins to exact (pid, cudaId) -> gpuId -> UUID!
+        # Reject ANY contradictory id->uuid or (pid, cudaId)->gpuId mappings regardless of row insertion order!
         gpu_id_to_uuid: dict[int, str] = {}
+        gpu_map_conflicts: list[str] = []
         if "TARGET_INFO_GPU" in tables:
             gpu_cols = {r[1] for r in cur.execute("PRAGMA table_info(TARGET_INFO_GPU)").fetchall()}
             if {"id", "uuid"}.issubset(gpu_cols):
                 for gid_v, u_raw in cur.execute("SELECT id, uuid FROM TARGET_INFO_GPU").fetchall():
+                    if gid_v is None:
+                        continue
+                    gid_i = int(gid_v)
                     nu = _norm_cuda_uuid_key(u_raw)
-                    if gid_v is not None and nu is not None:
-                        gpu_id_to_uuid[int(gid_v)] = nu
+                    if nu is None:
+                        continue
+                    if gid_i in gpu_id_to_uuid and gpu_id_to_uuid[gid_i] != nu:
+                        gpu_map_conflicts.append(
+                            f"TARGET_INFO_GPU id={gid_i} maps to conflicting UUIDs {gpu_id_to_uuid[gid_i]!r} vs {nu!r}"
+                        )
+                    else:
+                        gpu_id_to_uuid[gid_i] = nu
 
         pid_cuda_to_gpu_id: dict[tuple[int, int], int] = {}
+        cuda_dev_conflicts: list[str] = []
         has_target_info_cuda_device = False
         observed_pids: set[int] = set()
         if "TARGET_INFO_CUDA_DEVICE" in tables:
@@ -1207,13 +1219,32 @@ def parse_nsys_sqlite(
                     has_target_info_cuda_device = True
                 for g_v, c_v, p_v in tcd_rows:
                     if p_v is not None and int(p_v) > 0:
-                        observed_pids.add(int(p_v))
+                        p_i = int(p_v)
+                        observed_pids.add(p_i)
                         if g_v is not None and c_v is not None:
-                            pid_cuda_to_gpu_id[(int(p_v), int(c_v))] = int(g_v)
+                            key_pc = (p_i, int(c_v))
+                            g_i = int(g_v)
+                            if key_pc in pid_cuda_to_gpu_id and pid_cuda_to_gpu_id[key_pc] != g_i:
+                                cuda_dev_conflicts.append(
+                                    f"TARGET_INFO_CUDA_DEVICE (pid={p_i}, cudaId={key_pc[1]}) maps to conflicting gpuIds "
+                                    f"{pid_cuda_to_gpu_id[key_pc]} vs {g_i}"
+                                )
+                            else:
+                                pid_cuda_to_gpu_id[key_pc] = g_i
+                        elif c_v is not None and g_v is None:
+                            cuda_dev_conflicts.append(
+                                f"TARGET_INFO_CUDA_DEVICE (pid={p_i}, cudaId={int(c_v)}) has NULL gpuId"
+                            )
             elif "pid" in tcd_cols:
                 for (p_v,) in cur.execute("SELECT DISTINCT pid FROM TARGET_INFO_CUDA_DEVICE WHERE pid IS NOT NULL").fetchall():
                     if p_v is not None and int(p_v) > 0:
                         observed_pids.add(int(p_v))
+
+        if gpu_map_conflicts or cuda_dev_conflicts:
+            raise ValueError(
+                "Conflicting SQLite device mappings detected (order-independent fail-closed): "
+                + "; ".join(gpu_map_conflicts + cuda_dev_conflicts)
+            )
 
         def _resolve_event_gpu_and_uuid(ev_pid: int | None, dev_id_str: str) -> tuple[str, str | None]:
             if not dev_id_str.isdigit():
@@ -1500,11 +1531,15 @@ def parse_nsys_sqlite(
                 f"observed_device_uuids={observed_device_uuids})."
             )
 
-        # Verify ALL observed child activity (kernels, memcpy/memset, runtime API) falls within [rec_t0 - tol, rec_t1 + tol]!
+        # Verify ALL observed child activity (kernels, memcpy/memset, runtime API) is genuinely contained
+        # within the child receipt window: NEVER accept disjoint intervals, and enforce small justified
+        # local-host clock-quantization/CUPTI flush tolerance (APP_WALL_ACTIVITY_WINDOW_TOLERANCE_S = 25 ms)!
         rec_t0 = float(verified_receipt["external_launch_epoch_s"])
         rec_t1 = float(verified_receipt["external_exit_epoch_s"])
-        child_act_min_ns = min(int(e["start_ns"]) for e in child_kernel_events)
-        child_act_max_ns = max(int(e["end_ns"]) for e in child_kernel_events)
+        child_kern_min_ns = min(int(e["start_ns"]) for e in child_kernel_events)
+        child_kern_max_ns = max(int(e["end_ns"]) for e in child_kernel_events)
+        child_act_min_ns = child_kern_min_ns
+        child_act_max_ns = child_kern_max_ns
         for e in events:
             if e.get("pid") == rec_pid:
                 child_act_min_ns = min(child_act_min_ns, int(e["start_ns"]))
@@ -1513,16 +1548,33 @@ def parse_nsys_sqlite(
             rs0, re0 = rt_window_by_pid[rec_pid]
             child_act_min_ns = min(child_act_min_ns, rs0)
             child_act_max_ns = max(child_act_max_ns, re0)
+        child_kern_start_s = session_start_epoch_s + (child_kern_min_ns / 1e9)
+        child_kern_end_s = session_start_epoch_s + (child_kern_max_ns / 1e9)
         child_abs_start_s = session_start_epoch_s + (child_act_min_ns / 1e9)
         child_abs_end_s = session_start_epoch_s + (child_act_max_ns / 1e9)
+
+        # 1. Unconditionally reject disjoint receipt vs child activity or kernel intervals!
+        if (
+            child_abs_end_s <= rec_t0
+            or child_abs_start_s >= rec_t1
+            or child_kern_end_s <= rec_t0
+            or child_kern_start_s >= rec_t1
+        ):
+            raise ValueError(
+                f"Conflicting provenance: disjoint intervals — observed child CUDA activity "
+                f"[{child_abs_start_s:.6f}, {child_abs_end_s:.6f}] (kernels [{child_kern_start_s:.6f}, {child_kern_end_s:.6f}]) "
+                f"does not overlap app_wall_receipt window [{rec_t0:.6f}, {rec_t1:.6f}]."
+            )
+
+        # 2. Enforce strict containment within small documented clock tolerance (+/- 25 ms)!
         if (
             child_abs_start_s < rec_t0 - APP_WALL_ACTIVITY_WINDOW_TOLERANCE_S
             or child_abs_end_s > rec_t1 + APP_WALL_ACTIVITY_WINDOW_TOLERANCE_S
         ):
             raise ValueError(
                 f"Conflicting provenance: observed child CUDA activity window "
-                f"[{child_abs_start_s:.3f}, {child_abs_end_s:.3f}] falls outside app_wall_receipt "
-                f"window [{rec_t0:.3f}, {rec_t1:.3f}] (+/- {APP_WALL_ACTIVITY_WINDOW_TOLERANCE_S:.2f}s tolerance)."
+                f"[{child_abs_start_s:.6f}, {child_abs_end_s:.6f}] is not contained within app_wall_receipt "
+                f"window [{rec_t0:.6f}, {rec_t1:.6f}] (+/- {APP_WALL_ACTIVITY_WINDOW_TOLERANCE_S * 1000.0:.1f} ms tolerance)."
             )
 
         # Verify child-only spans also never exceed app_wall_us
@@ -1955,4 +2007,100 @@ def run_profile(
         "fallback": fallback_info,
         "missing_metrics": missing_metrics,
         "warnings": list(dict.fromkeys(warnings)),
+    }
+
+
+def classify_ncu_probe_output(
+    *,
+    returncode: int,
+    csv_text: str,
+    stderr_text: str,
+    expected_kernel: str | None = None,
+) -> dict[str, Any]:
+    """Strictly classify an Nsight Compute probe outcome without ever discarding metrics or vetoes.
+
+    Returns `{classification, ok_to_proceed, use_ncu_csv, reason, kernel_count}` where classification is one of:
+      - `USABLE`: rc==0, valid parsed metric rows, exact expected_kernel matched, zero ERR_NVGPUCTRPERM contradiction.
+      - `PERM_DENIED`: genuine counter permission denial diagnostic (`==ERROR== ... ERR_NVGPUCTRPERM` or nonzero rc
+        with `ERR_NVGPUCTRPERM` in stderr) AND zero metric rows / headers emitted.
+      - `FAIL_CONTRADICTORY_OUTPUT`: mentions `ERR_NVGPUCTRPERM` alongside metric rows/headers (never discards veto!).
+      - `FAIL_PARTIAL_ERROR`: nonzero rc alongside metric rows/headers.
+      - `FAIL_ERROR`: non-permission error (e.g., unrecognized CLI option rc=29).
+      - `FAIL_EMPTY`: rc==0 with no kernels profiled / zero metric rows.
+      - `FAIL_UNMATCHED`: valid CSV rows emitted, but none matched `expected_kernel`.
+    """
+    rc = int(returncode)
+    csv_s = csv_text or ""
+    err_s = stderr_text or ""
+    comb = csv_s + "\n" + err_s
+
+    parsed = parse_ncu_csv(csv_s) if csv_s.strip() else {"ok": False, "kernels": []}
+    parsed_kernels = list(parsed.get("kernels") or [])
+    has_metric_rows = len(parsed_kernels) > 0
+    has_csv_header = "Metric Name" in csv_s
+    mentions_perm = "ERR_NVGPUCTRPERM" in comb
+    has_actual_denial_diag = bool(
+        re.search(r"==ERROR==[^\n]*ERR_NVGPUCTRPERM", comb)
+        or (rc != 0 and "ERR_NVGPUCTRPERM" in err_s)
+    )
+
+    if (has_metric_rows or has_csv_header) and mentions_perm:
+        return {
+            "classification": "FAIL_CONTRADICTORY_OUTPUT",
+            "ok_to_proceed": False,
+            "use_ncu_csv": False,
+            "kernel_count": len(parsed_kernels),
+            "reason": (
+                "Contradictory NCU output: ERR_NVGPUCTRPERM mentioned alongside CSV metric output; "
+                "refusing to discard metrics/SOL veto or treat as counter permission denial."
+            ),
+        }
+    if rc != 0 and (has_metric_rows or has_csv_header):
+        return {
+            "classification": "FAIL_PARTIAL_ERROR",
+            "ok_to_proceed": False,
+            "use_ncu_csv": False,
+            "kernel_count": len(parsed_kernels),
+            "reason": f"NCU exited rc={rc} while emitting partial CSV rows; refusing partial counters.",
+        }
+    if has_actual_denial_diag and not has_metric_rows and not has_csv_header:
+        return {
+            "classification": "PERM_DENIED",
+            "ok_to_proceed": True,
+            "use_ncu_csv": False,
+            "kernel_count": 0,
+            "reason": "Genuine ERR_NVGPUCTRPERM counter permission denial with zero metrics emitted.",
+        }
+    if rc != 0:
+        return {
+            "classification": "FAIL_ERROR",
+            "ok_to_proceed": False,
+            "use_ncu_csv": False,
+            "kernel_count": 0,
+            "reason": f"NCU failed with non-permission error rc={rc}: {err_s.strip()[:240]}",
+        }
+    if not has_metric_rows or "No kernels were profiled" in comb:
+        return {
+            "classification": "FAIL_EMPTY",
+            "ok_to_proceed": False,
+            "use_ncu_csv": False,
+            "kernel_count": 0,
+            "reason": "NCU exited rc=0 but profiled no kernels / emitted no metric CSV rows.",
+        }
+    if expected_kernel:
+        matched_names = [str(k.get("kernel") or "") for k in parsed_kernels]
+        if expected_kernel not in matched_names:
+            return {
+                "classification": "FAIL_UNMATCHED",
+                "ok_to_proceed": False,
+                "use_ncu_csv": False,
+                "kernel_count": len(parsed_kernels),
+                "reason": f"NCU CSV did not contain pinned kernel {expected_kernel!r}; observed {matched_names[:4]!r}.",
+            }
+    return {
+        "classification": "USABLE",
+        "ok_to_proceed": True,
+        "use_ncu_csv": True,
+        "kernel_count": len(parsed_kernels),
+        "reason": f"NCU collected {len(parsed_kernels)} matched kernel metric row(s).",
     }

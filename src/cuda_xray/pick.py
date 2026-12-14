@@ -507,6 +507,244 @@ def evaluate_telemetry_drift(
     }
 
 
+def validate_slot_telemetry(
+    res: dict[str, Any],
+    *,
+    slot: str,
+    expected_device_uuid: str | None,
+    measurement_start_s: float | None,
+    measurement_end_s: float | None,
+    invocation_start_s: float,
+    invocation_end_s: float,
+    require_raw_telemetry: bool = False,
+) -> tuple[list[str], bool, dict[str, float] | None]:
+    """Shared strict CUDA UUID-matched, in-window raw telemetry reconciliation (used by `pick` and `synthetic-loop`).
+
+    Validates:
+      - `telemetry_device_uuid` matches `expected_device_uuid`
+      - non-empty `telemetry_sample_intervals_s` wholly inside BOTH `[measurement_start_s, measurement_end_s]`
+        AND `[invocation_start_s - tol, invocation_end_s + tol]`
+      - `telemetry_timestamps_s` length matches `telemetry_sample_intervals_s` and each timestamp lies inside its
+        corresponding `[t_req_s, t_ack_s]` reading interval (rejecting unrelated timestamps!)
+      - `telemetry_sample_count == len(telemetry_samples) == len(telemetry_sample_intervals_s)`
+      - every per-reading dict in `telemetry_samples` matches `expected_device_uuid`, matches its interval, and
+        carries finite positive `clock_sm_mhz`, `power_w`, and `temp_c`
+      - reported summary `clock_sm_mhz` (median), `power_w` (median), `temp_c` (max) agree with raw-derived values!
+    """
+    errs: list[str] = []
+    m_start = measurement_start_s
+    m_end = measurement_end_s
+    got_dev_uuid = expected_device_uuid
+    telem_block = res.get("telemetry") if isinstance(res.get("telemetry"), dict) else {}
+    has_raw_samples_field = (
+        "telemetry_samples" in res
+        or (isinstance(telem_block, dict) and "samples" in telem_block)
+    )
+    has_hw_telem = (
+        any(_finite_pos(res.get(tk)) is not None for tk in ("clock_sm_mhz", "power_w", "temp_c"))
+        or has_raw_samples_field
+        or require_raw_telemetry
+    )
+    telem_provenance_ok = False
+    derived_telem_summary: dict[str, float] | None = None
+    if not has_hw_telem:
+        return errs, telem_provenance_ok, derived_telem_summary
+
+    telem_uuid_fields: dict[str, Any] = {}
+    if "telemetry_device_uuid" in res:
+        telem_uuid_fields["telemetry_device_uuid"] = res["telemetry_device_uuid"]
+    if isinstance(telem_block, dict):
+        if "device_uuid" in telem_block:
+            telem_uuid_fields["telemetry.device_uuid"] = telem_block["device_uuid"]
+        if "uuid" in telem_block:
+            telem_uuid_fields["telemetry.uuid"] = telem_block["uuid"]
+    telem_uuid, tuuid_err = reconcile_device_uuid(
+        telem_uuid_fields,
+        keys=("telemetry_device_uuid", "telemetry.device_uuid", "telemetry.uuid"),
+        required=True,
+    )
+    if tuuid_err is not None or telem_uuid is None:
+        errs.append(f"{slot}: telemetry invalid/missing {tuuid_err}")
+    elif got_dev_uuid and telem_uuid != got_dev_uuid:
+        errs.append(
+            f"{slot}: telemetry device_uuid={telem_uuid!r} does not match measured runner device_uuid={got_dev_uuid!r}"
+        )
+
+    has_top_iv = "telemetry_sample_intervals_s" in res and res["telemetry_sample_intervals_s"] is not None
+    has_blk_iv = isinstance(telem_block, dict) and "sample_intervals_s" in telem_block and telem_block["sample_intervals_s"] is not None
+    if has_top_iv and has_blk_iv and res["telemetry_sample_intervals_s"] != telem_block["sample_intervals_s"]:
+        errs.append(f"{slot}: conflicting telemetry_sample_intervals_s vs telemetry.sample_intervals_s")
+    raw_intervals = (
+        res["telemetry_sample_intervals_s"]
+        if has_top_iv
+        else (telem_block.get("sample_intervals_s") if has_blk_iv else None)
+    )
+    parsed_iv: list[tuple[float, float]] = []
+    bad_iv = False
+    if not isinstance(raw_intervals, list) or len(raw_intervals) == 0:
+        errs.append(
+            f"{slot}: telemetry omitted required 'telemetry_sample_intervals_s' "
+            "([query_start_s, query_end_s] pairs proving complete acquisition within measured interval)"
+        )
+        bad_iv = True
+    else:
+        for pair in raw_intervals:
+            if not isinstance(pair, (list, tuple)) or len(pair) != 2:
+                errs.append(f"{slot}: telemetry_sample_intervals_s entry must be [start_s, end_s], got {pair!r}")
+                bad_iv = True
+                break
+            t_req = _finite_pos(pair[0])
+            t_ack = _finite_pos(pair[1])
+            if t_req is None or t_ack is None or t_ack < t_req:
+                errs.append(f"{slot}: telemetry_sample_intervals_s contains invalid interval {pair!r}")
+                bad_iv = True
+                break
+            parsed_iv.append((t_req, t_ack))
+        if not bad_iv and m_start is not None and m_end is not None:
+            out_of_win = [
+                (a, b) for (a, b) in parsed_iv
+                if not (
+                    m_start <= a <= b <= m_end
+                    and invocation_start_s - CLOCK_PRECISION_TOLERANCE_S <= a <= b <= invocation_end_s + CLOCK_PRECISION_TOLERANCE_S
+                )
+            ]
+            if out_of_win:
+                errs.append(
+                    f"{slot}: stale or out-of-window telemetry acquisition interval(s) {out_of_win} outside "
+                    f"measured [{m_start:.6f}, {m_end:.6f}] / controller [{invocation_start_s:.6f}, {invocation_end_s:.6f}]"
+                )
+                bad_iv = True
+
+    raw_ts_list = (
+        res["telemetry_timestamps_s"]
+        if ("telemetry_timestamps_s" in res and res["telemetry_timestamps_s"] is not None)
+        else (telem_block.get("timestamps_s") if isinstance(telem_block, dict) else None)
+    )
+    parsed_ts: list[float] = []
+    if raw_ts_list is not None:
+        if not isinstance(raw_ts_list, list) or (parsed_iv and len(raw_ts_list) != len(parsed_iv)):
+            errs.append(f"{slot}: telemetry_timestamps_s length conflicts with telemetry_sample_intervals_s")
+            bad_iv = True
+        elif m_start is not None and m_end is not None:
+            for idx_ts, ts_item in enumerate(raw_ts_list):
+                tf = _finite_pos(ts_item)
+                if tf is None or not (
+                    m_start <= tf <= m_end
+                    and invocation_start_s - CLOCK_PRECISION_TOLERANCE_S <= tf <= invocation_end_s + CLOCK_PRECISION_TOLERANCE_S
+                ):
+                    errs.append(f"{slot}: stale or invalid telemetry_timestamps_s entry {ts_item!r}")
+                    bad_iv = True
+                    break
+                if idx_ts < len(parsed_iv):
+                    iv0, iv1 = parsed_iv[idx_ts]
+                    if not (iv0 - 1e-4 <= tf <= iv1 + 1e-4):
+                        errs.append(
+                            f"{slot}: telemetry_timestamps_s[{idx_ts}]={tf:.6f} disagrees with "
+                            f"telemetry_sample_intervals_s[{idx_ts}]=[{iv0:.6f}, {iv1:.6f}]"
+                        )
+                        bad_iv = True
+                        break
+                parsed_ts.append(tf)
+
+    raw_samples_list = (
+        res["telemetry_samples"]
+        if "telemetry_samples" in res
+        else (telem_block.get("samples") if isinstance(telem_block, dict) and "samples" in telem_block else None)
+    )
+    if has_raw_samples_field or require_raw_telemetry:
+        if not isinstance(raw_samples_list, list) or len(raw_samples_list) == 0:
+            errs.append(f"{slot}: telemetry_samples must be a non-empty list of validated per-reading NVML dicts")
+            bad_iv = True
+        else:
+            if parsed_iv and len(raw_samples_list) != len(parsed_iv):
+                errs.append(
+                    f"{slot}: len(telemetry_samples)={len(raw_samples_list)} != len(telemetry_sample_intervals_s)={len(parsed_iv)}"
+                )
+                bad_iv = True
+            if "telemetry_sample_count" in res and res["telemetry_sample_count"] is not None:
+                got_sc, sc_err = require_strict_int(res["telemetry_sample_count"], "telemetry_sample_count", min_val=1)
+                if sc_err is not None or got_sc != len(raw_samples_list):
+                    errs.append(
+                        f"{slot}: telemetry_sample_count={res['telemetry_sample_count']!r} != len(telemetry_samples)={len(raw_samples_list)}"
+                    )
+                    bad_iv = True
+            raw_clks: list[float] = []
+            raw_pwrs: list[float] = []
+            raw_tmps: list[float] = []
+            for idx_r, sr in enumerate(raw_samples_list):
+                if not isinstance(sr, dict):
+                    errs.append(f"{slot}: telemetry_samples[{idx_r}] must be an object")
+                    bad_iv = True
+                    break
+                sr_uuid, sr_uerr = reconcile_device_uuid(sr, keys=("uuid", "device_uuid"), required=True, prefix=f"telemetry_samples[{idx_r}].")
+                if sr_uerr is not None or sr_uuid is None:
+                    errs.append(f"{slot}: {sr_uerr}")
+                    bad_iv = True
+                    break
+                if got_dev_uuid and sr_uuid != got_dev_uuid:
+                    errs.append(
+                        f"{slot}: telemetry_samples[{idx_r}] uuid={sr_uuid!r} != measured runner device_uuid={got_dev_uuid!r}"
+                    )
+                    bad_iv = True
+                    break
+                sr_t0 = _finite_pos(sr.get("t_req_s"))
+                sr_t1 = _finite_pos(sr.get("t_ack_s"))
+                if sr_t0 is None or sr_t1 is None or sr_t1 < sr_t0:
+                    errs.append(f"{slot}: telemetry_samples[{idx_r}] invalid [t_req_s, t_ack_s]=[{sr.get('t_req_s')!r}, {sr.get('t_ack_s')!r}]")
+                    bad_iv = True
+                    break
+                if m_start is not None and m_end is not None and not (
+                    m_start <= sr_t0 <= sr_t1 <= m_end
+                    and invocation_start_s - CLOCK_PRECISION_TOLERANCE_S <= sr_t0 <= sr_t1 <= invocation_end_s + CLOCK_PRECISION_TOLERANCE_S
+                ):
+                    errs.append(
+                        f"{slot}: telemetry_samples[{idx_r}] window [{sr_t0:.6f}, {sr_t1:.6f}] falls outside "
+                        f"measured [{m_start:.6f}, {m_end:.6f}] / controller [{invocation_start_s:.6f}, {invocation_end_s:.6f}]"
+                    )
+                    bad_iv = True
+                    break
+                if idx_r < len(parsed_iv):
+                    iv0, iv1 = parsed_iv[idx_r]
+                    if abs(iv0 - sr_t0) > 1e-4 or abs(iv1 - sr_t1) > 1e-4:
+                        errs.append(
+                            f"{slot}: telemetry_samples[{idx_r}] interval [{sr_t0}, {sr_t1}] conflicts with telemetry_sample_intervals_s[{idx_r}]=[{iv0}, {iv1}]"
+                        )
+                        bad_iv = True
+                        break
+                if idx_r < len(parsed_ts) and not (sr_t0 - 1e-4 <= parsed_ts[idx_r] <= sr_t1 + 1e-4):
+                    errs.append(
+                        f"{slot}: telemetry_timestamps_s[{idx_r}]={parsed_ts[idx_r]:.6f} outside telemetry_samples[{idx_r}]=[{sr_t0:.6f}, {sr_t1:.6f}]"
+                    )
+                    bad_iv = True
+                    break
+                rc = _finite_pos(sr.get("clock_sm_mhz"))
+                rp = _finite_pos(sr.get("power_w"))
+                rt = _finite_pos(sr.get("temp_c"))
+                if rc is None or rp is None or rt is None:
+                    errs.append(f"{slot}: telemetry_samples[{idx_r}] missing finite positive clock_sm_mhz/power_w/temp_c")
+                    bad_iv = True
+                    break
+                raw_clks.append(rc)
+                raw_pwrs.append(rp)
+                raw_tmps.append(rt)
+            if not bad_iv and raw_clks:
+                d_clk = float(statistics.median(raw_clks))
+                d_pwr = float(statistics.median(raw_pwrs))
+                d_tmp = float(max(raw_tmps))
+                derived_telem_summary = {"clock_sm_mhz": d_clk, "power_w": d_pwr, "temp_c": d_tmp}
+                for mk, dv in derived_telem_summary.items():
+                    rep_v = _finite_pos(res.get(mk))
+                    if rep_v is not None and abs(rep_v - dv) > max(0.05, 1e-3 * dv):
+                        errs.append(
+                            f"{slot}: reported {mk}={rep_v} conflicts with derived value {dv:.4f} from raw telemetry_samples"
+                        )
+                        bad_iv = True
+
+    if not bad_iv and parsed_iv and telem_uuid and (not got_dev_uuid or telem_uuid == got_dev_uuid):
+        telem_provenance_ok = True
+    return errs, telem_provenance_ok, derived_telem_summary
+
+
 def _validate_slot_identity(
     res: dict[str, Any],
     *,
@@ -777,199 +1015,17 @@ def _validate_slot_identity(
         errs.append(f"{slot}: runner omitted required binary_sha256 under strict raw-telemetry protocol")
 
     # Validate strict CUDA UUID-matched & complete-acquisition in-window telemetry (ALL intervals, timestamps, & raw readings)!
-    telem_block = res.get("telemetry") if isinstance(res.get("telemetry"), dict) else {}
-    has_raw_samples_field = (
-        "telemetry_samples" in res
-        or (isinstance(telem_block, dict) and "samples" in telem_block)
+    t_errs, telem_provenance_ok, derived_telem_summary = validate_slot_telemetry(
+        res,
+        slot=slot,
+        expected_device_uuid=got_dev_uuid,
+        measurement_start_s=m_start,
+        measurement_end_s=m_end,
+        invocation_start_s=invocation_start_s,
+        invocation_end_s=invocation_end_s,
+        require_raw_telemetry=require_raw_telemetry,
     )
-    has_hw_telem = (
-        any(_finite_pos(res.get(tk)) is not None for tk in ("clock_sm_mhz", "power_w", "temp_c"))
-        or has_raw_samples_field
-        or require_raw_telemetry
-    )
-    telem_provenance_ok = False
-    derived_telem_summary: dict[str, float] | None = None
-    if has_hw_telem:
-        telem_uuid_fields: dict[str, Any] = {}
-        if "telemetry_device_uuid" in res:
-            telem_uuid_fields["telemetry_device_uuid"] = res["telemetry_device_uuid"]
-        if isinstance(telem_block, dict):
-            if "device_uuid" in telem_block:
-                telem_uuid_fields["telemetry.device_uuid"] = telem_block["device_uuid"]
-            if "uuid" in telem_block:
-                telem_uuid_fields["telemetry.uuid"] = telem_block["uuid"]
-        telem_uuid, tuuid_err = reconcile_device_uuid(
-            telem_uuid_fields,
-            keys=("telemetry_device_uuid", "telemetry.device_uuid", "telemetry.uuid"),
-            required=True,
-        )
-        if tuuid_err is not None or telem_uuid is None:
-            errs.append(f"{slot}: telemetry invalid/missing {tuuid_err}")
-        elif got_dev_uuid and telem_uuid != got_dev_uuid:
-            errs.append(
-                f"{slot}: telemetry device_uuid={telem_uuid!r} does not match measured runner device_uuid={got_dev_uuid!r}"
-            )
-
-        has_top_iv = "telemetry_sample_intervals_s" in res and res["telemetry_sample_intervals_s"] is not None
-        has_blk_iv = isinstance(telem_block, dict) and "sample_intervals_s" in telem_block and telem_block["sample_intervals_s"] is not None
-        if has_top_iv and has_blk_iv and res["telemetry_sample_intervals_s"] != telem_block["sample_intervals_s"]:
-            errs.append(
-                f"{slot}: conflicting telemetry_sample_intervals_s vs telemetry.sample_intervals_s"
-            )
-        raw_intervals = (
-            res["telemetry_sample_intervals_s"]
-            if has_top_iv
-            else (telem_block.get("sample_intervals_s") if has_blk_iv else None)
-        )
-        parsed_iv: list[tuple[float, float]] = []
-        bad_iv = False
-        if not isinstance(raw_intervals, list) or len(raw_intervals) == 0:
-            errs.append(
-                f"{slot}: telemetry omitted required 'telemetry_sample_intervals_s' "
-                "([query_start_s, query_end_s] pairs proving complete acquisition within measured interval)"
-            )
-            bad_iv = True
-        else:
-            for pair in raw_intervals:
-                if not isinstance(pair, (list, tuple)) or len(pair) != 2:
-                    errs.append(f"{slot}: telemetry_sample_intervals_s entry must be [start_s, end_s], got {pair!r}")
-                    bad_iv = True
-                    break
-                t_req = _finite_pos(pair[0])
-                t_ack = _finite_pos(pair[1])
-                if t_req is None or t_ack is None or t_ack < t_req:
-                    errs.append(f"{slot}: telemetry_sample_intervals_s contains invalid interval {pair!r}")
-                    bad_iv = True
-                    break
-                parsed_iv.append((t_req, t_ack))
-            if not bad_iv and m_start is not None and m_end is not None:
-                # Require EVERY reported acquisition interval to lie wholly within BOTH [m_start, m_end] AND controller window!
-                out_of_win = [
-                    (a, b) for (a, b) in parsed_iv
-                    if not (
-                        m_start <= a <= b <= m_end
-                        and invocation_start_s - CLOCK_PRECISION_TOLERANCE_S <= a <= b <= invocation_end_s + CLOCK_PRECISION_TOLERANCE_S
-                    )
-                ]
-                if out_of_win:
-                    errs.append(
-                        f"{slot}: stale or out-of-window telemetry acquisition interval(s) {out_of_win} outside "
-                        f"measured [{m_start:.6f}, {m_end:.6f}] / controller [{invocation_start_s:.6f}, {invocation_end_s:.6f}]"
-                    )
-                    bad_iv = True
-
-        # Reconcile telemetry_timestamps_s if present
-        raw_ts_list = (
-            res["telemetry_timestamps_s"]
-            if ("telemetry_timestamps_s" in res and res["telemetry_timestamps_s"] is not None)
-            else (telem_block.get("timestamps_s") if isinstance(telem_block, dict) else None)
-        )
-        if raw_ts_list is not None:
-            if not isinstance(raw_ts_list, list) or (parsed_iv and len(raw_ts_list) != len(parsed_iv)):
-                errs.append(f"{slot}: telemetry_timestamps_s length conflicts with telemetry_sample_intervals_s")
-                bad_iv = True
-            elif m_start is not None and m_end is not None:
-                for ts_item in raw_ts_list:
-                    tf = _finite_pos(ts_item)
-                    if tf is None or not (
-                        m_start <= tf <= m_end
-                        and invocation_start_s - CLOCK_PRECISION_TOLERANCE_S <= tf <= invocation_end_s + CLOCK_PRECISION_TOLERANCE_S
-                    ):
-                        errs.append(f"{slot}: stale or invalid telemetry_timestamps_s entry {ts_item!r}")
-                        bad_iv = True
-                        break
-
-        # Strictly validate raw per-reading `telemetry_samples` whenever present OR when `require_raw_telemetry=True`!
-        raw_samples_list = (
-            res["telemetry_samples"]
-            if "telemetry_samples" in res
-            else (telem_block.get("samples") if isinstance(telem_block, dict) and "samples" in telem_block else None)
-        )
-        if has_raw_samples_field or require_raw_telemetry:
-            if not isinstance(raw_samples_list, list) or len(raw_samples_list) == 0:
-                errs.append(f"{slot}: telemetry_samples must be a non-empty list of validated per-reading NVML dicts")
-                bad_iv = True
-            else:
-                if parsed_iv and len(raw_samples_list) != len(parsed_iv):
-                    errs.append(
-                        f"{slot}: len(telemetry_samples)={len(raw_samples_list)} != len(telemetry_sample_intervals_s)={len(parsed_iv)}"
-                    )
-                    bad_iv = True
-                if "telemetry_sample_count" in res and res["telemetry_sample_count"] is not None:
-                    got_sc, sc_err = require_strict_int(res["telemetry_sample_count"], "telemetry_sample_count", min_val=1)
-                    if sc_err is not None or got_sc != len(raw_samples_list):
-                        errs.append(
-                            f"{slot}: telemetry_sample_count={res['telemetry_sample_count']!r} != len(telemetry_samples)={len(raw_samples_list)}"
-                        )
-                        bad_iv = True
-                raw_clks: list[float] = []
-                raw_pwrs: list[float] = []
-                raw_tmps: list[float] = []
-                for idx_r, sr in enumerate(raw_samples_list):
-                    if not isinstance(sr, dict):
-                        errs.append(f"{slot}: telemetry_samples[{idx_r}] must be an object")
-                        bad_iv = True
-                        break
-                    sr_uuid, sr_uerr = reconcile_device_uuid(sr, keys=("uuid", "device_uuid"), required=True, prefix=f"telemetry_samples[{idx_r}].")
-                    if sr_uerr is not None or sr_uuid is None:
-                        errs.append(f"{slot}: {sr_uerr}")
-                        bad_iv = True
-                        break
-                    if got_dev_uuid and sr_uuid != got_dev_uuid:
-                        errs.append(
-                            f"{slot}: telemetry_samples[{idx_r}] uuid={sr_uuid!r} != measured runner device_uuid={got_dev_uuid!r}"
-                        )
-                        bad_iv = True
-                        break
-                    sr_t0 = _finite_pos(sr.get("t_req_s"))
-                    sr_t1 = _finite_pos(sr.get("t_ack_s"))
-                    if sr_t0 is None or sr_t1 is None or sr_t1 < sr_t0:
-                        errs.append(f"{slot}: telemetry_samples[{idx_r}] invalid [t_req_s, t_ack_s]=[{sr.get('t_req_s')!r}, {sr.get('t_ack_s')!r}]")
-                        bad_iv = True
-                        break
-                    if m_start is not None and m_end is not None and not (
-                        m_start <= sr_t0 <= sr_t1 <= m_end
-                        and invocation_start_s - CLOCK_PRECISION_TOLERANCE_S <= sr_t0 <= sr_t1 <= invocation_end_s + CLOCK_PRECISION_TOLERANCE_S
-                    ):
-                        errs.append(
-                            f"{slot}: telemetry_samples[{idx_r}] window [{sr_t0:.6f}, {sr_t1:.6f}] falls outside "
-                            f"measured [{m_start:.6f}, {m_end:.6f}] / controller [{invocation_start_s:.6f}, {invocation_end_s:.6f}]"
-                        )
-                        bad_iv = True
-                        break
-                    if idx_r < len(parsed_iv):
-                        iv0, iv1 = parsed_iv[idx_r]
-                        if abs(iv0 - sr_t0) > 1e-4 or abs(iv1 - sr_t1) > 1e-4:
-                            errs.append(
-                                f"{slot}: telemetry_samples[{idx_r}] interval [{sr_t0}, {sr_t1}] conflicts with telemetry_sample_intervals_s[{idx_r}]=[{iv0}, {iv1}]"
-                            )
-                            bad_iv = True
-                            break
-                    rc = _finite_pos(sr.get("clock_sm_mhz"))
-                    rp = _finite_pos(sr.get("power_w"))
-                    rt = _finite_pos(sr.get("temp_c"))
-                    if rc is None or rp is None or rt is None:
-                        errs.append(f"{slot}: telemetry_samples[{idx_r}] missing finite positive clock_sm_mhz/power_w/temp_c")
-                        bad_iv = True
-                        break
-                    raw_clks.append(rc)
-                    raw_pwrs.append(rp)
-                    raw_tmps.append(rt)
-                if not bad_iv and raw_clks:
-                    d_clk = float(statistics.median(raw_clks))
-                    d_pwr = float(statistics.median(raw_pwrs))
-                    d_tmp = float(max(raw_tmps))
-                    derived_telem_summary = {"clock_sm_mhz": d_clk, "power_w": d_pwr, "temp_c": d_tmp}
-                    for mk, dv in derived_telem_summary.items():
-                        rep_v = _finite_pos(res.get(mk))
-                        if rep_v is not None and abs(rep_v - dv) > max(0.05, 1e-3 * dv):
-                            errs.append(
-                                f"{slot}: reported {mk}={rep_v} conflicts with derived value {dv:.4f} from raw telemetry_samples"
-                            )
-                            bad_iv = True
-
-        if not bad_iv and parsed_iv and telem_uuid and (not got_dev_uuid or telem_uuid == got_dev_uuid):
-            telem_provenance_ok = True
+    errs.extend(t_errs)
 
     return errs, cur_start_s, cur_end_s, cur_ts, recomputed_med, parsed_s, got_dev_sig, telem_provenance_ok, derived_telem_summary
 
