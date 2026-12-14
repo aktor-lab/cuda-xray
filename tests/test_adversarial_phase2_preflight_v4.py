@@ -548,7 +548,7 @@ class TestPreflightV4_ExternalV4WorkspaceOrchestrationAndControls(unittest.TestC
         c2_k = [k for k in c2_ana["kernels"] if "smem_act" in k["kernel"]][0]
         self.assertEqual(c2_ana["block_threads"], 256)
         self.assertEqual(c2_k["occupancy"]["active_blocks_per_sm"], 4)
-        self.assertEqual(c2_k["occupancy"]["next_register_cliff"]["target_regs_per_thread"], 48)
+        self.assertEqual(c2_k["occupancy"]["next_register_cliff"]["target_registers"], 48)
         addendum_txt = (V4_DIR / "CORRECTION_ADDENDUM_V4.md").read_text(encoding="utf-8")
         self.assertIn("0.411%", addendum_txt)
         self.assertNotIn("<0.4%", addendum_txt)
