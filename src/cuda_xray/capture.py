@@ -49,17 +49,55 @@ def _default_run(cmd: list[str], env: dict[str, str] | None = None, timeout: int
         return 127, "", str(exc)
 
 
-def _norm_dim3(raw: Any, default: tuple[int, int, int] = (1, 1, 1)) -> list[int]:
-    if isinstance(raw, (list, tuple)) and len(raw) >= 1:
-        vals = [int(x) for x in raw[:3]]
-        while len(vals) < 3:
-            vals.append(1)
-        return vals
+DYNAMIC_SMEM_KEYS: tuple[str, ...] = (
+    "shared_mem_bytes",
+    "dynamic_shared_mem_bytes",
+    "dynamic_smem_bytes",
+    "smem_bytes",
+    "dyn_smem_bytes",
+    "smem",
+    "dyn_smem",
+)
+
+
+def _require_strict_capture_int(val: Any, field: str, *, min_val: int = 0) -> int:
+    if val is None or isinstance(val, bool) or not isinstance(val, int):
+        raise ValueError(f"capture record field {field!r} must be an exact integer (got {val!r})")
+    if val < min_val:
+        raise ValueError(f"capture record field {field!r}={val} must be >= {min_val}")
+    return val
+
+
+def _require_explicit_dim3(raw: Any, field: str) -> list[int]:
+    """Strictly parse explicit 3-axis CUDA launch geometry with NO defaults, padding, or float truncation."""
+    if isinstance(raw, (list, tuple)):
+        if len(raw) != 3:
+            raise ValueError(f"capture record {field!r} must have exactly 3 positive integer axes (got {raw!r})")
+        return [_require_strict_capture_int(x, f"{field}[{i}]", min_val=1) for i, x in enumerate(raw)]
     if isinstance(raw, dict):
-        return [int(raw.get("x", 1)), int(raw.get("y", 1)), int(raw.get("z", 1))]
-    if isinstance(raw, int):
-        return [raw, 1, 1]
-    return list(default)
+        if not all(k in raw for k in ("x", "y", "z")):
+            raise ValueError(f"capture record {field!r} object must specify all 3 keys 'x', 'y', 'z' (got {raw!r})")
+        return [_require_strict_capture_int(raw[k], f"{field}.{k}", min_val=1) for k in ("x", "y", "z")]
+    raise ValueError(f"capture record missing or invalid explicit 3-axis {field!r}: {raw!r}")
+
+
+def _reconcile_dynamic_smem(raw: dict[str, Any]) -> int:
+    """Require at least one explicit exact-integer dynamic SMEM field and reconcile ALL present aliases."""
+    present = [(k, raw[k]) for k in DYNAMIC_SMEM_KEYS if k in raw and raw[k] is not None]
+    if not present:
+        raise ValueError(
+            "capture record missing required explicit dynamic shared memory bytes (e.g. 'shared_mem_bytes')"
+        )
+    vals: list[tuple[str, int]] = []
+    for k, v in present:
+        vals.append((k, _require_strict_capture_int(v, k, min_val=0)))
+    first_k, first_v = vals[0]
+    for k, v in vals[1:]:
+        if v != first_v:
+            raise ValueError(
+                f"capture record conflicting dynamic shared memory aliases: {first_k}={first_v} vs {k}={v}"
+            )
+    return first_v
 
 
 def _shape_signature(rec: dict[str, Any]) -> str:
@@ -96,15 +134,39 @@ def compute_capture_digest(entries: Sequence[dict[str, Any]]) -> str:
 
 
 def normalize_launch_record(raw: dict[str, Any]) -> dict[str, Any]:
-    """Normalize a single captured kernel launch record."""
-    kernel = str(raw.get("kernel") or raw.get("name") or raw.get("function") or "").strip()
-    if not kernel:
-        raise ValueError("capture record missing non-empty 'kernel' name")
-    grid = _norm_dim3(raw.get("grid"), (1, 1, 1))
-    block = _norm_dim3(raw.get("block") or raw.get("threads"), (128, 1, 1))
-    smem = max(0, int(raw.get("shared_mem_bytes") or raw.get("smem_bytes") or raw.get("smem") or 0))
-    shapes = dict(raw.get("shapes") or {})
-    tensors = list(raw.get("tensors") or [])
+    """Strictly validate and normalize a single captured kernel launch record (zero invented geometry or SMEM)."""
+    if not isinstance(raw, dict):
+        raise ValueError("capture record must be a JSON object")
+    raw_k = raw.get("kernel")
+    if raw_k is None:
+        raw_k = raw.get("name")
+    if raw_k is None:
+        raw_k = raw.get("function")
+    if not isinstance(raw_k, str) or not raw_k.strip():
+        raise ValueError("capture record missing non-empty string 'kernel' name")
+    kernel = raw_k.strip()
+
+    grid = _require_explicit_dim3(raw.get("grid"), "grid")
+    if "block" in raw and raw["block"] is not None:
+        block = _require_explicit_dim3(raw["block"], "block")
+        if "threads" in raw and raw["threads"] is not None:
+            thr_b = _require_explicit_dim3(raw["threads"], "threads")
+            if thr_b != block:
+                raise ValueError(f"capture record conflicting block={block} vs threads={thr_b}")
+    elif "threads" in raw and raw["threads"] is not None:
+        block = _require_explicit_dim3(raw["threads"], "threads")
+    else:
+        raise ValueError("capture record missing required explicit 3-axis 'block' geometry")
+
+    smem = _reconcile_dynamic_smem(raw)
+    raw_shapes = raw.get("shapes")
+    if raw_shapes is not None and not isinstance(raw_shapes, dict):
+        raise ValueError(f"capture record 'shapes' must be an object (got {type(raw_shapes).__name__})")
+    shapes = dict(raw_shapes or {})
+    raw_tensors = raw.get("tensors")
+    if raw_tensors is not None and not isinstance(raw_tensors, list):
+        raise ValueError(f"capture record 'tensors' must be a list (got {type(raw_tensors).__name__})")
+    tensors = list(raw_tensors or [])
     rec = {
         "kernel": kernel,
         "short_name": demangle_short_name(kernel),
@@ -112,7 +174,7 @@ def normalize_launch_record(raw: dict[str, Any]) -> dict[str, Any]:
         "block": block,
         "shared_mem_bytes": smem,
         "static_shared_mem_bytes": raw.get("static_shared_mem_bytes"),
-        "dynamic_shared_mem_bytes": raw.get("dynamic_shared_mem_bytes"),
+        "dynamic_shared_mem_bytes": smem,
         "static_shared_mem_unit_raw": raw.get("static_shared_mem_unit_raw"),
         "dynamic_shared_mem_unit_raw": raw.get("dynamic_shared_mem_unit_raw"),
         "shapes": shapes,
@@ -129,20 +191,23 @@ def normalize_launch_record(raw: dict[str, Any]) -> dict[str, Any]:
 
 
 def parse_capture_jsonl(text: str, *, kernel_filter: str | None = None) -> list[dict[str, Any]]:
-    """Parse JSONL output emitted by `cuda_xray_capture_hook.c` or `cuda_xray_hook.h`."""
+    """Strictly parse JSONL output emitted by `cuda_xray_capture_hook.c` or `cuda_xray_hook.h`."""
     rx = re.compile(kernel_filter, re.IGNORECASE) if kernel_filter else None
     records: list[dict[str, Any]] = []
-    for line in (text or "").splitlines():
+    for line_no, line in enumerate((text or "").splitlines(), start=1):
         s = line.strip()
         if not s or s.startswith("#"):
             continue
         try:
             obj = json.loads(s)
-        except ValueError:
-            continue
-        if not isinstance(obj, dict) or not (obj.get("kernel") or obj.get("name") or obj.get("function")):
-            continue
-        rec = normalize_launch_record(obj)
+        except ValueError as exc:
+            raise ValueError(f"capture JSONL line {line_no}: malformed JSON ({exc})") from exc
+        if not isinstance(obj, dict):
+            raise ValueError(f"capture JSONL line {line_no}: expected JSON object, got {type(obj).__name__}")
+        try:
+            rec = normalize_launch_record(obj)
+        except ValueError as exc:
+            raise ValueError(f"capture JSONL line {line_no}: {exc}") from exc
         if rx and not (rx.search(rec["kernel"]) or rx.search(rec["short_name"])):
             continue
         records.append(rec)
@@ -150,7 +215,7 @@ def parse_capture_jsonl(text: str, *, kernel_filter: str | None = None) -> list[
 
 
 def parse_nsys_capture_csv(text: str, *, kernel_filter: str | None = None) -> list[dict[str, Any]]:
-    """Ingest `nsys stats --report cuda_gpu_trace --format csv` rows into launch capture records."""
+    """Strictly ingest `nsys stats --report cuda_gpu_trace --format csv` rows without inventing missing dimensions."""
     lines = [ln for ln in (text or "").splitlines() if ln.strip() and not ln.strip().startswith("#")]
     start_idx: int | None = None
     for idx, ln in enumerate(lines):
@@ -161,45 +226,80 @@ def parse_nsys_capture_csv(text: str, *, kernel_filter: str | None = None) -> li
         return []
     reader = csv.DictReader(io.StringIO("\n".join(lines[start_idx:])))
     low_map = {k.strip().lower(): k for k in (reader.fieldnames or []) if k}
+
+    req_dim_cols = ("grdx", "grdy", "grdz", "blkx", "blky", "blkz")
+    missing_cols = [c for c in req_dim_cols if c not in low_map]
+    if missing_cols:
+        raise ValueError(
+            f"Nsight Systems CSV missing required explicit launch geometry columns: {', '.join(missing_cols)}"
+        )
+
     rx = re.compile(kernel_filter, re.IGNORECASE) if kernel_filter else None
     records: list[dict[str, Any]] = []
 
-    def _int(row: dict[str, Any], key: str, default: int = 1) -> int:
-        col = low_map.get(key)
-        if not col:
-            return default
+    def _strict_csv_pos_int(row: dict[str, Any], key: str, row_no: int) -> int:
+        col = low_map[key]
         raw = str(row.get(col) or "").strip()
-        try:
-            return int(float(raw))
-        except ValueError:
-            return default
+        if not re.fullmatch(r"\d+", raw):
+            raise ValueError(
+                f"Nsight Systems CSV row {row_no}: column {col!r} must be an exact positive integer (got {raw!r})"
+            )
+        val = int(raw)
+        if val < 1:
+            raise ValueError(f"Nsight Systems CSV row {row_no}: column {col!r}={val} must be >= 1")
+        return val
 
     def _float(row: dict[str, Any], key: str) -> float | None:
         col = low_map.get(key)
         if not col:
             return None
         raw = str(row.get(col) or "").strip()
+        if not raw:
+            return None
         try:
             return float(raw)
         except ValueError:
             return None
 
-    def _smem_bytes_and_raw(row: dict[str, Any], prefix: str) -> tuple[int, dict[str, Any] | None]:
+    def _smem_bytes_and_raw(row: dict[str, Any], prefixes: Sequence[str], *, required: bool, row_no: int) -> tuple[int | None, dict[str, Any] | None]:
         # Nsight Systems uses SI MB (1e6), KB (1e3), or explicit MiB (1048576) / KiB (1024) / B (1)
-        for suffix, scale, unit_lbl in (
-            ("(mb)", 1_000_000.0, "MB"),
-            ("(mib)", 1024.0 * 1024.0, "MiB"),
-            ("(kb)", 1_000.0, "KB"),
-            ("(kib)", 1024.0, "KiB"),
-            ("(b)", 1.0, "B"),
-            ("(bytes)", 1.0, "B"),
-        ):
-            val = _float(row, f"{prefix} {suffix}")
-            if val is not None:
-                return int(round(val * scale)), {"value": val, "unit": unit_lbl}
-        return 0, None
+        for prefix in prefixes:
+            for suffix, scale, unit_lbl in (
+                ("(mb)", 1_000_000.0, "MB"),
+                ("(mib)", 1024.0 * 1024.0, "MiB"),
+                ("(kb)", 1_000.0, "KB"),
+                ("(kib)", 1024.0, "KiB"),
+                ("(b)", 1.0, "B"),
+                ("(bytes)", 1.0, "B"),
+            ):
+                col_key = f"{prefix} {suffix}"
+                if col_key in low_map:
+                    raw_s = str(row.get(low_map[col_key]) or "").strip()
+                    if not raw_s:
+                        if required:
+                            raise ValueError(f"Nsight Systems CSV row {row_no}: empty required column {low_map[col_key]!r}")
+                        return None, None
+                    try:
+                        val = float(raw_s)
+                    except ValueError as exc:
+                        raise ValueError(
+                            f"Nsight Systems CSV row {row_no}: invalid numeric value {raw_s!r} in {low_map[col_key]!r}"
+                        ) from exc
+                    if val < 0.0:
+                        raise ValueError(f"Nsight Systems CSV row {row_no}: negative SMEM {val} in {low_map[col_key]!r}")
+                    scaled = val * scale
+                    if abs(scaled - round(scaled)) > 1e-6:
+                        raise ValueError(
+                            f"Nsight Systems CSV row {row_no}: fractional SMEM byte count {scaled} from {raw_s} {unit_lbl}"
+                        )
+                    return int(round(scaled)), {"value": val, "unit": unit_lbl}
+        if required:
+            raise ValueError(
+                f"Nsight Systems CSV row {row_no}: missing required dynamic shared memory column (DymSMem/DynSMem)"
+            )
+        return None, None
 
-    for row in reader:
+    for row_no, row in enumerate(reader, start=1):
         name = str(row.get(low_map.get("name", "")) or "").strip()
         if not name:
             continue
@@ -207,13 +307,22 @@ def parse_nsys_capture_csv(text: str, *, kernel_filter: str | None = None) -> li
         dst_m = str(row.get(low_map.get("dstmemkd", "")) or "").strip()
         if src_m or dst_m or name.lower().startswith(("[cuda memcpy", "[cuda memset")):
             continue
-        stc_bytes, stc_raw = _smem_bytes_and_raw(row, "stcsmem")
-        dyn_bytes, dyn_raw = _smem_bytes_and_raw(row, "dymsmem")
+        stc_bytes, stc_raw = _smem_bytes_and_raw(row, ("stcsmem",), required=False, row_no=row_no)
+        dyn_bytes, dyn_raw = _smem_bytes_and_raw(row, ("dymsmem", "dynsmem"), required=True, row_no=row_no)
+        assert dyn_bytes is not None
         dur_ns = _float(row, "duration (ns)")
         rec = normalize_launch_record({
             "kernel": name,
-            "grid": [_int(row, "grdx", 1), _int(row, "grdy", 1), _int(row, "grdz", 1)],
-            "block": [_int(row, "blkx", 1), _int(row, "blky", 1), _int(row, "blkz", 1)],
+            "grid": [
+                _strict_csv_pos_int(row, "grdx", row_no),
+                _strict_csv_pos_int(row, "grdy", row_no),
+                _strict_csv_pos_int(row, "grdz", row_no),
+            ],
+            "block": [
+                _strict_csv_pos_int(row, "blkx", row_no),
+                _strict_csv_pos_int(row, "blky", row_no),
+                _strict_csv_pos_int(row, "blkz", row_no),
+            ],
             # Dynamic launch SMEM is the CUDA launch parameter; static SMEM is retained separately!
             "shared_mem_bytes": dyn_bytes,
             "static_shared_mem_bytes": stc_bytes,
@@ -333,9 +442,16 @@ def capture_from_command(
             tmp_dest.write_text(text, encoding="utf-8")
             os.replace(tmp_dest, dest)
 
-    records = parse_capture_jsonl(text, kernel_filter=kernel_filter)
+    parse_err: str | None = None
+    try:
+        records = parse_capture_jsonl(text, kernel_filter=kernel_filter)
+    except ValueError as exc:
+        records = []
+        parse_err = str(exc)
     manifest = aggregate_captures(records, engine=engine, source="command_hook")
-    manifest["ok"] = rc == 0 and len(records) > 0
+    manifest["ok"] = rc == 0 and parse_err is None and len(records) > 0
+    if parse_err is not None:
+        manifest["shapes_digest"] = None
     manifest["command"] = list(cmd)
     manifest["returncode"] = rc
     manifest["nsys_discovered"] = discover_nsys()
@@ -345,7 +461,9 @@ def capture_from_command(
             "static cudart_static binaries bypass dynamic interposition, and driver CUfunction handles lack semantic tensor shapes "
             "(use native/cuda_xray_hook.h for semantic shapes)."
         )
-    if rc != 0:
+    if parse_err is not None:
+        manifest["error"] = parse_err
+    elif rc != 0:
         manifest["error"] = (stderr or stdout).strip()[-400:]
     elif not records:
         manifest["error"] = "Command succeeded but zero matching kernel launches were captured."
@@ -364,9 +482,19 @@ def capture_from_jsonl_file(
     out_path: Path | str | None = None,
 ) -> dict[str, Any]:
     p = Path(jsonl_path)
-    records = parse_capture_jsonl(p.read_text(encoding="utf-8", errors="replace"), kernel_filter=kernel_filter)
+    parse_err: str | None = None
+    try:
+        records = parse_capture_jsonl(p.read_text(encoding="utf-8", errors="replace"), kernel_filter=kernel_filter)
+    except ValueError as exc:
+        records = []
+        parse_err = str(exc)
     manifest = aggregate_captures(records, engine=engine, source=str(p))
-    manifest["ok"] = len(records) > 0
+    manifest["ok"] = parse_err is None and len(records) > 0
+    if parse_err is not None:
+        manifest["shapes_digest"] = None
+        manifest["error"] = parse_err
+    elif not records:
+        manifest["error"] = "Zero matching valid kernel launches found in JSONL capture."
     if out_path is not None:
         op = Path(out_path)
         op.parent.mkdir(parents=True, exist_ok=True)
@@ -383,10 +511,18 @@ def capture_from_nsys_csv(
 ) -> dict[str, Any]:
     """Ingest an Nsight Systems `cuda_gpu_trace` CSV export into a `cuda-xray-capture/1` manifest."""
     p = Path(nsys_csv_path)
-    records = parse_nsys_capture_csv(p.read_text(encoding="utf-8", errors="replace"), kernel_filter=kernel_filter)
+    parse_err: str | None = None
+    try:
+        records = parse_nsys_capture_csv(p.read_text(encoding="utf-8", errors="replace"), kernel_filter=kernel_filter)
+    except ValueError as exc:
+        records = []
+        parse_err = str(exc)
     manifest = aggregate_captures(records, engine=engine, source=f"nsys_csv:{p}")
-    manifest["ok"] = len(records) > 0
-    if not records:
+    manifest["ok"] = parse_err is None and len(records) > 0
+    if parse_err is not None:
+        manifest["shapes_digest"] = None
+        manifest["error"] = parse_err
+    elif not records:
         manifest["error"] = "No matching compute kernel launches found in Nsight Systems CSV."
     if out_path is not None:
         op = Path(out_path)
@@ -420,6 +556,12 @@ def validate_capture_manifest(manifest: Any) -> list[str]:
             if isinstance(smem_v, bool) or not isinstance(smem_v, int) or smem_v < 0:
                 errors.append(f"capture entry[{idx}] invalid shared_mem_bytes={smem_v!r}")
             else:
+                # Reconcile all dynamic SMEM aliases present on manifest entry
+                for dk in DYNAMIC_SMEM_KEYS:
+                    if dk in ent and ent[dk] is not None:
+                        av = ent[dk]
+                        if isinstance(av, bool) or not isinstance(av, int) or av != smem_v:
+                            errors.append(f"capture entry[{idx}] conflicting {dk}={av!r} vs shared_mem_bytes={smem_v}")
                 try:
                     recomputed_sid = _shape_signature(ent)
                 except (KeyError, TypeError, ValueError) as exc:
@@ -484,8 +626,8 @@ def replay_capture(
     all_verified = bool(entries)
 
     for entry in entries:
-        grid = _norm_dim3(entry.get("grid"))
-        block = _norm_dim3(entry.get("block"))
+        grid = _require_explicit_dim3(entry.get("grid"), "grid")
+        block = _require_explicit_dim3(entry.get("block"), "block")
         shapes = dict(entry.get("shapes") or {})
         subs: dict[str, str] = {
             "kernel": str(entry["kernel"]),
@@ -633,7 +775,7 @@ def replay_capture(
                 if identity_err is None:
                     smem_keys = [
                         (sk, parsed_json[sk])
-                        for sk in ("shared_mem_bytes", "smem_bytes", "smem")
+                        for sk in DYNAMIC_SMEM_KEYS
                         if sk in parsed_json and parsed_json[sk] is not None
                     ]
                     for sk, sv in smem_keys:

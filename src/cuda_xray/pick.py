@@ -35,6 +35,7 @@ from .diff_tester import (
     require_strict_int,
     resolve_argv0_executable,
     validate_cuda_uuid,
+    validate_device_name,
     verify_diff_receipt,
 )
 from .stats import holm_bonferroni_adjust, paired_speedup_stats
@@ -139,8 +140,15 @@ def _validate_cache_entry(entry: Any) -> bool:
     if vhashes.get(w_lbl) != entry.get("winner_binary_sha256"):
         return False
     dev = entry.get("device")
-    if not isinstance(dev, dict) or not str(dev.get("name") or "").strip() or not dev.get("sm_arch"):
+    if not isinstance(dev, dict) or not dev.get("sm_arch"):
         return False
+    dev_name_ok, dev_name_err = validate_device_name(dev.get("name"), "device.name")
+    if dev_name_err is not None or dev_name_ok is None:
+        return False
+    if entry.get("observed_device_name") is not None:
+        obs_dn, obs_dn_err = validate_device_name(entry.get("observed_device_name"), "observed_device_name")
+        if obs_dn_err is not None or obs_dn is None:
+            return False
     obs_uuid, obs_uuid_err = validate_cuda_uuid(
         entry.get("observed_device_uuid") if entry.get("observed_device_uuid") is not None else dev.get("device_uuid"),
         "observed_device_uuid",
@@ -494,11 +502,10 @@ def _validate_slot_identity(
         except ValueError:
             errs.append(f"{slot}: runner reported invalid sm_arch={rep_sm!r}")
 
-    # Mandatory FULL device identity (name, exact CUDA ordinal device_index, and device_uuid)
-    rep_dev_raw = res.get("device")
-    got_dev: str = str(rep_dev_raw).strip() if rep_dev_raw is not None else ""
-    if not got_dev:
-        errs.append(f"{slot}: runner omitted required non-empty 'device' field")
+    # Mandatory FULL device identity (actual non-placeholder device name string, exact CUDA ordinal, strict CUDA UUID)
+    got_dev, dev_err = validate_device_name(res.get("device"), "device")
+    if dev_err is not None or got_dev is None:
+        errs.append(f"{slot}: runner invalid/missing {dev_err}")
     got_dev_idx, idx_err = require_strict_int(res.get("device_index"), "device_index", min_val=0)
     if idx_err is not None or got_dev_idx is None:
         errs.append(f"{slot}: runner invalid/missing {idx_err}")
@@ -508,7 +515,7 @@ def _validate_slot_identity(
 
     got_dev_sig: tuple[str, int, str] | None = (
         (got_dev, got_dev_idx, got_dev_uuid)
-        if (got_dev and got_dev_idx is not None and got_dev_uuid is not None)
+        if (got_dev is not None and got_dev_idx is not None and got_dev_uuid is not None)
         else None
     )
     if got_dev_sig is not None:
@@ -943,12 +950,12 @@ def run_pick(
     expected_out_elems = int(manifest["base_output_elements"])
 
     # Require complete validated observed device identity from diff receipt BEFORE running ANY warmup!
-    r_dname = str(receipt_obj.get("observed_device_name") or "").strip()
+    r_dname, r_dname_err = validate_device_name(receipt_obj.get("observed_device_name"), "receipt.observed_device_name")
     r_didx, r_didx_err = require_strict_int(receipt_obj.get("observed_device_index"), "receipt.observed_device_index", min_val=0)
     r_duuid, r_duuid_err = validate_cuda_uuid(receipt_obj.get("observed_device_uuid"), "receipt.observed_device_uuid")
     if (
-        not r_dname
-        or r_dname == "unknown-device"
+        r_dname_err is not None
+        or r_dname is None
         or r_didx_err is not None
         or r_didx is None
         or r_duuid_err is not None
@@ -961,7 +968,7 @@ def run_pick(
             "spec_id": spec_id,
             "sm_arch": norm_sm,
             "errors": [
-                "Diff receipt missing complete validated device identity (observed_device_name, exact integer "
+                "Diff receipt missing complete validated device identity (non-placeholder observed_device_name, exact integer "
                 "observed_device_index, valid CUDA observed_device_uuid); refusing before warmup."
             ],
         }

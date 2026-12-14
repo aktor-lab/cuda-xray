@@ -204,6 +204,9 @@ def _cmd_dossier(args: argparse.Namespace) -> int:
 
 def _cmd_world_model(args: argparse.Namespace) -> int:
     if args.wm_cmd == "add":
+        analysis = json.loads(Path(args.analysis_json).read_text(encoding="utf-8")) if args.analysis_json else None
+        profile = json.loads(Path(args.profile_json).read_text(encoding="utf-8")) if args.profile_json else None
+        dossier_obj = json.loads(Path(args.dossier_json).read_text(encoding="utf-8")) if args.dossier_json else None
         wm = record_attempt(
             args.file,
             target=args.target,
@@ -214,12 +217,17 @@ def _cmd_world_model(args: argparse.Namespace) -> int:
             arch=args.arch,
             delta=args.delta,
             why=args.why,
+            analysis=analysis,
+            profile=profile,
+            dossier=dossier_obj,
         )
+        recorded_ct = wm["attempts"][-1]["canonical_target"] if wm.get("attempts") else wm.get("canonical_target")
         _emit_json({
             "file": str(args.file),
             "target": wm["target"],
+            "canonical_target": recorded_ct,
             "attempts": len(wm["attempts"]),
-            "failed_structural_attempts": count_failed_structural_attempts(wm, target=args.target),
+            "failed_structural_attempts": count_failed_structural_attempts(wm, target=recorded_ct, include_bare_head=True),
         })
         return 0
     wm = load_world_model(args.file, allow_create=False)
@@ -389,6 +397,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_wadd.add_argument("--arch", default="")
     p_wadd.add_argument("--delta", default="")
     p_wadd.add_argument("--why", default="")
+    p_wadd.add_argument("--analysis-json", default=None, help="Optional analyze.json to resolve full kernel identity")
+    p_wadd.add_argument("--profile-json", default=None, help="Optional profile.json to resolve full kernel identity & aliases")
+    p_wadd.add_argument("--dossier-json", default=None, help="Optional dossier JSON to bind attempt to resolved canonical_kernel")
     p_wshow = wm_sub.add_parser("show", help="Show world-model JSON")
     p_wshow.add_argument("--file", required=True)
     p_wm.set_defaults(func=_cmd_world_model)

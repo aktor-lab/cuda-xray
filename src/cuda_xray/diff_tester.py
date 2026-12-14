@@ -617,6 +617,26 @@ def require_strict_int(val: Any, field: str, *, min_val: int = 0) -> tuple[int |
     return val, None
 
 
+_PLACEHOLDER_DEVICE_NAMES: frozenset[str] = frozenset({
+    "unknown", "unknown-device", "n/a", "na", "none", "null", "nil", "nan",
+    "tbd", "undefined", "placeholder", "-", "--", "?",
+})
+
+
+def validate_device_name(val: Any, field: str = "device") -> tuple[str | None, str | None]:
+    """Validate an actual non-placeholder device name string without coercing non-strings (rejects 42, '42', 'N/A', etc.)."""
+    if not isinstance(val, str):
+        return None, f"{field} must be a non-empty device name string (got {val!r})"
+    s = val.strip()
+    if not s:
+        return None, f"{field} must be a non-empty device name string"
+    if s.lower() in _PLACEHOLDER_DEVICE_NAMES:
+        return None, f"{field}={val!r} is a placeholder, not an actual device name"
+    if not any(ch.isalpha() for ch in s):
+        return None, f"{field}={val!r} must contain alphabetic characters (numeric/punctuation-only names rejected)"
+    return s, None
+
+
 def validate_cuda_uuid(val: Any, field: str = "device_uuid") -> tuple[str | None, str | None]:
     """Validate strict NVIDIA CUDA GPU/MIG UUID format (`GPU-xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx`).
 
@@ -770,7 +790,14 @@ def build_canonical_spec_manifest(
     if not dev.get("sm_arch"):
         raise ValueError("spec must specify device.sm_arch")
     dev["sm_arch"] = normalize_arch(dev["sm_arch"])
-    dev.setdefault("name", "unknown-device")
+    if "name" in dev and dev["name"] is not None:
+        if dev["name"] != "unknown-device":
+            dname_ok, dname_err = validate_device_name(dev["name"], "device.name")
+            if dname_err is not None or dname_ok is None:
+                raise ValueError(dname_err)
+            dev["name"] = dname_ok
+    else:
+        dev["name"] = "unknown-device"
     if "device_index" in dev or "index" in dev:
         raw_didx = dev.get("device_index", dev.get("index"))
         _, di_err = require_strict_int(raw_didx, "device.device_index", min_val=0)
@@ -973,9 +1000,9 @@ def _subprocess_variant_exec(
                 if norm_got.endswith("a") and norm_exp.endswith("a") and norm_got != norm_exp:
                     return False, b"", None, f"diff runner sm_arch mismatch: got {norm_got!r}, expected {norm_exp!r}"
 
-            got_dev = str(obj.get("device") or "").strip()
-            if not got_dev:
-                return False, b"", None, "diff runner omitted required non-empty 'device' field"
+            got_dev, dev_err = validate_device_name(obj.get("device"), "device")
+            if dev_err is not None or got_dev is None:
+                return False, b"", None, f"diff runner invalid/missing {dev_err}"
             got_dev_idx, idx_err = require_strict_int(obj.get("device_index"), "device_index", min_val=0)
             if idx_err is not None or got_dev_idx is None:
                 return False, b"", None, f"diff runner invalid/missing device_index: {idx_err}"
@@ -1388,10 +1415,10 @@ def run_diff_test(
     obs_dev_uuid: str | None = observed_devices[0][2] if observed_devices else None
     if exec_fn is not None and not observed_devices:
         sdev = manifest["device"]
-        sname = str(sdev.get("name") or "").strip()
+        sname, sname_err = validate_device_name(sdev.get("name"), "device.name")
         sidx, sidx_err = require_strict_int(sdev.get("device_index", sdev.get("index")), "device_index", min_val=0)
         suuid, suuid_err = validate_cuda_uuid(sdev.get("device_uuid", sdev.get("uuid")), "device_uuid")
-        if sname and sname != "unknown-device" and sidx_err is None and suuid_err is None:
+        if sname_err is None and sname is not None and sidx_err is None and suuid_err is None:
             obs_dev_name, obs_dev_idx, obs_dev_uuid = sname, sidx, suuid
 
     has_complete_device_id = bool(
@@ -1481,10 +1508,13 @@ def verify_diff_receipt(
         errors.append("diff receipt missing required aligned and/or odd-tail cases")
 
     # Require complete validated observed device identity (name, CUDA ordinal, valid CUDA UUID) on pick-eligible receipts!
+    r_dname: str | None = None
+    r_didx: int | None = None
+    r_duuid: str | None = None
     if require_pick_eligible:
-        r_dname = str(receipt.get("observed_device_name") or "").strip()
-        if not r_dname or r_dname == "unknown-device":
-            errors.append("diff receipt missing required non-empty 'observed_device_name'")
+        r_dname, r_dname_err = validate_device_name(receipt.get("observed_device_name"), "observed_device_name")
+        if r_dname_err is not None or r_dname is None:
+            errors.append(f"diff receipt invalid/missing {r_dname_err}")
         r_didx, r_didx_err = require_strict_int(receipt.get("observed_device_index"), "observed_device_index", min_val=0)
         if r_didx_err is not None or r_didx is None:
             errors.append(f"diff receipt invalid/missing {r_didx_err}")
@@ -1509,5 +1539,27 @@ def verify_diff_receipt(
         errors.append(
             f"diff receipt canonical manifest mismatch (changed fields: {', '.join(diff_keys) or 'digest'})"
         )
+
+    # Reconcile ALL observed device fields against EVERY explicit field in current_manifest["device"] BEFORE warmup!
+    if require_pick_eligible:
+        m_dev = current_manifest.get("device") or {}
+        m_name = m_dev.get("name")
+        if isinstance(m_name, str) and m_name.strip() and m_name.strip() != "unknown-device":
+            if r_dname is not None and r_dname != m_name.strip():
+                errors.append(
+                    f"diff receipt observed_device_name={r_dname!r} conflicts with manifest device.name={m_name!r}"
+                )
+        if "device_index" in m_dev or "index" in m_dev:
+            m_idx = m_dev.get("device_index", m_dev.get("index"))
+            if r_didx is not None and r_didx != m_idx:
+                errors.append(
+                    f"diff receipt observed_device_index={r_didx!r} conflicts with manifest device_index={m_idx!r}"
+                )
+        if "device_uuid" in m_dev or "uuid" in m_dev:
+            m_uuid = str(m_dev.get("device_uuid") or m_dev.get("uuid") or "").strip()
+            if m_uuid and r_duuid is not None and r_duuid != m_uuid:
+                errors.append(
+                    f"diff receipt observed_device_uuid={r_duuid!r} conflicts with manifest device_uuid={m_uuid!r}"
+                )
 
     return len(errors) == 0, errors
