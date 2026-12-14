@@ -25,6 +25,7 @@ from pathlib import Path
 import secrets
 import statistics
 import subprocess
+import time
 from typing import Any, Callable, Iterator, Sequence
 
 from .chip_profiles import ChipProfile, base_arch, normalize_arch, required_l2_flush_mib, resolve_chip_profile
@@ -33,15 +34,18 @@ from .diff_tester import (
     build_canonical_spec_manifest,
     require_strict_int,
     resolve_argv0_executable,
+    validate_cuda_uuid,
     verify_diff_receipt,
 )
 from .stats import holm_bonferroni_adjust, paired_speedup_stats
 from .toolchain import check_ab_toolchains
 
-PICK_SCHEMA = "cuda-xray-pick/2"
-CACHE_SCHEMA = "cuda-xray-pick-cache/2"
+PICK_SCHEMA = "cuda-xray-pick/3"
+CACHE_SCHEMA = "cuda-xray-pick-cache/3"
 CACHE_ENV = "CUDA_XRAY_PICK_CACHE"
 DEFAULT_CACHE = "~/.cuda-xray/pick.json"
+# Documented wall-clock rounding/serialization tolerance between controller `time.time()` and runner `%.6f` timestamps.
+CLOCK_PRECISION_TOLERANCE_S = 0.005
 
 BenchExecFn = Callable[[dict[str, Any], str, bool, int], "dict[str, Any]"]
 TelemetryFn = Callable[[str], "dict[str, Any]"]
@@ -137,8 +141,11 @@ def _validate_cache_entry(entry: Any) -> bool:
     dev = entry.get("device")
     if not isinstance(dev, dict) or not str(dev.get("name") or "").strip() or not dev.get("sm_arch"):
         return False
-    obs_uuid = str(entry.get("observed_device_uuid") or dev.get("device_uuid") or "").strip()
-    if not obs_uuid:
+    obs_uuid, obs_uuid_err = validate_cuda_uuid(
+        entry.get("observed_device_uuid") if entry.get("observed_device_uuid") is not None else dev.get("device_uuid"),
+        "observed_device_uuid",
+    )
+    if obs_uuid_err is not None or obs_uuid is None:
         return False
     obs_idx_raw = entry.get("observed_device_index")
     if obs_idx_raw is None:
@@ -446,6 +453,8 @@ def _validate_slot_identity(
     expected_warmup: int,
     slot: str,
     slot_nonce: str,
+    invocation_start_s: float,
+    invocation_end_s: float,
     prev_start_s: float | None = None,
     prev_end_s: float | None = None,
     prev_timestamp: float | None = None,
@@ -493,13 +502,13 @@ def _validate_slot_identity(
     got_dev_idx, idx_err = require_strict_int(res.get("device_index"), "device_index", min_val=0)
     if idx_err is not None or got_dev_idx is None:
         errs.append(f"{slot}: runner invalid/missing {idx_err}")
-    got_dev_uuid = str(res.get("device_uuid") or "").strip()
-    if not got_dev_uuid:
-        errs.append(f"{slot}: runner omitted required non-empty 'device_uuid' field")
+    got_dev_uuid, uuid_err = validate_cuda_uuid(res.get("device_uuid"), "device_uuid")
+    if uuid_err is not None or got_dev_uuid is None:
+        errs.append(f"{slot}: runner invalid/missing {uuid_err}")
 
     got_dev_sig: tuple[str, int, str] | None = (
         (got_dev, got_dev_idx, got_dev_uuid)
-        if (got_dev and got_dev_idx is not None and got_dev_uuid)
+        if (got_dev and got_dev_idx is not None and got_dev_uuid is not None)
         else None
     )
     if got_dev_sig is not None:
@@ -547,27 +556,31 @@ def _validate_slot_identity(
             elif got_i != int(dv):
                 errs.append(f"{slot}: runner reported {dk}={got_i} != spec base_shape {dk}={dv}")
 
-    # Reconcile timed output element count strictly as exact int against diff-tested `base_output_elements`!
-    present_out_counts = [
-        (ck, res[ck])
-        for ck in ("output_elements", "elements")
-        if ck in res and res[ck] is not None
-    ]
-    if not present_out_counts:
+    # Reconcile timed `output_elements` strictly as exact int against diff-tested `base_output_elements`
+    # (contract requires `output_elements` explicitly; if `elements` is ALSO reported, it must agree!)
+    if "output_elements" not in res or res["output_elements"] is None:
         errs.append(
             f"{slot}: runner omitted required 'output_elements' (expected diff-tested count {expected_output_elements})"
         )
     else:
-        for ck, cv in present_out_counts:
-            got_oc, oc_err = require_strict_int(cv, ck, min_val=1)
-            if oc_err is not None or got_oc is None:
-                errs.append(f"{slot}: runner invalid {oc_err}")
-            elif got_oc != int(expected_output_elements):
-                errs.append(
-                    f"{slot}: runner timed {ck}={got_oc} != diff-tested workload {expected_output_elements}"
-                )
+        got_oc, oc_err = require_strict_int(res["output_elements"], "output_elements", min_val=1)
+        if oc_err is not None or got_oc is None:
+            errs.append(f"{slot}: runner invalid {oc_err}")
+        elif got_oc != int(expected_output_elements):
+            errs.append(
+                f"{slot}: runner timed output_elements={got_oc} != diff-tested workload {expected_output_elements}"
+            )
+    if "elements" in res and res["elements"] is not None:
+        got_el, el_err = require_strict_int(res["elements"], "elements", min_val=1)
+        if el_err is not None or got_el is None:
+            errs.append(f"{slot}: runner invalid {el_err}")
+        elif got_el != int(expected_output_elements):
+            errs.append(
+                f"{slot}: runner timed elements={got_el} != diff-tested workload {expected_output_elements}"
+            )
 
-    # Mandatory per-slot identity, MANDATORY per-slot run_nonce, and MANDATORY advancing measurement interval!
+    # Mandatory per-slot identity, MANDATORY per-slot run_nonce, and MANDATORY positive, non-overlapping
+    # measurement interval wholly contained within the controller's actual invocation window!
     rep_slot = res.get("slot")
     if rep_slot is None or str(rep_slot).strip() == "":
         errs.append(f"{slot}: runner omitted required 'slot' field (expected {slot!r})")
@@ -590,12 +603,22 @@ def _validate_slot_identity(
             f"(measurement_start_s={res.get('measurement_start_s')!r}, measurement_end_s={res.get('measurement_end_s')!r})"
         )
     else:
-        if m_end < m_start:
-            errs.append(f"{slot}: invalid measurement interval measurement_end_s={m_end} < measurement_start_s={m_start}")
+        if m_end <= m_start:
+            errs.append(
+                f"{slot}: measurement interval must have strictly positive duration "
+                f"(measurement_end_s={m_end} <= measurement_start_s={m_start})"
+            )
+        if prev_end_s is not None and m_start < prev_end_s:
+            errs.append(
+                f"{slot}: overlapping measurement interval measurement_start_s={m_start} < previous measurement_end_s={prev_end_s}"
+            )
         if prev_end_s is not None and m_end <= prev_end_s:
             errs.append(f"{slot}: non-advancing measurement_end_s {m_end} <= previous {prev_end_s}")
-        if prev_start_s is not None and m_start < prev_start_s:
-            errs.append(f"{slot}: regressive measurement_start_s {m_start} < previous {prev_start_s}")
+        if m_start < invocation_start_s - CLOCK_PRECISION_TOLERANCE_S or m_end > invocation_end_s + CLOCK_PRECISION_TOLERANCE_S:
+            errs.append(
+                f"{slot}: measurement interval [{m_start:.6f}, {m_end:.6f}] falls outside controller invocation window "
+                f"[{invocation_start_s:.6f}, {invocation_end_s:.6f}] (tolerance +/-{CLOCK_PRECISION_TOLERANCE_S}s)"
+            )
         cur_start_s = m_start
         cur_end_s = m_end
 
@@ -607,7 +630,9 @@ def _validate_slot_identity(
         else:
             if prev_timestamp is not None and ts_v <= prev_timestamp:
                 errs.append(f"{slot}: non-increasing/repeated timestamp {ts_v} <= previous {prev_timestamp}")
-            if m_start is not None and m_end is not None and (ts_v < m_start - 1e-6 or ts_v > m_end + 1.0):
+            if m_start is not None and m_end is not None and (
+                ts_v < m_start - CLOCK_PRECISION_TOLERANCE_S or ts_v > m_end + CLOCK_PRECISION_TOLERANCE_S
+            ):
                 errs.append(
                     f"{slot}: timestamp={ts_v} inconsistent with measurement interval [{m_start}, {m_end}]"
                 )
@@ -654,50 +679,54 @@ def _validate_slot_identity(
                     f"{slot}: reported median_us={rep_dur} conflicts with recomputed median(raw_samples_us)={recomputed_med:.6f}"
                 )
 
-    # Validate UUID-matched & in-window telemetry when hardware telemetry fields are supplied!
+    # Validate strict CUDA UUID-matched & complete-acquisition in-window telemetry!
     telem_block = res.get("telemetry") if isinstance(res.get("telemetry"), dict) else {}
     has_hw_telem = any(
         _finite_pos(res.get(tk)) is not None for tk in ("clock_sm_mhz", "power_w", "temp_c")
     )
     telem_provenance_ok = False
     if has_hw_telem:
-        telem_uuid = str(
-            res.get("telemetry_device_uuid") or telem_block.get("device_uuid") or ""
-        ).strip()
-        if not telem_uuid:
-            errs.append(f"{slot}: telemetry omitted required 'telemetry_device_uuid'")
+        raw_telem_uuid = (
+            res.get("telemetry_device_uuid")
+            if res.get("telemetry_device_uuid") is not None
+            else telem_block.get("device_uuid")
+        )
+        telem_uuid, tuuid_err = validate_cuda_uuid(raw_telem_uuid, "telemetry_device_uuid")
+        if tuuid_err is not None or telem_uuid is None:
+            errs.append(f"{slot}: telemetry invalid/missing {tuuid_err}")
         elif got_dev_uuid and telem_uuid != got_dev_uuid:
             errs.append(
                 f"{slot}: telemetry device_uuid={telem_uuid!r} does not match measured runner device_uuid={got_dev_uuid!r}"
             )
 
-        raw_t_list = res.get("telemetry_timestamps_s")
-        if raw_t_list is None:
-            raw_t_list = telem_block.get("timestamps_s")
-        if raw_t_list is None:
-            single_t = res.get("telemetry_timestamp_s")
-            if single_t is None:
-                single_t = telem_block.get("timestamp_s")
-            if single_t is not None:
-                raw_t_list = [single_t]
-
-        if not isinstance(raw_t_list, list) or len(raw_t_list) == 0:
-            errs.append(f"{slot}: telemetry omitted required in-window 'telemetry_timestamps_s'")
+        raw_intervals = res.get("telemetry_sample_intervals_s")
+        if raw_intervals is None:
+            raw_intervals = telem_block.get("sample_intervals_s")
+        if not isinstance(raw_intervals, list) or len(raw_intervals) == 0:
+            errs.append(
+                f"{slot}: telemetry omitted required 'telemetry_sample_intervals_s' "
+                "([query_start_s, query_end_s] pairs proving complete acquisition within measured interval)"
+            )
         else:
-            parsed_t: list[float] = []
-            bad_t = False
-            for tv in raw_t_list:
-                ft = _finite_pos(tv)
-                if ft is None:
-                    errs.append(f"{slot}: telemetry_timestamps_s contains invalid timestamp {tv!r}")
-                    bad_t = True
+            parsed_iv: list[tuple[float, float]] = []
+            bad_iv = False
+            for pair in raw_intervals:
+                if not isinstance(pair, (list, tuple)) or len(pair) != 2:
+                    errs.append(f"{slot}: telemetry_sample_intervals_s entry must be [start_s, end_s], got {pair!r}")
+                    bad_iv = True
                     break
-                parsed_t.append(ft)
-            if not bad_t and m_start is not None and m_end is not None:
-                in_win = [ft for ft in parsed_t if m_start <= ft <= m_end]
+                t_req = _finite_pos(pair[0])
+                t_ack = _finite_pos(pair[1])
+                if t_req is None or t_ack is None or t_ack < t_req:
+                    errs.append(f"{slot}: telemetry_sample_intervals_s contains invalid interval {pair!r}")
+                    bad_iv = True
+                    break
+                parsed_iv.append((t_req, t_ack))
+            if not bad_iv and m_start is not None and m_end is not None:
+                in_win = [(a, b) for (a, b) in parsed_iv if m_start <= a <= b <= m_end]
                 if not in_win:
                     errs.append(
-                        f"{slot}: no telemetry sample timestamp in {parsed_t} fell within measured interval "
+                        f"{slot}: no telemetry acquisition interval in {parsed_iv} fell wholly within measured interval "
                         f"[{m_start:.6f}, {m_end:.6f}]"
                     )
                 elif telem_uuid and (not got_dev_uuid or telem_uuid == got_dev_uuid):
@@ -913,6 +942,31 @@ def run_pick(
     expected_dtype = str(manifest["output_dtype"])
     expected_out_elems = int(manifest["base_output_elements"])
 
+    # Require complete validated observed device identity from diff receipt BEFORE running ANY warmup!
+    r_dname = str(receipt_obj.get("observed_device_name") or "").strip()
+    r_didx, r_didx_err = require_strict_int(receipt_obj.get("observed_device_index"), "receipt.observed_device_index", min_val=0)
+    r_duuid, r_duuid_err = validate_cuda_uuid(receipt_obj.get("observed_device_uuid"), "receipt.observed_device_uuid")
+    if (
+        not r_dname
+        or r_dname == "unknown-device"
+        or r_didx_err is not None
+        or r_didx is None
+        or r_duuid_err is not None
+        or r_duuid is None
+    ):
+        return {
+            "schema": PICK_SCHEMA,
+            "ok": False,
+            "status": "REFUSED_DIFF_TEST",
+            "spec_id": spec_id,
+            "sm_arch": norm_sm,
+            "errors": [
+                "Diff receipt missing complete validated device identity (observed_device_name, exact integer "
+                "observed_device_index, valid CUDA observed_device_uuid); refusing before warmup."
+            ],
+        }
+    observed_dev_sig: tuple[str, int, str] = (r_dname, r_didx, r_duuid)
+
     # 4. Warmup phase (every warmup slot gets its own fresh per-slot nonce)
     warmup_runs: list[dict[str, Any]] = []
     for w_idx in range(max(1, int(warmup))):
@@ -932,7 +986,8 @@ def run_pick(
                 }
 
     # 5. Timed warm palindromic ABBA rounds with per-slot nonce, full device UUID/ordinal identity,
-    #    measurement interval + in-window UUID telemetry, raw-sample-only medians, and actual L2 verification
+    #    positive non-overlapping measurement intervals contained within controller invocation,
+    #    complete in-window UUID telemetry acquisition, raw-sample-only medians, and actual L2 verification
     schedule = build_palindromic_schedule(labels, rounds)
     execution_order: list[str] = []
     raw_samples: list[dict[str, Any]] = []
@@ -940,20 +995,6 @@ def run_pick(
     base_within_drifts: list[float] = []
     base_all_slots: list[float] = []
     observed_l2_bytes_list: list[int] = []
-
-    observed_dev_sig: tuple[str, int, str] | None = None
-    if (
-        receipt_obj.get("observed_device_name")
-        and receipt_obj.get("observed_device_index") is not None
-        and receipt_obj.get("observed_device_uuid")
-    ):
-        r_idx_i, r_idx_err = require_strict_int(receipt_obj.get("observed_device_index"), "receipt.observed_device_index", min_val=0)
-        if r_idx_err is None and r_idx_i is not None:
-            observed_dev_sig = (
-                str(receipt_obj["observed_device_name"]).strip(),
-                r_idx_i,
-                str(receipt_obj["observed_device_uuid"]).strip(),
-            )
 
     prev_start_s: float | None = None
     prev_end_s: float | None = None
@@ -966,12 +1007,15 @@ def run_pick(
             slot = f"r{r_idx}_s{s_idx}_{lbl}"
             slot_nonce = f"{run_nonce}:{slot}:{secrets.token_hex(6)}"
             execution_order.append(lbl)
+            inv_start_s = time.time()
             res = _invoke_bench(by_label[lbl], slot, False, eff_flush_mib, slot_nonce)
+            inv_end_s = time.time()
             if telemetry_fn is not None:
                 telem = telemetry_fn(slot) or {}
                 for tk in (
                     "clock_sm_mhz", "clock_mem_mhz", "power_w", "temp_c",
-                    "telemetry_device_uuid", "telemetry_timestamps_s", "telemetry_timestamp_s", "telemetry",
+                    "telemetry_device_uuid", "telemetry_sample_intervals_s",
+                    "telemetry_timestamps_s", "telemetry_timestamp_s", "telemetry",
                 ):
                     if res.get(tk) is None and telem.get(tk) is not None:
                         res[tk] = telem[tk]
@@ -998,6 +1042,8 @@ def run_pick(
                 expected_warmup=req_warmup,
                 slot=slot,
                 slot_nonce=slot_nonce,
+                invocation_start_s=inv_start_s,
+                invocation_end_s=inv_end_s,
                 prev_start_s=prev_start_s,
                 prev_end_s=prev_end_s,
                 prev_timestamp=prev_timestamp,

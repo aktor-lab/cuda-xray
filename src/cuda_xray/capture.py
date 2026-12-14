@@ -28,6 +28,7 @@ import tempfile
 from typing import Any, Callable, Sequence
 
 from .analyzer import demangle_short_name
+from .dossier import canonical_kernel_id
 from .toolchain import discover_nsys
 
 CAPTURE_SCHEMA = "cuda-xray-capture/1"
@@ -84,6 +85,7 @@ def compute_capture_digest(entries: Sequence[dict[str, Any]]) -> str:
                     "block": e.get("block"),
                     "shared_mem_bytes": e.get("shared_mem_bytes"),
                     "shapes": e.get("shapes") or {},
+                    "tensors": e.get("tensors") or [],
                 }
                 for e in entries
             ],
@@ -406,6 +408,28 @@ def validate_capture_manifest(manifest: Any) -> list[str]:
     if not isinstance(entries, list) or not entries:
         errors.append("capture manifest has empty or missing 'entries'")
     else:
+        for idx, ent in enumerate(entries):
+            if not isinstance(ent, dict) or not str(ent.get("kernel") or "").strip():
+                errors.append(f"capture entry[{idx}] must be an object with non-empty 'kernel'")
+                continue
+            for dim_k in ("grid", "block"):
+                dv = ent.get(dim_k)
+                if not isinstance(dv, list) or len(dv) != 3 or any(isinstance(x, bool) or not isinstance(x, int) or x < 1 for x in dv):
+                    errors.append(f"capture entry[{idx}] invalid explicit 3-axis {dim_k}={dv!r}")
+            smem_v = ent.get("shared_mem_bytes")
+            if isinstance(smem_v, bool) or not isinstance(smem_v, int) or smem_v < 0:
+                errors.append(f"capture entry[{idx}] invalid shared_mem_bytes={smem_v!r}")
+            else:
+                try:
+                    recomputed_sid = _shape_signature(ent)
+                except (KeyError, TypeError, ValueError) as exc:
+                    errors.append(f"capture entry[{idx}] unable to recompute shape_id: {exc}")
+                else:
+                    if str(ent.get("shape_id") or "") != recomputed_sid:
+                        errors.append(
+                            f"capture entry[{idx}] shape_id={ent.get('shape_id')!r} does not match "
+                            f"recomputed tensor-inclusive signature {recomputed_sid!r}"
+                        )
         expected_digest = compute_capture_digest(entries)
         if manifest.get("shapes_digest") != expected_digest:
             errors.append("capture manifest shapes_digest mismatch (manifest modified or incomplete)")
@@ -533,32 +557,29 @@ def replay_capture(
         def _parse_dim3_receipt(val: Any) -> list[int] | None:
             if isinstance(val, str):
                 parts = [p.strip() for p in val.split(",") if p.strip()]
-                if 1 <= len(parts) <= 3:
+                if len(parts) == 3:
                     try:
                         nums = [int(p) for p in parts]
                         if any(n < 1 for n in nums):
                             return None
-                        while len(nums) < 3:
-                            nums.append(1)
                         return nums
                     except ValueError:
                         return None
                 return None
-            if isinstance(val, (list, tuple)) and 1 <= len(val) <= 3:
+            if isinstance(val, (list, tuple)) and len(val) == 3:
                 nums: list[int] = []
                 for x in val:
                     xi = _strict_int(x)
                     if xi is None or xi < 1:
                         return None
                     nums.append(xi)
-                while len(nums) < 3:
-                    nums.append(1)
                 return nums
             if isinstance(val, dict):
+                if not all(k in val for k in ("x", "y", "z")):
+                    return None
                 out_d: list[int] = []
                 for k in ("x", "y", "z"):
-                    raw_k = val.get(k, 1)
-                    xi = _strict_int(raw_k)
+                    xi = _strict_int(val[k])
                     if xi is None or xi < 1:
                         return None
                     out_d.append(xi)
@@ -570,17 +591,22 @@ def replay_capture(
         expected_smem = int(entry.get("shared_mem_bytes") or 0)
         expected_tensors = list(entry.get("tensors") or [])
         if parsed_json is not None and parsed_json.get("ok") is True:
-            # Bind JSON verification receipt to kernel identity AND (exact shape_id OR ALL distinguishing launch fields:
-            # grid, block, shared_mem_bytes, all semantic shapes, and tensors when present), rejecting ANY contradiction!
+            # Bind JSON verification receipt to FULL lossless kernel identity AND (exact shape_id OR ALL distinguishing
+            # launch fields: explicit 3-axis grid, block, shared_mem_bytes, all semantic shapes, and tensors when present),
+            # rejecting ANY contradiction or bare short-name collapse across C++ overloads!
             rep_kernel = parsed_json.get("kernel")
             rep_sid = parsed_json.get("shape_id")
             if rep_kernel is None and rep_sid is None:
                 identity_err = "replay JSON receipt missing required 'kernel' (or 'shape_id') identity"
             else:
                 if rep_kernel is not None:
-                    allowed_k = {str(entry["kernel"]), str(entry.get("short_name") or demangle_short_name(entry["kernel"]))}
-                    if str(rep_kernel) not in allowed_k:
-                        identity_err = f"replay JSON reported mismatched kernel {rep_kernel!r} (expected {sorted(allowed_k)})"
+                    raw_ek = str(entry["kernel"]).strip()
+                    raw_rk = str(rep_kernel).strip()
+                    if raw_rk != raw_ek and canonical_kernel_id(raw_rk) != canonical_kernel_id(raw_ek):
+                        identity_err = (
+                            f"replay JSON reported mismatched kernel {rep_kernel!r} "
+                            f"(expected full identity {raw_ek!r} / {canonical_kernel_id(raw_ek)!r})"
+                        )
                 sid_matched = False
                 if identity_err is None and rep_sid is not None:
                     if str(rep_sid) != str(entry.get("shape_id")):

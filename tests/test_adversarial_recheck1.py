@@ -11,6 +11,7 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 
 from cuda_xray.analyzer import analyze_file, parse_sass
@@ -116,6 +117,7 @@ elif mode == "bench":
         "l2_cache_bytes": 96 << 20,
         "l2_flushed_bytes": mib << 20,
         "telemetry_device_uuid": uid,
+        "telemetry_sample_intervals_s": [[t0 + (t1 - t0) * 0.25, t0 + (t1 - t0) * 0.75]],
         "telemetry_timestamps_s": [(t0 + t1) / 2.0],
         "clock_sm_mhz": 2100.0,
         "power_w": 300.0,
@@ -153,13 +155,13 @@ def _make_recheck_spec(tmp: Path, runner_p: Path, *, bench_script_tok: str | Non
     }
 
 
-_RECHECK1_TS = [1000.0]
-
-
 def _good_bench_slot(v: dict, slot: str, warm: bool, mib: int, *, n: int = 4096) -> dict:
     med = 100.0 if v["label"] == "A" else 80.0
-    _RECHECK1_TS[0] += 1.0
-    t0, t1 = _RECHECK1_TS[0], _RECHECK1_TS[0] + 0.5
+    t0 = time.time()
+    time.sleep(0.001)
+    t1 = time.time()
+    ta = t0 + (t1 - t0) * 0.25
+    tb = t0 + (t1 - t0) * 0.75
     uid = "GPU-1ab00000-0000-0000-0000-000000000000"
     return {
         "ok": True,
@@ -184,7 +186,8 @@ def _good_bench_slot(v: dict, slot: str, warm: bool, mib: int, *, n: int = 4096)
         "l2_cache_bytes": 96 << 20,
         "l2_flushed_bytes": mib << 20,
         "telemetry_device_uuid": uid,
-        "telemetry_timestamps_s": [t0 + 0.25],
+        "telemetry_sample_intervals_s": [[ta, tb]],
+        "telemetry_timestamps_s": [tb],
         "clock_sm_mhz": 2100.0,
         "power_w": 300.0,
         "temp_c": 55.0,
@@ -462,6 +465,8 @@ class TestRecheck1_P1_1_BitwiseDefaultAndDualPoisonValidation(unittest.TestCase)
 
             # Dual poison rerun validation for u8 0xA5 outputs
             spec_u8 = _make_recheck_spec(tmp, runner, n=32)
+            spec_u8["device"]["device_index"] = 0
+            spec_u8["device"]["device_uuid"] = "GPU-1ab00000-0000-0000-0000-000000000000"
             spec_u8["output_dtype"] = "u8"
             for inp in spec_u8["inputs"]:
                 inp["dtype"] = "u8"

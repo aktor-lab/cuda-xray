@@ -16,6 +16,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 
 from cuda_xray.analyzer import analyze_file, parse_ptx
@@ -56,7 +57,10 @@ def _make_base_spec(tmp: Path) -> dict:
     bench_script.write_text("print('ok')\n", encoding="utf-8")
     return {
         "id": "target",
-        "device": {"name": "NVIDIA GeForce RTX 5090", "sm_arch": "sm_120a", "l2_cache_mib": 96.0},
+        "device": {
+            "name": "NVIDIA GeForce RTX 5090", "sm_arch": "sm_120a", "l2_cache_mib": 96.0,
+            "device_index": 0, "device_uuid": "GPU-11111111-2222-3333-4444-555555555555",
+        },
         "toolchain": {"cuda_version": "13.1.115", "sm_arch": "sm_120a", "cxx_id": "GNU", "cxx_version": "15.2.0", "flags": ["-O3"]},
         "base_shape": {"N": 4096},
         "output_dtype": "f32",
@@ -239,11 +243,12 @@ class TestP0_3_TimingIntegrityAndDrift(unittest.TestCase):
             self.assertFalse(cache.exists())
 
             # 2. Matching identity, but runner reports 256 MiB L2 while only flushing 160 MiB -> REFUSED_L2_FLUSH_UNVERIFIED
-            ts_ctr = [1000.0]
-
             def _base_slot(v, slot, med, l2_b, flush_b, *, with_telem=True, run_nonce=None):
-                ts_ctr[0] += 1.0
-                t0, t1 = ts_ctr[0], ts_ctr[0] + 0.5
+                t0 = time.time()
+                time.sleep(0.001)
+                t1 = time.time()
+                ta = t0 + (t1 - t0) * 0.25
+                tb = t0 + (t1 - t0) * 0.75
                 d = dict(
                     ok=True, mode="bench", dtype="f32", output_elements=4096,
                     median_us=med, raw_samples_us=[med, med, med], iters=3,
@@ -258,7 +263,8 @@ class TestP0_3_TimingIntegrityAndDrift(unittest.TestCase):
                 if with_telem:
                     d.update(
                         telemetry_device_uuid="GPU-11111111-2222-3333-4444-555555555555",
-                        telemetry_timestamps_s=[t0 + 0.25],
+                        telemetry_sample_intervals_s=[[ta, tb]],
+                        telemetry_timestamps_s=[tb],
                         clock_sm_mhz=2500.0, power_w=300.0, temp_c=60.0,
                     )
                 return d

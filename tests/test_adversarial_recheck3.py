@@ -106,9 +106,14 @@ elif mode == "bench":
     time.sleep(0.002)
     t1 = time.time()
     t_off = float(cfg.get("telem_offset_s", 0.0))
-    t_sample = (t0 + t1) / 2.0 + t_off
+    t_req = t0 + (t1 - t0) * 0.25 + t_off
+    t_ack = t0 + (t1 - t0) * 0.75 + t_off
     if cfg.get("telem_after_end_s") is not None:
-        t_sample = t1 + float(cfg["telem_after_end_s"])
+        t_req = t1 + float(cfg["telem_after_end_s"]) - 0.001
+        t_ack = t1 + float(cfg["telem_after_end_s"])
+    if cfg.get("telem_start_before_s") is not None:
+        t_req = t0 - float(cfg["telem_start_before_s"])
+        t_ack = t0 + (t1 - t0) * 0.5
 
     # Optionally replay first slot's nonce on later slots (proves per-slot nonce check!)
     if cfg.get("reuse_first_nonce_file"):
@@ -141,7 +146,8 @@ elif mode == "bench":
         "l2_cache_bytes": cfg.get("l2_cache_bytes_override", 96 << 20),
         "l2_flushed_bytes": cfg.get("l2_flushed_bytes_override", mib << 20),
         "telemetry_device_uuid": cfg.get("telem_uuid_override", dev_uuid),
-        "telemetry_timestamps_s": [t_sample],
+        "telemetry_sample_intervals_s": [[t_req, t_ack]],
+        "telemetry_timestamps_s": [t_ack],
         "clock_sm_mhz": 2500.0,
         "power_w": 300.0,
         "temp_c": 60.0,
@@ -433,7 +439,7 @@ class TestRecheck3_P0_3_DeviceUuidOrdinalAndPerSlotProvenance(unittest.TestCase)
                 "non_advancing_interval": {"fixed_start_s": 1000.0, "fixed_end_s": 1000.5},
                 "telem_wrong_uuid": {"telem_uuid_override": UUID_1},
                 "telem_omitted_uuid": {"drop_keys": ["telemetry_device_uuid"]},
-                "telem_omitted_timestamps": {"drop_keys": ["telemetry_timestamps_s"]},
+                "telem_omitted_timestamps": {"drop_keys": ["telemetry_sample_intervals_s", "telemetry_timestamps_s"]},
                 "telem_delayed_259ms_after_end": {"telem_after_end_s": 0.259},
                 "telem_before_start": {"telem_offset_s": -1.0},
             }
@@ -476,7 +482,7 @@ class TestRecheck3_P0_3_DeviceUuidOrdinalAndPerSlotProvenance(unittest.TestCase)
                 f"""#!{sys.executable}
 import json, sys, time
 t0 = time.time()
-time.sleep(0.03)
+time.sleep(0.06)
 t1 = time.time()
 print(json.dumps({{
     "ok": True, "mode": "bench", "device_index": 0, "device_uuid": {UUID_1!r},
@@ -495,16 +501,24 @@ print(json.dumps({{
             fake_bin.mkdir()
             fake_smi = fake_bin / "nvidia-smi"
             fake_smi.write_text(
-                f"""#!{sys.executable}
-import os, sys, time
-args = sys.argv[1:]
-target = args[args.index("-i") + 1] if "-i" in args else "0"
-delay = float(os.environ.get("SIM_SMI_DELAY_S", "0.0"))
-if delay > 0:
-    time.sleep(delay)
-uuid_map = {{"0": {UUID_0!r}, "1": {UUID_1!r}}}
-uid = uuid_map.get(target, target)
-print(f"{{uid}}, 2520, 310.0, 62")
+                f"""#!/bin/sh
+target="0"
+while [ $# -gt 0 ]; do
+  if [ "$1" = "-i" ]; then
+    shift
+    target="$1"
+  fi
+  shift
+done
+if [ -n "${{SIM_SMI_DELAY_S:-}}" ]; then
+  sleep "$SIM_SMI_DELAY_S"
+fi
+case "$target" in
+  0) uid="{UUID_0}" ;;
+  1) uid="{UUID_1}" ;;
+  *) uid="$target" ;;
+esac
+printf '%s, 2520, 310.0, 62\\n' "$uid"
 """,
                 encoding="utf-8",
             )

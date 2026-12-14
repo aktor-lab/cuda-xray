@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import struct
 import tempfile
+import time
 import unittest
 
 from cuda_xray.cli import main as cli_main
@@ -37,7 +38,10 @@ def _make_spec(tmp: Path, *, dtype: str = "f32", atol: float = 0.0, rtol: float 
             {"name": "a", "elements": "M*N", "dtype": dtype, "init": "rand"},
             {"name": "b", "elements": "M*N", "dtype": dtype, "init": "rand"},
         ],
-        "device": {"name": "NVIDIA GeForce RTX 5090", "sm_arch": "sm_120a", "l2_cache_mib": 96.0},
+        "device": {
+            "name": "NVIDIA GeForce RTX 5090", "sm_arch": "sm_120a", "l2_cache_mib": 96.0,
+            "device_index": 0, "device_uuid": "GPU-50901111-2222-3333-4444-555555555555",
+        },
         "toolchain": {"cuda_version": "13.1.115", "sm_arch": "sm_120a", "cxx_id": "GNU", "cxx_version": "15.2.0", "flags": ["-O3"]},
         "variants": [
             {"label": "base", "binary": str(b0), "function_name": "axpy_base"},
@@ -189,12 +193,13 @@ class TestPickABBAAndCache(unittest.TestCase):
             self.assertTrue(receipt["ok"])
             cache_file = tmp / "pick.json"
 
-            ts_c = [1000.0]
-
             def steady_bench(variant, slot, is_warmup, flush_mib):
                 base_us = 100.0 if variant["label"] == "base" else 82.0
-                ts_c[0] += 1.0
-                t0, t1 = ts_c[0], ts_c[0] + 0.5
+                t0 = time.time()
+                time.sleep(0.001)
+                t1 = time.time()
+                ta = t0 + (t1 - t0) * 0.25
+                tb = t0 + (t1 - t0) * 0.75
                 uid = "GPU-50901111-2222-3333-4444-555555555555"
                 return {
                     "ok": True,
@@ -221,7 +226,8 @@ class TestPickABBAAndCache(unittest.TestCase):
                     "l2_cache_bytes": 96 * 1024 * 1024,
                     "l2_flushed_bytes": flush_mib * 1024 * 1024,
                     "telemetry_device_uuid": uid,
-                    "telemetry_timestamps_s": [t0 + 0.25],
+                    "telemetry_sample_intervals_s": [[ta, tb]],
+                    "telemetry_timestamps_s": [tb],
                     "clock_sm_mhz": 2520.0,
                     "power_w": 310.0,
                     "temp_c": 62.0,

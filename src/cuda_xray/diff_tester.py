@@ -31,7 +31,10 @@ from typing import Any, Callable, Sequence
 
 from .chip_profiles import base_arch, normalize_arch
 
-SCHEMA = "cuda-xray-diff-receipt/2"
+SCHEMA = "cuda-xray-diff-receipt/3"
+_RE_CUDA_UUID = re.compile(
+    r"^(?:GPU|MIG)-[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
+)
 
 DEFAULT_CANARY_BYTES = 256
 LEADING_CANARY_WORD = b"\xef\xbe\xad\xde"   # 0xDEADBEEF little-endian
@@ -614,6 +617,19 @@ def require_strict_int(val: Any, field: str, *, min_val: int = 0) -> tuple[int |
     return val, None
 
 
+def validate_cuda_uuid(val: Any, field: str = "device_uuid") -> tuple[str | None, str | None]:
+    """Validate strict NVIDIA CUDA GPU/MIG UUID format (`GPU-xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx`).
+
+    Rejects non-strings (int/bool/None), placeholders (`N/A`, `unknown`), and malformed identifiers.
+    """
+    if not isinstance(val, str):
+        return None, f"{field} must be a valid CUDA UUID string (got {val!r})"
+    s = val.strip()
+    if not _RE_CUDA_UUID.match(s):
+        return None, f"{field}={val!r} is not a valid NVIDIA CUDA GPU/MIG UUID"
+    return s, None
+
+
 def resolve_argv0_executable(tok: str) -> Path:
     """Resolve command `argv[0]` with exact POSIX `execvp` semantics.
 
@@ -755,6 +771,16 @@ def build_canonical_spec_manifest(
         raise ValueError("spec must specify device.sm_arch")
     dev["sm_arch"] = normalize_arch(dev["sm_arch"])
     dev.setdefault("name", "unknown-device")
+    if "device_index" in dev or "index" in dev:
+        raw_didx = dev.get("device_index", dev.get("index"))
+        _, di_err = require_strict_int(raw_didx, "device.device_index", min_val=0)
+        if di_err is not None:
+            raise ValueError(di_err)
+    if "device_uuid" in dev or "uuid" in dev:
+        raw_duuid = dev.get("device_uuid", dev.get("uuid"))
+        _, du_err = validate_cuda_uuid(raw_duuid, "device.device_uuid")
+        if du_err is not None:
+            raise ValueError(du_err)
 
     cases = ensure_aligned_and_odd_cases(spec.get("cases"), spec.get("base_shape"))
     base_shape = dict(spec.get("base_shape") or cases[0]["shape"])
@@ -953,9 +979,9 @@ def _subprocess_variant_exec(
             got_dev_idx, idx_err = require_strict_int(obj.get("device_index"), "device_index", min_val=0)
             if idx_err is not None or got_dev_idx is None:
                 return False, b"", None, f"diff runner invalid/missing device_index: {idx_err}"
-            got_dev_uuid = str(obj.get("device_uuid") or "").strip()
-            if not got_dev_uuid:
-                return False, b"", None, "diff runner omitted required non-empty 'device_uuid' field"
+            got_dev_uuid, uuid_err = validate_cuda_uuid(obj.get("device_uuid"), "device_uuid")
+            if uuid_err is not None or got_dev_uuid is None:
+                return False, b"", None, f"diff runner invalid/missing device_uuid: {uuid_err}"
 
             exp_dev = str(expected_device.get("name") or "").strip()
             if exp_dev and exp_dev != "unknown-device" and got_dev != exp_dev:
@@ -1355,8 +1381,27 @@ def run_diff_test(
             "cases": case_results,
         })
 
-    # Pre-pick eligibility: STRICTLY requires bitwise equality and zero non-finite values!
-    eligible_for_pick = bool(overall_ok and (not allow_nonfinite) and all_bitwise)
+    # Resolve observed device identity: ALWAYS from subprocess runner when exec_fn is None;
+    # for in-process Python exec_fn unit stubs, only if spec.device supplies complete valid (name, index, uuid).
+    obs_dev_name: str | None = observed_devices[0][0] if observed_devices else None
+    obs_dev_idx: int | None = observed_devices[0][1] if observed_devices else None
+    obs_dev_uuid: str | None = observed_devices[0][2] if observed_devices else None
+    if exec_fn is not None and not observed_devices:
+        sdev = manifest["device"]
+        sname = str(sdev.get("name") or "").strip()
+        sidx, sidx_err = require_strict_int(sdev.get("device_index", sdev.get("index")), "device_index", min_val=0)
+        suuid, suuid_err = validate_cuda_uuid(sdev.get("device_uuid", sdev.get("uuid")), "device_uuid")
+        if sname and sname != "unknown-device" and sidx_err is None and suuid_err is None:
+            obs_dev_name, obs_dev_idx, obs_dev_uuid = sname, sidx, suuid
+
+    has_complete_device_id = bool(
+        obs_dev_name and obs_dev_name != "unknown-device"
+        and obs_dev_idx is not None
+        and obs_dev_uuid is not None
+    )
+
+    # Pre-pick eligibility: STRICTLY requires bitwise equality, zero non-finites, and complete validated device identity!
+    eligible_for_pick = bool(overall_ok and (not allow_nonfinite) and all_bitwise and has_complete_device_id)
 
     binaries_map = {
         v["label"]: {
@@ -1382,9 +1427,9 @@ def run_diff_test(
         "tolerance": manifest["tolerance"],
         "canary_bytes_each_side": canary_bytes,
         "device": manifest["device"],
-        "observed_device_name": observed_devices[0][0] if observed_devices else None,
-        "observed_device_index": observed_devices[0][1] if observed_devices else None,
-        "observed_device_uuid": observed_devices[0][2] if observed_devices else None,
+        "observed_device_name": obs_dev_name,
+        "observed_device_index": obs_dev_idx,
+        "observed_device_uuid": obs_dev_uuid,
         "device_digest": _canonical_digest(manifest["device"]),
         "workload_digest": manifest["workload_digest"],
         "shapes_digest": _canonical_digest(manifest["cases"]),
@@ -1434,6 +1479,18 @@ def verify_diff_receipt(
         errors.append("diff receipt is not eligible_for_pick (requires bitwise equality and zero non-finite outputs)")
     if not receipt.get("has_aligned_case") or not receipt.get("has_odd_tail_case"):
         errors.append("diff receipt missing required aligned and/or odd-tail cases")
+
+    # Require complete validated observed device identity (name, CUDA ordinal, valid CUDA UUID) on pick-eligible receipts!
+    if require_pick_eligible:
+        r_dname = str(receipt.get("observed_device_name") or "").strip()
+        if not r_dname or r_dname == "unknown-device":
+            errors.append("diff receipt missing required non-empty 'observed_device_name'")
+        r_didx, r_didx_err = require_strict_int(receipt.get("observed_device_index"), "observed_device_index", min_val=0)
+        if r_didx_err is not None or r_didx is None:
+            errors.append(f"diff receipt invalid/missing {r_didx_err}")
+        r_duuid, r_duuid_err = validate_cuda_uuid(receipt.get("observed_device_uuid"), "observed_device_uuid")
+        if r_duuid_err is not None or r_duuid is None:
+            errors.append(f"diff receipt invalid/missing {r_duuid_err}")
 
     # Rebuild canonical manifest from CURRENT spec and rehash ALL on-disk binaries & runner scripts!
     try:

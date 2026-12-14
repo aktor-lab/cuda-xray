@@ -201,22 +201,45 @@ def _normalize_cpp_params(params: str) -> str:
     return ",".join(norm_parts)
 
 
+def _split_trailing_param_list(sig: str) -> tuple[str, str | None]:
+    """Split a C++ function signature into `(head, inner_params)` by scanning balanced `(...)` from the RIGHT.
+
+    Preserves leading parenthesized components such as `(anonymous namespace)::foo(int*)` and spaced namespaces
+    like `ns :: sub :: foo(int*)` without truncating at `(anonymous namespace)`.
+    """
+    s = sig.strip()
+    if not s:
+        return "", None
+    # Strip optional trailing cv/noexcept qualifiers after the closing `)`
+    s_trim = re.sub(r"(?:\s+(?:const|volatile|noexcept|__restrict__|\b__restrict\b))+\s*$", "", s)
+    if not s_trim.endswith(")"):
+        return s, None
+    # Walk backwards to find the matching `(` for the trailing `)`
+    depth = 0
+    open_idx: int | None = None
+    for idx in range(len(s_trim) - 1, -1, -1):
+        ch = s_trim[idx]
+        if ch == ")":
+            depth += 1
+        elif ch == "(":
+            depth -= 1
+            if depth == 0:
+                open_idx = idx
+                break
+    if open_idx is None:
+        return s, None
+    head = s_trim[:open_idx].strip()
+    inner = s_trim[open_idx + 1 : -1]
+    # Guard against bare `(anonymous namespace)` with no function identifier
+    if not head:
+        return s, None
+    return head, inner
+
+
 def _strip_param_list(canon_id: str) -> str:
-    """Return the identifier head before top-level `(...)` (preserving namespaces, templates, and case)."""
-    out: list[str] = []
-    angle = 0
-    for ch in canon_id:
-        if ch == "<":
-            angle += 1
-            out.append(ch)
-        elif ch == ">":
-            angle = max(0, angle - 1)
-            out.append(ch)
-        elif ch == "(" and angle == 0:
-            break
-        else:
-            out.append(ch)
-    return "".join(out).strip()
+    """Return the identifier head before the trailing parameter list `(...)` (preserving anonymous/named namespaces, templates, and case)."""
+    head, _ = _split_trailing_param_list(canon_id)
+    return head.strip()
 
 
 def _is_bare_unqualified_name(name: str) -> bool:
@@ -227,45 +250,45 @@ def _is_bare_unqualified_name(name: str) -> bool:
 
 
 def canonical_kernel_id(name: str) -> str:
-    """Losslessly normalize a C++/CUDA kernel identity while PRESERVING namespaces, template arguments,
-    complete overload parameter signatures, and exact case.
+    """Losslessly normalize a C++/CUDA kernel identity while PRESERVING namespaces (including anonymous and spaced
+    namespaces), template arguments, complete overload parameter signatures, and exact case.
 
     Strips only return-type prefixes and superficial spacing (`const float*` == `float const*`, `int *` == `int*`).
-    Distinguishes `_Z3fooPi` (`foo(int*)`) from `_Z3fooPf` (`foo(float*)`), `void foo(float*)` from `foo(int*)`,
-    `one::reduce<float>(float*,int)` from `two::reduce<int>(int*,int)`, `foo<int>` from `foo<double>`, and `B` from `b`.
+    Distinguishes `(anonymous namespace)::foo(int*)` from `(anonymous namespace)::bar(float*)`,
+    `ns::sub::foo(int*)` from `ns::sub::bar(int*)`, `_Z3fooPi` from `_Z3fooPf`, `foo<int>` from `foo<double>`, and `B` from `b`.
     """
     s = _demangle_full(str(name or "").strip())
     if not s:
         return ""
-    # Split at the first `(` at angle-bracket depth 0, preserving the complete parameter list `(...)`!
-    head_chars: list[str] = []
-    param_start: int | None = None
-    angle_depth = 0
-    for idx, ch in enumerate(s):
-        if ch == "<":
-            angle_depth += 1
-            head_chars.append(ch)
-        elif ch == ">":
-            angle_depth = max(0, angle_depth - 1)
-            head_chars.append(ch)
-        elif ch == "(" and angle_depth == 0:
-            param_start = idx
-            break
-        else:
-            head_chars.append(ch)
-    head = "".join(head_chars).strip()
-    # Strip leading return type / storage specifiers at angle-bracket depth 0
+    head, inner_params = _split_trailing_param_list(s)
+
+    # Protect `(anonymous namespace)` and collapse spaced `::`, `<`, `>`, `,` BEFORE stripping leading return type!
+    ANON_SENTINEL = "__CUDA_XRAY_ANON_NS__"
+    norm_head = re.sub(r"\(\s*anonymous\s+namespace\s*\)", ANON_SENTINEL, head)
+    norm_head = re.sub(r"\s*::\s*", "::", norm_head)
+    norm_head = re.sub(r"\s*,\s*", ",", norm_head)
+    norm_head = re.sub(r"\s*<\s*", "<", norm_head)
+    norm_head = re.sub(r"\s*>\s*", ">", norm_head)
+
+    # Strip leading return type / storage specifiers at angle-bracket & paren depth 0
     parts: list[str] = []
     cur: list[str] = []
     angle_depth = 0
-    for ch in head:
+    paren_depth = 0
+    for ch in norm_head:
         if ch == "<":
             angle_depth += 1
             cur.append(ch)
         elif ch == ">":
             angle_depth = max(0, angle_depth - 1)
             cur.append(ch)
-        elif ch.isspace() and angle_depth == 0:
+        elif ch == "(":
+            paren_depth += 1
+            cur.append(ch)
+        elif ch == ")":
+            paren_depth = max(0, paren_depth - 1)
+            cur.append(ch)
+        elif ch.isspace() and angle_depth == 0 and paren_depth == 0:
             if cur:
                 parts.append("".join(cur))
                 cur = []
@@ -273,30 +296,11 @@ def canonical_kernel_id(name: str) -> str:
             cur.append(ch)
     if cur:
         parts.append("".join(cur))
-    ident = parts[-1] if parts else head
-    ident = re.sub(r"\s*::\s*", "::", ident)
-    ident = re.sub(r"\s*,\s*", ",", ident)
-    ident = re.sub(r"\s*<\s*", "<", ident)
-    ident = re.sub(r"\s*>\s*", ">", ident)
-    ident = ident.strip()
+    ident = (parts[-1] if parts else norm_head).replace(ANON_SENTINEL, "(anonymous namespace)").strip()
 
-    if param_start is not None:
-        # Extract matching top-level `(...)` parameter list
-        depth = 0
-        end_idx = None
-        for idx in range(param_start, len(s)):
-            ch = s[idx]
-            if ch == "(":
-                depth += 1
-            elif ch == ")":
-                depth -= 1
-                if depth == 0:
-                    end_idx = idx
-                    break
-        if end_idx is not None:
-            inner = s[param_start + 1 : end_idx]
-            norm_params = _normalize_cpp_params(inner)
-            return f"{ident}({norm_params})"
+    if inner_params is not None:
+        norm_params = _normalize_cpp_params(inner_params)
+        return f"{ident}({norm_params})"
     return ident
 
 
@@ -688,11 +692,33 @@ def evaluate_pre_gate(
 
 # --------------------------------------------------------------------------- Exact Kernel Matching Helpers
 
+def _entry_canonical_id(e: dict[str, Any]) -> str:
+    raw_k = str(e.get("kernel") or "").strip()
+    if raw_k:
+        return canonical_kernel_id(raw_k)
+    return canonical_kernel_id(str(e.get("short_name") or "").strip())
+
+
+def _is_valid_proven_alias(entry_canon: str, alias: str) -> bool:
+    """Reject contradictory/uncertain aliases (e.g., an alias whose own C++ signature conflicts with entry_canon)."""
+    a = str(alias or "").strip()
+    if not a:
+        return False
+    a_canon = canonical_kernel_id(a)
+    if a_canon == entry_canon:
+        return True
+    # If the alias itself carries C++ signature/mangling/qualification syntax and does NOT equal entry_canon,
+    # it is a conflicting signature (NOT a valid alias for entry_canon)!
+    if a.startswith("_Z") or any(tok in a for tok in ("::", "<", ">", "(")):
+        return False
+    return True
+
+
 def _match_kernel_entry(entries: Sequence[dict[str, Any]], kernel_name: str) -> tuple[dict[str, Any] | None, str]:
     """Match target kernel strictly using lossless qualified/overloaded/mangled identity and proven aliases only.
 
-    - Preserves namespaces, template arguments, complete overload parameter signatures, and exact case.
-    - Qualified, templated, overloaded, or mangled targets ONLY match exact raw symbols, proven explicit aliases,
+    - Preserves anonymous/spaced/named namespaces, template arguments, complete overload parameter signatures, and exact case.
+    - Qualified, templated, overloaded, or mangled targets ONLY match exact raw symbols, validated proven aliases,
       or lossless full canonical signature equivalence (via `c++filt`).
     - Bare unqualified targets (no `::`, `<`, `(`, not `_Z...`) may match a single unambiguous bare global kernel.
     Returns `(matched_entry, status)` where status is `"matched"`, `"missing"`, or `"ambiguous"`.
@@ -704,13 +730,16 @@ def _match_kernel_entry(entries: Sequence[dict[str, Any]], kernel_name: str) -> 
         return None, "missing"
     ctarget = canonical_kernel_id(raw_target)
 
-    # Pass 1: exact raw symbol or explicit proven alias match (case-sensitive)
+    # Pass 1: exact raw symbol or validated proven alias match (case-sensitive)
     def _has_exact_or_alias(e: dict[str, Any]) -> bool:
         if str(e.get("kernel") or "").strip() == raw_target:
             return True
         aliases = e.get("proven_aliases")
         if isinstance(aliases, (list, tuple, set)):
-            return raw_target in {str(a).strip() for a in aliases if str(a).strip()}
+            e_cid = _entry_canonical_id(e)
+            for al in aliases:
+                if str(al).strip() == raw_target and _is_valid_proven_alias(e_cid, str(al)):
+                    return True
         return False
 
     exact = [e for e in entries if _has_exact_or_alias(e)]
@@ -720,14 +749,8 @@ def _match_kernel_entry(entries: Sequence[dict[str, Any]], kernel_name: str) -> 
         return None, "ambiguous"
 
     # Pass 2: lossless complete C++ overload signature match (proven mangled<->demangled equivalence via c++filt,
-    # preserving namespaces, template args, parameter types, and exact case)
-    def _entry_ident(e: dict[str, Any]) -> str:
-        raw_k = str(e.get("kernel") or "").strip()
-        if raw_k:
-            return canonical_kernel_id(raw_k)
-        return canonical_kernel_id(str(e.get("short_name") or "").strip())
-
-    canon = [e for e in entries if _entry_ident(e) == ctarget]
+    # preserving anonymous/named namespaces, template args, parameter types, and exact case)
+    canon = [e for e in entries if _entry_canonical_id(e) == ctarget]
     if len(canon) == 1:
         return canon[0], "matched"
     if len(canon) > 1:
@@ -738,7 +761,7 @@ def _match_kernel_entry(entries: Sequence[dict[str, Any]], kernel_name: str) -> 
     if _is_bare_unqualified_name(raw_target):
         bare_matches: list[dict[str, Any]] = []
         for e in entries:
-            e_head = _strip_param_list(_entry_ident(e))
+            e_head = _strip_param_list(_entry_canonical_id(e))
             if _is_bare_unqualified_name(e_head) and e_head == raw_target:
                 bare_matches.append(e)
         if len(bare_matches) == 1:
@@ -920,9 +943,8 @@ def build_dossier(
             "markdown": f"# CUDA X-Ray Kernel Dossier: `{kernel_name}`\n\n- **Status:** `BLOCK_INVALID_WORLD_MODEL` — {gate['reason']}\n",
         }
 
-    failed_attempts = count_failed_structural_attempts(wm, target=kernel_name)
-
-    # 2. Strict kernel matching in static analysis & profiler (NEVER fall back to kernels[0] or failed/partial profiles!)
+    # 2. Match target kernel across static analysis, Nsight Compute, and Nsight Systems FIRST,
+    #    then resolve ONE single lossless full canonical kernel identity across ALL sources and attempt history!
     k_analysis: dict[str, Any] | None = None
     analysis_match_status = "none"
     if analysis and analysis.get("ok") is not False and isinstance(analysis.get("kernels"), list):
@@ -973,6 +995,56 @@ def build_dossier(
                     tl.get("gpu_trace_span_established", False) and not tl.get("multi_device", False)
                 )
 
+    # Resolve ONE unified full canonical kernel identity across ALL matched sources!
+    source_identities: dict[str, str] = {}
+    if k_analysis is not None:
+        source_identities["analysis"] = _entry_canonical_id(k_analysis)
+    if matched_km is not None:
+        source_identities["ncu"] = _entry_canonical_id(matched_km)
+    if matched_tl is not None:
+        source_identities["timeline"] = _entry_canonical_id(matched_tl)
+
+    distinct_source_ids = sorted(set(v for v in source_identities.values() if v))
+    cross_source_conflict = len(distinct_source_ids) > 1
+    resolved_canonical_kernel = distinct_source_ids[0] if len(distinct_source_ids) == 1 else canonical_kernel_id(kernel_name)
+
+    # Also check attempt history (`wm`) for bare-target disambiguation & ambiguity BEFORE counting attempts!
+    wm_ambiguous = False
+    wm_conflict_note = ""
+    if not cross_source_conflict:
+        wm_attempt_targets = sorted({
+            canonical_kernel_id(str(a.get("canonical_target") or a.get("target") or wm.get("target") or ""))
+            for a in (wm.get("attempts") or [])
+            if str(a.get("canonical_target") or a.get("target") or wm.get("target") or "").strip()
+        })
+        if _is_bare_unqualified_name(kernel_name):
+            bare_wm_matches = [
+                wt for wt in wm_attempt_targets
+                if _is_bare_unqualified_name(_strip_param_list(wt)) and _strip_param_list(wt) == kernel_name
+            ]
+            if len(distinct_source_ids) == 0:
+                if len(bare_wm_matches) == 1:
+                    resolved_canonical_kernel = bare_wm_matches[0]
+                elif len(bare_wm_matches) > 1:
+                    wm_ambiguous = True
+                    wm_conflict_note = f"world-model contains multiple overloads for bare target {kernel_name!r}: {bare_wm_matches}"
+            else:
+                # Sources resolved one full identity (e.g. `foo(int*)`), ensure bare `foo` attempts in wm aren't ambiguous across overloads
+                non_bare_wm = [wt for wt in bare_wm_matches if wt != kernel_name]
+                if kernel_name in bare_wm_matches and len(set(non_bare_wm) | {resolved_canonical_kernel}) > 1:
+                    wm_ambiguous = True
+                    wm_conflict_note = f"world-model mixes bare {kernel_name!r} with multiple overloads"
+
+    failed_attempts = count_failed_structural_attempts(wm, target=resolved_canonical_kernel)
+    # If target was bare `foo` and sources resolved `foo(int*)` with NO other overloads in wm, also include exact bare `foo` failures
+    if (
+        not cross_source_conflict
+        and not wm_ambiguous
+        and _is_bare_unqualified_name(kernel_name)
+        and resolved_canonical_kernel != kernel_name
+    ):
+        failed_attempts += count_failed_structural_attempts(wm, target=kernel_name)
+
     eff_sol_bw = sol_bw_pct if sol_bw_pct is not None else (matched_km.get("sol_bw_pct") if matched_km else None)
     eff_sol_sm = sol_compute_pct if sol_compute_pct is not None else (matched_km.get("sol_compute_pct") if matched_km else None)
     eff_overlap = overlap_ratio
@@ -987,15 +1059,29 @@ def build_dossier(
             eff_overlap = None
     eff_host_gap = host_gap_pct if host_gap_pct is not None else (tl.get("host_gap_pct") if (isinstance(tl, dict) and tl.get("ok") is not False) else None)
 
-    if ncu_match_status == "ambiguous" or tl_match_status == "ambiguous" or analysis_match_status == "ambiguous":
+    if (
+        ncu_match_status == "ambiguous"
+        or tl_match_status == "ambiguous"
+        or analysis_match_status == "ambiguous"
+        or cross_source_conflict
+        or wm_ambiguous
+    ):
+        reason_detail = (
+            f"Cross-source kernel identity conflict for {kernel_name!r}: {source_identities}"
+            if cross_source_conflict
+            else (
+                wm_conflict_note
+                if wm_ambiguous
+                else (
+                    f"Ambiguous kernel match for {kernel_name!r} "
+                    f"(analysis={analysis_match_status}, ncu={ncu_match_status}, timeline={tl_match_status})."
+                )
+            )
+        )
         gate = {
             "passed": False,
             "status": "BLOCK_AMBIGUOUS_KERNEL",
-            "reason": (
-                f"Ambiguous kernel match for {kernel_name!r} "
-                f"(analysis={analysis_match_status}, ncu={ncu_match_status}, timeline={tl_match_status}). "
-                "Specify the exact mangled or complete overloaded kernel signature."
-            ),
+            "reason": reason_detail + " Specify the exact mangled or complete overloaded kernel signature.",
             "max_sol_pct": None,
             "sol_headroom_pct": None,
             "share_scope": "unmeasured",
@@ -1183,7 +1269,7 @@ def build_dossier(
         "authorized": bool(gate["passed"]),
         "dossier_digest": dossier_digest,
         "kernel": kernel_name,
-        "canonical_kernel": canonical_kernel_id(kernel_name),
+        "canonical_kernel": resolved_canonical_kernel,
         "arch": norm_arch,
         "chip": chip_prof.chip_id if chip_prof else None,
         "gate": gate,

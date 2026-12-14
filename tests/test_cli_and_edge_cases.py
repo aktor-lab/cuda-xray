@@ -8,6 +8,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 
 from cuda_xray.diff_tester import pack_elements, run_diff_test, unpack_elements, verify_diff_receipt
@@ -31,7 +32,10 @@ def _make_simple_spec(tmp: Path, *, dtype: str = "f16", atol: float = 0.0, rtol:
         "output_elements": "M*N",
         "base_shape": {"M": 32, "N": 64, "K": 32},
         "inputs": [{"name": "a", "elements": "M*N", "dtype": dtype, "init": "rand"}],
-        "device": {"name": "NVIDIA RTX PRO 6000 Blackwell", "sm_arch": "sm_120a", "l2_cache_mib": 128.0},
+        "device": {
+            "name": "NVIDIA RTX PRO 6000 Blackwell", "sm_arch": "sm_120a", "l2_cache_mib": 128.0,
+            "device_index": 0, "device_uuid": "GPU-60000000-0000-0000-0000-000000000000",
+        },
         "toolchain": {"cuda_version": "13.1.115", "sm_arch": "sm_120a", "cxx_id": "GNU", "cxx_version": "15.2.0", "flags": ["-O3"]},
         "variants": [
             {"label": "v0", "binary": str(b0), "function_name": "k0"},
@@ -101,11 +105,12 @@ class TestAdditionalNegativePaths(unittest.TestCase):
             spec = _make_simple_spec(tmp, dtype="f32")
             rec = run_diff_test(spec, exec_fn=lambda *a: _copy_exec(*a, dtype="f32"))
 
-            ts_c = [1000.0]
-
             def _mk_slot(v, s, fm, *, median_us=100.0, power_w=300.0, temp_c=65.0, warmup=2):
-                ts_c[0] += 1.0
-                t0, t1 = ts_c[0], ts_c[0] + 0.5
+                t0 = time.time()
+                time.sleep(0.001)
+                t1 = time.time()
+                ta = t0 + (t1 - t0) * 0.25
+                tb = t0 + (t1 - t0) * 0.75
                 uid = "GPU-60000000-0000-0000-0000-000000000000"
                 return {
                     "ok": True,
@@ -126,7 +131,8 @@ class TestAdditionalNegativePaths(unittest.TestCase):
                     "l2_cache_bytes": 128 * 1024 * 1024,
                     "l2_flushed_bytes": fm * 1024 * 1024,
                     "telemetry_device_uuid": uid,
-                    "telemetry_timestamps_s": [t0 + 0.25],
+                    "telemetry_sample_intervals_s": [[ta, tb]],
+                    "telemetry_timestamps_s": [tb],
                     "clock_sm_mhz": 2500.0, "power_w": power_w, "temp_c": temp_c,
                 }
 
@@ -273,7 +279,8 @@ class TestCLISubprocessEndToEnd(unittest.TestCase):
                 "'measurement_start_s': t0, 'measurement_end_s': t1, 'timestamp': t1, "
                 "'median_us': med, 'raw_samples_us': [med, med, med], "
                 "'l2_cache_bytes': 96 * 1024 * 1024, 'l2_flushed_bytes': fm * 1024 * 1024, "
-                "'telemetry_device_uuid': uid, 'telemetry_timestamps_s': [(t0 + t1) / 2.0], "
+                "'telemetry_device_uuid': uid, 'telemetry_sample_intervals_s': [[t0 + (t1 - t0) * 0.25, t0 + (t1 - t0) * 0.75]], "
+                "'telemetry_timestamps_s': [(t0 + t1) / 2.0], "
                 "'clock_sm_mhz': 2500.0, 'power_w': 300.0, 'temp_c': 62.0}))\n",
                 encoding="utf-8",
             )

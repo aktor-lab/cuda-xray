@@ -138,6 +138,7 @@ elif mode == "bench":
         "l2_cache_bytes": 96 << 20,
         "l2_flushed_bytes": mib << 20,
         "telemetry_device_uuid": {telem_uuid_override!r} if {telem_uuid_override is not None!r} else dev_uuid,
+        "telemetry_sample_intervals_s": [[t0 + (t1 - t0) * 0.25 + {telem_offset_s!r}, t0 + (t1 - t0) * 0.75 + {telem_offset_s!r}]],
         "telemetry_timestamps_s": [t_mid],
         "clock_sm_mhz": 2100.0,
         "power_w": 300.0,
@@ -489,22 +490,21 @@ class TestRecheck2_P1_3_P1_5_P1_6_P1_7_PartialClosures(unittest.TestCase):
     def test_p1_6_replay_requires_shape_id_or_complete_geometry_and_rejects_nested_contradictions(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             tmp = Path(td)
+            from cuda_xray.capture import compute_capture_digest, normalize_launch_record
+            ent_foo = normalize_launch_record({
+                "kernel": "foo",
+                "grid": [1, 1, 1],
+                "block": [256, 1, 1],
+                "shared_mem_bytes": 0,
+                "shapes": {"M": 5, "N": 37, "K": 19},
+            })
             cap = {
                 "schema": "cuda-xray-capture/1",
                 "ok": True,
                 "engine": "test",
-                "entries": [{
-                    "shape_id": "212bfce07031f3d5",
-                    "kernel": "foo",
-                    "short_name": "foo",
-                    "grid": [1, 1, 1],
-                    "block": [256, 1, 1],
-                    "shared_mem_bytes": 0,
-                    "shapes": {"M": 5, "N": 37, "K": 19},
-                }],
+                "entries": [ent_foo],
+                "shapes_digest": compute_capture_digest([ent_foo]),
             }
-            from cuda_xray.capture import compute_capture_digest
-            cap["shapes_digest"] = compute_capture_digest(cap["entries"])
 
             # Invalid 1: kernel-only receipt -> FAILS!
             self.assertFalse(replay_capture(cap, replay_cmd_template=["echo", '{"ok":true,"kernel":"foo"}'])["ok"])
@@ -519,7 +519,7 @@ class TestRecheck2_P1_3_P1_5_P1_6_P1_7_PartialClosures(unittest.TestCase):
             self.assertFalse(
                 replay_capture(
                     cap,
-                    replay_cmd_template=["echo", '{"ok":true,"kernel":"foo","shape_id":"212bfce07031f3d5","shapes":{"M":42}}'],
+                    replay_cmd_template=["echo", '{"ok":true,"kernel":"foo","shape_id":"{shape_id}","shapes":{"M":42}}'],
                 )["ok"]
             )
             # Valid 1: matching shape_id -> PASSES!
@@ -664,7 +664,7 @@ elif mode == "bench":
     slot = _get("--slot", "")
     nonce = _get("--run-nonce", "") or os.environ.get("CUDA_XRAY_RUN_NONCE", "")
     t0 = time.time()
-    time.sleep(0.03)  # active measured interval so in-window telemetry sampler captures samples
+    time.sleep(0.06)  # active measured interval so in-window telemetry sampler captures complete queries
     t1 = time.time()
     samples = [100.0, 100.2, 99.8] if var == "base" else [72.0, 72.1, 71.9]
     print(json.dumps({{
@@ -686,7 +686,7 @@ elif mode == "bench":
             fake_bin.mkdir()
             fake_smi = fake_bin / "nvidia-smi"
             fake_smi.write_text(
-                f"#!{sys.executable}\nimport sys\nprint('{sim_uuid}, 2520, 310.0, 62')\n",
+                f"#!/bin/sh\nprintf '{sim_uuid}, 2520, 310.0, 62\\n'\n",
                 encoding="utf-8",
             )
             fake_smi.chmod(fake_smi.stat().st_mode | stat.S_IXUSR)
