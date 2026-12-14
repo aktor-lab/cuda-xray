@@ -48,8 +48,8 @@ from cuda_xray.dossier import build_dossier, canonical_kernel_id
 from cuda_xray.pick import run_pick
 from cuda_xray.profiler import compute_app_wall_receipt_sha256, parse_nsys_sqlite, run_profile
 
-V3_DIR = Path("/home/lasse/orca/workspaces/cuda-xray/phase2-qualified-prep-v3")
-EP219_REAL = Path("/home/lasse/orca/workspaces/cuda-xray/phase2-evidence-epoch219/real_workload")
+V3_DIR = Path(os.environ.get("CUDA_XRAY_TEST_V3_DIR", "/home/lasse/orca/workspaces/cuda-xray/phase2-qualified-prep-v3"))
+EP219_REAL = Path(os.environ.get("CUDA_XRAY_TEST_EP219_DIR", "/home/lasse/orca/workspaces/cuda-xray/phase2-evidence-epoch219/real_workload"))
 MANGLED_40 = (
     "_ZN6basalt7kernels46_GLOBAL__N__58495016_13_iq_kernels_cu_ff8f9ae9"
     "17mmvq_multi_kernelILi40ELi8ELb0EEEvPKhmPK10block_q8_1Pfiii"
@@ -90,6 +90,8 @@ def _make_wall_receipt(
     device_uuid: str = GPU0_UUID,
     launch_s: float = 1797221139.5,
     binary_sha256: str = "a" * 64,
+    workload: str = "basalt_dense_window_app_v3",
+    iters: int = 50,
     tamper_sha: bool = False,
 ) -> dict:
     rec = {
@@ -100,8 +102,10 @@ def _make_wall_receipt(
         "child_pid": child_pid,
         "child_binary": "/fake/app",
         "child_binary_sha256": binary_sha256,
-        "child_argv": ["/fake/app"],
+        "child_argv": ["/fake/app", "--iters", str(iters)],
         "child_returncode": 0,
+        "child_workload": workload,
+        "child_iters": iters,
         "external_launch_epoch_s": launch_s,
         "external_exit_epoch_s": launch_s + external_wall_ms / 1000.0,
         "external_wall_ms": external_wall_ms,
@@ -119,7 +123,7 @@ class TestPreflightV3_P0_1_And_P0_2_WallTimeReceiptAndExclusiveGeometryGate(unit
         probe_db = EP219_REAL / "baseline_probe_nsys.sqlite"
         dense_db = EP219_REAL / "basalt_dense_window.sqlite"
         if not (probe_db.is_file() and dense_db.is_file()):
-            return
+            self.skipTest(f"External epoch 219 SQLite archive unavailable: {EP219_REAL}")
         sha_before = {p: _sha256_file(p) for p in (probe_db, dense_db)}
         try:
             with tempfile.TemporaryDirectory() as td:
@@ -206,6 +210,12 @@ class TestPreflightV3_P0_1_And_P0_2_WallTimeReceiptAndExclusiveGeometryGate(unit
                 'gridX INTEGER, gridY INTEGER, gridZ INTEGER, blockX INTEGER, blockY INTEGER, blockZ INTEGER, '
                 'staticSharedMemory INTEGER, dynamicSharedMemory INTEGER, registersPerThread INTEGER, graphId INTEGER)'
             )
+            con.execute("CREATE TABLE TARGET_INFO_GPU (id INTEGER, name TEXT, uuid TEXT)")
+            con.execute("CREATE TABLE TARGET_INFO_CUDA_DEVICE (gpuId INTEGER, cudaId INTEGER, pid INTEGER)")
+            con.execute("CREATE TABLE TARGET_INFO_SESSION_START_TIME (utcEpochNs INTEGER)")
+            con.execute("INSERT INTO TARGET_INFO_GPU VALUES (0, 'RTX PRO 6000', ?)", (GPU0_UUID.removeprefix("GPU-"),))
+            con.execute("INSERT INTO TARGET_INFO_CUDA_DEVICE VALUES (0, 0, 4242)")
+            con.execute("INSERT INTO TARGET_INFO_SESSION_START_TIME VALUES (?)", (int(1797221139.5 * 1e9),))
             con.execute("INSERT INTO StringIds VALUES (1, ?), (2, ?), (3, 'mmvq'), (4, 'other_k')", (MANGLED_40, DEMANGLED_40))
             # 3 exclusive calls of target geometry [4352,1,1] = 30 ms total, 30 ms exclusive
             for i in range(3):
@@ -219,8 +229,23 @@ class TestPreflightV3_P0_1_And_P0_2_WallTimeReceiptAndExclusiveGeometryGate(unit
             con.commit()
             con.close()
 
-            prof = run_profile(nsys_sqlite_path=db, app_wall_ms=1000.0)
+            # Bare --app-wall-ms without receipt MUST be blocked under require_same_run_e2e=True!
+            prof_bare = run_profile(nsys_sqlite_path=db, app_wall_ms=1000.0)
             wm = tdp / "wm.json"
+            d_bare = build_dossier(
+                kernel_name=MANGLED_40, profile=prof_bare, world_model_path=wm,
+                require_same_run_e2e=True, target_grid=[4352, 1, 1], target_block=[32, 4, 1], target_smem=0, target_calls=3,
+            )
+            self.assertFalse(d_bare["ok"])
+            self.assertEqual(d_bare["gate"]["status"], "BLOCK_MISSING_EVIDENCE")
+
+            # With verified external wall receipt bound to PID 4242 + GPU0_UUID + window -> PASSES!
+            rec_p = tdp / "wall_rec.json"
+            rec_p.write_text(
+                json.dumps(_make_wall_receipt(child_pid=4242, external_wall_ms=1000.0, launch_s=1797221139.5, iters=3)),
+                encoding="utf-8",
+            )
+            prof = run_profile(nsys_sqlite_path=db, app_wall_receipt_path=rec_p)
             # Target geometry [4352,1,1] has 30 ms / 1000 ms = 3.0% exclusive -> PASSES!
             d_ok = build_dossier(
                 kernel_name=MANGLED_40, profile=prof, world_model_path=wm,
@@ -335,20 +360,75 @@ class TestPreflightV3_P0_4_LegacyLedgerMigrationAndSeedHistory(unittest.TestCase
             self.assertEqual(d_unc.returncode, 3, d_unc.stdout)
             self.assertEqual(json.loads(d_unc.stdout)["gate"]["status"], "BLOCK_AMBIGUOUS_KERNEL")
 
-            # Seed world_model_v3_seed.json carries both prior KEEP attempts and passes under both spellings!
-            seed_wm = V3_DIR / "specs" / "world_model_v3_seed.json"
-            if seed_wm.is_file():
-                wm_copy = tdp / "seed_copy.json"
-                wm_copy.write_bytes(seed_wm.read_bytes())
-                for sp in (MANGLED_40, DEMANGLED_40):
-                    d_s = _cli([
-                        "dossier", "--kernel", sp, "--arch", "sm_120a",
-                        "--profile-json", str(prof_p), "--world-model", str(wm_copy), "--json",
-                    ])
-                    self.assertEqual(d_s.returncode, 0, d_s.stdout)
-                    obj_s = json.loads(d_s.stdout)
-                    self.assertEqual(obj_s["world_model_attempts"], 2)
-                    self.assertEqual(obj_s["failed_structural_attempts"], 0)
+            # Portable synthetic carried-forward seed with 2 KEEP attempts passes under both spellings!
+            synth_seed = {
+                "schema": "cuda-xray-world-model/1",
+                "target": MANGLED_40,
+                "canonical_target": canonical_kernel_id(MANGLED_40),
+                "arch": "sm_120a",
+                "proven_alias_map": {},
+                "verified_symbol_map": {canonical_kernel_id(DEMANGLED_40): [canonical_kernel_id(MANGLED_40)]},
+                "attempts": [
+                    {
+                        "id": "att1_cand1_reg64", "kind": "structural", "status": "KEEP",
+                        "hypothesis": "reg64", "requested_target": DEMANGLED_40,
+                        "canonical_target": canonical_kernel_id(MANGLED_40),
+                    },
+                    {
+                        "id": "att2_cand2_smem_act", "kind": "structural", "status": "KEEP",
+                        "hypothesis": "smem_act", "requested_target": DEMANGLED_40,
+                        "canonical_target": canonical_kernel_id(MANGLED_40),
+                    },
+                ],
+            }
+            wm_synth = tdp / "synth_seed.json"
+            wm_synth.write_text(json.dumps(synth_seed, indent=2), encoding="utf-8")
+            for sp in (MANGLED_40, DEMANGLED_40):
+                d_s = _cli([
+                    "dossier", "--kernel", sp, "--arch", "sm_120a",
+                    "--profile-json", str(prof_p), "--world-model", str(wm_synth), "--json",
+                ])
+                self.assertEqual(d_s.returncode, 0, d_s.stdout)
+                obj_s = json.loads(d_s.stdout)
+                self.assertEqual(obj_s["world_model_attempts"], 2)
+                self.assertEqual(obj_s["failed_structural_attempts"], 0)
+
+    def test_v3_seed_world_model_external_integration(self) -> None:
+        seed_wm = V3_DIR / "specs" / "world_model_v3_seed.json"
+        if not seed_wm.is_file():
+            self.skipTest(f"External v3 seed world model unavailable: {seed_wm}")
+        with tempfile.TemporaryDirectory() as td:
+            tdp = Path(td)
+            prof_p = tdp / "prof.json"
+            prof_p.write_text(json.dumps({
+                "ok": True,
+                "timeline": {
+                    "ok": True,
+                    "gpu_trace_span_established": True,
+                    "whole_application_e2e_established": True,
+                    "app_wall_us": 1_000_000.0,
+                    "top_kernels": [{
+                        "kernel": MANGLED_40,
+                        "mangled_name": MANGLED_40,
+                        "demangled_name": DEMANGLED_40,
+                        "verified_symbol_bindings": [{"mangled_name": MANGLED_40, "demangled_name": DEMANGLED_40}],
+                        "exclusive_us": 60_000.0,
+                        "app_e2e_share_pct": 6.0,
+                        "gpu_span_share_pct": 12.0,
+                    }],
+                },
+            }), encoding="utf-8")
+            wm_copy = tdp / "seed_copy.json"
+            wm_copy.write_bytes(seed_wm.read_bytes())
+            for sp in (MANGLED_40, DEMANGLED_40):
+                d_s = _cli([
+                    "dossier", "--kernel", sp, "--arch", "sm_120a",
+                    "--profile-json", str(prof_p), "--world-model", str(wm_copy), "--json",
+                ])
+                self.assertEqual(d_s.returncode, 0, d_s.stdout)
+                obj_s = json.loads(d_s.stdout)
+                self.assertEqual(obj_s["world_model_attempts"], 2)
+                self.assertEqual(obj_s["failed_structural_attempts"], 0)
 
 
 class TestPreflightV3_P1_AllSixInconsistentTelemetryInputBinaryControls(unittest.TestCase):
@@ -507,7 +587,7 @@ class TestPreflightV3_FullOfflineMockOrchestrationAndWrapperControls(unittest.Te
     def test_external_workload_wrapper_positive_and_negative_controls(self) -> None:
         wrapper = V3_DIR / "scripts" / "run_profiled_workload_v3.py"
         if not wrapper.is_file():
-            return
+            self.skipTest(f"External v3 workload wrapper unavailable: {wrapper}")
         with tempfile.TemporaryDirectory() as td:
             tdp = Path(td)
             # Negative 1: emits nsys-like noise line after JSON -> 2 stdout lines -> MUST REJECT!
@@ -570,7 +650,7 @@ class TestPreflightV3_FullOfflineMockOrchestrationAndWrapperControls(unittest.Te
     def test_full_offline_mock_orchestration_positive_and_ncu_sol_veto_archival(self) -> None:
         script = V3_DIR / "run_qualified_phase2_gpu0_v3.sh"
         if not script.is_file():
-            return
+            self.skipTest(f"External v3 orchestration script unavailable: {script}")
         with tempfile.TemporaryDirectory() as td:
             tdp = Path(td)
             # Build offline mock nvidia-smi, nsys, ncu (ERR_NVGPUCTRPERM & 90% SOL veto), workload, runner, and adapter!

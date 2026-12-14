@@ -319,6 +319,8 @@ def _subprocess_bench_exec(
     warmup_iters: int = 5,
     base_shape: dict[str, Any] | None = None,
     run_nonce: str = "",
+    expected_subs: dict[str, str] | None = None,
+    expected_env: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     cmd_tmpl = variant.get("bench_cmd") or variant.get("cmd")
     if not cmd_tmpl:
@@ -338,6 +340,8 @@ def _subprocess_bench_exec(
     }
     for k, v in (base_shape or {}).items():
         subs[str(k)] = str(v)
+    for k, v in (expected_subs or {}).items():
+        subs[str(k)] = str(v)
 
     cmd = []
     for tok in tokens:
@@ -356,6 +360,8 @@ def _subprocess_bench_exec(
     child_env["CUDA_XRAY_SLOT"] = slot_name
     if run_nonce:
         child_env["CUDA_XRAY_RUN_NONCE"] = run_nonce
+    for ek, ev in (expected_env or {}).items():
+        child_env[str(ek)] = str(ev)
 
     try:
         proc = subprocess.run(cmd, capture_output=True, text=True, timeout=180, check=False, env=child_env)
@@ -1201,28 +1207,47 @@ def run_pick(
         except (TypeError, ValueError):
             _bench_accepts_nonce = False
 
-    def _invoke_bench(v: dict[str, Any], slot: str, is_w: bool, fm: int, s_nonce: str) -> dict[str, Any]:
+    def _invoke_bench(
+        v: dict[str, Any],
+        slot: str,
+        is_w: bool,
+        fm: int,
+        s_nonce: str,
+        *,
+        exp_subs: dict[str, str] | None = None,
+        exp_env: dict[str, str] | None = None,
+    ) -> dict[str, Any]:
         if bench_fn is None:
             return _subprocess_bench_exec(
-                v, slot, is_w, fm, warmup_iters=max(1, int(warmup)), base_shape=base_shape, run_nonce=s_nonce
+                v,
+                slot,
+                is_w,
+                fm,
+                warmup_iters=max(1, int(warmup)),
+                base_shape=base_shape,
+                run_nonce=s_nonce,
+                expected_subs=exp_subs,
+                expected_env=exp_env,
             )
-        prev_env_nonce = os.environ.get("CUDA_XRAY_RUN_NONCE")
-        prev_env_slot = os.environ.get("CUDA_XRAY_SLOT")
+        prev_env: dict[str, str | None] = {
+            "CUDA_XRAY_RUN_NONCE": os.environ.get("CUDA_XRAY_RUN_NONCE"),
+            "CUDA_XRAY_SLOT": os.environ.get("CUDA_XRAY_SLOT"),
+        }
         os.environ["CUDA_XRAY_RUN_NONCE"] = s_nonce
         os.environ["CUDA_XRAY_SLOT"] = slot
+        for ek, ev in (exp_env or {}).items():
+            prev_env[ek] = os.environ.get(ek)
+            os.environ[ek] = ev
         try:
             if _bench_accepts_nonce:
                 return bench_fn(v, slot, is_w, fm, run_nonce=s_nonce)  # type: ignore[call-arg]
             return bench_fn(v, slot, is_w, fm)
         finally:
-            if prev_env_nonce is None:
-                os.environ.pop("CUDA_XRAY_RUN_NONCE", None)
-            else:
-                os.environ["CUDA_XRAY_RUN_NONCE"] = prev_env_nonce
-            if prev_env_slot is None:
-                os.environ.pop("CUDA_XRAY_SLOT", None)
-            else:
-                os.environ["CUDA_XRAY_SLOT"] = prev_env_slot
+            for ek, old_v in prev_env.items():
+                if old_v is None:
+                    os.environ.pop(ek, None)
+                else:
+                    os.environ[ek] = old_v
 
     by_label = {str(v["label"]): v for v in variants}
     manifest_by_label = {v["label"]: v for v in manifest["variants"]}
@@ -1257,15 +1282,77 @@ def run_pick(
     observed_dev_sig: tuple[str, int, str] = (r_dname, r_didx, r_duuid)
     prov_obs_dev = observed_dev_sig
 
-    # 4. Warmup phase (every warmup slot gets its own fresh per-slot nonce and controller window)
+    # Propagate verified diff-receipt expectations (including quantized_xq_sha256 & device UUID!) into EVERY warmup & timed slot!
+    req_dep_hashes: dict[str, str] = {}
+    raw_dep_th = receipt_obj.get("deployment_tensor_hashes")
+    if isinstance(raw_dep_th, dict):
+        for tk, tv in raw_dep_th.items():
+            sv = str(tv or "").strip().lower()
+            if sv:
+                req_dep_hashes[str(tk)] = sv
+
+    def _slot_expected_bindings(lbl: str) -> tuple[dict[str, str], dict[str, str]]:
+        b_sha = str(manifest_by_label[lbl]["binary_sha256"]).strip().lower()
+        subs_out: dict[str, str] = {
+            "expected_device_uuid": r_duuid,
+            "expected_binary_sha256": b_sha,
+        }
+        env_out: dict[str, str] = {
+            "CUDA_XRAY_EXPECTED_DEVICE_UUID": r_duuid,
+            "CUDA_XRAY_EXPECTED_BINARY_SHA256": b_sha,
+        }
+        key_map = {
+            "raw_input_a_sha256": ("expected_raw_a_sha256", "CUDA_XRAY_EXPECTED_RAW_A_SHA256"),
+            "raw_input_b_sha256": ("expected_raw_b_sha256", "CUDA_XRAY_EXPECTED_RAW_B_SHA256"),
+            "weights_sha256": ("expected_weights_sha256", "CUDA_XRAY_EXPECTED_WEIGHTS_SHA256"),
+            "prequant_x_sha256": ("expected_prequant_x_sha256", "CUDA_XRAY_EXPECTED_PREQUANT_X_SHA256"),
+            "quantized_xq_sha256": ("expected_quantized_xq_sha256", "CUDA_XRAY_EXPECTED_QUANTIZED_XQ_SHA256"),
+            "input_digest_sha256": ("expected_input_digest_sha256", "CUDA_XRAY_EXPECTED_INPUT_DIGEST_SHA256"),
+        }
+        for tk, (sub_k, env_k) in key_map.items():
+            if tk in req_dep_hashes:
+                subs_out[sub_k] = req_dep_hashes[tk]
+                env_out[env_k] = req_dep_hashes[tk]
+        return subs_out, env_out
+
+    def _make_refused_slot(
+        slot_name: str,
+        s_nonce: str,
+        lbl: str,
+        c_start: float,
+        c_end: float,
+        raw_res: dict[str, Any],
+        errs: list[str],
+        *,
+        is_warmup: bool = False,
+    ) -> dict[str, Any]:
+        return {
+            "slot": slot_name,
+            "run_nonce": s_nonce,
+            "variant": lbl,
+            "is_warmup": is_warmup,
+            "controller_start_s": c_start,
+            "controller_end_s": c_end,
+            "errors": list(errs),
+            "raw_response": dict(raw_res) if isinstance(raw_res, dict) else {"raw": raw_res},
+        }
+
+    observed_cross_slot_hashes: dict[str, str] = {}
+
+    # 4. Warmup phase (every warmup slot gets its own fresh per-slot nonce, verified diff expectations,
+    #    and strict identity/binary/device/tensor-hash validation BEFORE advancing to timed rounds!)
     req_warmup = max(1, int(warmup))
     warmup_runs: list[dict[str, Any]] = []
     for w_idx in range(req_warmup):
         for lbl in labels:
             w_slot = f"warmup_{w_idx}_{lbl}"
             w_nonce = f"{run_nonce}:{w_slot}:{secrets.token_hex(4)}"
+            w_subs, w_env = _slot_expected_bindings(lbl)
             w_start_s = time.time()
-            res = _invoke_bench(by_label[lbl], w_slot, True, eff_flush_mib, w_nonce)
+            res = _invoke_bench(
+                by_label[lbl], w_slot, True, eff_flush_mib, w_nonce,
+                exp_subs=w_subs, exp_env=w_env,
+            )
             w_end_s = time.time()
             w_rec: dict[str, Any] = {
                 "slot": w_slot,
@@ -1278,25 +1365,16 @@ def run_pick(
                 "warmup_executed": res.get("warmup_executed", res.get("warmup")),
                 "prewarm_iters_executed": res.get("prewarm_iters_executed"),
             }
-            for wk in ("measurement_start_s", "measurement_end_s", "binary_sha256", "input_digest_sha256", "telemetry_sample_count"):
+            for wk in (
+                "measurement_start_s", "measurement_end_s", "binary_sha256",
+                "device_uuid", "telemetry_sample_count", *TENSOR_HASH_KEYS,
+            ):
                 if res.get(wk) is not None:
                     w_rec[wk] = res[wk]
             warmup_runs.append(w_rec)
-            # Reject wrong reported executable binary_sha256 even during warmup!
-            if res.get("binary_sha256") is not None:
-                wb_got = str(res["binary_sha256"]).strip().lower()
-                wb_exp = str(manifest_by_label[lbl]["binary_sha256"]).strip().lower()
-                if wb_got != wb_exp:
-                    return _finalize({
-                        "schema": PICK_SCHEMA,
-                        "ok": False,
-                        "status": "REFUSED_RUNNER_MISMATCH",
-                        "spec_id": spec_id,
-                        "sm_arch": norm_sm,
-                        "warmup_runs": warmup_runs,
-                        "errors": [f"{w_slot}: warmup binary_sha256={wb_got!r} conflicts with manifest {wb_exp!r}"],
-                    })
+
             if res.get("ok") is not True:
+                w_err = [f"Warmup failed for {lbl}: {res.get('error', 'unknown error')}"]
                 return _finalize({
                     "schema": PICK_SCHEMA,
                     "ok": False,
@@ -1304,7 +1382,60 @@ def run_pick(
                     "spec_id": spec_id,
                     "sm_arch": norm_sm,
                     "warmup_runs": warmup_runs,
-                    "errors": [f"Warmup failed for {lbl}: {res.get('error', 'unknown error')}"],
+                    "rejected_slots": [_make_refused_slot(w_slot, w_nonce, lbl, w_start_s, w_end_s, res, w_err, is_warmup=True)],
+                    "errors": w_err,
+                })
+
+            # Strict warmup identity, binary_sha256, device_uuid, and tensor/Q8_1 hash validation BEFORE timing!
+            w_errs: list[str] = []
+            if res.get("variant") is not None and str(res.get("variant")) != lbl:
+                w_errs.append(f"{w_slot}: warmup variant={res.get('variant')!r} != expected {lbl!r}")
+            if res.get("slot") is not None and str(res.get("slot")) != w_slot:
+                w_errs.append(f"{w_slot}: warmup slot={res.get('slot')!r} != expected {w_slot!r}")
+            if res.get("run_nonce") is not None and str(res.get("run_nonce")) != w_nonce:
+                w_errs.append(f"{w_slot}: warmup run_nonce mismatch")
+            wb_exp = str(manifest_by_label[lbl]["binary_sha256"]).strip().lower()
+            if res.get("binary_sha256") is not None:
+                wb_got = str(res["binary_sha256"]).strip().lower()
+                if wb_got != wb_exp:
+                    w_errs.append(f"{w_slot}: warmup binary_sha256={wb_got!r} conflicts with manifest {wb_exp!r}")
+            elif require_raw_telemetry:
+                w_errs.append(f"{w_slot}: warmup omitted required binary_sha256 under strict raw-telemetry protocol")
+            if res.get("device_uuid") is not None:
+                w_du, w_du_err = validate_cuda_uuid(res.get("device_uuid"), "warmup.device_uuid")
+                if w_du_err is not None or w_du != r_duuid:
+                    w_errs.append(f"{w_slot}: warmup device_uuid={res.get('device_uuid')!r} conflicts with receipt {r_duuid!r}")
+            elif require_raw_telemetry:
+                w_errs.append(f"{w_slot}: warmup omitted required device_uuid under strict raw-telemetry protocol")
+
+            if req_dep_hashes:
+                for tk, exp_v in req_dep_hashes.items():
+                    got_v = str(res.get(tk) or "").strip().lower()
+                    if not got_v:
+                        w_errs.append(f"{w_slot}: warmup omitted required tensor hash {tk!r} (expected {exp_v!r})")
+                    elif got_v != exp_v:
+                        w_errs.append(f"{w_slot}: warmup {tk}={got_v!r} conflicts with diff-tested {exp_v!r}")
+            for tk in TENSOR_HASH_KEYS:
+                if res.get(tk) is not None:
+                    gv = str(res[tk]).strip().lower()
+                    if len(gv) != 64 or any(ch not in "0123456789abcdef" for ch in gv):
+                        w_errs.append(f"{w_slot}: invalid warmup {tk}={res[tk]!r} (expected 64-hex sha256)")
+                    elif tk in observed_cross_slot_hashes and observed_cross_slot_hashes[tk] != gv:
+                        w_errs.append(
+                            f"{w_slot}: inconsistent warmup cross-arm {tk}={gv!r} vs earlier {observed_cross_slot_hashes[tk]!r}"
+                        )
+                    else:
+                        observed_cross_slot_hashes[tk] = gv
+            if w_errs:
+                return _finalize({
+                    "schema": PICK_SCHEMA,
+                    "ok": False,
+                    "status": "REFUSED_RUNNER_MISMATCH",
+                    "spec_id": spec_id,
+                    "sm_arch": norm_sm,
+                    "warmup_runs": warmup_runs,
+                    "rejected_slots": [_make_refused_slot(w_slot, w_nonce, lbl, w_start_s, w_end_s, res, w_errs, is_warmup=True)],
+                    "errors": w_errs,
                 })
 
     # 5. Timed warm palindromic ABBA rounds with per-slot nonce, full device UUID/ordinal identity,
@@ -1317,7 +1448,6 @@ def run_pick(
     base_within_drifts: list[float] = []
     base_all_slots: list[float] = []
     observed_l2_bytes_list: list[int] = []
-    observed_cross_slot_hashes: dict[str, str] = {}
 
     prev_start_s: float | None = None
     prev_end_s: float | None = None
@@ -1328,9 +1458,13 @@ def run_pick(
         for s_idx, lbl in enumerate(seq):
             slot = f"r{r_idx}_s{s_idx}_{lbl}"
             slot_nonce = f"{run_nonce}:{slot}:{secrets.token_hex(6)}"
+            s_subs, s_env = _slot_expected_bindings(lbl)
             execution_order.append(lbl)
             inv_start_s = time.time()
-            res = _invoke_bench(by_label[lbl], slot, False, eff_flush_mib, slot_nonce)
+            res = _invoke_bench(
+                by_label[lbl], slot, False, eff_flush_mib, slot_nonce,
+                exp_subs=s_subs, exp_env=s_env,
+            )
             inv_end_s = time.time()
             if telemetry_fn is not None:
                 telem = telemetry_fn(slot) or {}
@@ -1375,6 +1509,7 @@ def run_pick(
                 require_raw_telemetry=require_raw_telemetry,
             )
             if slot_errs or recomputed_med is None or got_dev_sig is None:
+                final_slot_errs = slot_errs or [f"{slot}: unable to recompute median from raw_samples_us"]
                 return _finalize({
                     "schema": PICK_SCHEMA,
                     "ok": False,
@@ -1385,7 +1520,8 @@ def run_pick(
                     "warmup_runs": warmup_runs,
                     "execution_order": execution_order,
                     "raw_samples": raw_samples,
-                    "errors": slot_errs or [f"{slot}: unable to recompute median from raw_samples_us"],
+                    "rejected_slots": [_make_refused_slot(slot, slot_nonce, lbl, inv_start_s, inv_end_s, res, final_slot_errs)],
+                    "errors": final_slot_errs,
                 })
             if observed_dev_sig is None:
                 observed_dev_sig = got_dev_sig
@@ -1393,6 +1529,9 @@ def run_pick(
             # STRICTLY REQUIRE exact integral runner-reported positive L2 cache size (NEVER fall back to spec L2!)
             rep_l2_b, l2_err = require_strict_int(res.get("l2_cache_bytes"), "l2_cache_bytes", min_val=1)
             if l2_err is not None or rep_l2_b is None:
+                l2_errs = [
+                    f"Timed run {slot} invalid/omitted required measured {l2_err or 'l2_cache_bytes'}; cannot verify cold-L2 eviction."
+                ]
                 return _finalize({
                     "schema": PICK_SCHEMA,
                     "ok": False,
@@ -1403,11 +1542,14 @@ def run_pick(
                     "warmup_runs": warmup_runs,
                     "execution_order": execution_order,
                     "raw_samples": raw_samples,
-                    "errors": [
-                        f"Timed run {slot} invalid/omitted required measured {l2_err or 'l2_cache_bytes'}; cannot verify cold-L2 eviction."
-                    ],
+                    "rejected_slots": [_make_refused_slot(slot, slot_nonce, lbl, inv_start_s, inv_end_s, res, l2_errs)],
+                    "errors": l2_errs,
                 })
             if observed_l2_bytes_list and rep_l2_b != observed_l2_bytes_list[0]:
+                l2_errs = [
+                    f"Timed run {slot} reported inconsistent l2_cache_bytes={rep_l2_b} vs earlier {observed_l2_bytes_list[0]}; "
+                    "device L2 must remain consistent across all timed slots."
+                ]
                 return _finalize({
                     "schema": PICK_SCHEMA,
                     "ok": False,
@@ -1418,10 +1560,8 @@ def run_pick(
                     "warmup_runs": warmup_runs,
                     "execution_order": execution_order,
                     "raw_samples": raw_samples,
-                    "errors": [
-                        f"Timed run {slot} reported inconsistent l2_cache_bytes={rep_l2_b} vs earlier {observed_l2_bytes_list[0]}; "
-                        "device L2 must remain consistent across all timed slots."
-                    ],
+                    "rejected_slots": [_make_refused_slot(slot, slot_nonce, lbl, inv_start_s, inv_end_s, res, l2_errs)],
+                    "errors": l2_errs,
                 })
             observed_l2_bytes_list.append(rep_l2_b)
             max_observed_l2_bytes = max(observed_l2_bytes_list)
@@ -1429,6 +1569,10 @@ def run_pick(
 
             flushed, fl_err = require_strict_int(res.get("l2_flushed_bytes"), "l2_flushed_bytes", min_val=1)
             if fl_err is not None or flushed is None or flushed < required_bytes_now:
+                fl_errs = [
+                    f"Timed run {slot} reported l2_flushed_bytes={res.get('l2_flushed_bytes')!r} < required {required_bytes_now} B "
+                    f"(must be an exact integer exceeding both 128 MiB and actual device L2 {max_observed_l2_bytes} B)."
+                ]
                 return _finalize({
                     "schema": PICK_SCHEMA,
                     "ok": False,
@@ -1439,21 +1583,18 @@ def run_pick(
                     "warmup_runs": warmup_runs,
                     "execution_order": execution_order,
                     "raw_samples": raw_samples,
-                    "errors": [
-                        f"Timed run {slot} reported l2_flushed_bytes={res.get('l2_flushed_bytes')!r} < required {required_bytes_now} B "
-                        f"(must be an exact integer exceeding both 128 MiB and actual device L2 {max_observed_l2_bytes} B)."
-                    ],
+                    "rejected_slots": [_make_refused_slot(slot, slot_nonce, lbl, inv_start_s, inv_end_s, res, fl_errs)],
+                    "errors": fl_errs,
                 })
 
             # Enforce exact deployment tensor byte-hash binding against receipt AND across ALL arms/slots!
             th_errs: list[str] = []
-            req_th = receipt_obj.get("deployment_tensor_hashes")
-            if isinstance(req_th, dict) and req_th:
-                for tk, exp_v in req_th.items():
+            if req_dep_hashes:
+                for tk, exp_v in req_dep_hashes.items():
                     got_v = str(res.get(tk) or "").strip().lower()
                     if not got_v:
                         th_errs.append(f"{slot}: bench runner omitted required tensor hash {tk!r} (expected {exp_v!r})")
-                    elif got_v != str(exp_v).strip().lower():
+                    elif got_v != exp_v:
                         th_errs.append(f"{slot}: bench runner {tk}={got_v!r} conflicts with diff-tested {exp_v!r}")
             # Cross-slot & cross-arm tensor/input hash consistency (rejects different arm input hashes!)
             for tk in TENSOR_HASH_KEYS:
@@ -1482,6 +1623,7 @@ def run_pick(
                     "warmup_runs": warmup_runs,
                     "execution_order": execution_order,
                     "raw_samples": raw_samples,
+                    "rejected_slots": [_make_refused_slot(slot, slot_nonce, lbl, inv_start_s, inv_end_s, res, th_errs)],
                     "errors": th_errs,
                 })
 

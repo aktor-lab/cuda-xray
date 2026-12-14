@@ -172,15 +172,49 @@ def _cmd_replay(args: argparse.Namespace) -> int:
 def _parse_dim3_csv(raw: str | None, flag: str) -> list[int] | None:
     if raw is None:
         return None
-    parts = [p.strip() for p in str(raw).split(",") if p.strip()]
+    sep = "x" if ("x" in str(raw).lower() and "," not in str(raw)) else ","
+    parts = [p.strip() for p in str(raw).lower().split(sep) if p.strip()]
     if len(parts) != 3 or not all(p.isdigit() and int(p) >= 1 for p in parts):
-        raise ValueError(f"{flag} must be 3 positive comma-separated integers (e.g. '4352,1,1'), got {raw!r}")
+        raise ValueError(f"{flag} must be 3 positive integers (e.g. '4352,1,1' or '4352x1x1'), got {raw!r}")
     return [int(p) for p in parts]
+
+
+def _parse_required_geometry(raw: str) -> dict[str, Any]:
+    """Parse `--required-geometry grid=4352x1x1,block=32x4x1,smem=0,calls=3003,role=target`."""
+    out: dict[str, Any] = {"role": "target"}
+    for part in [p.strip() for p in str(raw).split(",") if p.strip()]:
+        if "=" not in part:
+            raise ValueError(f"--required-geometry token missing '=': {part!r}")
+        k, v = [x.strip() for x in part.split("=", 1)]
+        kl = k.lower()
+        if kl in ("grid", "block"):
+            out[kl] = _parse_dim3_csv(v, f"--required-geometry {kl}")
+        elif kl in ("smem", "dynamic_smem"):
+            if not v.isdigit():
+                raise ValueError(f"--required-geometry smem must be non-negative int, got {v!r}")
+            out["smem"] = int(v)
+        elif kl == "calls":
+            if not v.isdigit() or int(v) <= 0:
+                raise ValueError(f"--required-geometry calls must be positive int, got {v!r}")
+            out["calls"] = int(v)
+        elif kl == "role":
+            rl = v.lower()
+            if rl not in ("target", "companion"):
+                raise ValueError(f"--required-geometry role must be 'target' or 'companion', got {v!r}")
+            out["role"] = rl
+        else:
+            raise ValueError(f"Unknown --required-geometry key: {k!r}")
+    if "grid" not in out or "block" not in out or "smem" not in out or "calls" not in out:
+        raise ValueError(
+            f"--required-geometry requires grid, block, smem, and calls (e.g. grid=4352x1x1,block=32x4x1,smem=0,calls=3003,role=target), got {raw!r}"
+        )
+    return out
 
 
 def _cmd_dossier(args: argparse.Namespace) -> int:
     analysis = json.loads(Path(args.analysis_json).read_text(encoding="utf-8")) if args.analysis_json else None
     profile = json.loads(Path(args.profile_json).read_text(encoding="utf-8")) if args.profile_json else None
+    req_geoms = [_parse_required_geometry(g) for g in (args.required_geometry or [])]
     res = build_dossier(
         kernel_name=args.kernel,
         arch=args.arch,
@@ -189,6 +223,7 @@ def _cmd_dossier(args: argparse.Namespace) -> int:
         profile=profile,
         source_path=args.source,
         sol_bw_pct=args.sol_bw_pct,
+        sol_memory_pct=args.sol_memory_pct,
         sol_compute_pct=args.sol_compute_pct,
         e2e_share_pct=args.e2e_share_pct,
         overlap_ratio=args.overlap_ratio,
@@ -203,6 +238,7 @@ def _cmd_dossier(args: argparse.Namespace) -> int:
         target_block=_parse_dim3_csv(args.target_block, "--target-block"),
         target_smem=args.target_smem,
         target_calls=args.target_calls,
+        required_geometries=req_geoms or None,
         max_bytes=args.max_bytes,
     )
     # --force may print/write diagnostics even when blocked, but NEVER authorizes exit code 0!
@@ -405,6 +441,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_dos.add_argument("--analysis-json", default=None)
     p_dos.add_argument("--profile-json", default=None)
     p_dos.add_argument("--sol-bw-pct", type=float, default=None)
+    p_dos.add_argument("--sol-memory-pct", type=float, default=None)
     p_dos.add_argument("--sol-compute-pct", type=float, default=None)
     p_dos.add_argument("--e2e-share-pct", type=float, default=None)
     p_dos.add_argument("--overlap-ratio", type=float, default=None)
@@ -414,11 +451,17 @@ def build_parser() -> argparse.ArgumentParser:
     p_dos.add_argument("--hypothesis", default="")
     p_dos.add_argument("--hypothesis-class", default="structural", choices=("structural", "byte_volume", "algorithmic", "fusion"))
     p_dos.add_argument("--strict-sol-headroom", action="store_true", help="Require strict >15%% SOL headroom (campaign policy) instead of general >=15%% threshold")
-    p_dos.add_argument("--require-same-run-e2e", action="store_true", help="Require verified same-run SQLite whole-application E2E share (rejects manual --e2e-share-pct overrides)")
+    p_dos.add_argument("--require-same-run-e2e", action="store_true", help="Require verified same-run SQLite whole-application E2E share with bound external wall receipt (rejects manual overrides and bare denominators)")
     p_dos.add_argument("--target-grid", default=None, help="Target geometry grid X,Y,Z for exclusive >=2%% geometry gate")
     p_dos.add_argument("--target-block", default=None, help="Target geometry block X,Y,Z for exclusive >=2%% geometry gate")
     p_dos.add_argument("--target-smem", type=int, default=None, help="Target geometry dynamic SMEM bytes for exclusive >=2%% geometry gate")
     p_dos.add_argument("--target-calls", type=int, default=None, help="Target geometry exact call count for exclusive >=2%% geometry gate")
+    p_dos.add_argument(
+        "--required-geometry",
+        action="append",
+        default=[],
+        help="Repeatable required geometry check: grid=4352x1x1,block=32x4x1,smem=0,calls=3003,role=target|companion",
+    )
     p_dos.add_argument("--max-bytes", type=int, default=STRICT_MAX_DOSSIER_BYTES)
     p_dos.add_argument("--out", default=None)
     p_dos.add_argument("--json-out", default=None)

@@ -382,12 +382,12 @@ class TestPhase2Review_P0_2_SqliteMangledLinkageAndUnifiedAttempts(unittest.Test
             self.assertTrue(d_tu1["ok"], d_tu1)
 
     def test_archived_epoch219_readonly_regression(self) -> None:
-        ep_dir = Path("/home/lasse/orca/workspaces/cuda-xray/phase2-evidence-epoch219/real_workload")
+        ep_dir = Path(os.environ.get("CUDA_XRAY_TEST_EP219_DIR", "/home/lasse/orca/workspaces/cuda-xray/phase2-evidence-epoch219/real_workload"))
         probe_db = ep_dir / "baseline_probe_nsys.sqlite"
         dense_db = ep_dir / "basalt_dense_window.sqlite"
         ana_file = ep_dir / "iq_mmvq_analyze.json"
         if not (probe_db.is_file() and dense_db.is_file() and ana_file.is_file()):
-            return  # Portable when repo is run outside this workstation
+            self.skipTest(f"External epoch 219 archive unavailable: {ep_dir}")
 
         sha_before = {p: _sha256_file(p) for p in (probe_db, dense_db, ana_file)}
         try:

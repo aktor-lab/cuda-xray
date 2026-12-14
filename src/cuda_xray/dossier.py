@@ -1464,6 +1464,7 @@ def _check_pct(val: float | None, name: str) -> float | None:
 def evaluate_pre_gate(
     *,
     sol_bw_pct: float | None = None,
+    sol_memory_pct: float | None = None,
     sol_compute_pct: float | None = None,
     e2e_share_pct: float | None = None,
     gpu_span_share_pct: float | None = None,
@@ -1477,7 +1478,8 @@ def evaluate_pre_gate(
     hypothesis_class: str = "structural",
 ) -> dict[str, Any]:
     """Enforce SOL headroom (>=15% general threshold, or strict >15% when `sol_headroom_strict=True`) OR
-    >=2% verified whole-application E2E share, 88% structural saturation veto, and persistent hard 2-attempt cap.
+    >=2% verified whole-application E2E share, 88% structural saturation veto (across DRAM BW, memory
+    subsystem, and SM compute SOL), and persistent hard 2-attempt cap.
 
     GPU-only trace span share (`gpu_span_share_pct`) is DIAGNOSTIC ONLY and NEVER authorizes optimization.
     Blocks whenever BOTH measured SOL% and verified whole-application E2E share% are missing (`BLOCK_MISSING_EVIDENCE`).
@@ -1486,6 +1488,7 @@ def evaluate_pre_gate(
     eff_max_attempts = min(max(1, int(max_failed_attempts)), HARD_MAX_FAILED_STRUCTURAL_ATTEMPTS)
 
     bw = _check_pct(sol_bw_pct, "sol_bw_pct")
+    mem = _check_pct(sol_memory_pct, "sol_memory_pct")
     sm = _check_pct(sol_compute_pct, "sol_compute_pct")
     raw_app_e2e = _check_pct(e2e_share_pct, "e2e_share_pct")
     raw_gpu_span = _check_pct(gpu_span_share_pct, "gpu_span_share_pct")
@@ -1508,7 +1511,7 @@ def evaluate_pre_gate(
     else:
         share_scope = "unmeasured"
 
-    sol_vals = [v for v in (bw, sm) if v is not None]
+    sol_vals = [v for v in (bw, mem, sm) if v is not None]
     max_sol = max(sol_vals) if sol_vals else None
     sol_headroom = (100.0 - max_sol) if max_sol is not None else None
     sol_cmp = ">" if sol_headroom_strict else ">="
@@ -1521,6 +1524,9 @@ def evaluate_pre_gate(
         )
 
     base_out = {
+        "sol_bw_pct": round(bw, 4) if bw is not None else None,
+        "sol_memory_pct": round(mem, 4) if mem is not None else None,
+        "sol_compute_pct": round(sm, 4) if sm is not None else None,
         "max_sol_pct": round(max_sol, 4) if max_sol is not None else None,
         "sol_headroom_pct": round(sol_headroom, 4) if sol_headroom is not None else None,
         "sol_headroom_min_pct": float(sol_headroom_min_pct),
@@ -1806,6 +1812,7 @@ def build_dossier(
     profile: dict[str, Any] | None = None,
     source_path: Path | str | None = None,
     sol_bw_pct: float | None = None,
+    sol_memory_pct: float | None = None,
     sol_compute_pct: float | None = None,
     e2e_share_pct: float | None = None,
     overlap_ratio: float | None = None,
@@ -1820,6 +1827,7 @@ def build_dossier(
     target_block: Sequence[int] | None = None,
     target_smem: int | None = None,
     target_calls: int | None = None,
+    required_geometries: Sequence[dict[str, Any]] | None = None,
     max_bytes: int = STRICT_MAX_DOSSIER_BYTES,
 ) -> dict[str, Any]:
     """Combine matched SASS/PTX analysis, matched profiler stalls/SOL, arch menu, and hard pre-gate into a <15 KB dossier."""
@@ -1976,6 +1984,7 @@ def build_dossier(
         }
 
     eff_sol_bw = sol_bw_pct if sol_bw_pct is not None else (matched_km.get("sol_bw_pct") if matched_km else None)
+    eff_sol_mem = sol_memory_pct if sol_memory_pct is not None else (matched_km.get("sol_memory_pct") if matched_km else None)
     eff_sol_sm = sol_compute_pct if sol_compute_pct is not None else (matched_km.get("sol_compute_pct") if matched_km else None)
     eff_overlap = overlap_ratio
     eff_app_e2e_share: float | None = None if require_same_run_e2e else e2e_share_pct
@@ -1987,6 +1996,24 @@ def build_dossier(
         e2e_evidence_errors.append(
             "Manual --e2e-share-pct override is prohibited under --require-same-run-e2e; supply verified same-run SQLite profile evidence."
         )
+
+    if require_same_run_e2e:
+        if not isinstance(tl, dict) or not tl_whole_app_e2e_established:
+            e2e_evidence_errors.append(
+                "Strict --require-same-run-e2e requires a verified same-run SQLite timeline with whole_application_e2e_established=True."
+            )
+        elif tl.get("app_wall_receipt_verified") is not True or tl.get("provenance_bound") is not True:
+            e2e_evidence_errors.append(
+                "Strict --require-same-run-e2e requires verified external app_wall_receipt provenance bound to SQLite PID, "
+                "mapped GPU UUID, and activity window (bare --app-wall-ms denominator without receipt is refused)."
+            )
+        # Never allow supplied NCU counter CSV rows (e.g., short-only names) to go silently unmatched under strict gating!
+        km_obj = (profile or {}).get("kernel_metrics") if isinstance(profile, dict) else None
+        if isinstance(km_obj, dict) and km_obj.get("ok") is True and km_obj.get("kernels") and matched_km is None:
+            e2e_evidence_errors.append(
+                f"Nsight Compute metrics were supplied ({len(km_obj['kernels'])} row(s)) but none matched target kernel "
+                f"{kernel_name!r} (pin --kernel-name-base mangled --print-kernel-base mangled --rename-kernels 0)."
+            )
 
     if matched_tl is not None:
         if matched_tl.get("gpu_span_share_pct") is not None:
@@ -2008,12 +2035,13 @@ def build_dossier(
                 e2e_evidence_errors.append("Timeline claims whole_application_e2e_established but lacks valid positive app_wall_us.")
             else:
                 aw_f = float(raw_app_wall_us)
-                for span_k in ("wall_span_us", "runtime_api_span_us", "combined_activity_span_us"):
-                    sv = tl.get(span_k)
-                    if sv is not None and not isinstance(sv, bool) and aw_f < float(sv):
-                        e2e_evidence_errors.append(
-                            f"Timeline app_wall_us ({aw_f:.3f} us) is shorter than observed {span_k} ({float(sv):.3f} us)."
-                        )
+                if not tl.get("provenance_bound"):
+                    for span_k in ("wall_span_us", "runtime_api_span_us", "combined_activity_span_us"):
+                        sv = tl.get(span_k)
+                        if sv is not None and not isinstance(sv, bool) and aw_f < float(sv):
+                            e2e_evidence_errors.append(
+                                f"Timeline app_wall_us ({aw_f:.3f} us) is shorter than observed {span_k} ({float(sv):.3f} us)."
+                            )
                 if raw_excl_us is None or isinstance(raw_excl_us, bool) or not isinstance(raw_excl_us, (int, float)) or float(raw_excl_us) < 0.0:
                     e2e_evidence_errors.append("Matched timeline row lacks valid non-negative exclusive_us; refusing GPU-span substitution.")
                 elif raw_reported_app_share is None or isinstance(raw_reported_app_share, bool):
@@ -2029,56 +2057,120 @@ def build_dossier(
                         eff_app_e2e_share = recomputed_sym_share
                         eff_overlap = None
 
+    eff_req_geoms: list[dict[str, Any]] = []
+    if required_geometries:
+        for rg in required_geometries:
+            if not isinstance(rg, dict):
+                e2e_evidence_errors.append(f"Invalid required_geometries entry: {rg!r}")
+                continue
+            eff_req_geoms.append({
+                "grid": [int(x) for x in rg["grid"]] if rg.get("grid") is not None else None,
+                "block": [int(x) for x in rg["block"]] if rg.get("block") is not None else None,
+                "smem": int(rg["smem"]) if rg.get("smem") is not None else None,
+                "calls": int(rg["calls"]) if rg.get("calls") is not None else None,
+                "role": str(rg.get("role") or "target").strip().lower(),
+            })
     has_target_geom_req = any(x is not None for x in (target_grid, target_block, target_smem, target_calls))
     if has_target_geom_req:
-        want_grid = [int(x) for x in target_grid] if target_grid is not None else None
-        want_block = [int(x) for x in target_block] if target_block is not None else None
-        want_smem = int(target_smem) if target_smem is not None else None
-        want_calls = int(target_calls) if target_calls is not None else None
+        eff_req_geoms.insert(0, {
+            "grid": [int(x) for x in target_grid] if target_grid is not None else None,
+            "block": [int(x) for x in target_block] if target_block is not None else None,
+            "smem": int(target_smem) if target_smem is not None else None,
+            "calls": int(target_calls) if target_calls is not None else None,
+            "role": "target",
+        })
+
+    if eff_req_geoms:
         if matched_tl is None or not isinstance(matched_tl.get("geometries"), list) or not matched_tl["geometries"]:
             e2e_evidence_errors.append("Target-geometry gate requested, but matched SQLite timeline row has no per-geometry records.")
         elif eff_app_e2e_share is None or not isinstance(tl, dict) or tl.get("app_wall_us") is None:
             e2e_evidence_errors.append("Target-geometry gate requires verified same-run whole-application E2E timeline.")
         else:
             aw_f = float(tl["app_wall_us"])
-            matches = []
-            for g in matched_tl["geometries"]:
-                if want_grid is not None and list(g.get("grid") or []) != want_grid:
+            prov_bound = bool(tl.get("provenance_bound"))
+            exp_child_pid = tl.get("attributed_child_pid")
+            exp_child_uuid = str(tl.get("attributed_device_uuid") or "").strip().upper().removeprefix("GPU-")
+            sym_share_orig = float(eff_app_e2e_share)
+            verified_geoms: list[dict[str, Any]] = []
+            target_geom_shares: list[float] = []
+            primary_target_rec: dict[str, Any] | None = None
+
+            for req_g in eff_req_geoms:
+                want_grid = req_g["grid"]
+                want_block = req_g["block"]
+                want_smem = req_g["smem"]
+                want_calls = req_g["calls"]
+                role = req_g["role"]
+                matches = []
+                for g in matched_tl["geometries"]:
+                    if want_grid is not None and list(g.get("grid") or []) != want_grid:
+                        continue
+                    if want_block is not None and list(g.get("block") or []) != want_block:
+                        continue
+                    if want_smem is not None and int(g.get("dynamic_shared_mem_bytes", g.get("shared_mem_bytes", -1))) != want_smem:
+                        continue
+                    if want_calls is not None and int(g.get("calls", -1)) != want_calls:
+                        continue
+                    if prov_bound:
+                        if g.get("pid") != exp_child_pid:
+                            continue
+                        g_u = str(g.get("device_uuid") or "").strip().upper().removeprefix("GPU-")
+                        if not g_u or g_u != exp_child_uuid:
+                            continue
+                    matches.append(g)
+                if len(matches) != 1:
+                    e2e_evidence_errors.append(
+                        f"Required geometry ({role}) requires exactly 1 unique matching geometry "
+                        f"(grid={want_grid}, block={want_block}, smem={want_smem}, calls={want_calls}), found {len(matches)}."
+                    )
                     continue
-                if want_block is not None and list(g.get("block") or []) != want_block:
-                    continue
-                if want_smem is not None and int(g.get("dynamic_shared_mem_bytes", g.get("shared_mem_bytes", -1))) != want_smem:
-                    continue
-                if want_calls is not None and int(g.get("calls", -1)) != want_calls:
-                    continue
-                matches.append(g)
-            if len(matches) != 1:
-                e2e_evidence_errors.append(
-                    f"Target-geometry gate requires exactly 1 unique matching geometry "
-                    f"(grid={want_grid}, block={want_block}, smem={want_smem}, calls={want_calls}), found {len(matches)}."
-                )
-            else:
                 mg = matches[0]
                 g_excl = mg.get("exclusive_us")
                 if g_excl is None or isinstance(g_excl, bool) or not isinstance(g_excl, (int, float)) or float(g_excl) < 0.0:
-                    e2e_evidence_errors.append("Target geometry lacks exclusive_us attribution; refusing summed total_us.")
-                else:
-                    geom_share = 100.0 * float(g_excl) / aw_f
-                    target_geometry_gate = {
-                        "grid": mg.get("grid"),
-                        "block": mg.get("block"),
-                        "device_id": mg.get("device_id"),
-                        "dynamic_shared_mem_bytes": mg.get("dynamic_shared_mem_bytes"),
-                        "calls": mg.get("calls"),
-                        "exclusive_us": float(g_excl),
-                        "total_us": float(mg.get("total_us") or 0.0),
-                        "overlap_detected": bool(mg.get("overlap_detected", False)),
-                        "symbol_app_e2e_share_pct": round(eff_app_e2e_share, 4),
-                        "geometry_app_e2e_share_pct": round(geom_share, 4),
-                        "passed_2pct_gate": bool(geom_share >= DEFAULT_E2E_SHARE_MIN_PCT and eff_app_e2e_share >= DEFAULT_E2E_SHARE_MIN_PCT),
-                    }
-                    # Require BOTH target geometry AND full symbol to clear >= 2% E2E share!
-                    eff_app_e2e_share = min(eff_app_e2e_share, geom_share)
+                    e2e_evidence_errors.append(f"Required geometry ({role}) lacks exclusive_us attribution; refusing summed total_us.")
+                    continue
+                geom_share = 100.0 * float(g_excl) / aw_f
+                g_entry = {
+                    "role": role,
+                    "grid": mg.get("grid"),
+                    "block": mg.get("block"),
+                    "device_id": mg.get("device_id"),
+                    "device_uuid": mg.get("device_uuid"),
+                    "pid": mg.get("pid"),
+                    "dynamic_shared_mem_bytes": mg.get("dynamic_shared_mem_bytes"),
+                    "calls": mg.get("calls"),
+                    "exclusive_us": float(g_excl),
+                    "total_us": float(mg.get("total_us") or 0.0),
+                    "overlap_detected": bool(mg.get("overlap_detected", False)),
+                    "geometry_app_e2e_share_pct": round(geom_share, 4),
+                }
+                verified_geoms.append(g_entry)
+                if role == "target":
+                    target_geom_shares.append(geom_share)
+                    if primary_target_rec is None:
+                        primary_target_rec = g_entry
+
+            if primary_target_rec is not None and not e2e_evidence_errors:
+                min_target_share = min(target_geom_shares)
+                target_geometry_gate = {
+                    "grid": primary_target_rec["grid"],
+                    "block": primary_target_rec["block"],
+                    "device_id": primary_target_rec["device_id"],
+                    "device_uuid": primary_target_rec["device_uuid"],
+                    "pid": primary_target_rec["pid"],
+                    "dynamic_shared_mem_bytes": primary_target_rec["dynamic_shared_mem_bytes"],
+                    "calls": primary_target_rec["calls"],
+                    "exclusive_us": primary_target_rec["exclusive_us"],
+                    "total_us": primary_target_rec["total_us"],
+                    "overlap_detected": primary_target_rec["overlap_detected"],
+                    "symbol_app_e2e_share_pct": round(sym_share_orig, 4),
+                    "geometry_app_e2e_share_pct": round(min_target_share, 4),
+                    "passed_2pct_gate": bool(min_target_share >= DEFAULT_E2E_SHARE_MIN_PCT and sym_share_orig >= DEFAULT_E2E_SHARE_MIN_PCT),
+                    "required_geometries": verified_geoms,
+                }
+                # Attribute target share STRICTLY from role="target" geometry (NEVER pooled with companion!)
+                # and require BOTH target geometry AND full symbol to clear >= 2% E2E share!
+                eff_app_e2e_share = min(sym_share_orig, min_target_share)
 
     eff_host_gap = host_gap_pct if host_gap_pct is not None else (tl.get("host_gap_pct") if (isinstance(tl, dict) and tl.get("ok") is not False) else None)
 
@@ -2130,6 +2222,7 @@ def build_dossier(
     else:
         gate = evaluate_pre_gate(
             sol_bw_pct=eff_sol_bw,
+            sol_memory_pct=eff_sol_mem,
             sol_compute_pct=eff_sol_sm,
             e2e_share_pct=eff_app_e2e_share,
             gpu_span_share_pct=eff_gpu_span_share,
