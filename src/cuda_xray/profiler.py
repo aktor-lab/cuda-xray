@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import csv
 import gzip
+import hashlib
 import io
 import json
 import math
@@ -33,7 +34,65 @@ from .chip_profiles import ChipProfile, resolve_chip_profile
 from .toolchain import discover_ncu, discover_nsys
 
 SCHEMA = "cuda-xray-profile/1"
+APP_WALL_RECEIPT_SCHEMA = "cuda-xray-app-wall-receipt/1"
 SubprocFn = Callable[[list[str]], "tuple[int, str, str]"]
+
+
+def compute_app_wall_receipt_sha256(obj: dict[str, Any]) -> str:
+    body = {k: v for k, v in obj.items() if k != "receipt_sha256"}
+    return hashlib.sha256(json.dumps(body, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()
+
+
+def verify_app_wall_receipt(receipt: dict[str, Any] | Path | str) -> dict[str, Any]:
+    """Strictly verify an external profiled-workload wall-time receipt (`cuda-xray-app-wall-receipt/1`)."""
+    if isinstance(receipt, (str, Path)):
+        p = Path(receipt)
+        if not p.is_file():
+            raise ValueError(f"app_wall_receipt file not found: {p}")
+        try:
+            obj = json.loads(p.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            raise ValueError(f"Malformed app_wall_receipt JSON {p}: {exc}") from exc
+    elif isinstance(receipt, dict):
+        obj = dict(receipt)
+    else:
+        raise ValueError("app_wall_receipt must be a JSON object or file path")
+    if not isinstance(obj, dict):
+        raise ValueError("app_wall_receipt must be a JSON object")
+    if obj.get("schema") != APP_WALL_RECEIPT_SCHEMA:
+        raise ValueError(f"Invalid app_wall_receipt schema: expected {APP_WALL_RECEIPT_SCHEMA!r}, got {obj.get('schema')!r}")
+    if obj.get("ok") is not True:
+        raise ValueError(f"Refusing failed app_wall_receipt (ok={obj.get('ok')!r})")
+    rec_sha = str(obj.get("receipt_sha256") or "").strip().lower()
+    exp_sha = compute_app_wall_receipt_sha256(obj)
+    if not re.fullmatch(r"[0-9a-f]{64}", rec_sha) or rec_sha != exp_sha:
+        raise ValueError("app_wall_receipt receipt_sha256 mismatch or missing")
+    ext_ms = obj.get("external_wall_ms")
+    if isinstance(ext_ms, bool) or not isinstance(ext_ms, (int, float)) or not math.isfinite(float(ext_ms)) or float(ext_ms) <= 0.0:
+        raise ValueError(f"app_wall_receipt invalid external_wall_ms={ext_ms!r}")
+    cpid = obj.get("child_pid")
+    if isinstance(cpid, bool) or not isinstance(cpid, int) or cpid <= 0:
+        raise ValueError(f"app_wall_receipt invalid child_pid={cpid!r}")
+    bsha = str(obj.get("child_binary_sha256") or "").strip().lower()
+    if not re.fullmatch(r"[0-9a-f]{64}", bsha):
+        raise ValueError(f"app_wall_receipt invalid child_binary_sha256={obj.get('child_binary_sha256')!r}")
+    t0 = obj.get("external_launch_epoch_s")
+    t1 = obj.get("external_exit_epoch_s")
+    if (
+        isinstance(t0, bool) or not isinstance(t0, (int, float)) or not math.isfinite(float(t0)) or float(t0) <= 0.0
+        or isinstance(t1, bool) or not isinstance(t1, (int, float)) or not math.isfinite(float(t1)) or float(t1) <= float(t0)
+    ):
+        raise ValueError(f"app_wall_receipt invalid external launch/exit window [{t0!r}, {t1!r}]")
+    int_ms = obj.get("child_internal_wall_ms")
+    if int_ms is not None:
+        if isinstance(int_ms, bool) or not isinstance(int_ms, (int, float)) or not math.isfinite(float(int_ms)) or float(int_ms) <= 0.0:
+            raise ValueError(f"app_wall_receipt invalid child_internal_wall_ms={int_ms!r}")
+        if float(int_ms) > float(ext_ms) + 5.0:
+            raise ValueError(
+                f"Conflicting provenance: child_internal_wall_ms ({float(int_ms):.3f} ms) exceeds "
+                f"external_wall_ms ({float(ext_ms):.3f} ms)"
+            )
+    return obj
 
 # Chip-safe core Nsight Compute metrics (dram__bytes.sum works across sm_86, sm_89, sm_120/gb202, sm_121)
 NCU_CORE_METRICS: tuple[str, ...] = (
@@ -1030,6 +1089,7 @@ def parse_nsys_sqlite(
     top_n: int = 10,
     gap_threshold_us: float = 5.0,
     app_wall_us: float | None = None,
+    app_wall_receipt: dict[str, Any] | Path | str | None = None,
 ) -> dict[str, Any]:
     """Read-only Nsight Systems SQLite parser joining CUPTI_ACTIVITY_KIND_KERNEL with StringIds.
 
@@ -1158,15 +1218,19 @@ def parse_nsys_sqlite(
             if ctx_id is not None:
                 mrec["context_ids"].add(ctx_id)
 
-            gkey = (tuple(grid), tuple(block), stat_smem, dyn_smem)
+            gkey = (tuple(grid), tuple(block), stat_smem, dyn_smem, dev_id)
+            events[-1]["geom_key"] = (key, gkey)
             grec = geom_by_key.setdefault(key, {}).setdefault(gkey, {
                 "grid": grid,
                 "block": block,
+                "device_id": dev_id,
                 "static_shared_mem_bytes": stat_smem,
                 "dynamic_shared_mem_bytes": dyn_smem,
                 "shared_mem_bytes": stat_smem + dyn_smem,
                 "calls": 0,
                 "total_us": 0.0,
+                "exclusive_us": 0.0,
+                "overlap_us": 0.0,
             })
             grec["calls"] += 1
             grec["total_us"] += dur_us
@@ -1189,12 +1253,105 @@ def parse_nsys_sqlite(
                                 "is_graph": None,
                             })
 
-        # Diagnostic runtime API span (lower bound on process lifetime; NOT full process wall time!)
+        # Collect runtime API span, combined CUDA activity span, traced PIDs, device UUIDs, and session metadata
+        def _decode_nsys_pid(val: Any) -> int | None:
+            if val is None or isinstance(val, bool):
+                return None
+            iv = int(val)
+            if iv <= 0:
+                return None
+            return iv if iv < (1 << 24) else ((iv >> 24) & 0xFFFFFF)
+
+        observed_pids: set[int] = set()
+        if "globalPid" in k_cols:
+            for (gp,) in cur.execute("SELECT DISTINCT globalPid FROM CUPTI_ACTIVITY_KIND_KERNEL WHERE globalPid IS NOT NULL").fetchall():
+                dp = _decode_nsys_pid(gp)
+                if dp:
+                    observed_pids.add(dp)
+        if "TARGET_INFO_CUDA_DEVICE" in tables:
+            tcd_cols = {r[1] for r in cur.execute("PRAGMA table_info(TARGET_INFO_CUDA_DEVICE)").fetchall()}
+            if "pid" in tcd_cols:
+                for (pid_v,) in cur.execute("SELECT DISTINCT pid FROM TARGET_INFO_CUDA_DEVICE WHERE pid IS NOT NULL").fetchall():
+                    if pid_v is not None and int(pid_v) > 0:
+                        observed_pids.add(int(pid_v))
+
         runtime_api_span_us: float | None = None
         if "CUPTI_ACTIVITY_KIND_RUNTIME" in tables:
-            rt_row = cur.execute("SELECT MIN(start), MAX(end) FROM CUPTI_ACTIVITY_KIND_RUNTIME").fetchone()
-            if rt_row and rt_row[0] is not None and rt_row[1] is not None and int(rt_row[1]) > int(rt_row[0]):
-                runtime_api_span_us = round((int(rt_row[1]) - int(rt_row[0])) / 1000.0, 3)
+            rt_cols = {r[1] for r in cur.execute("PRAGMA table_info(CUPTI_ACTIVITY_KIND_RUNTIME)").fetchall()}
+            if {"start", "end"}.issubset(rt_cols):
+                rt_row = cur.execute('SELECT MIN(start), MAX("end") FROM CUPTI_ACTIVITY_KIND_RUNTIME').fetchone()
+                if rt_row and rt_row[0] is not None and rt_row[1] is not None and int(rt_row[1]) > int(rt_row[0]):
+                    runtime_api_span_us = round((int(rt_row[1]) - int(rt_row[0])) / 1000.0, 3)
+            if "globalTid" in rt_cols:
+                for (gt,) in cur.execute("SELECT DISTINCT globalTid FROM CUPTI_ACTIVITY_KIND_RUNTIME WHERE globalTid IS NOT NULL").fetchall():
+                    dp = _decode_nsys_pid(gt)
+                    if dp:
+                        observed_pids.add(dp)
+
+        # Global combined CUDA activity span across ALL observed CUPTI tables
+        act_min_ns: int | None = None
+        act_max_ns: int | None = None
+        for act_tbl in (
+            "CUPTI_ACTIVITY_KIND_KERNEL",
+            "CUPTI_ACTIVITY_KIND_MEMCPY",
+            "CUPTI_ACTIVITY_KIND_MEMSET",
+            "CUPTI_ACTIVITY_KIND_RUNTIME",
+            "CUPTI_ACTIVITY_KIND_SYNCHRONIZATION",
+        ):
+            if act_tbl in tables:
+                acols = {r[1] for r in cur.execute(f"PRAGMA table_info({act_tbl})").fetchall()}
+                if {"start", "end"}.issubset(acols):
+                    arow = cur.execute(f'SELECT MIN(start), MAX("end") FROM {act_tbl}').fetchone()
+                    if arow and arow[0] is not None and arow[1] is not None and int(arow[1]) > int(arow[0]):
+                        s0, e0 = int(arow[0]), int(arow[1])
+                        act_min_ns = s0 if act_min_ns is None else min(act_min_ns, s0)
+                        act_max_ns = e0 if act_max_ns is None else max(act_max_ns, e0)
+        combined_activity_span_us: float | None = (
+            round((act_max_ns - act_min_ns) / 1000.0, 3)
+            if (act_min_ns is not None and act_max_ns is not None and act_max_ns > act_min_ns)
+            else None
+        )
+
+        # Extract observed GPU UUIDs for traced devices (if TARGET_INFO_GPU exists)
+        observed_device_uuids: list[str] = []
+        if "TARGET_INFO_GPU" in tables:
+            gpu_cols = {r[1] for r in cur.execute("PRAGMA table_info(TARGET_INFO_GPU)").fetchall()}
+            if {"id", "uuid"}.issubset(gpu_cols):
+                traced_devs = sorted({int(e["device"]) for e in events if str(e.get("device", "")).isdigit()})
+                if "TARGET_INFO_CUDA_DEVICE" in tables:
+                    tcd_cols = {r[1] for r in cur.execute("PRAGMA table_info(TARGET_INFO_CUDA_DEVICE)").fetchall()}
+                    if {"gpuId", "cudaId"}.issubset(tcd_cols):
+                        q_rows = cur.execute(
+                            "SELECT DISTINCT g.uuid FROM TARGET_INFO_GPU g "
+                            "JOIN TARGET_INFO_CUDA_DEVICE d ON g.id = d.gpuId"
+                        ).fetchall()
+                        for (u,) in q_rows:
+                            su = str(u or "").strip()
+                            if su:
+                                observed_device_uuids.append(su if su.upper().startswith(("GPU-", "MIG-")) else f"GPU-{su}")
+                if not observed_device_uuids and traced_devs:
+                    ph = ",".join("?" for _ in traced_devs)
+                    for (u,) in cur.execute(f"SELECT DISTINCT uuid FROM TARGET_INFO_GPU WHERE id IN ({ph})", traced_devs).fetchall():
+                        su = str(u or "").strip()
+                        if su:
+                            observed_device_uuids.append(su if su.upper().startswith(("GPU-", "MIG-")) else f"GPU-{su}")
+                observed_device_uuids = sorted(set(observed_device_uuids))
+
+        session_start_epoch_s: float | None = None
+        if "TARGET_INFO_SESSION_START_TIME" in tables:
+            st_cols = {r[1] for r in cur.execute("PRAGMA table_info(TARGET_INFO_SESSION_START_TIME)").fetchall()}
+            if "utcEpochNs" in st_cols:
+                srow = cur.execute("SELECT utcEpochNs FROM TARGET_INFO_SESSION_START_TIME LIMIT 1").fetchone()
+                if srow and srow[0] is not None and int(srow[0]) > 0:
+                    session_start_epoch_s = int(srow[0]) / 1e9
+
+        analysis_duration_us: float | None = None
+        if "ANALYSIS_DETAILS" in tables:
+            ad_cols = {r[1] for r in cur.execute("PRAGMA table_info(ANALYSIS_DETAILS)").fetchall()}
+            if "duration" in ad_cols:
+                arow = cur.execute("SELECT duration FROM ANALYSIS_DETAILS LIMIT 1").fetchone()
+                if arow and arow[0] is not None and int(arow[0]) > 0:
+                    analysis_duration_us = round(int(arow[0]) / 1000.0, 3)
     finally:
         con.close()
 
@@ -1202,27 +1359,125 @@ def parse_nsys_sqlite(
     tl["mode"] = "nsys_sqlite"
     tl["sqlite_path"] = str(p)
     tl["runtime_api_span_us"] = runtime_api_span_us
+    tl["combined_activity_span_us"] = combined_activity_span_us
+    tl["observed_pids"] = sorted(observed_pids)
+    tl["observed_device_uuids"] = observed_device_uuids
+    tl["session_start_epoch_s"] = session_start_epoch_s
+    tl["analysis_duration_us"] = analysis_duration_us
 
-    # Verify same-run whole-application E2E denominator ONLY when explicitly supplied and valid (>= GPU span, single device)
+    # Verify optional external workload wall receipt and reconcile against ALL SQLite spans and provenance!
+    verified_receipt: dict[str, Any] | None = None
+    if app_wall_receipt is not None:
+        verified_receipt = verify_app_wall_receipt(app_wall_receipt)
+        rec_wall_us = float(verified_receipt["external_wall_ms"]) * 1000.0
+        if app_wall_us is not None:
+            aw_check = float(app_wall_us)
+            if not math.isfinite(aw_check) or abs(aw_check - rec_wall_us) > 10.0:
+                raise ValueError(
+                    f"Conflicting provenance: app_wall_us ({aw_check:.3f} us) disagrees with "
+                    f"app_wall_receipt external_wall_ms ({rec_wall_us:.3f} us)"
+                )
+        else:
+            app_wall_us = rec_wall_us
+
+        rec_pid = int(verified_receipt["child_pid"])
+        if observed_pids and rec_pid not in observed_pids:
+            raise ValueError(
+                f"Conflicting provenance: app_wall_receipt child_pid={rec_pid} does not match "
+                f"SQLite traced PID(s) {sorted(observed_pids)}"
+            )
+        rec_uuid = str(verified_receipt.get("child_device_uuid") or "").strip()
+        if rec_uuid and observed_device_uuids:
+            norm_rec_u = rec_uuid.upper().removeprefix("GPU-")
+            norm_obs_u = {u.upper().removeprefix("GPU-") for u in observed_device_uuids}
+            if norm_rec_u not in norm_obs_u:
+                raise ValueError(
+                    f"Conflicting provenance: app_wall_receipt device_uuid={rec_uuid!r} does not match "
+                    f"SQLite traced GPU UUID(s) {observed_device_uuids}"
+                )
+        if session_start_epoch_s is not None:
+            rec_t0 = float(verified_receipt["external_launch_epoch_s"])
+            rec_t1 = float(verified_receipt["external_exit_epoch_s"])
+            sess_end_s = session_start_epoch_s + max((analysis_duration_us or 0.0) / 1e6, rec_wall_us / 1e6)
+            if rec_t1 < session_start_epoch_s - 5.0 or rec_t0 > sess_end_s + 15.0:
+                raise ValueError(
+                    f"Conflicting provenance: app_wall_receipt window [{rec_t0:.3f}, {rec_t1:.3f}] "
+                    f"falls outside Nsight Systems session window [{session_start_epoch_s:.3f}, {sess_end_s:.3f}]"
+                )
+
+    # Verify same-run whole-application E2E denominator against ALL observed GPU, runtime API, and combined spans!
     eff_app_wall_us: float | None = None
     if app_wall_us is not None:
+        if isinstance(app_wall_us, bool):
+            raise ValueError(f"app_wall_us must be finite and > 0, got {app_wall_us!r}")
         aw = float(app_wall_us)
         if not math.isfinite(aw) or aw <= 0.0:
             raise ValueError(f"app_wall_us must be finite and > 0, got {app_wall_us!r}")
-        if not tl.get("multi_device") and tl.get("wall_span_us") is not None and aw >= float(tl["wall_span_us"]):
-            eff_app_wall_us = aw
-            tl["whole_application_e2e_established"] = True
-            tl["application_e2e_established"] = True
-            tl["app_wall_us"] = round(aw, 3)
-            tl["app_e2e_denominator"] = "same_run_process_wall_us"
-            tl["e2e_scope_note"] = (
-                f"Verified same-run whole-application wall time ({aw / 1000.0:.3f} ms) supplied alongside SQLite trace; "
-                "app_e2e_share_pct uses whole-application wall denominator while gpu_span_share_pct remains diagnostic GPU-only span."
-            )
-        elif tl.get("wall_span_us") is not None and aw < float(tl["wall_span_us"]):
+        if tl.get("multi_device"):
+            raise ValueError("Cannot establish single-device whole-application E2E share on a multi-device SQLite trace")
+        if tl.get("wall_span_us") is None:
+            raise ValueError("Cannot establish whole-application E2E share: SQLite trace has no observed GPU kernel/memcpy span")
+        if aw < float(tl["wall_span_us"]):
             raise ValueError(
-                f"app_wall_us ({aw:.3f} us) cannot be smaller than traced GPU span ({tl['wall_span_us']:.3f} us)"
+                f"app_wall_us ({aw:.3f} us) cannot be shorter than observed GPU kernel/memcpy span ({tl['wall_span_us']:.3f} us)"
             )
+        if runtime_api_span_us is not None and aw < float(runtime_api_span_us):
+            raise ValueError(
+                f"app_wall_us ({aw:.3f} us) cannot be shorter than observed CUDA runtime API span ({runtime_api_span_us:.3f} us)"
+            )
+        if combined_activity_span_us is not None and aw < float(combined_activity_span_us):
+            raise ValueError(
+                f"app_wall_us ({aw:.3f} us) cannot be shorter than observed combined CUDA activity span ({combined_activity_span_us:.3f} us)"
+            )
+        eff_app_wall_us = aw
+        tl["whole_application_e2e_established"] = True
+        tl["application_e2e_established"] = True
+        tl["app_wall_us"] = round(aw, 3)
+        tl["app_e2e_denominator"] = (
+            "verified_external_process_wall_receipt_us" if verified_receipt is not None else "same_run_process_wall_us"
+        )
+        if verified_receipt is not None:
+            tl["app_wall_receipt_sha256"] = verified_receipt["receipt_sha256"]
+            tl["app_wall_child_pid"] = int(verified_receipt["child_pid"])
+            tl["app_wall_child_binary_sha256"] = verified_receipt["child_binary_sha256"]
+        tl["e2e_scope_note"] = (
+            f"Verified same-run whole-application wall time ({aw / 1000.0:.3f} ms) validated against GPU span "
+            f"({float(tl['wall_span_us']) / 1000.0:.3f} ms)"
+            + (f" and CUDA runtime API span ({runtime_api_span_us / 1000.0:.3f} ms)" if runtime_api_span_us is not None else "")
+            + "; app_e2e_share_pct uses whole-application wall denominator while gpu_span_share_pct remains diagnostic GPU-only span."
+        )
+
+    # Compute true per-device interval-sweep exclusive time and overlap for every (kernel, geometry) tuple!
+    events_by_dev: dict[str, list[dict[str, Any]]] = {}
+    for ev in events:
+        events_by_dev.setdefault(str(ev.get("device") or "0"), []).append(ev)
+    for dev_evs in events_by_dev.values():
+        pts: list[tuple[float, int, int]] = []
+        for idx_e, ev in enumerate(dev_evs):
+            s_u = float(ev["start_us"])
+            e_u = float(ev["end_us"])
+            if e_u > s_u:
+                pts.append((s_u, 1, idx_e))
+                pts.append((e_u, -1, idx_e))
+        pts.sort(key=lambda x: (x[0], x[1]))
+        active: set[int] = set()
+        prev_t: float | None = None
+        for t, kind, idx_e in pts:
+            if prev_t is not None and t > prev_t and active:
+                dt = t - prev_t
+                active_geoms = [dev_evs[i].get("geom_key") for i in active if dev_evs[i].get("geom_key") is not None]
+                if len(active) == 1 and len(active_geoms) == 1:
+                    gk_k, gk_g = active_geoms[0]
+                    geom_by_key[gk_k][gk_g]["exclusive_us"] += dt
+                else:
+                    for gk_pair in active_geoms:
+                        gk_k, gk_g = gk_pair
+                        geom_by_key[gk_k][gk_g]["overlap_us"] += dt
+            if kind == 1:
+                active.add(idx_e)
+            else:
+                active.discard(idx_e)
+            prev_t = t
 
     # Enrich each top_kernel entry with lossless SQLite mangled/demangled verified bindings and per-geometry breakdown!
     wall_denom = max(float(tl.get("wall_span_us") or 0.0), 1e-9)
@@ -1258,18 +1513,24 @@ def parse_nsys_sqlite(
             row["raw_app_e2e_share_pct"] = None
 
         geoms: list[dict[str, Any]] = []
-        for g in sorted((geom_by_key.get(kkey) or {}).values(), key=lambda x: x["total_us"], reverse=True):
+        for g in sorted((geom_by_key.get(kkey) or {}).values(), key=lambda x: x["exclusive_us"], reverse=True):
             gtot = float(g["total_us"])
+            gexcl = float(g["exclusive_us"])
+            gov = float(g["overlap_us"])
             geoms.append({
                 "grid": g["grid"],
                 "block": g["block"],
+                "device_id": g["device_id"],
                 "static_shared_mem_bytes": g["static_shared_mem_bytes"],
                 "dynamic_shared_mem_bytes": g["dynamic_shared_mem_bytes"],
                 "shared_mem_bytes": g["shared_mem_bytes"],
                 "calls": g["calls"],
                 "total_us": round(gtot, 3),
-                "gpu_span_share_pct": (100.0 * gtot / wall_denom) if not tl.get("multi_device") else None,
-                "app_e2e_share_pct": (100.0 * gtot / eff_app_wall_us) if eff_app_wall_us is not None else None,
+                "exclusive_us": round(gexcl, 3),
+                "overlap_us": round(gov, 3),
+                "overlap_detected": gov > 1e-6,
+                "gpu_span_share_pct": (100.0 * gexcl / wall_denom) if not tl.get("multi_device") else None,
+                "app_e2e_share_pct": (100.0 * gexcl / eff_app_wall_us) if eff_app_wall_us is not None else None,
             })
         row["geometries"] = geoms
 
@@ -1317,6 +1578,7 @@ def run_profile(
     nsys_csv_path: Path | str | None = None,
     nsys_sqlite_path: Path | str | None = None,
     app_wall_ms: float | None = None,
+    app_wall_receipt_path: Path | str | None = None,
     cmd: Sequence[str] | None = None,
     fallback_cmd: Sequence[str] | None = None,
     kernel_filter: str | None = None,
@@ -1352,7 +1614,12 @@ def run_profile(
 
     # 1. Nsight Systems E2E timeline (prefer lossless SQLite when provided or generated, no cwd overwrite)
     if nsys_sqlite_path is not None:
-        timeline = parse_nsys_sqlite(nsys_sqlite_path, top_n=top_n, app_wall_us=app_wall_us)
+        timeline = parse_nsys_sqlite(
+            nsys_sqlite_path,
+            top_n=top_n,
+            app_wall_us=app_wall_us,
+            app_wall_receipt=app_wall_receipt_path,
+        )
     elif nsys_csv_path is not None:
         timeline = parse_nsys_timeline(read_text_maybe_gz(nsys_csv_path), top_n=top_n)
     elif cmd and discovered_nsys:

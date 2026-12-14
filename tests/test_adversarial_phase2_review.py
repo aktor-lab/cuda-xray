@@ -421,10 +421,14 @@ class TestPhase2Review_P0_2_SqliteMangledLinkageAndUnifiedAttempts(unittest.Test
                 self.assertEqual(grids.get((4352, 1, 1)), 53)
                 self.assertEqual(grids.get((1280, 1, 1)), 53)
 
-                # 3. 2 historical REJECTs under mangled block Nsight spelling on archived data!
+                # 3. Impossible app_wall_ms (100 ms < 381.815 ms runtime API span) MUST be rejected!
+                with self.assertRaises(ValueError):
+                    run_profile(nsys_sqlite_path=probe_db, app_wall_ms=100.0)
+
+                # 4. 2 historical REJECTs under mangled block Nsight spelling on archived data!
                 record_attempt(wm, target=MANGLED_40, attempt_id="a1", kind="structural", hypothesis="h1", status="REJECT")
                 record_attempt(wm, target=MANGLED_40, attempt_id="a2", kind="structural", hypothesis="h2", status="REJECT")
-                prof_with_app = run_profile(nsys_sqlite_path=probe_db, app_wall_ms=100.0)
+                prof_with_app = run_profile(nsys_sqlite_path=probe_db, app_wall_ms=390.0)
                 for sp in (MANGLED_40, DEMANGLED_40):
                     d_cap = build_dossier(
                         kernel_name=sp, arch="sm_120a", analysis=ana_obj, profile=prof_with_app, world_model_path=wm

@@ -37,6 +37,15 @@ _RE_CUDA_UUID = re.compile(
     r"^(?:GPU|MIG)-[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
 )
 _RE_SHA256_HEX = re.compile(r"^[0-9a-f]{64}$")
+_SHA256_HEX_RE = _RE_SHA256_HEX
+TENSOR_HASH_KEYS: tuple[str, ...] = (
+    "raw_input_a_sha256",
+    "raw_input_b_sha256",
+    "weights_sha256",
+    "prequant_x_sha256",
+    "quantized_xq_sha256",
+    "input_digest_sha256",
+)
 
 DEFAULT_CANARY_BYTES = 256
 LEADING_CANARY_WORD = b"\xef\xbe\xad\xde"   # 0xDEADBEEF little-endian
@@ -954,6 +963,7 @@ def _subprocess_variant_exec(
     expected_dtype: str | None = None,
     expected_output_elements: int | None = None,
     observed_devices: list[tuple[str, int, str]] | None = None,
+    observed_tensor_hashes_out: list[dict[str, str]] | None = None,
 ) -> tuple[bool, bytes, dict[str, bytes] | None, str]:
     """Execute an external diff-runner command, requiring affirmative JSON metadata, exact identity/counts, and ALL input post-images."""
     cmd_tmpl = variant.get("diff_cmd") or variant.get("cmd")
@@ -1119,6 +1129,26 @@ def _subprocess_variant_exec(
             if cb_err is not None or got_cb != int(canary_bytes):
                 return False, b"", None, f"diff runner canary_bytes mismatch: got {obj['canary_bytes']!r}, expected {canary_bytes}"
 
+        # Capture optional verified runner binary_sha256 & tensor byte hashes (weights, prequant_x, quantized_xq, raw inputs)
+        if "binary_sha256" in obj and obj["binary_sha256"] is not None:
+            got_bsha = str(obj["binary_sha256"]).strip().lower()
+            if not _SHA256_HEX_RE.fullmatch(got_bsha):
+                return False, b"", None, f"diff runner invalid binary_sha256={obj['binary_sha256']!r}"
+            vbin = str(variant.get("binary") or "").strip()
+            if vbin and Path(vbin).is_file():
+                exp_bsha = _sha256_file(vbin)
+                if got_bsha != exp_bsha:
+                    return False, b"", None, f"diff runner binary_sha256={got_bsha!r} conflicts with on-disk {exp_bsha!r}"
+        th_rec: dict[str, str] = {}
+        for tk in TENSOR_HASH_KEYS:
+            if tk in obj and obj[tk] is not None:
+                tv = str(obj[tk]).strip().lower()
+                if not _SHA256_HEX_RE.fullmatch(tv):
+                    return False, b"", None, f"diff runner invalid {tk}={obj[tk]!r} (expected 64-hex sha256)"
+                th_rec[tk] = tv
+        if observed_tensor_hashes_out is not None:
+            observed_tensor_hashes_out.append(th_rec)
+
         if not out_path.is_file():
             return False, b"", None, "runner deleted or failed to write output_file"
         out_after = out_path.read_bytes()
@@ -1233,6 +1263,8 @@ def run_diff_test(
     input_specs = manifest["inputs"]
 
     observed_devices: list[tuple[str, int, str]] = []
+    last_tensor_hashes: list[dict[str, str]] = []
+    deployment_tensor_hashes: dict[str, str] | None = None
 
     def _invoke(
         v: dict[str, Any],
@@ -1243,6 +1275,7 @@ def run_diff_test(
         obytes: int,
         oelems: int,
     ) -> tuple[bool, bytes, dict[str, bytes] | None, str]:
+        last_tensor_hashes.clear()
         if exec_fn is not None:
             return exec_fn(v, shp, ins, guarded, cbytes, obytes)
         return _subprocess_variant_exec(
@@ -1256,6 +1289,7 @@ def run_diff_test(
             expected_dtype=dtype,
             expected_output_elements=oelems,
             observed_devices=observed_devices,
+            observed_tensor_hashes_out=last_tensor_hashes,
         )
 
     def _check_inputs_immutable(
@@ -1317,10 +1351,12 @@ def run_diff_test(
             b_ok, b_guarded_out, b_in_after, b_err = _invoke(
                 baseline, shape, dict(inputs_map), base_guarded_in, canary_bytes, out_bytes, out_elems
             )
+            b_tensor_hashes = dict(last_tensor_hashes[-1]) if last_tensor_hashes else {}
             cand_guarded_in = make_guarded_output_buffer(out_bytes, dtype, canary_bytes=canary_bytes, alt_poison=False)
             c_ok, c_guarded_out, c_in_after, c_err = _invoke(
                 cand, shape, dict(inputs_map), cand_guarded_in, canary_bytes, out_bytes, out_elems
             )
+            c_tensor_hashes = dict(last_tensor_hashes[-1]) if last_tensor_hashes else {}
 
             case_ok = True
             err_code = "NONE"
@@ -1329,6 +1365,7 @@ def run_diff_test(
             b_canary: dict[str, Any] = {}
             c_canary: dict[str, Any] = {}
             inputs_immutable = True
+            case_tensor_hashes: dict[str, str] = {}
 
             if not b_ok:
                 case_ok = False
@@ -1339,13 +1376,34 @@ def run_diff_test(
                 err_code = "CANDIDATE_EXEC_ERROR"
                 err_msg = f"Candidate execution failed: {c_err}"
             else:
-                # Strictly require EVERY read-only input post-image to be present AND unchanged!
-                im_ok, im_code, im_msg = _check_inputs_immutable(b_in_after, c_in_after, input_hashes)
-                if not im_ok:
-                    inputs_immutable = False
-                    case_ok = False
-                    err_code = im_code
-                    err_msg = im_msg
+                if b_tensor_hashes or c_tensor_hashes:
+                    if b_tensor_hashes != c_tensor_hashes:
+                        case_ok = False
+                        err_code = "TENSOR_HASH_MISMATCH"
+                        err_msg = (
+                            f"Baseline and candidate reported conflicting tensor byte hashes: "
+                            f"base={b_tensor_hashes!r} vs cand={c_tensor_hashes!r}"
+                        )
+                    else:
+                        case_tensor_hashes = dict(b_tensor_hashes)
+                        if shape == manifest["base_shape"]:
+                            if deployment_tensor_hashes is None:
+                                deployment_tensor_hashes = dict(case_tensor_hashes)
+                            elif deployment_tensor_hashes != case_tensor_hashes:
+                                case_ok = False
+                                err_code = "TENSOR_HASH_MISMATCH"
+                                err_msg = (
+                                    f"Inconsistent deployment_tensor_hashes across arms: "
+                                    f"{deployment_tensor_hashes!r} vs {case_tensor_hashes!r}"
+                                )
+                if case_ok:
+                    # Strictly require EVERY read-only input post-image to be present AND unchanged!
+                    im_ok, im_code, im_msg = _check_inputs_immutable(b_in_after, c_in_after, input_hashes)
+                    if not im_ok:
+                        inputs_immutable = False
+                        case_ok = False
+                        err_code = im_code
+                        err_msg = im_msg
 
             if case_ok:
                 b_canary = verify_guarded_output(b_guarded_out, output_bytes=out_bytes, dtype=dtype, canary_bytes=canary_bytes)
@@ -1467,7 +1525,7 @@ def run_diff_test(
                 if cand_bug == "NONE":
                     cand_bug = err_code
 
-            case_results.append({
+            case_rec: dict[str, Any] = {
                 "label": case["label"],
                 "kind": case["kind"],
                 "shape": shape,
@@ -1486,7 +1544,10 @@ def run_diff_test(
                     "trailing_ok": c_canary.get("trailing_canary_ok"),
                 },
                 "comparison": comp,
-            })
+            }
+            if case_tensor_hashes:
+                case_rec["tensor_hashes"] = case_tensor_hashes
+            case_results.append(case_rec)
 
         if aligned_ok and not odd_ok and cand_bug in ("VALUE_OR_LAYOUT_MISMATCH", "BITWISE_MISMATCH", "UNWRITTEN_OUTPUT_POISON"):
             cand_bug = "TAIL_BOUNDS_MASK_BUG"
@@ -1558,13 +1619,17 @@ def run_diff_test(
         "workload_digest": manifest["workload_digest"],
         "shapes_digest": _canonical_digest(manifest["cases"]),
         "cases_tested": manifest["cases"],
+    }
+    if deployment_tensor_hashes:
+        receipt["deployment_tensor_hashes"] = deployment_tensor_hashes
+    receipt.update({
         "has_aligned_case": any(c["kind"] == "aligned" for c in manifest["cases"]),
         "has_odd_tail_case": any(c["kind"] == "odd_tail" for c in manifest["cases"]),
         "binaries": binaries_map,
         "canonical_manifest": manifest,
         "manifest_sha256": manifest_sha256,
         "variants": variant_reports,
-    }
+    })
     digest = compute_receipt_sha256(receipt)
     receipt["receipt_sha256"] = digest
     receipt["receipt_digest"] = digest  # Compatibility alias
@@ -1904,6 +1969,24 @@ def verify_diff_receipt(
                                 f"diff receipt {ctag} comparison {err_k}={ev!r} must be 0.0 for bitwise_equal=true"
                             )
                             c_ok = False
+
+                    if not c_ok:
+                        v_cases_ok = False
+                    # Validate deployment_tensor_hashes consistency whenever present on receipt or deployment case
+                    if mc["shape"] == current_manifest["base_shape"]:
+                        dep_th = receipt.get("deployment_tensor_hashes")
+                        case_th = rc.get("tensor_hashes")
+                        if dep_th is not None or case_th is not None:
+                            if not isinstance(dep_th, dict) or not dep_th or not isinstance(case_th, dict) or case_th != dep_th:
+                                errors.append(
+                                    f"diff receipt {ctag} tensor_hashes={case_th!r} conflicts with top-level deployment_tensor_hashes={dep_th!r}"
+                                )
+                                c_ok = False
+                            else:
+                                for tk, tv in dep_th.items():
+                                    if tk not in TENSOR_HASH_KEYS or not isinstance(tv, str) or not _RE_SHA256_HEX.match(tv):
+                                        errors.append(f"diff receipt {ctag} invalid deployment_tensor_hashes[{tk!r}]={tv!r}")
+                                        c_ok = False
 
                 if not c_ok:
                     v_cases_ok = False

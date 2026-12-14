@@ -91,6 +91,7 @@ def _cmd_profile(args: argparse.Namespace) -> int:
         nsys_csv_path=args.nsys_csv,
         nsys_sqlite_path=args.nsys_sqlite,
         app_wall_ms=args.app_wall_ms,
+        app_wall_receipt_path=args.app_wall_receipt,
         cmd=cmd,
         fallback_cmd=fallback_cmd,
         kernel_filter=args.kernel,
@@ -168,6 +169,15 @@ def _cmd_replay(args: argparse.Namespace) -> int:
     return 0 if res["ok"] else 1
 
 
+def _parse_dim3_csv(raw: str | None, flag: str) -> list[int] | None:
+    if raw is None:
+        return None
+    parts = [p.strip() for p in str(raw).split(",") if p.strip()]
+    if len(parts) != 3 or not all(p.isdigit() and int(p) >= 1 for p in parts):
+        raise ValueError(f"{flag} must be 3 positive comma-separated integers (e.g. '4352,1,1'), got {raw!r}")
+    return [int(p) for p in parts]
+
+
 def _cmd_dossier(args: argparse.Namespace) -> int:
     analysis = json.loads(Path(args.analysis_json).read_text(encoding="utf-8")) if args.analysis_json else None
     profile = json.loads(Path(args.profile_json).read_text(encoding="utf-8")) if args.profile_json else None
@@ -188,6 +198,11 @@ def _cmd_dossier(args: argparse.Namespace) -> int:
         hypothesis=args.hypothesis,
         hypothesis_class=args.hypothesis_class,
         sol_headroom_strict=args.strict_sol_headroom,
+        require_same_run_e2e=args.require_same_run_e2e,
+        target_grid=_parse_dim3_csv(args.target_grid, "--target-grid"),
+        target_block=_parse_dim3_csv(args.target_block, "--target-block"),
+        target_smem=args.target_smem,
+        target_calls=args.target_calls,
         max_bytes=args.max_bytes,
     )
     # --force may print/write diagnostics even when blocked, but NEVER authorizes exit code 0!
@@ -275,6 +290,7 @@ def _cmd_pick(args: argparse.Namespace) -> int:
         min_speedup_pct=args.min_speedup_pct,
         cache_path=args.cache,
         write_cache=not args.no_cache,
+        require_raw_telemetry=args.require_raw_telemetry,
     )
     if args.out:
         Path(args.out).parent.mkdir(parents=True, exist_ok=True)
@@ -346,6 +362,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_pr.add_argument("--nsys-csv", default=None)
     p_pr.add_argument("--nsys-sqlite", default=None, help="Ingest Nsight Systems exported .sqlite directly (mangled + demangled + geometry linkage)")
     p_pr.add_argument("--app-wall-ms", type=float, default=None, help="Verified same-run whole-application wall time in ms (including startup/host work) for app E2E share")
+    p_pr.add_argument("--app-wall-receipt", default=None, help="Verified external profiled-workload wall receipt JSON (cuda-xray-app-wall-receipt/1) tied to SQLite PID/UUID/window")
     p_pr.add_argument("--kernel", default=None)
     p_pr.add_argument("--chip", default=None)
     p_pr.add_argument("--ideal-bytes", type=float, default=None)
@@ -397,6 +414,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_dos.add_argument("--hypothesis", default="")
     p_dos.add_argument("--hypothesis-class", default="structural", choices=("structural", "byte_volume", "algorithmic", "fusion"))
     p_dos.add_argument("--strict-sol-headroom", action="store_true", help="Require strict >15%% SOL headroom (campaign policy) instead of general >=15%% threshold")
+    p_dos.add_argument("--require-same-run-e2e", action="store_true", help="Require verified same-run SQLite whole-application E2E share (rejects manual --e2e-share-pct overrides)")
+    p_dos.add_argument("--target-grid", default=None, help="Target geometry grid X,Y,Z for exclusive >=2%% geometry gate")
+    p_dos.add_argument("--target-block", default=None, help="Target geometry block X,Y,Z for exclusive >=2%% geometry gate")
+    p_dos.add_argument("--target-smem", type=int, default=None, help="Target geometry dynamic SMEM bytes for exclusive >=2%% geometry gate")
+    p_dos.add_argument("--target-calls", type=int, default=None, help="Target geometry exact call count for exclusive >=2%% geometry gate")
     p_dos.add_argument("--max-bytes", type=int, default=STRICT_MAX_DOSSIER_BYTES)
     p_dos.add_argument("--out", default=None)
     p_dos.add_argument("--json-out", default=None)
@@ -445,6 +467,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_pk.add_argument("--min-speedup-pct", type=float, default=0.0)
     p_pk.add_argument("--cache", default=None)
     p_pk.add_argument("--no-cache", action="store_true")
+    p_pk.add_argument("--require-raw-telemetry", action="store_true", help="Require non-empty validated raw telemetry_samples and binary_sha256 on every timed slot")
     p_pk.add_argument("--out", default=None)
     p_pk.set_defaults(func=_cmd_pick)
 

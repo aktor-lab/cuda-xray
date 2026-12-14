@@ -66,8 +66,10 @@ cuda-xray analyze kernel.cubin --arch sm_121a --block-threads 256 --out analyze_
 
 ```bash
 # Parse saved Nsight Compute (labels, metric names, or raw page) and Nsight Systems SQLite/CSV exports offline
-# (--nsys-sqlite preserves exact mangledName <-> demangledName linkage; --app-wall-ms enables verified same-run app E2E share)
-cuda-xray profile --ncu-csv ncu.csv --nsys-sqlite trace.sqlite --app-wall-ms 420.5 --chip rtx_5090 --ideal-bytes 67108864 --out profile.json
+# (--nsys-sqlite preserves exact mangledName <-> demangledName + per-geometry exclusive time;
+#  --app-wall-receipt binds an external launch-to-exit wall receipt to SQLite PID/UUID/window and rejects
+#  denominators shorter than GPU kernel, CUDA runtime API, or combined activity spans)
+cuda-xray profile --ncu-csv ncu.csv --nsys-sqlite trace.sqlite --app-wall-receipt workload_wall_receipt.json --chip rtx_5090 --ideal-bytes 67108864 --out profile.json
 
 # Live profiling with explicit CUDA-events fallback when ncu hits ERR_NVGPUCTRPERM
 cuda-xray profile --chip rtx_5090 \

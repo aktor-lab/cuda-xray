@@ -31,6 +31,7 @@ from typing import Any, Callable, Iterator, Sequence
 
 from .chip_profiles import ChipProfile, base_arch, normalize_arch, required_l2_flush_mib, resolve_chip_profile
 from .diff_tester import (
+    TENSOR_HASH_KEYS,
     _canonical_digest,
     build_canonical_spec_manifest,
     reconcile_device_index,
@@ -403,17 +404,36 @@ def evaluate_telemetry_drift(
     missing_slots: list[str] = []
 
     for idx, s in enumerate(samples):
-        c = _finite_pos(s.get("clock_sm_mhz"))
-        p = _finite_pos(s.get("power_w"))
-        t = _finite_pos(s.get("temp_c"))
-        if c is not None:
-            clocks.append(c)
-        if p is not None:
-            powers.append(p)
-        if t is not None:
-            temps.append(t)
-        if c is None or p is None or t is None:
-            missing_slots.append(str(s.get("slot") or f"slot_{idx}"))
+        raw_readings = s.get("telemetry_samples")
+        if isinstance(raw_readings, list) and len(raw_readings) > 0:
+            slot_ok = True
+            for r_obj in raw_readings:
+                if not isinstance(r_obj, dict):
+                    slot_ok = False
+                    break
+                rc = _finite_pos(r_obj.get("clock_sm_mhz"))
+                rp = _finite_pos(r_obj.get("power_w"))
+                rt = _finite_pos(r_obj.get("temp_c"))
+                if rc is None or rp is None or rt is None:
+                    slot_ok = False
+                    break
+                clocks.append(rc)
+                powers.append(rp)
+                temps.append(rt)
+            if not slot_ok:
+                missing_slots.append(str(s.get("slot") or f"slot_{idx}"))
+        else:
+            c = _finite_pos(s.get("clock_sm_mhz"))
+            p = _finite_pos(s.get("power_w"))
+            t = _finite_pos(s.get("temp_c"))
+            if c is not None:
+                clocks.append(c)
+            if p is not None:
+                powers.append(p)
+            if t is not None:
+                temps.append(t)
+            if c is None or p is None or t is None:
+                missing_slots.append(str(s.get("slot") or f"slot_{idx}"))
 
     violations: list[str] = []
     telemetry_complete = len(missing_slots) == 0 and len(samples) > 0
@@ -486,6 +506,7 @@ def _validate_slot_identity(
     *,
     expected_label: str,
     expected_fn: str,
+    expected_binary_sha256: str | None = None,
     expected_sm: str,
     expected_device: dict[str, Any],
     observed_device_sig: tuple[str, int, str] | None,
@@ -500,7 +521,8 @@ def _validate_slot_identity(
     prev_start_s: float | None = None,
     prev_end_s: float | None = None,
     prev_timestamp: float | None = None,
-) -> tuple[list[str], float | None, float | None, float | None, float | None, list[float], tuple[str, int, str] | None, bool]:
+    require_raw_telemetry: bool = False,
+) -> tuple[list[str], float | None, float | None, float | None, float | None, list[float], tuple[str, int, str] | None, bool, dict[str, float] | None]:
     """Strictly require full normalized identity, exact device (name, ordinal, UUID), tested-vs-timed workload match,
     integral counts, per-slot run_nonce, advancing measurement interval, UUID-matched in-window telemetry,
     and valid positive `raw_samples_us`; ALWAYS returns recomputed median from `raw_samples_us` only!
@@ -736,12 +758,31 @@ def _validate_slot_identity(
                     f"{slot}: reported median_us={rep_dur} conflicts with recomputed median(raw_samples_us)={recomputed_med:.6f}"
                 )
 
-    # Validate strict CUDA UUID-matched & complete-acquisition in-window telemetry!
+    # Validate optional/required runner-reported executable binary_sha256 against canonical manifest!
+    if "binary_sha256" in res and res["binary_sha256"] is not None:
+        got_bsha = str(res["binary_sha256"]).strip().lower()
+        if len(got_bsha) != 64 or any(ch not in "0123456789abcdef" for ch in got_bsha):
+            errs.append(f"{slot}: runner reported invalid binary_sha256={res['binary_sha256']!r}")
+        elif expected_binary_sha256 and got_bsha != expected_binary_sha256.lower():
+            errs.append(
+                f"{slot}: runner reported binary_sha256={got_bsha!r} conflicts with manifest {expected_binary_sha256.lower()!r}"
+            )
+    elif require_raw_telemetry and expected_binary_sha256:
+        errs.append(f"{slot}: runner omitted required binary_sha256 under strict raw-telemetry protocol")
+
+    # Validate strict CUDA UUID-matched & complete-acquisition in-window telemetry (ALL intervals, timestamps, & raw readings)!
     telem_block = res.get("telemetry") if isinstance(res.get("telemetry"), dict) else {}
-    has_hw_telem = any(
-        _finite_pos(res.get(tk)) is not None for tk in ("clock_sm_mhz", "power_w", "temp_c")
+    has_raw_samples_field = (
+        "telemetry_samples" in res
+        or (isinstance(telem_block, dict) and "samples" in telem_block)
+    )
+    has_hw_telem = (
+        any(_finite_pos(res.get(tk)) is not None for tk in ("clock_sm_mhz", "power_w", "temp_c"))
+        or has_raw_samples_field
+        or require_raw_telemetry
     )
     telem_provenance_ok = False
+    derived_telem_summary: dict[str, float] | None = None
     if has_hw_telem:
         telem_uuid_fields: dict[str, Any] = {}
         if "telemetry_device_uuid" in res:
@@ -774,14 +815,15 @@ def _validate_slot_identity(
             if has_top_iv
             else (telem_block.get("sample_intervals_s") if has_blk_iv else None)
         )
+        parsed_iv: list[tuple[float, float]] = []
+        bad_iv = False
         if not isinstance(raw_intervals, list) or len(raw_intervals) == 0:
             errs.append(
                 f"{slot}: telemetry omitted required 'telemetry_sample_intervals_s' "
                 "([query_start_s, query_end_s] pairs proving complete acquisition within measured interval)"
             )
+            bad_iv = True
         else:
-            parsed_iv: list[tuple[float, float]] = []
-            bad_iv = False
             for pair in raw_intervals:
                 if not isinstance(pair, (list, tuple)) or len(pair) != 2:
                     errs.append(f"{slot}: telemetry_sample_intervals_s entry must be [start_s, end_s], got {pair!r}")
@@ -795,16 +837,135 @@ def _validate_slot_identity(
                     break
                 parsed_iv.append((t_req, t_ack))
             if not bad_iv and m_start is not None and m_end is not None:
-                in_win = [(a, b) for (a, b) in parsed_iv if m_start <= a <= b <= m_end]
-                if not in_win:
-                    errs.append(
-                        f"{slot}: no telemetry acquisition interval in {parsed_iv} fell wholly within measured interval "
-                        f"[{m_start:.6f}, {m_end:.6f}]"
+                # Require EVERY reported acquisition interval to lie wholly within BOTH [m_start, m_end] AND controller window!
+                out_of_win = [
+                    (a, b) for (a, b) in parsed_iv
+                    if not (
+                        m_start <= a <= b <= m_end
+                        and invocation_start_s - CLOCK_PRECISION_TOLERANCE_S <= a <= b <= invocation_end_s + CLOCK_PRECISION_TOLERANCE_S
                     )
-                elif telem_uuid and (not got_dev_uuid or telem_uuid == got_dev_uuid):
-                    telem_provenance_ok = True
+                ]
+                if out_of_win:
+                    errs.append(
+                        f"{slot}: stale or out-of-window telemetry acquisition interval(s) {out_of_win} outside "
+                        f"measured [{m_start:.6f}, {m_end:.6f}] / controller [{invocation_start_s:.6f}, {invocation_end_s:.6f}]"
+                    )
+                    bad_iv = True
 
-    return errs, cur_start_s, cur_end_s, cur_ts, recomputed_med, parsed_s, got_dev_sig, telem_provenance_ok
+        # Reconcile telemetry_timestamps_s if present
+        raw_ts_list = (
+            res["telemetry_timestamps_s"]
+            if ("telemetry_timestamps_s" in res and res["telemetry_timestamps_s"] is not None)
+            else (telem_block.get("timestamps_s") if isinstance(telem_block, dict) else None)
+        )
+        if raw_ts_list is not None:
+            if not isinstance(raw_ts_list, list) or (parsed_iv and len(raw_ts_list) != len(parsed_iv)):
+                errs.append(f"{slot}: telemetry_timestamps_s length conflicts with telemetry_sample_intervals_s")
+                bad_iv = True
+            elif m_start is not None and m_end is not None:
+                for ts_item in raw_ts_list:
+                    tf = _finite_pos(ts_item)
+                    if tf is None or not (
+                        m_start <= tf <= m_end
+                        and invocation_start_s - CLOCK_PRECISION_TOLERANCE_S <= tf <= invocation_end_s + CLOCK_PRECISION_TOLERANCE_S
+                    ):
+                        errs.append(f"{slot}: stale or invalid telemetry_timestamps_s entry {ts_item!r}")
+                        bad_iv = True
+                        break
+
+        # Strictly validate raw per-reading `telemetry_samples` whenever present OR when `require_raw_telemetry=True`!
+        raw_samples_list = (
+            res["telemetry_samples"]
+            if "telemetry_samples" in res
+            else (telem_block.get("samples") if isinstance(telem_block, dict) and "samples" in telem_block else None)
+        )
+        if has_raw_samples_field or require_raw_telemetry:
+            if not isinstance(raw_samples_list, list) or len(raw_samples_list) == 0:
+                errs.append(f"{slot}: telemetry_samples must be a non-empty list of validated per-reading NVML dicts")
+                bad_iv = True
+            else:
+                if parsed_iv and len(raw_samples_list) != len(parsed_iv):
+                    errs.append(
+                        f"{slot}: len(telemetry_samples)={len(raw_samples_list)} != len(telemetry_sample_intervals_s)={len(parsed_iv)}"
+                    )
+                    bad_iv = True
+                if "telemetry_sample_count" in res and res["telemetry_sample_count"] is not None:
+                    got_sc, sc_err = require_strict_int(res["telemetry_sample_count"], "telemetry_sample_count", min_val=1)
+                    if sc_err is not None or got_sc != len(raw_samples_list):
+                        errs.append(
+                            f"{slot}: telemetry_sample_count={res['telemetry_sample_count']!r} != len(telemetry_samples)={len(raw_samples_list)}"
+                        )
+                        bad_iv = True
+                raw_clks: list[float] = []
+                raw_pwrs: list[float] = []
+                raw_tmps: list[float] = []
+                for idx_r, sr in enumerate(raw_samples_list):
+                    if not isinstance(sr, dict):
+                        errs.append(f"{slot}: telemetry_samples[{idx_r}] must be an object")
+                        bad_iv = True
+                        break
+                    sr_uuid, sr_uerr = reconcile_device_uuid(sr, keys=("uuid", "device_uuid"), required=True, prefix=f"telemetry_samples[{idx_r}].")
+                    if sr_uerr is not None or sr_uuid is None:
+                        errs.append(f"{slot}: {sr_uerr}")
+                        bad_iv = True
+                        break
+                    if got_dev_uuid and sr_uuid != got_dev_uuid:
+                        errs.append(
+                            f"{slot}: telemetry_samples[{idx_r}] uuid={sr_uuid!r} != measured runner device_uuid={got_dev_uuid!r}"
+                        )
+                        bad_iv = True
+                        break
+                    sr_t0 = _finite_pos(sr.get("t_req_s"))
+                    sr_t1 = _finite_pos(sr.get("t_ack_s"))
+                    if sr_t0 is None or sr_t1 is None or sr_t1 < sr_t0:
+                        errs.append(f"{slot}: telemetry_samples[{idx_r}] invalid [t_req_s, t_ack_s]=[{sr.get('t_req_s')!r}, {sr.get('t_ack_s')!r}]")
+                        bad_iv = True
+                        break
+                    if m_start is not None and m_end is not None and not (
+                        m_start <= sr_t0 <= sr_t1 <= m_end
+                        and invocation_start_s - CLOCK_PRECISION_TOLERANCE_S <= sr_t0 <= sr_t1 <= invocation_end_s + CLOCK_PRECISION_TOLERANCE_S
+                    ):
+                        errs.append(
+                            f"{slot}: telemetry_samples[{idx_r}] window [{sr_t0:.6f}, {sr_t1:.6f}] falls outside "
+                            f"measured [{m_start:.6f}, {m_end:.6f}] / controller [{invocation_start_s:.6f}, {invocation_end_s:.6f}]"
+                        )
+                        bad_iv = True
+                        break
+                    if idx_r < len(parsed_iv):
+                        iv0, iv1 = parsed_iv[idx_r]
+                        if abs(iv0 - sr_t0) > 1e-4 or abs(iv1 - sr_t1) > 1e-4:
+                            errs.append(
+                                f"{slot}: telemetry_samples[{idx_r}] interval [{sr_t0}, {sr_t1}] conflicts with telemetry_sample_intervals_s[{idx_r}]=[{iv0}, {iv1}]"
+                            )
+                            bad_iv = True
+                            break
+                    rc = _finite_pos(sr.get("clock_sm_mhz"))
+                    rp = _finite_pos(sr.get("power_w"))
+                    rt = _finite_pos(sr.get("temp_c"))
+                    if rc is None or rp is None or rt is None:
+                        errs.append(f"{slot}: telemetry_samples[{idx_r}] missing finite positive clock_sm_mhz/power_w/temp_c")
+                        bad_iv = True
+                        break
+                    raw_clks.append(rc)
+                    raw_pwrs.append(rp)
+                    raw_tmps.append(rt)
+                if not bad_iv and raw_clks:
+                    d_clk = float(statistics.median(raw_clks))
+                    d_pwr = float(statistics.median(raw_pwrs))
+                    d_tmp = float(max(raw_tmps))
+                    derived_telem_summary = {"clock_sm_mhz": d_clk, "power_w": d_pwr, "temp_c": d_tmp}
+                    for mk, dv in derived_telem_summary.items():
+                        rep_v = _finite_pos(res.get(mk))
+                        if rep_v is not None and abs(rep_v - dv) > max(0.05, 1e-3 * dv):
+                            errs.append(
+                                f"{slot}: reported {mk}={rep_v} conflicts with derived value {dv:.4f} from raw telemetry_samples"
+                            )
+                            bad_iv = True
+
+        if not bad_iv and parsed_iv and telem_uuid and (not got_dev_uuid or telem_uuid == got_dev_uuid):
+            telem_provenance_ok = True
+
+    return errs, cur_start_s, cur_end_s, cur_ts, recomputed_med, parsed_s, got_dev_sig, telem_provenance_ok, derived_telem_summary
 
 
 def run_pick(
@@ -823,6 +984,7 @@ def run_pick(
     alpha: float = 0.05,
     cache_path: Path | str | None = None,
     write_cache: bool = True,
+    require_raw_telemetry: bool = False,
     bench_fn: BenchExecFn | None = None,
     telemetry_fn: TelemetryFn | None = None,
 ) -> dict[str, Any]:
@@ -1105,7 +1267,7 @@ def run_pick(
             w_start_s = time.time()
             res = _invoke_bench(by_label[lbl], w_slot, True, eff_flush_mib, w_nonce)
             w_end_s = time.time()
-            warmup_runs.append({
+            w_rec: dict[str, Any] = {
                 "slot": w_slot,
                 "run_nonce": w_nonce,
                 "variant": lbl,
@@ -1115,7 +1277,25 @@ def run_pick(
                 "warmup_requested": req_warmup,
                 "warmup_executed": res.get("warmup_executed", res.get("warmup")),
                 "prewarm_iters_executed": res.get("prewarm_iters_executed"),
-            })
+            }
+            for wk in ("measurement_start_s", "measurement_end_s", "binary_sha256", "input_digest_sha256", "telemetry_sample_count"):
+                if res.get(wk) is not None:
+                    w_rec[wk] = res[wk]
+            warmup_runs.append(w_rec)
+            # Reject wrong reported executable binary_sha256 even during warmup!
+            if res.get("binary_sha256") is not None:
+                wb_got = str(res["binary_sha256"]).strip().lower()
+                wb_exp = str(manifest_by_label[lbl]["binary_sha256"]).strip().lower()
+                if wb_got != wb_exp:
+                    return _finalize({
+                        "schema": PICK_SCHEMA,
+                        "ok": False,
+                        "status": "REFUSED_RUNNER_MISMATCH",
+                        "spec_id": spec_id,
+                        "sm_arch": norm_sm,
+                        "warmup_runs": warmup_runs,
+                        "errors": [f"{w_slot}: warmup binary_sha256={wb_got!r} conflicts with manifest {wb_exp!r}"],
+                    })
             if res.get("ok") is not True:
                 return _finalize({
                     "schema": PICK_SCHEMA,
@@ -1137,6 +1317,7 @@ def run_pick(
     base_within_drifts: list[float] = []
     base_all_slots: list[float] = []
     observed_l2_bytes_list: list[int] = []
+    observed_cross_slot_hashes: dict[str, str] = {}
 
     prev_start_s: float | None = None
     prev_end_s: float | None = None
@@ -1171,10 +1352,12 @@ def run_pick(
                 parsed_raw_samples,
                 got_dev_sig,
                 telem_prov_ok,
+                derived_telem_summary,
             ) = _validate_slot_identity(
                 res,
                 expected_label=lbl,
                 expected_fn=manifest_by_label[lbl]["function_name"],
+                expected_binary_sha256=manifest_by_label[lbl]["binary_sha256"],
                 expected_sm=norm_sm,
                 expected_device=manifest["device"],
                 observed_device_sig=observed_dev_sig,
@@ -1189,6 +1372,7 @@ def run_pick(
                 prev_start_s=prev_start_s,
                 prev_end_s=prev_end_s,
                 prev_timestamp=prev_timestamp,
+                require_raw_telemetry=require_raw_telemetry,
             )
             if slot_errs or recomputed_med is None or got_dev_sig is None:
                 return _finalize({
@@ -1261,6 +1445,46 @@ def run_pick(
                     ],
                 })
 
+            # Enforce exact deployment tensor byte-hash binding against receipt AND across ALL arms/slots!
+            th_errs: list[str] = []
+            req_th = receipt_obj.get("deployment_tensor_hashes")
+            if isinstance(req_th, dict) and req_th:
+                for tk, exp_v in req_th.items():
+                    got_v = str(res.get(tk) or "").strip().lower()
+                    if not got_v:
+                        th_errs.append(f"{slot}: bench runner omitted required tensor hash {tk!r} (expected {exp_v!r})")
+                    elif got_v != str(exp_v).strip().lower():
+                        th_errs.append(f"{slot}: bench runner {tk}={got_v!r} conflicts with diff-tested {exp_v!r}")
+            # Cross-slot & cross-arm tensor/input hash consistency (rejects different arm input hashes!)
+            for tk in TENSOR_HASH_KEYS:
+                if res.get(tk) is not None:
+                    gv = str(res[tk]).strip().lower()
+                    if len(gv) != 64 or any(ch not in "0123456789abcdef" for ch in gv):
+                        th_errs.append(f"{slot}: invalid {tk}={res[tk]!r} (expected 64-hex sha256)")
+                    elif tk in observed_cross_slot_hashes and observed_cross_slot_hashes[tk] != gv:
+                        th_errs.append(
+                            f"{slot}: inconsistent cross-arm {tk}={gv!r} vs earlier {observed_cross_slot_hashes[tk]!r}"
+                        )
+                    else:
+                        observed_cross_slot_hashes[tk] = gv
+                elif tk in observed_cross_slot_hashes:
+                    th_errs.append(
+                        f"{slot}: omitted {tk!r} reported by earlier slots (expected {observed_cross_slot_hashes[tk]!r})"
+                    )
+            if th_errs:
+                return _finalize({
+                    "schema": PICK_SCHEMA,
+                    "ok": False,
+                    "status": "REFUSED_RUNNER_MISMATCH",
+                    "spec_id": spec_id,
+                    "sm_arch": norm_sm,
+                    "cold_l2_verified": False,
+                    "warmup_runs": warmup_runs,
+                    "execution_order": execution_order,
+                    "raw_samples": raw_samples,
+                    "errors": th_errs,
+                })
+
             # Retain complete raw per-reading telemetry provenance, controller windows, and warmup details
             telem_blk = res.get("telemetry") if isinstance(res.get("telemetry"), dict) else {}
             raw_telem_intervals = (
@@ -1317,14 +1541,31 @@ def run_pick(
                 "warmup_executed": res.get("warmup_executed", int(res["warmup"])),
                 "prewarm_iters_executed": res.get("prewarm_iters_executed"),
                 "iters": int(res["iters"]),
-                "clock_sm_mhz": _finite_pos(res.get("clock_sm_mhz")),
+                "clock_sm_mhz": (
+                    derived_telem_summary["clock_sm_mhz"]
+                    if derived_telem_summary is not None
+                    else _finite_pos(res.get("clock_sm_mhz"))
+                ),
                 "clock_mem_mhz": _finite_pos(res.get("clock_mem_mhz")),
-                "power_w": _finite_pos(res.get("power_w")),
-                "temp_c": _finite_pos(res.get("temp_c")),
+                "power_w": (
+                    derived_telem_summary["power_w"]
+                    if derived_telem_summary is not None
+                    else _finite_pos(res.get("power_w"))
+                ),
+                "temp_c": (
+                    derived_telem_summary["temp_c"]
+                    if derived_telem_summary is not None
+                    else _finite_pos(res.get("temp_c"))
+                ),
                 "runner_raw_samples_us": parsed_raw_samples,
             }
+            if res.get("binary_sha256") is not None:
+                sample_rec["binary_sha256"] = str(res["binary_sha256"]).strip().lower()
             if res.get("input_digest_sha256") is not None:
                 sample_rec["input_digest_sha256"] = str(res["input_digest_sha256"])
+            for tk in TENSOR_HASH_KEYS:
+                if res.get(tk) is not None:
+                    sample_rec[tk] = str(res[tk]).strip().lower()
             raw_samples.append(sample_rec)
 
         for lbl in labels:

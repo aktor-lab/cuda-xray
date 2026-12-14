@@ -512,14 +512,40 @@ def _merge_proven_alias_map(wm: dict[str, Any], target_id: str, aliases: Sequenc
     return changed
 
 
+_ANON_TU_STRIP_RE = re.compile(r"\(\s*anonymous\s+namespace\s+\[tu:[A-Za-z0-9_]+\]\s*\)")
+
+
+def _strip_anon_tu_tag(canon_id: str) -> str:
+    return _ANON_TU_STRIP_RE.sub("(anonymous namespace)", str(canon_id or ""))
+
+
+def _attempt_effective_target(attempt: dict[str, Any], wm_fallback: str = "") -> tuple[str, str | None]:
+    """Resolve an attempt's canonical target, safely migrating pre-TU legacy records via their original mangled `requested_target`.
+
+    Returns `(effective_target, legacy_stored_spelling_or_None)`.
+    """
+    stored_raw = str(attempt.get("canonical_target") or attempt.get("target") or wm_fallback or "").strip()
+    stored_t = canonical_kernel_id(stored_raw) if stored_raw else ""
+    req_raw = str(attempt.get("requested_target") or "").strip()
+    if req_raw.startswith("_Z"):
+        req_t = canonical_kernel_id(req_raw)
+        if req_t and req_t != stored_t and "[tu:" in req_t and _strip_anon_tu_tag(req_t) == stored_t:
+            return req_t, stored_t
+    return stored_t, None
+
+
 def _world_model_known_targets(wm: dict[str, Any]) -> tuple[set[str], set[str]]:
     """Return `(attempt_targets, all_known_targets)` for a validated world-model dict."""
-    attempt_targets: set[str] = {
-        canonical_kernel_id(str(a.get("canonical_target") or a.get("target") or wm.get("target") or ""))
-        for a in (wm.get("attempts") or [])
-        if str(a.get("canonical_target") or a.get("target") or wm.get("target") or "").strip()
-    }
-    all_targets: set[str] = set(attempt_targets)
+    wm_fb = str(wm.get("target") or "")
+    attempt_targets: set[str] = set()
+    all_targets: set[str] = set()
+    for a in (wm.get("attempts") or []):
+        eff_t, legacy_t = _attempt_effective_target(a, wm_fallback=wm_fb)
+        if eff_t:
+            attempt_targets.add(eff_t)
+            all_targets.add(eff_t)
+        if legacy_t:
+            all_targets.add(legacy_t)
     if wm.get("canonical_target"):
         all_targets.add(canonical_kernel_id(str(wm["canonical_target"])))
     elif wm.get("target"):
@@ -585,10 +611,13 @@ def _build_effective_alias_graph(
             for mt in (vv or []):
                 _add_verified_binding(str(vk), str(mt))
 
+    wm_fb = str(wm.get("target") or "")
     for a in (wm.get("attempts") or []):
-        rt = str(a.get("canonical_target") or a.get("target") or wm.get("target") or "").strip()
+        eff_rt, legacy_rt = _attempt_effective_target(a, wm_fallback=wm_fb)
+        if legacy_rt and eff_rt:
+            _add_verified_binding(legacy_rt, eff_rt)
         for al in (a.get("proven_aliases") or []):
-            _add_link(str(al), rt)
+            _add_link(str(al), eff_rt)
 
     for e in source_entries:
         ecid = _entry_canonical_id(e)
@@ -1090,6 +1119,22 @@ def _resolve_query_against_sources(
             continue
         group_verified_spellings.add(vk)
 
+    # Guard against uncertain legacy un-migrated `(anonymous namespace)` attempts (without mangled requested_target)
+    # when resolving a TU-qualified `[tu:...]` target: never silently drop unattributed anonymous-namespace failures!
+    if check_history_attribution and "[tu:" in eff_target:
+        stripped_eff = _strip_anon_tu_tag(eff_target)
+        if stripped_eff != eff_target and stripped_eff in attempt_targets and stripped_eff not in group_verified_spellings:
+            return _result(
+                resolved_target=eff_target,
+                is_ambiguous=True,
+                conflict_note=(
+                    f"Uncertain legacy anonymous-namespace attempt history under {stripped_eff!r} "
+                    f"(missing original mangled requested_target) cannot be safely attributed or ignored for {eff_target!r}"
+                ),
+                matched_by_source=matched_by_source,
+                status_by_source=status_by_source,
+            )
+
     source_proven_aliases: set[str] = set()
     source_proven_alias_links: list[tuple[str, str]] = []
     seen_links: set[tuple[str, str]] = set()
@@ -1292,9 +1337,10 @@ def record_attempt(
 
         # 3. Validate duplicate attempt ID BEFORE mutating alias map or disk!
         verified_set = set(res["verified_spellings"])
+        wm_fb = str(wm.get("target") or "")
         for existing in wm["attempts"]:
-            ex_t = canonical_kernel_id(str(existing.get("canonical_target") or existing.get("target") or wm.get("target") or ""))
-            if str(existing.get("id")) == aid and (ex_t == eff_id or ex_t in verified_set):
+            ex_t, ex_leg = _attempt_effective_target(existing, wm_fallback=wm_fb)
+            if str(existing.get("id")) == aid and (ex_t == eff_id or ex_t in verified_set or (ex_leg and ex_leg in verified_set)):
                 raise ValueError(f"Duplicate attempt_id {aid!r} for target {eff_id!r}")
 
         eff_head = _strip_param_list(eff_id)
@@ -1364,17 +1410,18 @@ def count_failed_structural_attempts(
     allow_head = bool(include_bare_head and ctarget and head and head != ctarget)
 
     cnt = 0
+    wm_fb = str(wm.get("target") or "")
     for a in wm.get("attempts") or []:
         if str(a.get("kind") or "structural").lower() != "structural":
             continue
         if str(a.get("status") or "").upper() not in failed_states:
             continue
-        rec_t = canonical_kernel_id(str(a.get("canonical_target") or a.get("target") or wm.get("target") or ""))
+        rec_t, rec_legacy = _attempt_effective_target(a, wm_fallback=wm_fb)
         if not ctarget:
             cnt += 1
             continue
-        # Verified SQLite/ELF demangled <-> mangled spelling equivalence takes precedence over string inequality
-        if rec_t in verified_set:
+        # Verified SQLite/ELF demangled <-> mangled spelling equivalence (and migrated legacy TU symbols)
+        if rec_t in verified_set or (rec_legacy is not None and (rec_legacy == ctarget or rec_legacy in verified_set)):
             cnt += 1
             continue
         rec_has_params = _split_trailing_param_list(rec_t)[1] is not None
@@ -1768,6 +1815,11 @@ def build_dossier(
     hypothesis: str = "",
     hypothesis_class: str = "structural",
     sol_headroom_strict: bool = False,
+    require_same_run_e2e: bool = False,
+    target_grid: Sequence[int] | None = None,
+    target_block: Sequence[int] | None = None,
+    target_smem: int | None = None,
+    target_calls: int | None = None,
     max_bytes: int = STRICT_MAX_DOSSIER_BYTES,
 ) -> dict[str, Any]:
     """Combine matched SASS/PTX analysis, matched profiler stalls/SOL, arch menu, and hard pre-gate into a <15 KB dossier."""
@@ -1926,20 +1978,108 @@ def build_dossier(
     eff_sol_bw = sol_bw_pct if sol_bw_pct is not None else (matched_km.get("sol_bw_pct") if matched_km else None)
     eff_sol_sm = sol_compute_pct if sol_compute_pct is not None else (matched_km.get("sol_compute_pct") if matched_km else None)
     eff_overlap = overlap_ratio
-    eff_app_e2e_share = e2e_share_pct
+    eff_app_e2e_share: float | None = None if require_same_run_e2e else e2e_share_pct
     eff_gpu_span_share: float | None = None
+    e2e_evidence_errors: list[str] = []
+    target_geometry_gate: dict[str, Any] | None = None
+
+    if require_same_run_e2e and e2e_share_pct is not None:
+        e2e_evidence_errors.append(
+            "Manual --e2e-share-pct override is prohibited under --require-same-run-e2e; supply verified same-run SQLite profile evidence."
+        )
+
     if matched_tl is not None:
         if matched_tl.get("gpu_span_share_pct") is not None:
             eff_gpu_span_share = matched_tl["gpu_span_share_pct"]
         elif tl_gpu_span_established and matched_tl.get("exclusive_share_pct") is not None:
             eff_gpu_span_share = matched_tl["exclusive_share_pct"]
-        if eff_app_e2e_share is None and tl_whole_app_e2e_established:
-            if matched_tl.get("app_e2e_share_pct") is not None:
-                eff_app_e2e_share = matched_tl["app_e2e_share_pct"]
-                eff_overlap = None
-            elif matched_tl.get("exclusive_share_pct") is not None:
-                eff_app_e2e_share = matched_tl["exclusive_share_pct"]
-                eff_overlap = None
+
+        if eff_app_e2e_share is None and tl_whole_app_e2e_established and isinstance(tl, dict):
+            # Recompute verified app_e2e_share_pct directly from matched exclusive_us / app_wall_us;
+            # NEVER fall back to GPU-only exclusive_share_pct, and reject invalid/shorter app_wall_us!
+            raw_app_wall_us = tl.get("app_wall_us")
+            raw_excl_us = matched_tl.get("exclusive_us")
+            raw_reported_app_share = matched_tl.get("app_e2e_share_pct")
+            if (
+                raw_app_wall_us is None or isinstance(raw_app_wall_us, bool)
+                or not isinstance(raw_app_wall_us, (int, float))
+                or not math.isfinite(float(raw_app_wall_us)) or float(raw_app_wall_us) <= 0.0
+            ):
+                e2e_evidence_errors.append("Timeline claims whole_application_e2e_established but lacks valid positive app_wall_us.")
+            else:
+                aw_f = float(raw_app_wall_us)
+                for span_k in ("wall_span_us", "runtime_api_span_us", "combined_activity_span_us"):
+                    sv = tl.get(span_k)
+                    if sv is not None and not isinstance(sv, bool) and aw_f < float(sv):
+                        e2e_evidence_errors.append(
+                            f"Timeline app_wall_us ({aw_f:.3f} us) is shorter than observed {span_k} ({float(sv):.3f} us)."
+                        )
+                if raw_excl_us is None or isinstance(raw_excl_us, bool) or not isinstance(raw_excl_us, (int, float)) or float(raw_excl_us) < 0.0:
+                    e2e_evidence_errors.append("Matched timeline row lacks valid non-negative exclusive_us; refusing GPU-span substitution.")
+                elif raw_reported_app_share is None or isinstance(raw_reported_app_share, bool):
+                    e2e_evidence_errors.append("Matched timeline row omitted app_e2e_share_pct; refusing fallback to GPU-only exclusive_share_pct.")
+                else:
+                    recomputed_sym_share = 100.0 * float(raw_excl_us) / aw_f
+                    if abs(float(raw_reported_app_share) - recomputed_sym_share) > 0.05:
+                        e2e_evidence_errors.append(
+                            f"Matched timeline app_e2e_share_pct ({float(raw_reported_app_share):.4f}%) conflicts with "
+                            f"recomputed exclusive_us/app_wall_us ({recomputed_sym_share:.4f}%)."
+                        )
+                    elif not e2e_evidence_errors:
+                        eff_app_e2e_share = recomputed_sym_share
+                        eff_overlap = None
+
+    has_target_geom_req = any(x is not None for x in (target_grid, target_block, target_smem, target_calls))
+    if has_target_geom_req:
+        want_grid = [int(x) for x in target_grid] if target_grid is not None else None
+        want_block = [int(x) for x in target_block] if target_block is not None else None
+        want_smem = int(target_smem) if target_smem is not None else None
+        want_calls = int(target_calls) if target_calls is not None else None
+        if matched_tl is None or not isinstance(matched_tl.get("geometries"), list) or not matched_tl["geometries"]:
+            e2e_evidence_errors.append("Target-geometry gate requested, but matched SQLite timeline row has no per-geometry records.")
+        elif eff_app_e2e_share is None or not isinstance(tl, dict) or tl.get("app_wall_us") is None:
+            e2e_evidence_errors.append("Target-geometry gate requires verified same-run whole-application E2E timeline.")
+        else:
+            aw_f = float(tl["app_wall_us"])
+            matches = []
+            for g in matched_tl["geometries"]:
+                if want_grid is not None and list(g.get("grid") or []) != want_grid:
+                    continue
+                if want_block is not None and list(g.get("block") or []) != want_block:
+                    continue
+                if want_smem is not None and int(g.get("dynamic_shared_mem_bytes", g.get("shared_mem_bytes", -1))) != want_smem:
+                    continue
+                if want_calls is not None and int(g.get("calls", -1)) != want_calls:
+                    continue
+                matches.append(g)
+            if len(matches) != 1:
+                e2e_evidence_errors.append(
+                    f"Target-geometry gate requires exactly 1 unique matching geometry "
+                    f"(grid={want_grid}, block={want_block}, smem={want_smem}, calls={want_calls}), found {len(matches)}."
+                )
+            else:
+                mg = matches[0]
+                g_excl = mg.get("exclusive_us")
+                if g_excl is None or isinstance(g_excl, bool) or not isinstance(g_excl, (int, float)) or float(g_excl) < 0.0:
+                    e2e_evidence_errors.append("Target geometry lacks exclusive_us attribution; refusing summed total_us.")
+                else:
+                    geom_share = 100.0 * float(g_excl) / aw_f
+                    target_geometry_gate = {
+                        "grid": mg.get("grid"),
+                        "block": mg.get("block"),
+                        "device_id": mg.get("device_id"),
+                        "dynamic_shared_mem_bytes": mg.get("dynamic_shared_mem_bytes"),
+                        "calls": mg.get("calls"),
+                        "exclusive_us": float(g_excl),
+                        "total_us": float(mg.get("total_us") or 0.0),
+                        "overlap_detected": bool(mg.get("overlap_detected", False)),
+                        "symbol_app_e2e_share_pct": round(eff_app_e2e_share, 4),
+                        "geometry_app_e2e_share_pct": round(geom_share, 4),
+                        "passed_2pct_gate": bool(geom_share >= DEFAULT_E2E_SHARE_MIN_PCT and eff_app_e2e_share >= DEFAULT_E2E_SHARE_MIN_PCT),
+                    }
+                    # Require BOTH target geometry AND full symbol to clear >= 2% E2E share!
+                    eff_app_e2e_share = min(eff_app_e2e_share, geom_share)
+
     eff_host_gap = host_gap_pct if host_gap_pct is not None else (tl.get("host_gap_pct") if (isinstance(tl, dict) and tl.get("ok") is not False) else None)
 
     if (
@@ -1971,6 +2111,22 @@ def build_dossier(
             "max_failed_attempts": HARD_MAX_FAILED_STRUCTURAL_ATTEMPTS,
             "warnings": [],
         }
+    elif e2e_evidence_errors:
+        gate = {
+            "passed": False,
+            "status": "BLOCK_MISSING_EVIDENCE",
+            "reason": "Pre-gate blocked on invalid/missing same-run E2E evidence: " + "; ".join(e2e_evidence_errors),
+            "max_sol_pct": None,
+            "sol_headroom_pct": None,
+            "share_scope": "gpu_trace_span_diagnostic_only" if eff_gpu_span_share is not None else "unmeasured",
+            "gpu_trace_span_established": eff_gpu_span_share is not None,
+            "whole_application_e2e_established": False,
+            "gpu_span_share_pct": round(eff_gpu_span_share, 4) if eff_gpu_span_share is not None else None,
+            "e2e_share_pct": None,
+            "failed_structural_attempts": failed_attempts,
+            "max_failed_attempts": HARD_MAX_FAILED_STRUCTURAL_ATTEMPTS,
+            "warnings": list(e2e_evidence_errors),
+        }
     else:
         gate = evaluate_pre_gate(
             sol_bw_pct=eff_sol_bw,
@@ -1982,6 +2138,8 @@ def build_dossier(
             sol_headroom_strict=sol_headroom_strict,
             hypothesis_class=hypothesis_class,
         )
+    if target_geometry_gate is not None:
+        gate["target_geometry_gate"] = target_geometry_gate
 
     stalls = (matched_km.get("top_stalls") if matched_km else None) or []
     sm_count = chip_prof.sm_count if chip_prof else None
