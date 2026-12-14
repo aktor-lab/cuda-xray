@@ -492,15 +492,13 @@ def _build_effective_alias_graph(
     source_entries: Sequence[dict[str, Any]] = (),
     extra_target: str = "",
     extra_aliases: Sequence[str] | set[str] = (),
-) -> tuple[dict[str, set[str]], dict[str, set[str]]]:
-    """Build combined explicit alias graph from `wm['proven_alias_map']`, attempt aliases, and current source entries.
+) -> tuple[dict[str, set[str]], dict[str, set[str]], set[str]]:
+    """Build transitive explicit alias graph from `wm['proven_alias_map']`, attempt aliases, and current source entries.
 
-    Returns `(raw_targets_by_alias, resolved_targets_by_alias)`:
+    Returns `(raw_targets_by_alias, resolved_targets_by_alias, cyclic_aliases)`:
       - Parameterless heads (`ak == _strip_param_list(target)`) and self-aliases are never treated as explicit aliases.
-      - Each raw target `t` that is a parameterless head `H` expands to `overloads_of_head(H)`:
-          * 1 overload -> uniquely attributable to that single overload
-          * >1 overloads -> expands to all of them (marking the alias ambiguous across all overloads of `H`)
-          * 0 overloads -> stays `H`.
+      - Follows explicit alias edges transitively (`a -> b -> c -> foo(int*)`) and expands parameterless heads
+        (`H -> overloads_of_head(H)`) to terminal concrete targets while detecting cycles conservatively.
     """
     raw_by_alias: dict[str, set[str]] = {}
 
@@ -534,31 +532,52 @@ def _build_effective_alias_graph(
         for al in extra_aliases:
             _add_link(str(al), extra_target)
 
-    # Index overloads by complete head across ALL known targets
+    # Index overloads by complete head across ALL known targets (including raw alias endpoints)
+    universe: set[str] = set(all_targets)
+    for ak, raw_ts in raw_by_alias.items():
+        universe.add(ak)
+        universe.update(raw_ts)
+
     overloads_by_head: dict[str, set[str]] = {}
-    for wt in all_targets:
+    for wt in universe:
         if not wt:
             continue
         wh = _strip_param_list(wt)
         if wh and wt != wh:
             overloads_by_head.setdefault(wh, set()).add(wt)
 
-    resolved_by_alias: dict[str, set[str]] = {}
-    for ak, raw_ts in raw_by_alias.items():
-        res_ts: set[str] = set()
-        for t in raw_ts:
-            th = _strip_param_list(t)
-            if t != th:
-                res_ts.add(t)
-            else:
-                ovs = overloads_by_head.get(th)
-                if ovs:
-                    res_ts.update(ovs)
-                else:
-                    res_ts.add(t)
-        resolved_by_alias[ak] = res_ts
+    def _resolve_node(node: str, visiting: frozenset[str]) -> tuple[set[str], bool]:
+        # Concrete full overload signature is always a terminal identity
+        nh = _strip_param_list(node)
+        if node != nh:
+            return {node}, False
+        if node in visiting:
+            return set(), True
 
-    return raw_by_alias, resolved_by_alias
+        next_visiting = visiting | {node}
+        ovs = overloads_by_head.get(nh, set())
+        aliased = raw_by_alias.get(node, set())
+        if not ovs and not aliased:
+            return {node}, False
+
+        terminals: set[str] = set(ovs)
+        has_cycle = False
+        for nxt in aliased:
+            sub_terms, sub_cyc = _resolve_node(nxt, next_visiting)
+            terminals.update(sub_terms)
+            if sub_cyc:
+                has_cycle = True
+        return terminals, has_cycle
+
+    resolved_by_alias: dict[str, set[str]] = {}
+    cyclic_aliases: set[str] = set()
+    for ak in raw_by_alias:
+        terms, cyc = _resolve_node(ak, frozenset())
+        resolved_by_alias[ak] = terms
+        if cyc:
+            cyclic_aliases.add(ak)
+
+    return raw_by_alias, resolved_by_alias, cyclic_aliases
 
 
 def reconcile_world_model_target(
@@ -572,12 +591,12 @@ def reconcile_world_model_target(
 
     Resolves one target using ALL current source rows AND `world_model.json` history:
       1. Keeps exact overload signatures distinct (never transfers evidence or failures between exact overloads).
-      2. Groups uniquely attributable complete parameterless heads (global `foo`, namespace `one::foo`,
-         anonymous namespace, template `foo<float>`, qualified template `ns::foo<float>`) AND explicitly
-         proven aliases (including aliases linked to a uniquely attributable head) in BOTH directions.
-      3. Blocks unresolved shorthand/head/alias ambiguity; excludes ambiguous aliases from exact-overload
-         comparisons when no historical attempt was recorded under the alias, and fails closed conservatively
-         whenever historical attempts exist under an ambiguous head or alias.
+      2. Follows unique explicit alias chains transitively (`a -> b -> foo(int*)`) and groups uniquely
+         attributable complete parameterless heads (`foo`, `one::foo`, `(anonymous namespace)::foo`,
+         `foo<float>`, `ns::foo<float>`) in BOTH directions.
+      3. Blocks unresolved shorthand/head/alias ambiguity and alias cycles; excludes ambiguous/cyclic aliases
+         from exact-overload comparisons when no historical attempt was recorded under the alias, and fails
+         closed conservatively whenever historical attempts exist under an ambiguous/cyclic head or alias.
     Returns `(resolved_target, group_aliases, include_head_match, is_ambiguous, conflict_note)`.
     """
     eff_target = canonical_kernel_id(target_id)
@@ -592,7 +611,7 @@ def reconcile_world_model_target(
     def _overloads_of_head(head: str) -> set[str]:
         return {wt for wt in all_targets if wt and wt != head and _strip_param_list(wt) == head}
 
-    raw_by_alias, resolved_by_alias = _build_effective_alias_graph(
+    raw_by_alias, resolved_by_alias, cyclic_aliases = _build_effective_alias_graph(
         wm,
         all_targets=all_targets,
         source_entries=source_entries,
@@ -600,7 +619,7 @@ def reconcile_world_model_target(
         extra_aliases=source_aliases,
     )
 
-    # Step 1: Resolve queried target `eff_target` if it is a parameterless head OR an explicit alias
+    # Step 1: Resolve queried target `eff_target` if it is a parameterless head OR an explicit alias (transitively)
     is_paramless = _split_trailing_param_list(eff_target)[1] is None
     direct_head_ovs = _overloads_of_head(eff_target) if is_paramless else set()
     if is_paramless and direct_head_ovs:
@@ -614,8 +633,16 @@ def reconcile_world_model_target(
             )
         eff_target = next(iter(direct_head_ovs))
     elif eff_target in resolved_by_alias:
+        if eff_target in cyclic_aliases:
+            return (
+                eff_target,
+                set(),
+                False,
+                True,
+                f"Cyclic or unresolved proven alias chain for {eff_target!r}",
+            )
         mapped = sorted(resolved_by_alias[eff_target])
-        if len(mapped) > 1:
+        if len(mapped) != 1:
             return (
                 eff_target,
                 set(),
@@ -623,8 +650,7 @@ def reconcile_world_model_target(
                 True,
                 f"Ambiguous proven alias {eff_target!r} maps to multiple targets {mapped}",
             )
-        if len(mapped) == 1:
-            eff_target = mapped[0]
+        eff_target = mapped[0]
 
     # Step 2: Determine attributable head & alias equivalence group for `eff_target`
     resolved_head = _strip_param_list(eff_target)
@@ -634,10 +660,16 @@ def reconcile_world_model_target(
 
     include_head_match = False
     if resolved_head and eff_target != resolved_head:
-        head_linked_aliases_with_attempts = {
-            ak for ak, raw_ts in raw_by_alias.items()
-            if resolved_head in raw_ts and ak in attempt_targets
-        }
+        # Check if any alias reaches `resolved_head` (directly or transitively) AND has historical attempts
+        aliases_reaching_head: set[str] = set()
+        frontier = {resolved_head}
+        while frontier:
+            cur = frontier.pop()
+            for ak, raw_ts in raw_by_alias.items():
+                if cur in raw_ts and ak not in aliases_reaching_head:
+                    aliases_reaching_head.add(ak)
+                    frontier.add(ak)
+        head_linked_aliases_with_attempts = aliases_reaching_head & attempt_targets
         if len(head_ovs) == 1:
             include_head_match = True
         elif len(head_ovs) > 1:
@@ -651,22 +683,22 @@ def reconcile_world_model_target(
                     f"cannot be attributed uniquely across multiple overloads {sorted(head_ovs)}",
                 )
 
-    # Step 3: Collect uniquely attributable explicit aliases for `eff_target`; exclude ambiguous aliases
-    #         unless historical attempts were recorded under that ambiguous alias (conservative fail-closed).
+    # Step 3: Collect uniquely attributable explicit aliases for `eff_target` (transitively);
+    #         exclude ambiguous/cyclic aliases unless historical attempts were recorded under them.
     group_aliases: set[str] = set()
     for ak, res_ts in resolved_by_alias.items():
         if ak == eff_target or ak == resolved_head:
             continue
         if eff_target not in res_ts:
             continue
-        if len(res_ts) > 1:
+        if ak in cyclic_aliases or len(res_ts) > 1:
             if ak in attempt_targets:
                 return (
                     eff_target,
                     set(),
                     False,
                     True,
-                    f"Ambiguous historical attempts under proven alias {ak!r} cannot be attributed uniquely across {sorted(res_ts)}",
+                    f"Ambiguous or cyclic historical attempts under proven alias {ak!r} cannot be attributed uniquely across {sorted(res_ts)}",
                 )
             continue
         group_aliases.add(ak)
@@ -1154,52 +1186,41 @@ def _match_kernel_entry(entries: Sequence[dict[str, Any]], kernel_name: str) -> 
         return None, "missing"
     ctarget = canonical_kernel_id(raw_target)
 
-    # Pass 1: exact raw symbol or validated proven alias match (case-sensitive)
-    def _has_exact_or_alias(e: dict[str, Any]) -> bool:
-        if str(e.get("kernel") or "").strip() == raw_target:
+    # Pass 1+2 unified: collect ALL rows matching exact raw symbol, lossless canonical C++ overload signature
+    # (`foo(int*)` == `_Z3fooPi`), OR validated proven alias — NEVER let a literal spelling short-circuit past
+    # a duplicate mangled/demangled row with the same canonical signature!
+    def _matches_direct_canon_or_alias(e: dict[str, Any]) -> bool:
+        raw_k = str(e.get("kernel") or "").strip()
+        e_cid = _entry_canonical_id(e)
+        if raw_k == raw_target or (ctarget and e_cid == ctarget):
             return True
         aliases = e.get("proven_aliases")
         if isinstance(aliases, (list, tuple, set)):
-            e_cid = _entry_canonical_id(e)
             for al in aliases:
-                if str(al).strip() == raw_target and _is_valid_proven_alias(e_cid, str(al)):
+                s_al = str(al).strip()
+                if not s_al or not _is_valid_proven_alias(e_cid, s_al):
+                    continue
+                if s_al == raw_target or (ctarget and canonical_kernel_id(s_al) == ctarget):
                     return True
         return False
 
-    exact = [e for e in entries if _has_exact_or_alias(e)]
-    if len(exact) > 1:
+    direct = [e for e in entries if _matches_direct_canon_or_alias(e)]
+    if len(direct) > 1:
         return None, "ambiguous"
-    if len(exact) == 1:
+    if len(direct) == 1:
         # If target is parameterless (e.g. `foo`, `one::foo`, `foo<float>`) and ANY other row in the
         # same source is an overload sharing that exact head, fail closed as ambiguous so a bare row
         # can NEVER shadow or authorize a saturated overload!
         if _split_trailing_param_list(ctarget)[1] is None:
             other_head_overloads = [
                 other for other in entries
-                if other is not exact[0]
+                if other is not direct[0]
                 and _entry_canonical_id(other) != ctarget
                 and _strip_param_list(_entry_canonical_id(other)) == ctarget
             ]
             if other_head_overloads:
                 return None, "ambiguous"
-        return exact[0], "matched"
-
-    # Pass 2: lossless complete C++ overload signature match (proven mangled<->demangled equivalence via c++filt,
-    # preserving anonymous/named namespaces, template args, parameter types, and exact case)
-    canon = [e for e in entries if _entry_canonical_id(e) == ctarget]
-    if len(canon) > 1:
-        return None, "ambiguous"
-    if len(canon) == 1:
-        if _split_trailing_param_list(ctarget)[1] is None:
-            other_head_overloads = [
-                other for other in entries
-                if other is not canon[0]
-                and _entry_canonical_id(other) != ctarget
-                and _strip_param_list(_entry_canonical_id(other)) == ctarget
-            ]
-            if other_head_overloads:
-                return None, "ambiguous"
-        return canon[0], "matched"
+        return direct[0], "matched"
 
     # Pass 3: ONLY when target is a bare unqualified identifier (no `::`, `<`, `(`, not `_Z...`),
     # allow matching a SINGLE unambiguous global unqualified kernel with that exact case-sensitive name.
@@ -1477,6 +1498,44 @@ def build_dossier(
                     source_entries=all_source_entries,
                 )
                 all_valid_aliases = set(reconciled_aliases)
+
+                # Reconcile ALL equivalent rows (exact canonical signature + uniquely attributable explicit aliases)
+                # inside EVERY current source BEFORE using metrics — block duplicate/conflicting rows regardless of
+                # query spelling, row order, or history!
+                if not wm_ambiguous:
+                    equiv_names = {resolved_canonical_kernel} | set(all_valid_aliases)
+                    source_groups: list[tuple[str, Sequence[dict[str, Any]]]] = []
+                    if analysis and analysis.get("ok") is not False and isinstance(analysis.get("kernels"), list):
+                        source_groups.append(("analysis", analysis["kernels"]))
+                    if isinstance(km_root, dict) and km_root.get("ok") is not False:
+                        if isinstance(km_root.get("kernels"), list):
+                            source_groups.append(("ncu", km_root["kernels"]))
+                        elif km_root.get("kernel"):
+                            source_groups.append(("ncu", [km_root]))
+                    if isinstance(tl, dict) and tl.get("ok") is not False and isinstance(tl.get("top_kernels"), list):
+                        source_groups.append(("timeline", tl["top_kernels"]))
+                    for src_lbl, rows in source_groups:
+                        equiv_rows: list[dict[str, Any]] = []
+                        for row in rows:
+                            rcid = _entry_canonical_id(row)
+                            if rcid in equiv_names:
+                                equiv_rows.append(row)
+                                continue
+                            row_als = {
+                                canonical_kernel_id(str(al))
+                                for al in (row.get("proven_aliases") or [])
+                                if str(al).strip() and _is_valid_proven_alias(rcid, str(al))
+                            }
+                            if row_als & equiv_names:
+                                equiv_rows.append(row)
+                        if len(equiv_rows) > 1:
+                            row_names = [str(r.get("kernel") or r.get("short_name") or "") for r in equiv_rows]
+                            wm_ambiguous = True
+                            wm_conflict_note = (
+                                f"Conflicting/duplicate equivalent rows in {src_lbl} for resolved kernel "
+                                f"{resolved_canonical_kernel!r}: {row_names}"
+                            )
+                            break
 
             failed_attempts = count_failed_structural_attempts(
                 wm,

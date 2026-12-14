@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import ast
 from datetime import datetime, timezone
+import functools
 import hashlib
 import json
 import math
@@ -1175,6 +1176,31 @@ def _eval_element_expr(expr: str | int, shape: dict[str, Any]) -> int:
 
 # --------------------------------------------------------------------------- Main Differential Test Engine
 
+@functools.lru_cache(maxsize=64)
+def _expected_case_input_hashes(
+    shape_json: str,
+    inputs_json: str,
+    seed_base: int,
+    c_idx: int,
+) -> dict[str, str]:
+    """Deterministically re-derive exact manifest input SHA-256 hashes for case `c_idx`."""
+    shape = json.loads(shape_json)
+    input_specs = json.loads(inputs_json)
+    out: dict[str, str] = {}
+    for i_idx, ispec in enumerate(input_specs):
+        iname = str(ispec["name"])
+        idtype = str(ispec["dtype"])
+        ielems = _eval_element_expr(ispec["elements"], shape)
+        buf = generate_deterministic_buffer(
+            ielems,
+            idtype,
+            seed=int(seed_base) + int(c_idx) * 97 + i_idx * 13,
+            init=str(ispec["init"]),
+        )
+        out[iname] = _sha256_bytes(buf)
+    return out
+
+
 def compute_receipt_sha256(receipt: dict[str, Any]) -> str:
     """Compute unkeyed canonical SHA-256 over the ENTIRE receipt payload (excluding digest keys)."""
     body = {k: v for k, v in receipt.items() if k not in ("receipt_sha256", "receipt_digest")}
@@ -1256,6 +1282,8 @@ def run_diff_test(
     overall_ok = True
     all_bitwise = True
     top_bug_category = "NONE"
+    # Enforce ONE deterministic reference baseline output per case across EVERY candidate arm and repeat!
+    ref_baseline_sha_by_case: dict[int, str] = {}
 
     for cand in candidates:
         cand_label = str(cand["label"])
@@ -1415,7 +1443,17 @@ def run_diff_test(
                         )
                         if not comp.get("bitwise_equal", False):
                             all_bitwise = False
-                        if not comp["ok"]:
+                        b_out_sha = str(comp.get("baseline_output_sha256") or "")
+                        if c_idx in ref_baseline_sha_by_case and b_out_sha != ref_baseline_sha_by_case[c_idx]:
+                            case_ok = False
+                            err_code = "BASELINE_NONDETERMINISTIC"
+                            err_msg = (
+                                f"Baseline output hash changed across candidates for case {case['label']!r}: "
+                                f"{b_out_sha} != initial reference {ref_baseline_sha_by_case[c_idx]}"
+                            )
+                        else:
+                            ref_baseline_sha_by_case.setdefault(c_idx, b_out_sha)
+                        if case_ok and not comp["ok"]:
                             case_ok = False
                             err_code = comp["error_code"]
                             err_msg = comp["message"]
@@ -1701,7 +1739,18 @@ def verify_diff_receipt(
     derived_overall_ok = False
     derived_all_bitwise = True
     derived_any_nonfinite = False
-    case_input_hashes_ref: dict[int, dict[str, str]] = {}
+    inputs_canon_json = json.dumps(current_manifest["inputs"], sort_keys=True, separators=(",", ":"))
+    manifest_seed = int(current_manifest["seed"])
+    expected_hashes_by_case: dict[int, dict[str, str]] = {
+        c_idx: _expected_case_input_hashes(
+            json.dumps(mc["shape"], sort_keys=True, separators=(",", ":")),
+            inputs_canon_json,
+            manifest_seed,
+            c_idx,
+        )
+        for c_idx, mc in enumerate(manifest_cases)
+    }
+    case_baseline_sha_ref: dict[int, str] = {}
 
     if not isinstance(rec_variants, list) or len(rec_variants) != len(expected_cand_labels):
         errors.append(
@@ -1761,6 +1810,7 @@ def verify_diff_receipt(
                     c_ok = False
 
                 in_h = rc.get("input_hashes")
+                exp_in_h = expected_hashes_by_case[c_idx]
                 if not isinstance(in_h, dict) or set(in_h.keys()) != expected_input_names:
                     errors.append(f"diff receipt {ctag} input_hashes keys mismatch (expected {sorted(expected_input_names)})")
                     c_ok = False
@@ -1769,11 +1819,11 @@ def verify_diff_receipt(
                     if bad_in_h:
                         errors.append(f"diff receipt {ctag} invalid SHA-256 in input_hashes for {sorted(bad_in_h)}")
                         c_ok = False
-                    elif c_idx in case_input_hashes_ref and case_input_hashes_ref[c_idx] != in_h:
-                        errors.append(f"diff receipt {ctag} input_hashes inconsistent across candidates")
+                    elif in_h != exp_in_h:
+                        errors.append(
+                            f"diff receipt {ctag} input_hashes do not match deterministic manifest generation (seed={manifest_seed})"
+                        )
                         c_ok = False
-                    else:
-                        case_input_hashes_ref.setdefault(c_idx, dict(in_h))
 
                 if rc.get("canary_bytes_each_side") != expected_canary_bytes:
                     errors.append(
@@ -1826,6 +1876,14 @@ def verify_diff_receipt(
                         c_ok = False
                         derived_all_bitwise = False
                     else:
+                        if c_idx in case_baseline_sha_ref and case_baseline_sha_ref[c_idx] != b_sha:
+                            errors.append(
+                                f"diff receipt {ctag} baseline_output_sha256={b_sha} disagrees with earlier candidate "
+                                f"reference {case_baseline_sha_ref[c_idx]} (nondeterministic baseline)"
+                            )
+                            c_ok = False
+                        else:
+                            case_baseline_sha_ref.setdefault(c_idx, b_sha)
                         hashes_eq = b_sha == c_sha
                         if comp.get("bitwise_equal") is not hashes_eq:
                             errors.append(
@@ -1834,6 +1892,18 @@ def verify_diff_receipt(
                             c_ok = False
                         if not hashes_eq:
                             derived_all_bitwise = False
+
+                    # Require finite nonnegative error maxima, and exact 0.0 for bit-exact comparisons!
+                    for err_k in ("max_abs_err", "max_rel_err"):
+                        ev = comp.get(err_k)
+                        if isinstance(ev, bool) or not isinstance(ev, (int, float)) or not math.isfinite(float(ev)) or float(ev) < 0.0:
+                            errors.append(f"diff receipt {ctag} comparison invalid non-finite/negative {err_k}={ev!r}")
+                            c_ok = False
+                        elif comp.get("bitwise_equal") is True and float(ev) != 0.0:
+                            errors.append(
+                                f"diff receipt {ctag} comparison {err_k}={ev!r} must be 0.0 for bitwise_equal=true"
+                            )
+                            c_ok = False
 
                 if not c_ok:
                     v_cases_ok = False
