@@ -621,8 +621,9 @@ class TestPreflightV7_ExternalV7WorkspaceContractsAndControls(unittest.TestCase)
             rp_ci["entry"]["winner_stats"]["ci_high_pct"] = -1.0
             rp_ci["entry"]["entry_sha256"] = _compute_cache_entry_sha256(rp_ci["entry"])
             cache_ci = copy.deepcopy(base_cache)
-            k_first = next(iter(cache_ci["entries"].keys()))
-            cache_ci["entries"][k_first] = copy.deepcopy(rp_ci["entry"])
+            sm_first = next(iter(cache_ci["by_sm"].keys()))
+            k_first = next(iter(cache_ci["by_sm"][sm_first].keys()))
+            cache_ci["by_sm"][sm_first][k_first] = copy.deepcopy(rp_ci["entry"])
             cp_ci, cnt_ci = _run_loop_with_rebound_digests(
                 pick_obj=pk_ci,
                 read_pick_obj=rp_ci,
