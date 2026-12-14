@@ -6,12 +6,15 @@ CUDA_HOME/CUDA_PATH, /usr/local/cuda/bin, /opt/nvidia/nsight-compute/*/ncu, and
 """
 from __future__ import annotations
 
+import json
 import os
 import re
 import shutil
 import subprocess
 from pathlib import Path
 from typing import Any, Callable, Sequence
+
+from .chip_profiles import normalize_arch
 
 TOOLCHAIN_SCHEMA = "cuda-xray-toolchain/1"
 COMPARE_FIELDS = ("cuda_version", "cxx_id", "cxx_version", "sm_arch")
@@ -221,6 +224,7 @@ def detect_toolchain(
     opt_root: Path | str = Path("/opt/nvidia"),
 ) -> dict[str, Any]:
     """Probe nvcc, host C++, and Nsight tool availability (100% CPU-only)."""
+    norm_sm_arch = normalize_arch(sm_arch) if sm_arch is not None else None
     run = run_fn or _default_run
     e = os.environ if env is None else env
     tools = discover_all_tools(env=e, opt_root=opt_root)
@@ -249,7 +253,7 @@ def detect_toolchain(
         "cxx_id": cx["cxx_id"],
         "cxx_version": cx["cxx_version"],
         "cxx_major": cx["cxx_major"],
-        "sm_arch": sm_arch,
+        "sm_arch": norm_sm_arch,
         "tools": tools,
     }
 
@@ -280,12 +284,16 @@ def compare_toolchains(parent: dict[str, Any], candidate: dict[str, Any]) -> tup
         elif p_cuda != c_cuda:
             diffs.append({"field": "cuda_release", "parent": p_cuda, "candidate": c_cuda})
 
-    # SM arch MUST be known on both sides
+    # SM arch MUST be known on both sides AND supported by v0.1.0 (fail closed via normalize_arch)
     p_sm = _nonempty_str(parent.get("sm_arch"))
     c_sm = _nonempty_str(candidate.get("sm_arch"))
+    if p_sm is not None:
+        p_sm = normalize_arch(p_sm)
+    if c_sm is not None:
+        c_sm = normalize_arch(c_sm)
     if p_sm is None or c_sm is None:
         missing.append("sm_arch")
-    elif p_sm.lower() != c_sm.lower():
+    elif p_sm != c_sm:
         diffs.append({"field": "sm_arch", "parent": p_sm, "candidate": c_sm})
 
     # Host C++ fields & build flags: flag mismatch whenever present on either side, or one-sided absence
@@ -353,3 +361,66 @@ def check_ab_toolchains(
     res["ok"] = True
     res["message"] = "Toolchains match across A/B arms."
     return res
+
+
+def validate_compare_args(
+    compare_parent: str | Path | None,
+    compare_candidate: str | Path | None,
+) -> tuple[Path, Path] | None:
+    """Validate `--compare-parent` and `--compare-candidate` CLI arguments fail-closed.
+
+    Returns ``None`` when neither path is provided (indicating normal toolchain discovery mode),
+    returns ``(Path(compare_parent), Path(compare_candidate))`` when both are provided, and
+    raises ``ValueError`` if only one of the two compare paths is passed.
+    """
+    p_str = str(compare_parent).strip() if compare_parent is not None else ""
+    c_str = str(compare_candidate).strip() if compare_candidate is not None else ""
+    if not p_str and not c_str:
+        return None
+    if not p_str:
+        raise ValueError(
+            "Both --compare-parent and --compare-candidate must be provided together; missing --compare-parent."
+        )
+    if not c_str:
+        raise ValueError(
+            "Both --compare-parent and --compare-candidate must be provided together; missing --compare-candidate."
+        )
+    return Path(p_str), Path(c_str)
+
+
+def compare_toolchain_receipts(
+    compare_parent: str | Path | None,
+    compare_candidate: str | Path | None,
+    *,
+    allow_mismatch: bool = False,
+    require_known: bool = True,
+) -> dict[str, Any]:
+    """Load and compare two toolchain JSON receipt files fail-closed (including SM arch validation)."""
+    pair = validate_compare_args(compare_parent, compare_candidate)
+    if pair is None:
+        raise ValueError(
+            "Both --compare-parent and --compare-candidate paths are required to compare toolchain receipts."
+        )
+    parent_path, cand_path = pair
+    if not parent_path.is_file():
+        raise FileNotFoundError(f"Parent toolchain receipt not found: {parent_path}")
+    if not cand_path.is_file():
+        raise FileNotFoundError(f"Candidate toolchain receipt not found: {cand_path}")
+    try:
+        p_tc = json.loads(parent_path.read_text(encoding="utf-8"))
+    except ValueError as exc:
+        raise ValueError(f"Invalid JSON in parent toolchain receipt {parent_path}: {exc}") from exc
+    try:
+        c_tc = json.loads(cand_path.read_text(encoding="utf-8"))
+    except ValueError as exc:
+        raise ValueError(f"Invalid JSON in candidate toolchain receipt {cand_path}: {exc}") from exc
+    if not isinstance(p_tc, dict):
+        raise ValueError(f"Parent toolchain receipt must be a JSON object: {parent_path}")
+    if not isinstance(c_tc, dict):
+        raise ValueError(f"Candidate toolchain receipt must be a JSON object: {cand_path}")
+    return check_ab_toolchains(
+        p_tc,
+        c_tc,
+        allow_mismatch=allow_mismatch,
+        require_known=require_known,
+    )

@@ -1,0 +1,464 @@
+"""GPU contention preflight and cross-platform benchmark lockfile coordination.
+
+Provides `metal-xray worker-status` parity for CUDA hosts:
+  - Queries active compute applications (`nvidia-smi --query-compute-apps=...`)
+  - Queries GPU utilization & VRAM usage (`nvidia-smi --query-gpu=...`)
+  - Enforces `CUDA_DEVICE_ORDER=PCI_BUS_ID`
+  - Coordinates exclusive benchmark access via a lockfile with stale-PID detection
+    and cross-platform locking (POSIX `fcntl` + atomic `O_CREAT | O_EXCL` fallback).
+"""
+from __future__ import annotations
+
+from contextlib import contextmanager
+from datetime import datetime, timezone
+import errno
+import json
+import math
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import time
+from typing import Any, Callable, Iterator, Sequence
+
+try:
+    import fcntl  # type: ignore[import-not-found]
+except ImportError:
+    fcntl = None  # type: ignore[assignment]
+
+from .telemetry_collector import ensure_pci_bus_id_env
+
+GPU_GUARD_SCHEMA = "cuda-xray-gpu-guard/1"
+LOCK_ENV = "CUDA_XRAY_GPU_LOCK"
+DEFAULT_LOCK_PATH = "~/.cuda-xray/gpu.lock"
+
+
+def resolve_gpu_lock_path(lock_path: Path | str | None = None, *, device_key: str | None = None) -> Path:
+    raw = str(lock_path) if lock_path is not None else os.environ.get(LOCK_ENV, DEFAULT_LOCK_PATH)
+    p = Path(raw).expanduser().resolve()
+    if device_key:
+        safe = "".join(ch if (ch.isalnum() or ch in ("-", "_", ".")) else "_" for ch in str(device_key))
+        return p.with_name(f"{p.stem}.{safe}{p.suffix or '.lock'}")
+    return p
+
+
+def is_pid_alive(pid: int) -> bool:
+    """Cross-platform check whether process `pid` currently exists."""
+    if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0:
+        return False
+    if sys.platform == "win32":
+        try:
+            import ctypes
+
+            kernel32 = ctypes.windll.kernel32
+            PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+            STILL_ACTIVE = 259
+            handle = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, int(pid))
+            if not handle:
+                return False
+            try:
+                code = ctypes.c_ulong(0)
+                if kernel32.GetExitCodeProcess(handle, ctypes.byref(code)):
+                    return int(code.value) == STILL_ACTIVE
+                return False
+            finally:
+                kernel32.CloseHandle(handle)
+        except Exception:
+            return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError as exc:
+        return exc.errno == errno.EPERM
+
+
+def _parse_float(raw: str) -> float | None:
+    s = raw.strip()
+    if not s or s.upper() in ("N/A", "[N/A]", "NONE", "[NOT SUPPORTED]", "NOT SUPPORTED"):
+        return None
+    try:
+        v = float(s)
+    except ValueError:
+        return None
+    return v if math.isfinite(v) else None
+
+
+def _read_lock_metadata(path: Path) -> dict[str, Any] | None:
+    if not path.is_file():
+        return None
+    try:
+        raw = path.read_text(encoding="utf-8").strip()
+        if not raw:
+            return {}
+        data = json.loads(raw)
+        return data if isinstance(data, dict) else {"raw": raw}
+    except (OSError, ValueError):
+        return {}
+
+
+def inspect_gpu_lock(
+    lock_path: Path | str | None = None,
+    *,
+    device_key: str | None = None,
+    pid_alive_fn: Callable[[int], bool] | None = None,
+    current_pid: int | None = None,
+) -> dict[str, Any]:
+    """Inspect GPU lockfile state without modifying it, detecting stale PIDs."""
+    path = resolve_gpu_lock_path(lock_path, device_key=device_key)
+    alive_fn = pid_alive_fn or is_pid_alive
+    my_pid = os.getpid() if current_pid is None else int(current_pid)
+
+    if not path.is_file():
+        return {
+            "lock_path": str(path),
+            "exists": False,
+            "lock_held": False,
+            "lock_held_by_self": False,
+            "lock_stale": False,
+            "lock_owner": None,
+        }
+
+    meta = _read_lock_metadata(path) or {}
+    pid = meta.get("pid")
+    valid_pid = isinstance(pid, int) and not isinstance(pid, bool) and pid > 0
+    if valid_pid:
+        alive = bool(alive_fn(pid))
+        held_by_self = alive and (pid == my_pid)
+        return {
+            "lock_path": str(path),
+            "exists": True,
+            "lock_held": alive,
+            "lock_held_by_self": held_by_self,
+            "lock_stale": not alive,
+            "lock_owner": meta,
+        }
+    return {
+        "lock_path": str(path),
+        "exists": True,
+        "lock_held": True,
+        "lock_held_by_self": False,
+        "lock_stale": False,
+        "lock_owner": meta,
+    }
+
+
+def acquire_gpu_lock(
+    lock_path: Path | str | None = None,
+    *,
+    device_key: str | None = None,
+    holder: str = "cuda-xray",
+    timeout_s: float = 0.0,
+    poll_s: float = 0.05,
+    pid_alive_fn: Callable[[int], bool] | None = None,
+    current_pid: int | None = None,
+) -> dict[str, Any]:
+    """Acquire an exclusive GPU lockfile with automatic stale-PID recovery.
+
+    Returns `{acquired: bool, lock_path: str, stale_recovered: bool, owner: dict | None, error: str | None}`.
+    """
+    path = resolve_gpu_lock_path(lock_path, device_key=device_key)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    alive_fn = pid_alive_fn or is_pid_alive
+    my_pid = os.getpid() if current_pid is None else int(current_pid)
+    deadline = time.monotonic() + max(0.0, float(timeout_s))
+    stale_recovered = False
+
+    meta = {
+        "schema": GPU_GUARD_SCHEMA,
+        "pid": my_pid,
+        "holder": str(holder),
+        "device_key": device_key,
+        "acquired_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        "acquired_epoch_s": round(time.time(), 6),
+    }
+    payload = (json.dumps(meta, indent=2) + "\n").encode("utf-8")
+
+    # Optional POSIX sidecar coordination lock to serialize stale-PID cleanup cleanly.
+    coord_lock_path = path.with_name(f".{path.name}.coord")
+
+    def _try_once() -> tuple[bool, dict[str, Any] | None, bool]:
+        recovered = False
+        try:
+            fd = os.open(str(path), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
+        except FileExistsError:
+            state = inspect_gpu_lock(path, pid_alive_fn=alive_fn, current_pid=my_pid)
+            if state["lock_stale"]:
+                try:
+                    path.unlink()
+                    recovered = True
+                except OSError:
+                    return False, state.get("lock_owner"), False
+                try:
+                    fd = os.open(str(path), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
+                except FileExistsError:
+                    again = inspect_gpu_lock(path, pid_alive_fn=alive_fn, current_pid=my_pid)
+                    return False, again.get("lock_owner"), recovered
+            else:
+                return False, state.get("lock_owner"), False
+        try:
+            os.write(fd, payload)
+        finally:
+            os.close(fd)
+        return True, meta, recovered
+
+    while True:
+        if fcntl is not None:
+            with coord_lock_path.open("a+", encoding="utf-8") as cfh:
+                fcntl.flock(cfh.fileno(), fcntl.LOCK_EX)
+                try:
+                    ok, owner, rec = _try_once()
+                finally:
+                    fcntl.flock(cfh.fileno(), fcntl.LOCK_UN)
+        else:
+            ok, owner, rec = _try_once()
+        if rec:
+            stale_recovered = True
+        if ok:
+            return {
+                "acquired": True,
+                "lock_path": str(path),
+                "stale_recovered": stale_recovered,
+                "owner": owner,
+                "error": None,
+            }
+        if time.monotonic() >= deadline:
+            return {
+                "acquired": False,
+                "lock_path": str(path),
+                "stale_recovered": stale_recovered,
+                "owner": owner,
+                "error": f"GPU lock already held at {path} by {owner}",
+            }
+        time.sleep(max(0.005, float(poll_s)))
+
+
+def release_gpu_lock(
+    lock_path: Path | str | None = None,
+    *,
+    device_key: str | None = None,
+    force: bool = False,
+    expected_pid: int | None = None,
+) -> dict[str, Any]:
+    """Release a GPU lockfile if owned by `expected_pid` (default current PID) or `force=True`."""
+    path = resolve_gpu_lock_path(lock_path, device_key=device_key)
+    my_pid = os.getpid() if expected_pid is None else int(expected_pid)
+    if not path.is_file():
+        return {"released": False, "lock_path": str(path), "reason": "lock_not_found"}
+
+    meta = _read_lock_metadata(path) or {}
+    owner_pid = meta.get("pid")
+    if not force and owner_pid is not None and owner_pid != my_pid:
+        return {
+            "released": False,
+            "lock_path": str(path),
+            "reason": f"lock owned by pid {owner_pid}, not {my_pid}",
+            "owner": meta,
+        }
+    try:
+        path.unlink()
+    except FileNotFoundError:
+        return {"released": False, "lock_path": str(path), "reason": "lock_not_found"}
+    except OSError as exc:
+        return {"released": False, "lock_path": str(path), "reason": str(exc)}
+    return {"released": True, "lock_path": str(path), "reason": None}
+
+
+@contextmanager
+def gpu_lock(
+    lock_path: Path | str | None = None,
+    *,
+    device_key: str | None = None,
+    holder: str = "cuda-xray",
+    timeout_s: float = 0.0,
+) -> Iterator[dict[str, Any]]:
+    """Context manager acquiring and releasing the GPU lockfile."""
+    res = acquire_gpu_lock(lock_path, device_key=device_key, holder=holder, timeout_s=timeout_s)
+    if not res["acquired"]:
+        raise RuntimeError(res.get("error") or f"Failed to acquire GPU lock at {res['lock_path']}")
+    try:
+        yield res
+    finally:
+        release_gpu_lock(lock_path, device_key=device_key)
+
+
+def _default_run(cmd: Sequence[str], *, env: dict[str, str], timeout: float = 10.0) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        list(cmd),
+        capture_output=True,
+        text=True,
+        timeout=timeout,
+        check=False,
+        env=env,
+    )
+
+
+def check_gpu_status(
+    *,
+    device_index: int | None = None,
+    device_uuid: str | None = None,
+    lock_path: Path | str | None = None,
+    device_key: str | None = None,
+    max_util_pct: float = 15.0,
+    max_mem_used_mib: float | None = None,
+    ignore_pids: Sequence[int] | None = None,
+    allow_self_lock: bool = True,
+    allow_probe_failure: bool = False,
+    run_fn: Callable[..., Any] | None = None,
+    pid_alive_fn: Callable[[int], bool] | None = None,
+    current_pid: int | None = None,
+) -> dict[str, Any]:
+    """Query active GPU compute processes, utilization/VRAM, and lockfile state.
+
+    Returns structured status including `{busy, processes, lock_held, safe_to_benchmark}`.
+    """
+    exec_fn = run_fn or _default_run
+    env = ensure_pci_bus_id_env()
+    smi = shutil.which("nvidia-smi") or "nvidia-smi"
+    my_pid = os.getpid() if current_pid is None else int(current_pid)
+    ignored = {int(p) for p in (ignore_pids or ())}
+
+    target_selector: list[str] = []
+    if device_uuid:
+        target_selector = ["-i", str(device_uuid)]
+    elif device_index is not None:
+        target_selector = ["-i", str(int(device_index))]
+
+    processes: list[dict[str, Any]] = []
+    gpus: list[dict[str, Any]] = []
+    probe_errors: list[str] = []
+
+    # 1. Query active compute apps
+    apps_cmd = [
+        smi,
+        "--query-compute-apps=pid,process_name,used_memory",
+        "--format=csv,noheader,nounits",
+        *target_selector,
+    ]
+    try:
+        p_apps = exec_fn(apps_cmd, env=env, timeout=10.0)
+        if int(getattr(p_apps, "returncode", 1)) != 0:
+            err_txt = (getattr(p_apps, "stderr", "") or getattr(p_apps, "stdout", "")).strip()
+            probe_errors.append(f"nvidia-smi compute-apps query failed: {err_txt or f'rc={p_apps.returncode}'}")
+        else:
+            for line in (getattr(p_apps, "stdout", "") or "").splitlines():
+                raw = line.strip()
+                if not raw:
+                    continue
+                parts = [p.strip() for p in raw.split(",")]
+                if len(parts) < 3:
+                    continue
+                try:
+                    pid_val = int(parts[0])
+                except ValueError:
+                    continue
+                if pid_val in ignored:
+                    continue
+                mem_val = _parse_float(parts[2])
+                processes.append({
+                    "pid": pid_val,
+                    "process_name": parts[1],
+                    "used_memory_mib": mem_val,
+                })
+    except (OSError, subprocess.SubprocessError) as exc:
+        probe_errors.append(f"nvidia-smi compute-apps unavailable: {exc}")
+
+    # 2. Query GPU utilization & VRAM
+    gpu_cmd = [
+        smi,
+        "--query-gpu=index,uuid,utilization.gpu,memory.used,memory.total",
+        "--format=csv,noheader,nounits",
+        *target_selector,
+    ]
+    try:
+        p_gpu = exec_fn(gpu_cmd, env=env, timeout=10.0)
+        if int(getattr(p_gpu, "returncode", 1)) != 0:
+            err_txt = (getattr(p_gpu, "stderr", "") or getattr(p_gpu, "stdout", "")).strip()
+            probe_errors.append(f"nvidia-smi gpu query failed: {err_txt or f'rc={p_gpu.returncode}'}")
+        else:
+            for line in (getattr(p_gpu, "stdout", "") or "").splitlines():
+                raw = line.strip()
+                if not raw:
+                    continue
+                parts = [p.strip() for p in raw.split(",")]
+                if len(parts) < 5:
+                    continue
+                try:
+                    idx_val = int(parts[0])
+                except ValueError:
+                    idx_val = -1
+                gpus.append({
+                    "index": idx_val,
+                    "uuid": parts[1],
+                    "utilization_gpu_pct": _parse_float(parts[2]),
+                    "memory_used_mib": _parse_float(parts[3]),
+                    "memory_total_mib": _parse_float(parts[4]),
+                })
+    except (OSError, subprocess.SubprocessError) as exc:
+        probe_errors.append(f"nvidia-smi gpu query unavailable: {exc}")
+
+    # 3. Inspect lockfile state
+    eff_device_key = device_key or device_uuid or (str(device_index) if device_index is not None else None)
+    lock_state = inspect_gpu_lock(
+        lock_path,
+        device_key=eff_device_key,
+        pid_alive_fn=pid_alive_fn,
+        current_pid=my_pid,
+    )
+    lock_held = bool(lock_state["lock_held"])
+    lock_blocking = lock_held and not (allow_self_lock and bool(lock_state["lock_held_by_self"]))
+
+    reasons: list[str] = []
+    if processes:
+        names = ", ".join(f"{p['process_name']}(pid={p['pid']})" for p in processes[:5])
+        reasons.append(f"Active GPU compute processes detected: {names}")
+
+    for g in gpus:
+        util = g.get("utilization_gpu_pct")
+        if util is not None and util > float(max_util_pct):
+            reasons.append(
+                f"GPU {g['index']} ({g['uuid']}) utilization {util:.1f}% > max_util_pct {float(max_util_pct):.1f}%"
+            )
+        if max_mem_used_mib is not None:
+            mem = g.get("memory_used_mib")
+            if mem is not None and mem > float(max_mem_used_mib):
+                reasons.append(
+                    f"GPU {g['index']} ({g['uuid']}) memory used {mem:.1f} MiB > max_mem_used_mib {float(max_mem_used_mib):.1f} MiB"
+                )
+
+    if lock_blocking:
+        reasons.append(f"GPU lockfile held at {lock_state['lock_path']} by {lock_state.get('lock_owner')}")
+
+    busy = bool(processes) or any(
+        (g.get("utilization_gpu_pct") is not None and g["utilization_gpu_pct"] > float(max_util_pct))
+        or (
+            max_mem_used_mib is not None
+            and g.get("memory_used_mib") is not None
+            and g["memory_used_mib"] > float(max_mem_used_mib)
+        )
+        for g in gpus
+    )
+
+    if probe_errors and not allow_probe_failure:
+        reasons.extend(probe_errors)
+
+    safe_to_benchmark = (not busy) and (not lock_blocking) and (allow_probe_failure or not probe_errors)
+    return {
+        "schema": GPU_GUARD_SCHEMA,
+        "ok": len(probe_errors) == 0,
+        "busy": busy,
+        "processes": processes,
+        "gpus": gpus,
+        "lock_held": lock_held,
+        "lock_held_by_self": bool(lock_state["lock_held_by_self"]),
+        "lock_stale": bool(lock_state["lock_stale"]),
+        "lock_path": lock_state["lock_path"],
+        "lock_owner": lock_state.get("lock_owner"),
+        "safe_to_benchmark": safe_to_benchmark,
+        "reasons": reasons,
+        "probe_error": "; ".join(probe_errors) if probe_errors else None,
+    }

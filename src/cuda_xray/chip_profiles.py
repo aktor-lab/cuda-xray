@@ -1820,60 +1820,230 @@ def query_live_devices(
     }
 
 
+BRIEF_MAX_BYTES = 5120
+
+_BRIEF_FEATURED_SKUS: dict[str, tuple[str, ...]] = {
+    "sm_86": ("rtx_3090_ti", "rtx_3090", "rtx_a6000", "a40"),
+    "sm_89": ("rtx_4090", "rtx_6000_ada", "l40s", "rtx_4080_super"),
+    "sm_120": ("rtx_5090", "rtx_pro_6000_blackwell_workstation", "rtx_pro_5000_blackwell_72gb", "rtx_5080"),
+    "sm_121": ("gb10",),
+}
+
+
+def validate_chip_arch(
+    chip: str | None,
+    arch: str | None,
+) -> tuple[ChipProfile | None, str | None]:
+    """Validate and reconcile explicit ``chip`` and ``arch`` inputs fail-closed.
+
+    - Resolves ``chip`` via ``resolve_chip_profile`` when provided.
+    - Normalizes ``arch`` via ``normalize_arch`` when provided.
+    - When BOTH are supplied, raises ``ValueError`` if ``chip_prof.arch != base_arch(arch)``
+      (e.g., ``--chip rtx_4090 --arch sm_86`` raises ``ValueError`` instead of ignoring ``--arch``).
+    - Returns ``(chip_profile, effective_norm_arch)`` where ``effective_norm_arch`` is the
+      normalized explicit ``arch`` if supplied, else ``chip_prof.recommended_compile_arch``
+      (or ``chip_prof.arch``) when ``chip`` is supplied, else ``None``.
+    """
+    prof = resolve_chip_profile(chip) if chip is not None else None
+    norm_arch = normalize_arch(arch) if arch is not None else None
+    if prof is not None and norm_arch is not None:
+        req_base = base_arch(norm_arch)
+        if prof.arch != req_base:
+            raise ValueError(
+                f"Conflicting --chip {chip!r} (resolved SKU {prof.chip_id!r}, arch={prof.arch}) "
+                f"and --arch {arch!r} (normalized {norm_arch!r}, base={req_base!r}): "
+                f"chip architecture {prof.arch} does not match requested {norm_arch}."
+            )
+    eff_arch = (
+        norm_arch
+        if norm_arch is not None
+        else ((prof.recommended_compile_arch or prof.arch) if prof is not None else None)
+    )
+    return prof, eff_arch
+
+
+def _format_sku_brief_line(prof: ChipProfile) -> str:
+    """Render a compact single-line summary for a ChipProfile."""
+    vram = f"{prof.memory_gb:g}GB" if prof.memory_gb is not None else "?GB"
+    bw = f"{prof.peak_dram_bw_gbs:g}GB/s" if prof.peak_dram_bw_gbs is not None else "?GB/s"
+    sm = f"{prof.sm_count}SM" if prof.sm_count is not None else "?SM"
+    return f"{prof.chip_id} ({prof.display_name}): {vram}, {bw}, {sm}"
+
+
+def _arch_brief_header(spec: ArchSpec) -> dict[str, Any]:
+    return {
+        "arch": spec.arch,
+        "family": spec.family,
+        "compute_capability": spec.compute_capability,
+        "max_warps_per_sm": spec.max_warps_per_sm,
+        "max_blocks_per_sm": spec.max_blocks_per_sm,
+        "regs_per_sm": spec.regs_per_sm,
+        "smem_per_sm_bytes": spec.smem_per_sm_bytes,
+        "has_tma": spec.has_tma,
+        "has_pdl": spec.has_pdl,
+        "has_native_fp8_mma": spec.has_native_fp8_mma,
+        "has_native_nvfp4_mma": spec.has_native_nvfp4_mma,
+    }
+
+
+def format_chip_brief(
+    chip: str | ChipProfile,
+    *,
+    arch: str | None = None,
+) -> dict[str, Any]:
+    """Return a compact (<1 KB) agent-safe summary dict for a single curated GPU SKU."""
+    prof = chip if isinstance(chip, ChipProfile) else resolve_chip_profile(chip)
+    eff_arch: str | None = None
+    if arch is not None:
+        norm_a = normalize_arch(arch)
+        if prof.arch != base_arch(norm_a):
+            raise ValueError(
+                f"Conflicting chip {prof.chip_id!r} (arch={prof.arch}) and arch {arch!r} (base={base_arch(norm_a)})."
+            )
+        eff_arch = norm_a
+    spec = ARCH_SPECS[prof.arch]
+    out: dict[str, Any] = {
+        "source": "curated_reference",
+        "brief": True,
+        "chip": {
+            "chip_id": prof.chip_id,
+            "display_name": prof.display_name,
+            "arch": prof.arch,
+            "recommended_compile_arch": prof.recommended_compile_arch,
+            "segment": prof.segment,
+            "sm_count": prof.sm_count,
+            "cuda_cores": prof.cuda_cores,
+            "memory_gb": prof.memory_gb,
+            "memory_type": prof.memory_type,
+            "peak_dram_bw_gbs": prof.peak_dram_bw_gbs,
+            "l2_cache_mib": prof.l2_cache_mib,
+            "tdp_watts": prof.tdp_watts,
+            "unified_memory": prof.unified_memory,
+        },
+        "architecture": _arch_brief_header(spec),
+        "full_detail_hint": "Pass --full for provenance URLs, hardware limits, and full ISA notes.",
+    }
+    if eff_arch is not None:
+        out["requested_arch"] = eff_arch
+    return out
+
+
+def format_arch_brief(arch: str) -> dict[str, Any]:
+    """Return a compact (<5 KB) agent-safe summary dict for all curated SKUs on one SM architecture."""
+    norm = normalize_arch(arch)
+    spec = get_arch_spec(norm)
+    matching = [p for p in CHIP_PROFILES.values() if p.arch == spec.arch]
+    return {
+        "source": "curated_reference",
+        "brief": True,
+        "requested_arch": norm,
+        "architecture": _arch_brief_header(spec),
+        "sku_count": len(matching),
+        "chips": [_format_sku_brief_line(p) for p in matching],
+        "full_detail_hint": "Pass --chip <sku_id> for full SKU specs or --full for complete catalog JSON.",
+    }
+
+
+def format_chip_list_brief() -> dict[str, Any]:
+    """Return a compact (<5 KB) agent-safe summary dict across all supported architectures and SKUs."""
+    archs_out: dict[str, Any] = {}
+    for base_a, spec in ARCH_SPECS.items():
+        matching = [p for p in CHIP_PROFILES.values() if p.arch == base_a]
+        featured = [
+            _format_sku_brief_line(CHIP_PROFILES[cid])
+            for cid in _BRIEF_FEATURED_SKUS.get(base_a, ())
+            if cid in CHIP_PROFILES
+        ]
+        archs_out[base_a] = {
+            "family": spec.family,
+            "cc": spec.compute_capability,
+            "sku_count": len(matching),
+            "features": {
+                "fp8_mma": spec.has_native_fp8_mma,
+                "nvfp4_mma": spec.has_native_nvfp4_mma,
+                "tma": spec.has_tma,
+                "pdl": spec.has_pdl,
+            },
+            "featured_skus": featured,
+            "all_sku_ids": ", ".join(p.chip_id for p in matching),
+        }
+    return {
+        "source": "curated_reference",
+        "brief": True,
+        "supported_compile_targets": list(TARGET_ARCHS),
+        "total_skus": len(CHIP_PROFILES),
+        "architectures": archs_out,
+        "full_detail_hint": (
+            "Pass --chip <sku_id> for one GPU, --arch <sm> --brief for per-arch summary, "
+            "or --full for complete catalog JSON."
+        ),
+    }
+
+
 def build_chip_info(
     *,
     chip: str | None = None,
     arch: str | None = None,
     list_all: bool = False,
+    brief: bool = False,
     live: bool = False,
     nvidia_smi_path: str | None = None,
     cuda_query_cmd: Sequence[str] | None = None,
     runner: RunnerFn | None = None,
 ) -> dict[str, Any]:
     """Assemble structured `chip-info` report separating curated verified references from live queries."""
+    resolved_prof, eff_arch = validate_chip_arch(chip, arch)
+
     live_info = query_live_devices(
         enable_live=live,
         nvidia_smi_path=nvidia_smi_path,
         cuda_query_cmd=cuda_query_cmd,
         runner=runner,
     )
-    resolved_prof: ChipProfile | None = None
     if list_all or (chip is None and arch is None):
-        curated: dict[str, Any] = {
-            "source": "curated_reference",
-            "supported_compile_targets": list(TARGET_ARCHS),
-            "catalog_summary": catalog_summary(),
-            "architectures": {k: v.to_dict() for k, v in ARCH_SPECS.items()},
-            "chips": {k: v.to_dict() for k, v in CHIP_PROFILES.items()},
-            "documented_gaps": list(CATALOG_GAPS_AND_EXCLUSIONS),
-        }
+        if brief:
+            curated = format_chip_list_brief()
+        else:
+            curated = {
+                "source": "curated_reference",
+                "supported_compile_targets": list(TARGET_ARCHS),
+                "catalog_summary": catalog_summary(),
+                "architectures": {k: v.to_dict() for k, v in ARCH_SPECS.items()},
+                "chips": {k: v.to_dict() for k, v in CHIP_PROFILES.items()},
+                "documented_gaps": list(CATALOG_GAPS_AND_EXCLUSIONS),
+            }
     elif chip is not None:
-        resolved_prof = resolve_chip_profile(chip)
-        spec = ARCH_SPECS[resolved_prof.arch]
-        curated = {
-            "source": "curated_reference",
-            "chip": resolved_prof.to_dict(),
-            "architecture": spec.to_dict(),
-        }
+        assert resolved_prof is not None
+        if brief:
+            curated = format_chip_brief(resolved_prof, arch=arch)
+        else:
+            spec = ARCH_SPECS[resolved_prof.arch]
+            curated = {
+                "source": "curated_reference",
+                "chip": resolved_prof.to_dict(),
+                "architecture": spec.to_dict(),
+            }
+            if arch is not None and eff_arch is not None:
+                curated["requested_arch"] = eff_arch
     else:
-        assert arch is not None
-        norm = normalize_arch(arch)
-        spec = get_arch_spec(norm)
-        matching_chips = [p.to_dict() for p in CHIP_PROFILES.values() if p.arch == spec.arch]
-        curated = {
-            "source": "curated_reference",
-            "requested_arch": norm,
-            "architecture": spec.to_dict(),
-            "matching_chips": matching_chips,
-        }
+        assert eff_arch is not None
+        if brief:
+            curated = format_arch_brief(eff_arch)
+        else:
+            spec = get_arch_spec(eff_arch)
+            matching_chips = [p.to_dict() for p in CHIP_PROFILES.values() if p.arch == spec.arch]
+            curated = {
+                "source": "curated_reference",
+                "requested_arch": eff_arch,
+                "architecture": spec.to_dict(),
+                "matching_chips": matching_chips,
+            }
 
     expected_base: str | None = None
     if resolved_prof is not None:
         expected_base = resolved_prof.arch
-    elif chip is not None:
-        expected_base = resolve_chip_profile(chip).arch
-    elif arch is not None:
-        expected_base = base_arch(arch)
+    elif eff_arch is not None:
+        expected_base = base_arch(eff_arch)
     if live and expected_base is not None:
         mismatched: list[dict[str, Any]] = []
         observed_count = 0

@@ -22,6 +22,7 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <array>
 #include <cerrno>
 #include <chrono>
 #include <cmath>
@@ -33,6 +34,10 @@
 #include <limits>
 #include <string>
 #include <vector>
+
+#if defined(__linux__)
+#include <unistd.h>
+#endif
 
 #define CUDA_CHECK(expr)                                                                 \
     do {                                                                                 \
@@ -200,37 +205,210 @@ static std::string format_cuda_uuid(const cudaUUID_t& u) {
     return std::string(buf);
 }
 
-static int cmd_device_info(int device_id) {
+// Pure zero-dependency FIPS 180-4 SHA-256 implementation for self-hashing binary_sha256.
+class Sha256 {
+public:
+    Sha256() { reset(); }
+
+    void reset() {
+        h_ = {
+            0x6a09e667u, 0xbb67ae85u, 0x3c6ef372u, 0xa54ff53au,
+            0x510e527fu, 0x9b05688cu, 0x1f83d9abu, 0x5be0cd19u,
+        };
+        total_bits_ = 0;
+        buf_len_ = 0;
+    }
+
+    void update(const uint8_t* data, size_t len) {
+        for (size_t i = 0; i < len; ++i) {
+            buf_[buf_len_++] = data[i];
+            if (buf_len_ == 64) {
+                compress(buf_.data());
+                total_bits_ += 512ULL;
+                buf_len_ = 0;
+            }
+        }
+    }
+
+    std::string final_hex() {
+        uint64_t final_bits = total_bits_ + static_cast<uint64_t>(buf_len_) * 8ULL;
+        buf_[buf_len_++] = 0x80u;
+        if (buf_len_ > 56) {
+            while (buf_len_ < 64) buf_[buf_len_++] = 0;
+            compress(buf_.data());
+            buf_len_ = 0;
+        }
+        while (buf_len_ < 56) buf_[buf_len_++] = 0;
+        for (int i = 7; i >= 0; --i) {
+            buf_[buf_len_++] = static_cast<uint8_t>((final_bits >> (i * 8)) & 0xFFu);
+        }
+        compress(buf_.data());
+        char hex[65];
+        for (size_t i = 0; i < 8; ++i) {
+            std::snprintf(hex + i * 8, 9, "%08x", h_[i]);
+        }
+        hex[64] = '\0';
+        return std::string(hex);
+    }
+
+private:
+    static inline uint32_t rotr(uint32_t x, uint32_t n) { return (x >> n) | (x << (32u - n)); }
+
+    void compress(const uint8_t block[64]) {
+        static constexpr uint32_t k[64] = {
+            0x428a2f98u, 0x71374491u, 0xb5c0fbcfu, 0xe9b5dba5u, 0x3956c25bu, 0x59f111f1u, 0x923f82a4u, 0xab1c5ed5u,
+            0xd807aa98u, 0x12835b01u, 0x243185beu, 0x550c7dc3u, 0x72be5d74u, 0x80deb1feu, 0x9bdc06a7u, 0xc19bf174u,
+            0xe49b69c1u, 0xefbe4786u, 0x0fc19dc6u, 0x240ca1ccu, 0x2de92c6fu, 0x4a7484aau, 0x5cb0a9dcu, 0x76f988dau,
+            0x983e5152u, 0xa831c66du, 0xb00327c8u, 0xbf597fc7u, 0xc6e00bf3u, 0xd5a79147u, 0x06ca6351u, 0x14292967u,
+            0x27b70a85u, 0x2e1b2138u, 0x4d2c6dfcu, 0x53380d13u, 0x650a7354u, 0x766a0abbu, 0x81c2c92eu, 0x92722c85u,
+            0xa2bfe8a1u, 0xa81a664bu, 0xc24b8b70u, 0xc76c51a3u, 0xd192e819u, 0xd6990624u, 0xf40e3585u, 0x106aa070u,
+            0x19a4c116u, 0x1e376c08u, 0x2748774cu, 0x34b0bcb5u, 0x391c0cb3u, 0x4ed8aa4au, 0x5b9cca4fu, 0x682e6ff3u,
+            0x748f82eeu, 0x78a5636fu, 0x84c87814u, 0x8cc70208u, 0x90befffa,  0xa4506cebu, 0xbef9a3f7u, 0xc67178f2u,
+        };
+        uint32_t w[64];
+        for (int i = 0; i < 16; ++i) {
+            w[i] = (static_cast<uint32_t>(block[i * 4]) << 24) |
+                   (static_cast<uint32_t>(block[i * 4 + 1]) << 16) |
+                   (static_cast<uint32_t>(block[i * 4 + 2]) << 8) |
+                   static_cast<uint32_t>(block[i * 4 + 3]);
+        }
+        for (int i = 16; i < 64; ++i) {
+            uint32_t s0 = rotr(w[i - 15], 7) ^ rotr(w[i - 15], 18) ^ (w[i - 15] >> 3);
+            uint32_t s1 = rotr(w[i - 2], 17) ^ rotr(w[i - 2], 19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16] + s0 + w[i - 7] + s1;
+        }
+        uint32_t a = h_[0], b = h_[1], c = h_[2], d = h_[3];
+        uint32_t e = h_[4], f = h_[5], g = h_[6], hh = h_[7];
+        for (int i = 0; i < 64; ++i) {
+            uint32_t S1 = rotr(e, 6) ^ rotr(e, 11) ^ rotr(e, 25);
+            uint32_t ch = (e & f) ^ ((~e) & g);
+            uint32_t temp1 = hh + S1 + ch + k[i] + w[i];
+            uint32_t S0 = rotr(a, 2) ^ rotr(a, 13) ^ rotr(a, 22);
+            uint32_t maj = (a & b) ^ (a & c) ^ (b & c);
+            uint32_t temp2 = S0 + maj;
+            hh = g;
+            g = f;
+            f = e;
+            e = d + temp1;
+            d = c;
+            c = b;
+            b = a;
+            a = temp1 + temp2;
+        }
+        h_[0] += a; h_[1] += b; h_[2] += c; h_[3] += d;
+        h_[4] += e; h_[5] += f; h_[6] += g; h_[7] += hh;
+    }
+
+    std::array<uint32_t, 8> h_{};
+    uint64_t total_bits_ = 0;
+    std::array<uint8_t, 64> buf_{};
+    size_t buf_len_ = 0;
+};
+
+static std::string compute_file_sha256_hex(const std::string& path) {
+    std::ifstream ifs(path, std::ios::binary);
+    if (!ifs) return "";
+    Sha256 hasher;
+    std::vector<uint8_t> chunk(65536);
+    while (ifs) {
+        ifs.read(reinterpret_cast<char*>(chunk.data()), static_cast<std::streamsize>(chunk.size()));
+        std::streamsize got = ifs.gcount();
+        if (got > 0) {
+            hasher.update(chunk.data(), static_cast<size_t>(got));
+        }
+    }
+    return hasher.final_hex();
+}
+
+static std::string compute_self_binary_sha256(const char* argv0) {
+#if defined(__linux__)
+    std::string self_sha = compute_file_sha256_hex("/proc/self/exe");
+    if (!self_sha.empty()) return self_sha;
+#endif
+    if (argv0 && argv0[0]) {
+        return compute_file_sha256_hex(argv0);
+    }
+    return "";
+}
+
+// Deterministic varied float generator matching diff-style value distribution (avoids constant 1.0f/0.5f).
+static void fill_deterministic_varied_f32(std::vector<float>& dst, uint64_t seed) {
+    uint64_t state = seed ^ 0x9e3779b97f4a7c15ULL;
+    for (size_t i = 0; i < dst.size(); ++i) {
+        state += 0x9e3779b97f4a7c15ULL;
+        uint64_t z = state;
+        z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ULL;
+        z = (z ^ (z >> 27)) * 0x94d049bb133111ebULL;
+        z = z ^ (z >> 31);
+        double u = static_cast<double>(z >> 11) * (1.0 / 9007199254740992.0);  // [0, 1)
+        float val = static_cast<float>(u * 2.0 - 1.0);
+        if ((i & 63u) == 0u) {
+            val *= 0.0625f;
+        } else if ((i & 63u) == 1u) {
+            val *= 8.0f;
+        }
+        dst[i] = val;
+    }
+}
+
+static int cmd_device_info(int device_id, const std::string& binary_sha256) {
     int count = 0;
     CUDA_CHECK(cudaGetDeviceCount(&count));
     if (count <= 0 || device_id < 0 || device_id >= count) {
         std::fprintf(stderr, "{\"ok\":false,\"error\":\"no matching CUDA device\"}\n");
         return 2;
     }
-    cudaDeviceProp prop{};
-    CUDA_CHECK(cudaGetDeviceProperties(&prop, device_id));
     int driver_ver = 0, runtime_ver = 0;
     CUDA_CHECK(cudaDriverGetVersion(&driver_ver));
     CUDA_CHECK(cudaRuntimeGetVersion(&runtime_ver));
-    std::string dev_name = json_escape(prop.name);
-    std::string dev_uuid = format_cuda_uuid(prop.uuid);
+
+    // Backward-compatible primary device fields (GPU 0 or requested --device) + full `devices` enumeration
+    cudaDeviceProp primary_prop{};
+    CUDA_CHECK(cudaGetDeviceProperties(&primary_prop, device_id));
+    std::string primary_name = json_escape(primary_prop.name);
+    std::string primary_uuid = format_cuda_uuid(primary_prop.uuid);
+
     std::printf(
-        "{\"ok\":true,\"device_count\":%d,\"devices\":[{\"index\":%d,\"name\":\"%s\",\"uuid\":\"%s\","
-        "\"sm_arch\":\"sm_%d%d\",\"compute_capability\":\"%d.%d\",\"sm_count\":%d,"
+        "{\"ok\":true,\"device_count\":%d,\"selected_device\":%d,"
+        "\"index\":%d,\"name\":\"%s\",\"uuid\":\"%s\",\"sm_arch\":\"sm_%d%d\","
+        "\"compute_capability\":\"%d.%d\",\"sm_count\":%d,"
         "\"l2_cache_bytes\":%d,\"l2_cache_mib\":%.2f,\"total_global_mem_bytes\":%zu,"
-        "\"regs_per_multiprocessor\":%d,\"max_threads_per_sm\":%d,"
-        "\"shared_mem_per_block_bytes\":%zu,\"shared_mem_per_block_optin_bytes\":%zu,"
-        "\"shared_mem_per_sm_bytes\":%zu,\"integrated_unified\":%s,"
-        "\"driver_version\":%d,\"runtime_version\":%d}]}\n",
-        count, device_id, dev_name.c_str(), dev_uuid.c_str(),
-        prop.major, prop.minor, prop.major, prop.minor, prop.multiProcessorCount,
-        prop.l2CacheSize, static_cast<double>(prop.l2CacheSize) / (1024.0 * 1024.0),
-        prop.totalGlobalMem,
-        prop.regsPerMultiprocessor, prop.maxThreadsPerMultiProcessor,
-        prop.sharedMemPerBlock, prop.sharedMemPerBlockOptin,
-        prop.sharedMemPerMultiprocessor,
-        prop.integrated ? "true" : "false",
-        driver_ver, runtime_ver);
+        "\"driver_version\":%d,\"runtime_version\":%d",
+        count, device_id,
+        device_id, primary_name.c_str(), primary_uuid.c_str(),
+        primary_prop.major, primary_prop.minor, primary_prop.major, primary_prop.minor,
+        primary_prop.multiProcessorCount,
+        primary_prop.l2CacheSize, static_cast<double>(primary_prop.l2CacheSize) / (1024.0 * 1024.0),
+        primary_prop.totalGlobalMem, driver_ver, runtime_ver);
+    if (!binary_sha256.empty()) {
+        std::printf(",\"binary_sha256\":\"%s\"", binary_sha256.c_str());
+    }
+    std::printf(",\"devices\":[");
+    for (int d = 0; d < count; ++d) {
+        cudaDeviceProp prop{};
+        CUDA_CHECK(cudaGetDeviceProperties(&prop, d));
+        std::string dev_name = json_escape(prop.name);
+        std::string dev_uuid = format_cuda_uuid(prop.uuid);
+        std::printf(
+            "%s{\"index\":%d,\"name\":\"%s\",\"uuid\":\"%s\","
+            "\"sm_arch\":\"sm_%d%d\",\"compute_capability\":\"%d.%d\",\"sm_count\":%d,"
+            "\"l2_cache_bytes\":%d,\"l2_cache_mib\":%.2f,\"total_global_mem_bytes\":%zu,"
+            "\"regs_per_multiprocessor\":%d,\"max_threads_per_sm\":%d,"
+            "\"shared_mem_per_block_bytes\":%zu,\"shared_mem_per_block_optin_bytes\":%zu,"
+            "\"shared_mem_per_sm_bytes\":%zu,\"integrated_unified\":%s,"
+            "\"driver_version\":%d,\"runtime_version\":%d}",
+            (d == 0 ? "" : ","),
+            d, dev_name.c_str(), dev_uuid.c_str(),
+            prop.major, prop.minor, prop.major, prop.minor, prop.multiProcessorCount,
+            prop.l2CacheSize, static_cast<double>(prop.l2CacheSize) / (1024.0 * 1024.0),
+            prop.totalGlobalMem,
+            prop.regsPerMultiprocessor, prop.maxThreadsPerMultiProcessor,
+            prop.sharedMemPerBlock, prop.sharedMemPerBlockOptin,
+            prop.sharedMemPerMultiprocessor,
+            prop.integrated ? "true" : "false",
+            driver_ver, runtime_ver);
+    }
+    std::printf("]}\n");
     return 0;
 }
 
@@ -356,12 +534,13 @@ int main(int argc, char** argv) {
     }
 
     int device_id = static_cast<int>(device_id_64);
+    std::string binary_sha256 = compute_self_binary_sha256(argc > 0 ? argv[0] : nullptr);
     if (mode != "device-info" && mode != "diff" && mode != "bench") {
         std::fprintf(stderr, "{\"ok\":false,\"error\":\"unsupported mode: %s\"}\n", mode.c_str());
         return 2;
     }
     if (mode == "device-info") {
-        return cmd_device_info(device_id);
+        return cmd_device_info(device_id, binary_sha256);
     }
     if (!is_valid_variant(variant)) {
         std::fprintf(stderr, "{\"ok\":false,\"error\":\"unknown variant: %s (expected base or vec4)\"}\n", variant.c_str());
@@ -476,12 +655,16 @@ int main(int argc, char** argv) {
             "{\"ok\":%s,\"mode\":\"diff\",\"variant\":\"%s\",\"device\":\"%s\",\"device_index\":%d,\"device_uuid\":\"%s\",\"sm_arch\":\"sm_%d%d\","
             "\"dtype\":\"f32\",\"n\":%zu,\"elements\":%zu,\"output_elements\":%zu,\"output_bytes\":%zu,"
             "\"canary_bytes\":%zu,\"leading_canary_ok\":%s,\"trailing_canary_ok\":%s,"
-            "\"interior_poison_remaining\":%zu,\"inputs_immutable\":%s}\n",
+            "\"interior_poison_remaining\":%zu,\"inputs_immutable\":%s",
             ok ? "true" : "false",
             variant.c_str(), dev_name.c_str(), device_id, dev_uuid.c_str(), prop.major, prop.minor,
             eff_n_sz, eff_n_sz, eff_n_sz, out_bytes, canary_bytes,
             lead_ok ? "true" : "false", trail_ok ? "true" : "false",
             poison_left, inputs_immutable ? "true" : "false");
+        if (!binary_sha256.empty()) {
+            std::printf(",\"binary_sha256\":\"%s\"", binary_sha256.c_str());
+        }
+        std::printf("}\n");
         return ok ? 0 : 2;
     }
 
@@ -499,7 +682,21 @@ int main(int argc, char** argv) {
         return 2;
     }
 
-    std::vector<float> h_a(n_sz, 1.0f), h_b(n_sz, 0.5f);
+    // Use deterministic varied inputs matching diff-style value distributions (never constant 1.0f/0.5f).
+    std::vector<float> h_a(n_sz), h_b(n_sz);
+    if (!input_a_path.empty() && !input_b_path.empty()) {
+        std::vector<uint8_t> ba, bb;
+        if (!read_file_bytes(input_a_path, ba) || !read_file_bytes(input_b_path, bb) ||
+            ba.size() != bytes || bb.size() != bytes) {
+            std::fprintf(stderr, "{\"ok\":false,\"error\":\"failed to read bench --input-a/--input-b matching --n\"}\n");
+            return 2;
+        }
+        std::memcpy(h_a.data(), ba.data(), bytes);
+        std::memcpy(h_b.data(), bb.data(), bytes);
+    } else {
+        fill_deterministic_varied_f32(h_a, 1337ULL);
+        fill_deterministic_varied_f32(h_b, 1350ULL);
+    }
     float *d_a = nullptr, *d_b = nullptr, *d_out = nullptr;
     uint32_t* d_flush = nullptr;
     CUDA_CHECK(cudaMalloc(&d_a, bytes));
@@ -570,6 +767,9 @@ int main(int argc, char** argv) {
     if (!run_nonce.empty()) {
         std::string esc_nonce = json_escape(run_nonce);
         std::printf(",\"run_nonce\":\"%s\"", esc_nonce.c_str());
+    }
+    if (!binary_sha256.empty()) {
+        std::printf(",\"binary_sha256\":\"%s\"", binary_sha256.c_str());
     }
     std::printf(",\"raw_samples_us\":[");
     for (size_t i = 0; i < samples_us.size(); ++i) {
