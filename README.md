@@ -106,8 +106,9 @@ CUDA kernel optimization runs as a **five-stage fail-closed loop**:
   - Requires exact normalized product name (never strips suffixes like `Ti`, `SUPER`, `D`, `D v2`, `SFF`, `Server`, `Max-Q`, `NVL`, `SXM`, `G`, `S`).
   - Strictly partitions laptop/mobile vs desktop/server GPUs (laptops never collapse to desktop SKUs; desktop `RTX PRO 6000 Blackwell Max-Q Workstation Edition` is explicitly distinguished).
   - Disambiguates multi-capacity variants via live VRAM allowing realistic reservations (`[93%, 102%]` non-ECC discrete, `[90%, 102%]` ECC discrete, `[85%, 102%]` unified `gb10`) — keeping all capacity tiers strictly disjoint and rejecting near-capacity conflicts (e.g., 60 GB PRO 5000, 11 GiB RTX 3080, 64 GB OEM GB10).
-  - Disambiguates memory-type variants (`rtx_4070_gddr6x` vs `rtx_4070_gddr6`, `rtx_3060_ti_gddr6` vs `rtx_3060_ti_gddr6x`) strictly via `memory_type` (remaining `ambiguous` when unavailable).
-  - Cross-checks live compute capability / SM arch, memory bus width, memory type, SM count, and L2 cache whenever present; any contradiction returns `conflict`.
+  - Disambiguates memory-type variants (`rtx_4070_gddr6x` vs `rtx_4070_gddr6`, `rtx_3060_ti_gddr6` vs `rtx_3060_ti_gddr6x`) strictly via `memory_type` (remaining `ambiguous` when unavailable, even if another field leaves only one surviving candidate).
+  - Validates GPU ordinal, name, single-minor-digit compute capability (`X.Y`), and all supplied numeric fields across both `nvidia-smi` CSV and the CUDA helper before matching (distinguishing documented NVML unavailable markers such as `N/A`/`[Not Supported]` from malformed/corrupted values, never inventing GPU ordinals, and retaining malformed rows in `invalid_devices` for diagnostics).
+  - Cross-checks live compute capability / SM arch, memory bus width, memory type, SM count, and L2 cache whenever present; any contradiction or malformed field returns `conflict` and marks `target_consistency.consistent: false`.
   - Immediately marks OEM, Engineering Sample, `N1X` / `RTX Spark`, `GRID` / `vGPU`, unlisted suffixes, or unknown cards as `unlisted`, preserving raw live telemetry without inventing datasheet numbers.
 
 ---
@@ -382,7 +383,7 @@ Every populated field in [`src/cuda_xray/sku_catalog.py`](src/cuda_xray/sku_cata
 | `rtx_5880_ada` | NVIDIA RTX 5880 Ada Generation | `sm_89` | unknown / unknown | 48 GB GDDR6 ECC | unknown | unknown | unknown | 285 W |
 | `l40s` | NVIDIA L40S | `sm_89` | 142 / 18176 | 48 GB GDDR6 ECC | unknown | 864 GB/s | unknown | 350 W |
 | `l40` | NVIDIA L40 | `sm_89` | 142 / 18176 | 48 GB GDDR6 ECC | 384-bit | 864 GB/s | 96 MiB | 300 W |
-| `l4` | NVIDIA L4 | `sm_89` | 58 / 7424 | 24 GB GDDR6 | 192-bit | 300 GB/s | 48 MiB | 72 W |
+| `l4` | NVIDIA L4 | `sm_89` | 58 / 7424 | 24 GB GDDR6 ECC | 192-bit | 300 GB/s | 48 MiB | 72 W |
 | `l20` | NVIDIA L20 | `sm_89` | unknown / unknown | unknown | unknown | unknown | unknown | unknown |
 | `l20_liquid_cooled` | NVIDIA L20 Liquid-Cooled | `sm_89` | unknown / unknown | unknown | unknown | unknown | unknown | unknown |
 | `l2` | NVIDIA L2 | `sm_89` | unknown / unknown | unknown | unknown | unknown | unknown | unknown |
@@ -459,8 +460,8 @@ Every populated field in [`src/cuda_xray/sku_catalog.py`](src/cuda_xray/sku_cata
 | `a100_80gb_pcie` | NVIDIA A100 80GB PCIe | `sm_80` | 108 / 6912 | 80 GB HBM2e ECC | 5120-bit | 1935 GB/s | 40 MiB | 300 W |
 | `a100_80gb_sxm4` | NVIDIA A100 80GB SXM4 | `sm_80` | 108 / 6912 | 80 GB HBM2e ECC | 5120-bit | 2039 GB/s | 40 MiB | 400 W |
 | `a30` | NVIDIA A30 | `sm_80` | unknown / unknown | 24 GB HBM2 ECC | 3072-bit | 933 GB/s | unknown | 165 W |
-| `h100_sxm5_80gb` | NVIDIA H100 80GB SXM5 | `sm_90` | 132 / 16896 | 80 GB HBM3 | 5120-bit | 3350 GB/s | 50 MiB | 700 W |
-| `h100_pcie_80gb` | NVIDIA H100 80GB PCIe | `sm_90` | 114 / 14592 | 80 GB HBM2e | 5120-bit | 2000 GB/s | 50 MiB | 350 W |
+| `h100_sxm5_80gb` | NVIDIA H100 80GB SXM5 | `sm_90` | 132 / 16896 | 80 GB HBM3 ECC | 5120-bit | 3350 GB/s | 50 MiB | 700 W |
+| `h100_pcie_80gb` | NVIDIA H100 80GB PCIe | `sm_90` | 114 / 14592 | 80 GB HBM2e ECC | 5120-bit | 2000 GB/s | 50 MiB | 350 W |
 | `h100_nvl_94gb` | NVIDIA H100 NVL (94 GB) | `sm_90` | unknown / unknown | 94 GB HBM3 ECC | 6016-bit | 3938 GB/s | unknown | 400 W |
 | `h200_sxm_141gb` | NVIDIA H200 SXM (141 GB) | `sm_90` | unknown / unknown | 141 GB HBM3e | unknown | 4800 GB/s | unknown | 700 W |
 | `h200_nvl_141gb` | NVIDIA H200 NVL (141 GB) | `sm_90` | unknown / unknown | 141 GB HBM3e | unknown | 4800 GB/s | unknown | 600 W |
@@ -485,7 +486,7 @@ Every populated field in [`src/cuda_xray/sku_catalog.py`](src/cuda_xray/sku_cata
 1. **GB10 OEM desktops (64 GB / partner variants) & RTX Spark N1X (`sm_121`):** Excluded from auto-matching so DGX Spark 128 GB / 48-SM specs are never silently projected onto OEM/N1X configurations.
 2. **NVIDIA B100 (`sm_100`):** Superseded by HGX B200 and GB200 in NVIDIA's current Blackwell Datasheet and CUDA GPU table; no standalone current NVIDIA datasheet table is published.
 3. **Ampere Workstation Laptop GPUs (`sm_86`, RTX A5500–A500 Laptop):** While GeForce RTX 30-series Laptop GPUs are curated from NVIDIA's official UK table (`nvidia.com/en-gb/geforce/laptops/30-series/`), NVIDIA's live workstation laptop comparison pages no longer serve per-SKU RTX A-series Laptop spec tables. Excluded rather than populated from third-party databases; live resolution preserves generic live properties without collapsing to desktop RTX A-series SKUs.
-4. **Regional / Export & Out-of-Scope Datacenter/Embedded Variants (`A800` family, `H800`, `H20`/`H20-3e`, `GH200`, `VR NVL72`, Embedded MXM Modules):** Excluded; live resolution treats them as `unlisted` and preserves live properties.
+4. **Regional / Export & Specialized Datacenter/Laptop/Embedded Variants (`RTX 3050 A Laptop GPU`, `A100-SXM-64GB`, `A800` family, `H800`, `H20`/`H20-3e`, `GH200`, `VR NVL72`, Embedded MXM Modules):** Excluded; live resolution treats them as `unlisted` and preserves live properties.
 5. **Unpublished per-SKU fields (NVIDIA-primary only):** Curated facts use NVIDIA-primary sources only and never equate vGPU framebuffers or non-NVIDIA cloud/partner specs with curated hardware facts: `l20`, `l20_liquid_cooled`, `l2` (vGPU framebuffer not equated to physical VRAM), `rtx_2000e_ada`, `rtx_5090_d` (original `nvidia.cn` URL redirects to `rtx-5090-d-v2`), `a10g` (AWS EC2 G5 details kept strictly in `external_notes`), `a10m`, and `rtx_a4000h` are curated as distinct official NVIDIA identities with unpublished physical fields explicitly `null` in `unknown_fields`. Workstation datasheets (`RTX PRO Blackwell`, `RTX Ada`, `RTX 5880 Ada`, `RTX 2000 Ada`, `RTX A5500–A400`) and several GeForce/datacenter sheets omit L2 cache, bandwidth, bus width, and/or SM counts (`A30`, `H200`, `B200`, `GB200`, `B300`, `GB300`, `RTX 3050 Laptop 6 GB`). All omitted fields stay `null` in `unknown_fields` and are verified via `--live` when running on hardware.
 
 ---

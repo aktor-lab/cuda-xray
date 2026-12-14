@@ -791,6 +791,214 @@ class TestConservativeLiveResolution(unittest.TestCase):
         skill_text = (repo_root / "skills" / "cuda-xray" / "SKILL.md").read_text(encoding="utf-8")
         self.assertIn("--json-out dossier.json", skill_text)
 
+    def test_requires_memory_type_single_survivor_and_policy_enum_regressions(self) -> None:
+        allowed_policies = {"exact", "requires_vram", "requires_memory_type", "requires_sm_and_vram", "requires_edition"}
+        for cid, prof in ALL_CHIP_PROFILES.items():
+            self.assertIn(prof.live_match_policy, allowed_policies, f"{cid}: unknown policy {prof.live_match_policy!r}")
+
+        # Single-survivor RTX 4070 (24 MiB L2 eliminates GDDR6X's 36 MiB L2) MUST stay ambiguous without memory_type
+        dev_4070 = {
+            "index": 0,
+            "name": "NVIDIA GeForce RTX 4070",
+            "sm_arch": "sm_89",
+            "memory_gb": 12,
+            "l2_cache_bytes": 25165824,
+        }
+        res_4070 = resolve_live_device_profile(dev_4070)
+        self.assertEqual(res_4070["status"], "ambiguous")
+        self.assertFalse(res_4070["matched"])
+        self.assertIsNone(res_4070["chip_id"])
+
+        # Single-survivor RTX 3060 Ti (2 MiB L2 eliminates GDDR6's 4 MiB L2) MUST stay ambiguous without memory_type
+        dev_3060ti = {
+            "index": 0,
+            "name": "NVIDIA GeForce RTX 3060 Ti",
+            "sm_arch": "sm_86",
+            "memory_gb": 8,
+            "l2_cache_bytes": 2097152,
+        }
+        res_3060ti = resolve_live_device_profile(dev_3060ti)
+        self.assertEqual(res_3060ti["status"], "ambiguous")
+        self.assertFalse(res_3060ti["matched"])
+        self.assertIsNone(res_3060ti["chip_id"])
+
+        # Same checks through mocked CUDA query helper
+        for dev in (dev_4070, dev_3060ti):
+            payload = json.dumps({"ok": True, "devices": [dev]})
+
+            def _runner(cmd: list[str], body: str = payload) -> tuple[int, str, str]:
+                if "nvidia-smi" in cmd[0]:
+                    return 1, "", "no smi"
+                return 0, body, ""
+
+            live = query_live_devices(
+                enable_live=True,
+                nvidia_smi_path="/fake/nvidia-smi",
+                cuda_query_cmd=["/fake/cuda_xray_runner", "--device-info"],
+                runner=_runner,
+            )
+            self.assertTrue(live["cuda_query"]["available"])
+            c_res = live["cuda_query"]["devices"][0]["profile_resolution"]
+            self.assertEqual(c_res["status"], "ambiguous", f"Helper must stay ambiguous for {dev}: {c_res}")
+            self.assertFalse(c_res["matched"])
+
+    def test_malformed_cc_smi_and_helper_records_rejected_while_unavailable_markers_allowed(self) -> None:
+        # Multi-digit minor CC ("1.20", "12.00") rejected in direct resolver and mock CUDA helper
+        for bad_cc in ("1.20", "12.00"):
+            dev = {
+                "index": 0,
+                "name": "NVIDIA GeForce RTX 5090",
+                "sm_arch": "sm_120",
+                "compute_capability": bad_cc,
+                "l2_cache_bytes": 96 * 1024 * 1024,
+            }
+            res = resolve_live_device_profile(dev)
+            self.assertEqual(res["status"], "conflict", f"Expected conflict for CC {bad_cc!r}: {res}")
+            self.assertFalse(res["matched"])
+
+            payload = json.dumps({"ok": True, "devices": [dev]})
+
+            def _helper_runner(cmd: list[str], body: str = payload) -> tuple[int, str, str]:
+                if "nvidia-smi" in cmd[0]:
+                    return 1, "", "no smi"
+                return 0, body, ""
+
+            ci = build_chip_info(
+                chip="rtx_5090",
+                live=True,
+                nvidia_smi_path="/fake/nvidia-smi",
+                cuda_query_cmd=["/fake/cuda_xray_runner", "--device-info"],
+                runner=_helper_runner,
+            )
+            c_dev = ci["live_query"]["cuda_query"]["devices"][0]
+            self.assertEqual(c_dev["profile_resolution"]["status"], "conflict")
+            self.assertFalse(c_dev["analysis_supported"])
+            self.assertFalse(ci["live_query"]["target_consistency"]["consistent"])
+
+        # Corrupted nvidia-smi CSV row: NEVER available, NEVER invents index=0, retains raw row diagnostics
+        bad_smi = "bad, NVIDIA GeForce RTX 5090, 12.0, 610.43.02, broken\n"
+
+        def _bad_smi_runner(cmd: list[str]) -> tuple[int, str, str]:
+            return 0, bad_smi, ""
+
+        ci_bad_smi = build_chip_info(
+            chip="rtx_5090",
+            live=True,
+            nvidia_smi_path="/fake/nvidia-smi",
+            runner=_bad_smi_runner,
+        )
+        smi_blk = ci_bad_smi["live_query"]["nvidia_smi"]
+        self.assertFalse(smi_blk["available"])
+        self.assertEqual(smi_blk["devices"], [])
+        self.assertEqual(len(smi_blk["invalid_devices"]), 1)
+        inv = smi_blk["invalid_devices"][0]
+        self.assertIsNone(inv["index"])
+        self.assertEqual(inv["raw_row"], bad_smi.strip())
+        self.assertEqual(inv["profile_resolution"]["status"], "conflict")
+        self.assertFalse(inv["profile_resolution"]["matched"])
+        self.assertGreaterEqual(len(inv["parse_errors"]), 2)
+        self.assertFalse(ci_bad_smi["live_query"]["target_consistency"]["consistent"])
+
+        # Malformed CC "1.20" in nvidia-smi CSV is rejected and retains diagnostics
+        bad_cc_smi = "0, NVIDIA GeForce RTX 5090, 1.20, 610.43.02, 32607\n"
+        ci_bad_cc_smi = build_chip_info(
+            chip="rtx_5090",
+            live=True,
+            nvidia_smi_path="/fake/nvidia-smi",
+            runner=lambda cmd: (0, bad_cc_smi, ""),
+        )
+        self.assertFalse(ci_bad_cc_smi["live_query"]["nvidia_smi"]["available"])
+        self.assertEqual(len(ci_bad_cc_smi["live_query"]["nvidia_smi"]["invalid_devices"]), 1)
+        self.assertFalse(ci_bad_cc_smi["live_query"]["target_consistency"]["consistent"])
+
+        # Documented NVML unavailable markers ([N/A], [Not Supported]) are accepted cleanly
+        ok_unavail_smi = "0, NVIDIA GeForce RTX 5090, 12.0, 610.43.02, 32607, [N/A], [Not Supported], N/A, 48\n"
+        ci_ok_smi = build_chip_info(
+            chip="rtx_5090",
+            live=True,
+            nvidia_smi_path="/fake/nvidia-smi",
+            runner=lambda cmd: (0, ok_unavail_smi, ""),
+        )
+        ok_blk = ci_ok_smi["live_query"]["nvidia_smi"]
+        self.assertTrue(ok_blk["available"])
+        self.assertEqual(ok_blk["invalid_devices"], [])
+        dev0 = ok_blk["devices"][0]
+        self.assertEqual(dev0["index"], 0)
+        self.assertIsNone(dev0["clock_sm_mhz"])
+        self.assertIsNone(dev0["clock_mem_mhz"])
+        self.assertIsNone(dev0["power_draw_w"])
+        self.assertEqual(dev0["temperature_c"], 48.0)
+        self.assertEqual(dev0["profile_resolution"]["status"], "matched")
+        self.assertEqual(dev0["profile_resolution"]["chip_id"], "rtx_5090")
+        self.assertTrue(ci_ok_smi["live_query"]["target_consistency"]["consistent"])
+
+        # Malformed CUDA helper ordinal/name/numeric fields reject cleanly and retain raw diagnostics
+        bad_helper_payload = json.dumps({
+            "ok": True,
+            "devices": [{"index": "bad", "name": "NVIDIA GeForce RTX 5090", "sm_arch": "sm_120", "l2_cache_bytes": "broken"}],
+        })
+        ci_bad_helper = build_chip_info(
+            chip="rtx_5090",
+            live=True,
+            nvidia_smi_path="/fake/nvidia-smi",
+            cuda_query_cmd=["/fake/cuda_xray_runner", "--device-info"],
+            runner=lambda cmd: (1, "", "no smi") if "nvidia-smi" in cmd[0] else (0, bad_helper_payload, ""),
+        )
+        c_blk = ci_bad_helper["live_query"]["cuda_query"]
+        self.assertFalse(c_blk["available"])
+        self.assertEqual(len(c_blk["invalid_devices"]), 1)
+        self.assertFalse(ci_bad_helper["live_query"]["target_consistency"]["consistent"])
+
+    def test_l4_and_h100_ecc_and_verified_primary_source_content_regressions(self) -> None:
+        # Finding 3: L4 and H100 SXM5 / PCIe ECC true with NVIDIA citations + 90% ECC VRAM matching fixtures
+        l4 = resolve_chip_profile("l4")
+        self.assertTrue(l4.memory_ecc)
+        self.assertIn("PB-11316-001_v01.pdf", l4.field_provenance["memory_ecc"])
+        self.assertIn("PB-11316-001_v01.pdf", l4.field_provenance["memory_bus_bits"])
+        self.assertIn("PB-11316-001_v01.pdf", l4.field_provenance["tdp_watts"])
+        # Synthetic L4 at 22,528 MiB (91.67% of 24 GiB) matches under 90% ECC floor
+        l4_res = resolve_live_device_profile({"name": "NVIDIA L4", "compute_capability": "8.9", "memory_total_mib": 22528.0})
+        self.assertEqual((l4_res["status"], l4_res["chip_id"], l4_res["matched"]), ("matched", "l4", True))
+
+        h100_sxm = resolve_chip_profile("h100_sxm5_80gb", allow_reference_only=True)
+        h100_pcie = resolve_chip_profile("h100_pcie_80gb", allow_reference_only=True)
+        self.assertTrue(h100_sxm.memory_ecc)
+        self.assertTrue(h100_pcie.memory_ecc)
+        self.assertIn("p. 38", h100_sxm.field_provenance["memory_ecc"])
+        self.assertIn("PB-11133-001_v01.pdf", h100_pcie.field_provenance["memory_ecc"])
+        self.assertIn("PB-11133-001_v01.pdf", h100_pcie.field_provenance["peak_dram_bw_gbs"])
+        # Synthetic H100 SXM5 & PCIe at ~91.5% ECC VRAM (74,957 MiB) match read-only
+        for nm, exp_cid in (("NVIDIA H100 80GB HBM3", "h100_sxm5_80gb"), ("NVIDIA H100 PCIe", "h100_pcie_80gb")):
+            r = resolve_live_device_profile({"name": nm, "compute_capability": "9.0", "memory_total_mib": 74957.0})
+            self.assertEqual((r["status"], r["chip_id"], r["analysis_supported"]), ("reference_only_matched", exp_cid, False))
+
+        # Finding 4: GB10 cites DGX Spark Hardware Guide for 256-bit & 273 GB/s
+        gb10 = resolve_chip_profile("gb10")
+        self.assertIn("docs.nvidia.com/dgx/dgx-spark/hardware.html", gb10.field_provenance["memory_bus_bits"])
+        self.assertIn("docs.nvidia.com/dgx/dgx-spark/hardware.html", gb10.field_provenance["peak_dram_bw_gbs"])
+        self.assertIn("Table 4", gb10.field_provenance["sm_count"])
+
+        # Finding 4: Omitted gpus.md SKUs cite explicit NVIDIA product-to-architecture derivations (no unverified GA104/GA102)
+        for cid in (
+            "rtx_pro_500_blackwell_laptop",
+            "rtx_pro_3000_blackwell_laptop",
+            "rtx_3500_ada_laptop",
+            "rtx_a5500",
+            "rtx_a4500",
+            "rtx_a1000",
+            "rtx_a400",
+            "rtx_a4000h",
+            "a10g",
+            "a10m",
+        ):
+            p = resolve_chip_profile(cid)
+            cc_src = p.field_provenance["compute_capability"]
+            self.assertIn("Derived:", cc_src, f"{cid}: expected explicit derivation in {cc_src!r}")
+            self.assertNotIn("GA104", cc_src)
+            self.assertNotIn("GA102", cc_src)
+            self.assertNotIn("GA104", p.notes)
+            self.assertNotIn("GA102", p.notes)
+
 
 class TestCliOfflineExamplesAndFlags(unittest.TestCase):
     """Exercise every README and SKILL.md CLI command and flag using CPU-only fixtures."""

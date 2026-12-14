@@ -659,7 +659,7 @@ def _parse_cc_to_sm(raw_cc: Any) -> tuple[str | None, str | None]:
         s = raw_cc.strip()
         if not s:
             return None, None
-        m = re.fullmatch(r"(\d+)\.(\d+)", s)
+        m = re.fullmatch(r"(\d+)\.(\d)", s)
         if m:
             return f"sm_{m.group(1)}{m.group(2)}", None
         return None, f"unparseable live compute_capability {raw_cc!r}"
@@ -719,8 +719,30 @@ def resolve_live_device_profile(device: Mapping[str, Any]) -> dict[str, Any]:
     where available. NEVER forces ambiguous, conflicting, laptop, OEM, suffix, or unlisted
     devices onto a nearest profile, and NEVER mutates or invents device properties.
     """
+    raw_parse_errors = device.get("parse_errors")
+    parse_errors = (
+        [str(e) for e in raw_parse_errors if str(e).strip()]
+        if isinstance(raw_parse_errors, (list, tuple))
+        else []
+    )
     raw_name = device.get("name")
     if not isinstance(raw_name, str) or not raw_name.strip():
+        if parse_errors:
+            return {
+                "status": "conflict",
+                "matched": False,
+                "analysis_supported": False,
+                "chip_id": None,
+                "display_name": None,
+                "support_tier": None,
+                "candidate_chip_ids": [],
+                "evidence_used": [],
+                "conflicts": parse_errors,
+                "reason": (
+                    f"Malformed live device record ({'; '.join(parse_errors)}); "
+                    f"preserving raw live record for diagnostics."
+                ),
+            }
         return {
             "status": "unlisted",
             "matched": False,
@@ -802,7 +824,28 @@ def resolve_live_device_profile(device: Mapping[str, Any]) -> dict[str, Any]:
 
     # Gather and reconcile ALL available live hardware evidence before candidate matching
     evidence_used: list[str] = ["name"]
-    internal_conflicts: list[str] = []
+    internal_conflicts: list[str] = list(parse_errors)
+
+    if "index" in device and device.get("index") is not None:
+        raw_idx = device.get("index")
+        if not isinstance(raw_idx, int) or isinstance(raw_idx, bool) or raw_idx < 0:
+            internal_conflicts.append(f"invalid live GPU ordinal index={raw_idx!r}")
+
+    for opt_num_key, non_neg in (
+        ("clock_sm_mhz", True),
+        ("clock_mem_mhz", True),
+        ("power_draw_w", True),
+        ("temperature_c", False),
+    ):
+        opt_val = device.get(opt_num_key)
+        if opt_val is not None:
+            if (
+                not isinstance(opt_val, (int, float))
+                or isinstance(opt_val, bool)
+                or not math.isfinite(float(opt_val))
+                or (non_neg and float(opt_val) < 0)
+            ):
+                internal_conflicts.append(f"invalid live telemetry field {opt_num_key}={opt_val!r}")
 
     live_base_arch, arch_err = _extract_live_base_arch(device)
     if arch_err:
@@ -827,9 +870,15 @@ def resolve_live_device_profile(device: Mapping[str, Any]) -> dict[str, Any]:
     elif live_bus_bits is not None:
         evidence_used.append("memory_bus_bits")
 
-    live_mem_type = _norm_mem_type(device.get("memory_type"))
-    if live_mem_type is not None:
+    raw_mt = device.get("memory_type")
+    if raw_mt is not None and not isinstance(raw_mt, str):
         evidence_used.append("memory_type")
+        internal_conflicts.append(f"invalid live memory_type={raw_mt!r}")
+        live_mem_type = None
+    else:
+        live_mem_type = _norm_mem_type(raw_mt)
+        if live_mem_type is not None:
+            evidence_used.append("memory_type")
 
     live_sm_count, sm_err = _extract_live_pos_int_aliases(
         device, ("sm_count", "multi_processor_count"), "SM count"
@@ -1359,45 +1408,116 @@ def _default_subproc(cmd: list[str]) -> tuple[int, str, str]:
         return 127, "", str(exc)
 
 
+_SMI_UNAVAILABLE_MARKERS: frozenset[str] = frozenset({
+    "n/a",
+    "[n/a]",
+    "[not supported]",
+    "not supported",
+    "[unknown error]",
+})
+
+
 def parse_nvidia_smi_csv(text: str) -> list[dict[str, Any]]:
-    """Parse `nvidia-smi --query-gpu=... --format=csv,noheader,nounits` output."""
+    """Parse `nvidia-smi --query-gpu=... --format=csv,noheader,nounits` output.
+
+    Distinguishes documented NVML unavailable markers (``N/A``, ``[N/A]``, ``[Not Supported]``,
+    ``[Unknown Error]``) from malformed ordinals, names, compute capabilities, or numeric fields.
+    Never invents GPU ordinals; retains ``raw_row`` and ``parse_errors`` for diagnostics.
+    """
     devices: list[dict[str, Any]] = []
     for line in (text or "").splitlines():
         s = line.strip()
         if not s:
             continue
         cols = [c.strip() for c in s.split(",")]
+        parse_errors: list[str] = []
         if len(cols) < 5:
+            devices.append({
+                "index": None,
+                "name": cols[1] if len(cols) > 1 and cols[1] else None,
+                "compute_capability": cols[2] if len(cols) > 2 and cols[2] else None,
+                "sm_arch": None,
+                "driver_version": cols[3] if len(cols) > 3 and cols[3] else None,
+                "memory_total_mib": None,
+                "clock_sm_mhz": None,
+                "clock_mem_mhz": None,
+                "power_draw_w": None,
+                "temperature_c": None,
+                "raw_row": s,
+                "parse_errors": [f"expected at least 5 CSV columns, got {len(cols)}"],
+            })
             continue
 
-        def _f(idx: int) -> float | None:
+        # 0: GPU ordinal index (strict non-negative integer; never invent len(devices)!)
+        raw_idx = cols[0]
+        parsed_idx: int | None = None
+        if re.fullmatch(r"\d+", raw_idx):
+            parsed_idx = int(raw_idx)
+        else:
+            parse_errors.append(f"invalid GPU ordinal index={raw_idx!r}")
+
+        # 1: GPU product name
+        raw_name = cols[1]
+        parsed_name: str | None = None
+        if raw_name and raw_name.lower() not in _SMI_UNAVAILABLE_MARKERS:
+            parsed_name = raw_name
+        else:
+            parse_errors.append(f"missing or unavailable GPU name={raw_name!r}")
+
+        # 2: compute capability (strict single minor digit X.Y, or documented unavailable)
+        raw_cc = cols[2]
+        parsed_cc: str | None = None
+        sm_arch: str | None = None
+        if not raw_cc or raw_cc.lower() in _SMI_UNAVAILABLE_MARKERS:
+            parsed_cc = None
+        else:
+            m_cc = re.fullmatch(r"(\d+)\.(\d)", raw_cc)
+            if m_cc:
+                parsed_cc = raw_cc
+                sm_arch = f"sm_{m_cc.group(1)}{m_cc.group(2)}"
+            else:
+                parsed_cc = raw_cc
+                parse_errors.append(f"malformed compute_capability={raw_cc!r}")
+
+        # 3: driver version
+        raw_drv = cols[3]
+        parsed_drv = None if (not raw_drv or raw_drv.lower() in _SMI_UNAVAILABLE_MARKERS) else raw_drv
+
+        def _parse_num(idx: int, field_name: str, *, require_positive: bool = False, require_non_negative: bool = False) -> float | None:
             if idx >= len(cols):
                 return None
             v = cols[idx]
-            if not v or v.lower() in ("n/a", "[n/a]", "[not supported]", "unknown"):
+            if not v or v.lower() in _SMI_UNAVAILABLE_MARKERS:
                 return None
             try:
                 val = float(v)
-                return val if math.isfinite(val) else None
             except ValueError:
+                parse_errors.append(f"malformed {field_name}={v!r}")
                 return None
+            if not math.isfinite(val):
+                parse_errors.append(f"non-finite {field_name}={v!r}")
+                return None
+            if require_positive and val <= 0:
+                parse_errors.append(f"non-positive {field_name}={v!r}")
+                return None
+            if require_non_negative and val < 0:
+                parse_errors.append(f"negative {field_name}={v!r}")
+                return None
+            return val
 
-        cc = cols[2] if len(cols) > 2 else ""
-        sm_arch = None
-        m_cc = re.fullmatch(r"(\d+)\.(\d+)", cc)
-        if m_cc:
-            sm_arch = f"sm_{m_cc.group(1)}{m_cc.group(2)}"
         devices.append({
-            "index": int(_f(0)) if _f(0) is not None else len(devices),
-            "name": cols[1],
-            "compute_capability": cc or None,
+            "index": parsed_idx,
+            "name": parsed_name,
+            "compute_capability": parsed_cc,
             "sm_arch": sm_arch,
-            "driver_version": cols[3] if len(cols) > 3 else None,
-            "memory_total_mib": _f(4),
-            "clock_sm_mhz": _f(5),
-            "clock_mem_mhz": _f(6),
-            "power_draw_w": _f(7),
-            "temperature_c": _f(8),
+            "driver_version": parsed_drv,
+            "memory_total_mib": _parse_num(4, "memory_total_mib", require_positive=True),
+            "clock_sm_mhz": _parse_num(5, "clock_sm_mhz", require_non_negative=True),
+            "clock_mem_mhz": _parse_num(6, "clock_mem_mhz", require_non_negative=True),
+            "power_draw_w": _parse_num(7, "power_draw_w", require_non_negative=True),
+            "temperature_c": _parse_num(8, "temperature_c"),
+            "raw_row": s,
+            "parse_errors": parse_errors,
         })
     return devices
 
@@ -1421,7 +1541,13 @@ def query_live_devices(
 
     run_fn = runner or _default_subproc
     smi_bin = nvidia_smi_path or shutil.which("nvidia-smi")
-    smi_block: dict[str, Any] = {"available": False, "command": None, "devices": [], "error": None}
+    smi_block: dict[str, Any] = {
+        "available": False,
+        "command": None,
+        "devices": [],
+        "invalid_devices": [],
+        "error": None,
+    }
     if smi_bin:
         cmd = [
             smi_bin,
@@ -1433,13 +1559,28 @@ def query_live_devices(
         if rc == 0:
             devs = parse_nvidia_smi_csv(stdout)
             if devs:
-                enriched_smi: list[dict[str, Any]] = []
-                for dev in devs:
+                valid_smi: list[dict[str, Any]] = []
+                invalid_smi: list[dict[str, Any]] = []
+                smi_bad_reasons: list[str] = []
+                for row_idx, dev in enumerate(devs):
                     row = dict(dev)
                     row["profile_resolution"] = resolve_live_device_profile(row)
-                    enriched_smi.append(row)
-                smi_block["available"] = True
-                smi_block["devices"] = enriched_smi
+                    if row.get("parse_errors"):
+                        invalid_smi.append(row)
+                        smi_bad_reasons.append(
+                            f"row[{row_idx}]: {'; '.join(row['parse_errors'])}"
+                        )
+                    else:
+                        valid_smi.append(row)
+                if valid_smi and not invalid_smi:
+                    smi_block["available"] = True
+                    smi_block["devices"] = valid_smi
+                else:
+                    smi_block["invalid_devices"] = invalid_smi
+                    smi_block["error"] = (
+                        "nvidia-smi returned malformed device record(s): "
+                        + "; ".join(smi_bad_reasons)
+                    )
             else:
                 smi_block["error"] = "nvidia-smi returned no parseable GPU rows"
         else:
@@ -1447,7 +1588,13 @@ def query_live_devices(
     else:
         smi_block["error"] = "nvidia-smi not found on PATH"
 
-    cuda_block: dict[str, Any] = {"available": False, "command": None, "devices": [], "error": None}
+    cuda_block: dict[str, Any] = {
+        "available": False,
+        "command": None,
+        "devices": [],
+        "invalid_devices": [],
+        "error": None,
+    }
     if cuda_query_cmd:
         cmd = list(cuda_query_cmd)
         cuda_block["command"] = cmd
@@ -1460,33 +1607,42 @@ def query_live_devices(
                 else:
                     devs = parsed.get("devices") if isinstance(parsed, dict) else parsed
                     valid_devs: list[dict[str, Any]] = []
+                    invalid_devs: list[dict[str, Any]] = []
                     bad_reasons: list[str] = []
                     if isinstance(devs, list) and devs:
                         for d_idx, d in enumerate(devs):
                             if not isinstance(d, dict):
-                                bad_reasons.append(f"devices[{d_idx}] is not an object")
+                                err = f"devices[{d_idx}] is not an object"
+                                bad_reasons.append(err)
+                                invalid_devs.append({"raw_device": d, "errors": [err]})
                                 continue
+                            d_errors: list[str] = []
                             d_name = d.get("name")
                             d_sm = d.get("sm_arch")
                             d_idx_val = d.get("index")
                             d_l2 = d.get("l2_cache_bytes")
                             if not isinstance(d_name, str) or not d_name.strip():
-                                bad_reasons.append(f"devices[{d_idx}] missing non-empty 'name'")
-                                continue
+                                d_errors.append(f"devices[{d_idx}] missing non-empty 'name'")
+                            norm_d_sm: str | None = None
                             if not isinstance(d_sm, str) or not d_sm.strip():
-                                bad_reasons.append(f"devices[{d_idx}] missing 'sm_arch'")
-                                continue
-                            try:
-                                norm_d_sm = _normalize_any_sm_arch(d_sm)
-                            except ValueError as exc:
-                                bad_reasons.append(f"devices[{d_idx}] invalid sm_arch: {exc}")
-                                continue
+                                d_errors.append(f"devices[{d_idx}] missing 'sm_arch'")
+                            else:
+                                try:
+                                    norm_d_sm = _normalize_any_sm_arch(d_sm)
+                                except ValueError as exc:
+                                    d_errors.append(f"devices[{d_idx}] invalid sm_arch: {exc}")
                             if not isinstance(d_idx_val, int) or isinstance(d_idx_val, bool) or d_idx_val < 0:
-                                bad_reasons.append(f"devices[{d_idx}] missing valid non-negative integer 'index'")
-                                continue
+                                d_errors.append(f"devices[{d_idx}] missing valid non-negative integer 'index'")
                             if not isinstance(d_l2, (int, float)) or isinstance(d_l2, bool) or not math.isfinite(float(d_l2)) or float(d_l2) <= 0:
-                                bad_reasons.append(f"devices[{d_idx}] missing positive finite 'l2_cache_bytes'")
+                                d_errors.append(f"devices[{d_idx}] missing positive finite 'l2_cache_bytes'")
+                            if d_errors:
+                                bad_reasons.extend(d_errors)
+                                raw_diag = dict(d)
+                                raw_diag["parse_errors"] = list(d_errors)
+                                raw_diag["profile_resolution"] = resolve_live_device_profile(raw_diag)
+                                invalid_devs.append(raw_diag)
                                 continue
+                            assert norm_d_sm is not None
                             norm_dev = dict(d)
                             norm_dev["sm_arch"] = norm_d_sm
                             live_base, arch_err = _extract_live_base_arch(norm_dev)
@@ -1499,6 +1655,7 @@ def query_live_devices(
                         cuda_block["available"] = True
                         cuda_block["devices"] = valid_devs
                     else:
+                        cuda_block["invalid_devices"] = invalid_devs
                         cuda_block["error"] = (
                             "CUDA query helper returned invalid device records: " + "; ".join(bad_reasons)
                             if bad_reasons
@@ -1616,6 +1773,16 @@ def build_chip_info(
                                 "compute_capability": d.get("compute_capability"),
                                 "resolved_base_arch": live_base,
                             })
+            for inv in blk.get("invalid_devices") or []:
+                observed_count += 1
+                inv_errs = inv.get("parse_errors") or inv.get("errors") or ["malformed live device record"]
+                mismatched.append({
+                    "source": src_key,
+                    "device": inv.get("name") if isinstance(inv, dict) else None,
+                    "sm_arch": inv.get("sm_arch") if isinstance(inv, dict) else None,
+                    "compute_capability": inv.get("compute_capability") if isinstance(inv, dict) else None,
+                    "reason": "; ".join(str(e) for e in inv_errs),
+                })
         live_info["target_consistency"] = {
             "checked": observed_count > 0,
             "expected_base_arch": expected_base,

@@ -36,6 +36,8 @@ from typing import Any
 
 SRC_CUDA_GPUS = "https://developer.nvidia.com/cuda/gpus.md"
 SRC_DC_LINE_CARD = "https://docs.nvidia.com/data-center-gpu/line-card.pdf"
+SRC_DC_RELNOTES_620 = "https://docs.nvidia.com/datacenter/tesla/tesla-release-notes-620-70-10/index.html"
+SRC_DGX_SPARK_HW = "https://docs.nvidia.com/dgx/dgx-spark/hardware.html"
 SRC_DRIVER_SOLARIS_575 = "https://download.nvidia.com/solaris/575.64/README/supportedchips.html"
 SRC_DRIVER_LINUX_575 = "https://download.nvidia.com/XFree86/Linux-x86_64/575.64/README/supportedchips.html"
 SRC_DRIVER_LINUX_610 = "https://download.nvidia.com/XFree86/Linux-x86_64/610.43.02/README/supportedchips.html"
@@ -158,7 +160,7 @@ SRC_L40S_PAGE = "https://www.nvidia.com/en-us/data-center/l40s/"
 SRC_L40_PAGE = "https://www.nvidia.com/en-us/data-center/l40/"
 SRC_L40_DS = "https://images.nvidia.com/content/Solutions/data-center/vgpu-L40-datasheet.pdf"
 SRC_L40_PB = "https://www.nvidia.com/content/dam/en-zz/Solutions/Data-Center/datasheets/L-40/product-brief-L40.pdf"
-SRC_L4_PB = "https://dam-cdn.nvd.orangelogic.com/AssetLink/8f4cjsr458mk07kxxt608b1ct0t570x7.pdf"
+SRC_L4_PB = "https://www.nvidia.com/content/dam/en-zz/Solutions/Data-Center/l4/PB-11316-001_v01.pdf"
 SRC_VGPU_ADA_REF = (
     "https://docs.nvidia.com/ai-enterprise/release-8/latest/infra-software/"
     "vgpu/reference/ada-lovelace.html"
@@ -221,6 +223,7 @@ SRC_A100_PCIE_PB = "https://www.nvidia.com/content/dam/en-zz/Solutions/Data-Cent
 SRC_A30_DS = "https://www.nvidia.com/content/dam/en-zz/Solutions/data-center/products/a30-gpu/pdf/a30-datasheet.pdf"
 SRC_A30_PB = "https://www.nvidia.com/content/dam/en-zz/Solutions/data-center/products/a30-gpu/pdf/a30-product-brief.pdf"
 SRC_H100_PAGE = "https://www.nvidia.com/en-us/data-center/h100/"
+SRC_H100_PCIE_PB = "https://www.nvidia.com/content/dam/en-zz/Solutions/gtcs22/data-center/h100/PB-11133-001_v01.pdf"
 SRC_H100_NVL_PB = "https://www.nvidia.com/content/dam/en-zz/Solutions/Data-Center/h100/PB-11773-001_v01.pdf"
 SRC_H200_PAGE = "https://www.nvidia.com/en-us/data-center/h200/"
 SRC_BLACKWELL_DC_DS = (
@@ -359,7 +362,7 @@ class ChipProfile:
     spec_provenance: str = ""
     field_provenance: dict[str, str] = field(default_factory=dict)
     live_match_names: tuple[str, ...] = ()
-    live_match_policy: str = "exact"  # exact | requires_vram | requires_mem_type | manual_only
+    live_match_policy: str = "exact"  # exact | requires_vram | requires_memory_type | manual_only
 
     @property
     def analysis_supported(self) -> bool:
@@ -556,11 +559,14 @@ def _geforce_50_laptop(
             "explicit Laptop GPU device naming and never collapses desktop/laptop SKUs."
         ),
         spec_provenance=(
-            f"{tbl}; CC 12.0: {SRC_GEFORCE_LAPTOP_CMP} (Series Overview table row CUDA Capability) "
-            f"& {SRC_CUDA_GPUS} (row 12.0; note Table 1 prints typo '12.8')"
+            f"{tbl}; CC 12.0 derived from {SRC_GEFORCE_LAPTOP_CMP} (Series Overview table: Blackwell / CUDA Capability) "
+            f"& {SRC_CUDA_GPUS} (Blackwell family 12.0; note Table 1 prints typo '12.8')"
         ),
         field_provenance=_make_prov(
-            cc_src=f"{SRC_GEFORCE_LAPTOP_CMP} (Series Overview table) & {SRC_CUDA_GPUS} (row 12.0)",
+            cc_src=(
+                f"Derived: {SRC_GEFORCE_LAPTOP_CMP} (Series Overview table: RTX 50 Series Blackwell Laptop GPU) "
+                f"-> CC 12.0 per {SRC_CUDA_GPUS} (Blackwell consumer family)"
+            ),
             cores_src=tbl,
             sm_src=_sm_derived(cuda_cores, 128, tbl, SRC_RTX_BLACKWELL_WP, "pp. 10, 46"),
             mem_gb_src=tbl,
@@ -615,9 +621,14 @@ def _pro_laptop(
             "unpublished in NVIDIA's comparison table. Live resolution requires explicit "
             "Laptop GPU naming and never collides with desktop workstation cards."
         ),
-        spec_provenance=f"{tbl}; CC {cc}: {SRC_CUDA_GPUS} (table row {cc})",
+        spec_provenance=(
+            f"{tbl}; CC {cc} derived from {family} generation mapping in {SRC_CUDA_GPUS}"
+        ),
         field_provenance=_make_prov(
-            cc_src=f"{SRC_CUDA_GPUS} (table row {cc})",
+            cc_src=(
+                f"Derived: {tbl} ({family} generation mobile workstation GPU) "
+                f"-> CC {cc} ({arch}) per {SRC_CUDA_GPUS} ({family} workstation family)"
+            ),
             cores_src=tbl,
             sm_src=_sm_derived(cuda_cores, 128, tbl, wp_url, wp_page),
             mem_gb_src=tbl,
@@ -666,9 +677,12 @@ def _geforce_40_laptop(
             "are not published in NVIDIA's laptop comparison table. Live resolution requires "
             "explicit Laptop GPU naming."
         ),
-        spec_provenance=f"{tbl}; CC 8.9: {SRC_CUDA_GPUS} (table row 8.9)",
+        spec_provenance=f"{tbl}; CC 8.9 derived from Ada Lovelace family in {SRC_CUDA_GPUS}",
         field_provenance=_make_prov(
-            cc_src=f"{tbl} & {SRC_CUDA_GPUS} (table row 8.9)",
+            cc_src=(
+                f"Derived: {tbl} (Ada Lovelace RTX 40 Series Laptop GPU) "
+                f"-> CC 8.9 per {SRC_CUDA_GPUS} (Ada Lovelace family)"
+            ),
             cores_src=tbl,
             sm_src=_sm_derived(cuda_cores, 128, tbl, SRC_ADA_WP, "pp. 11, 29"),
             mem_gb_src=tbl,
@@ -699,6 +713,7 @@ def _workstation_datasheet_profile(
     ds_loc: str,
     wp_url: str,
     wp_page: str,
+    cc_src: str | None = None,
     ecc_src: str | None = None,
     l2_cache_mib: float | None = None,
     l2_src: str | None = None,
@@ -708,6 +723,7 @@ def _workstation_datasheet_profile(
 ) -> ChipProfile:
     ds_ref = f"{ds_url} ({ds_loc})"
     resolved_ecc_src = (ecc_src or ds_ref) if memory_ecc is not None else None
+    resolved_cc_src = cc_src or f"{SRC_CUDA_GPUS} (table row {cc})"
     return ChipProfile(
         chip_id=chip_id,
         display_name=display_name,
@@ -726,9 +742,9 @@ def _workstation_datasheet_profile(
         memory_ecc=memory_ecc,
         tdp_watts=tdp_watts,
         notes=notes,
-        spec_provenance=f"{ds_ref}; CC {cc}: {SRC_CUDA_GPUS} (table row {cc})",
+        spec_provenance=f"{ds_ref}; CC {cc}: {resolved_cc_src}",
         field_provenance=_make_prov(
-            cc_src=f"{SRC_CUDA_GPUS} (table row {cc})",
+            cc_src=resolved_cc_src,
             cores_src=ds_ref,
             sm_src=_sm_derived(cuda_cores, 128, ds_ref, wp_url, wp_page),
             mem_gb_src=ds_ref,
@@ -1033,8 +1049,8 @@ CHIP_PROFILES: dict[str, ChipProfile] = {
         ),
         field_provenance=_make_prov(
             cc_src=(
-                f"{SRC_DRIVER_LINUX_575} (PCI ID 2B87: Blackwell RTX 5090 D) & "
-                f"{SRC_CUDA_GPUS} (RTX 50-series CC 12.0)"
+                f"Derived: {SRC_DRIVER_LINUX_575} (PCI ID 2B87: NVIDIA GeForce RTX 5090 D) & "
+                f"{SRC_RTX_5090_D_REDIRECT} (RTX 5090 D family) -> CC 12.0 per {SRC_CUDA_GPUS} (Blackwell GeForce 50-series)"
             ),
         ),
         live_match_names=("NVIDIA GeForce RTX 5090 D",),
@@ -1340,16 +1356,17 @@ CHIP_PROFILES: dict[str, ChipProfile] = {
         ),
         spec_provenance=(
             f"{SRC_GB10_WP} (WP-12718-001_v02, Table 1 p. 4 & Table 4 p. 8); "
+            f"{SRC_DGX_SPARK_HW} (256-bit interface, 273 GB/s bandwidth); "
             f"{SRC_CUDA_GPUS} (table row 12.1)"
         ),
         field_provenance=_make_prov(
             cc_src=f"{SRC_CUDA_GPUS} (table row 12.1: NVIDIA GB10 (DGX Spark))",
             cores_src=f"{SRC_GB10_WP} (Table 4, p. 8: 6,144 CUDA cores)",
             sm_src=f"{SRC_GB10_WP} (Table 4, p. 8: 48 SMs)",
-            mem_gb_src=f"{SRC_GB10_WP} (Table 1, p. 4: 128 GB LPDDR5x external unified)",
-            mem_bus_src=f"{SRC_GB10_WP} (Table 1, p. 4: 256-bit LPDDR5x)",
-            mem_type_src=f"{SRC_GB10_WP} (Table 1, p. 4: LPDDR5x)",
-            bw_src=f"Derived from {SRC_GB10_WP} Table 1 p. 4 (256-bit * 8,533 Mbps / 8 = 273.056 GB/s; NVIDIA DGX Spark spec 273 GB/s)",
+            mem_gb_src=f"{SRC_GB10_WP} (Table 1, p. 4: 128 GB LPDDR5x external unified) & {SRC_DGX_SPARK_HW}",
+            mem_bus_src=f"{SRC_DGX_SPARK_HW} (Memory: 256-bit interface / 16 channels)",
+            mem_type_src=f"{SRC_GB10_WP} (Table 1, p. 4: LPDDR5x) & {SRC_DGX_SPARK_HW}",
+            bw_src=f"{SRC_DGX_SPARK_HW} (Memory Bandwidth: 273 GB/s; consistent with {SRC_GB10_WP} Table 1 8,533 Mbps * 256-bit / 8)",
             l2_src=f"{SRC_GB10_WP} (Table 4, p. 8: 24 MiB L2 cache)",
             tdp_src=f"{SRC_GB10_WP} (Table 1, p. 4: 140 W SoC typical)",
         ),
@@ -1656,7 +1673,7 @@ CHIP_PROFILES: dict[str, ChipProfile] = {
         ),
         spec_provenance=f"{SRC_RTX_4080_FAM} (Full Specs table); {SRC_CUDA_GPUS} (row 8.9)",
         field_provenance=_make_prov(
-            cc_src=f"{SRC_RTX_4080_FAM} (Full Specs) & {SRC_CUDA_GPUS} (row 8.9)",
+            cc_src=f"Derived: {SRC_RTX_4080_FAM} (Full Specs: Ada Lovelace) -> CC 8.9 per {SRC_CUDA_GPUS} (Ada Lovelace family)",
             cores_src=f"{SRC_RTX_4080_FAM} (Full Specs: 10240)",
             sm_src=_sm_derived(10240, 128, f"{SRC_RTX_4080_FAM} (Full Specs)", SRC_ADA_WP, "pp. 11, 29"),
             mem_gb_src=f"{SRC_RTX_4080_FAM} (Full Specs: 16 GB GDDR6X)",
@@ -1689,7 +1706,7 @@ CHIP_PROFILES: dict[str, ChipProfile] = {
             f"{SRC_RTX_BLACKWELL_WP} (Table 4, pp. 49-51); {SRC_RTX_4080_FAM}"
         ),
         field_provenance=_make_prov(
-            cc_src=f"{SRC_RTX_4080_FAM} (Full Specs) & {SRC_CUDA_GPUS} (row 8.9)",
+            cc_src=f"Derived: {SRC_RTX_4080_FAM} (Full Specs: Ada Lovelace) -> CC 8.9 per {SRC_CUDA_GPUS} (Ada Lovelace family)",
             cores_src=f"{SRC_RTX_BLACKWELL_WP} (Table 4, p. 49) & {SRC_RTX_4080_FAM}",
             sm_src=f"{SRC_RTX_BLACKWELL_WP} (Table 4, p. 49: 76 SMs)",
             mem_gb_src=f"{SRC_ADA_WP} (Appendix B, p. 34) & {SRC_RTX_4080_FAM}",
@@ -1724,7 +1741,7 @@ CHIP_PROFILES: dict[str, ChipProfile] = {
         ),
         spec_provenance=f"{SRC_RTX_4070_FAM} (Full Specs); {SRC_RTX_40_SUPER_NEWS} (672 GB/sec)",
         field_provenance=_make_prov(
-            cc_src=f"{SRC_RTX_4070_FAM} (Full Specs) & {SRC_CUDA_GPUS} (row 8.9)",
+            cc_src=f"Derived: {SRC_RTX_4070_FAM} (Full Specs: Ada Lovelace) -> CC 8.9 per {SRC_CUDA_GPUS} (Ada Lovelace family)",
             cores_src=f"{SRC_RTX_4070_FAM} (Full Specs: 8448)",
             sm_src=_sm_derived(8448, 128, f"{SRC_RTX_4070_FAM} (Full Specs)", SRC_ADA_WP, "pp. 11, 29"),
             mem_gb_src=f"{SRC_RTX_4070_FAM} (Full Specs: 16 GB GDDR6X)",
@@ -1758,7 +1775,7 @@ CHIP_PROFILES: dict[str, ChipProfile] = {
             f"{SRC_RTX_4070_FAM} (Full Specs)"
         ),
         field_provenance=_make_prov(
-            cc_src=f"{SRC_RTX_4070_FAM} (Full Specs) & {SRC_CUDA_GPUS} (row 8.9)",
+            cc_src=f"Derived: {SRC_RTX_4070_FAM} (Full Specs: Ada Lovelace) -> CC 8.9 per {SRC_CUDA_GPUS} (Ada Lovelace family)",
             cores_src=f"{SRC_RTX_BLACKWELL_WP} (Table 5, p. 52) & {SRC_RTX_4070_FAM}",
             sm_src=f"{SRC_RTX_BLACKWELL_WP} (Table 5, p. 51: 60 SMs)",
             mem_gb_src=f"{SRC_RTX_BLACKWELL_WP} (Table 5, p. 52) & {SRC_RTX_4070_FAM}",
@@ -1793,7 +1810,7 @@ CHIP_PROFILES: dict[str, ChipProfile] = {
         ),
         spec_provenance=f"{SRC_RTX_4070_FAM} (Full Specs table); {SRC_CUDA_GPUS} (row 8.9)",
         field_provenance=_make_prov(
-            cc_src=f"{SRC_RTX_4070_FAM} (Full Specs) & {SRC_CUDA_GPUS} (row 8.9)",
+            cc_src=f"Derived: {SRC_RTX_4070_FAM} (Full Specs: Ada Lovelace) -> CC 8.9 per {SRC_CUDA_GPUS} (Ada Lovelace family)",
             cores_src=f"{SRC_RTX_4070_FAM} (Full Specs: 7168)",
             sm_src=_sm_derived(7168, 128, f"{SRC_RTX_4070_FAM} (Full Specs)", SRC_ADA_WP, "pp. 11, 29"),
             mem_gb_src=f"{SRC_RTX_4070_FAM} (Full Specs: 12 GB GDDR6X)",
@@ -1830,7 +1847,7 @@ CHIP_PROFILES: dict[str, ChipProfile] = {
             f"{SRC_RTX_4070_FAM} (Full Specs: 12 GB GDDR6 / 12 GB GDDR6X)"
         ),
         field_provenance=_make_prov(
-            cc_src=f"{SRC_RTX_4070_FAM} (Full Specs) & {SRC_CUDA_GPUS} (row 8.9)",
+            cc_src=f"Derived: {SRC_RTX_4070_FAM} (Full Specs: Ada Lovelace) -> CC 8.9 per {SRC_CUDA_GPUS} (Ada Lovelace family)",
             cores_src=f"{SRC_RTX_BLACKWELL_WP} (Table 6, p. 54) & {SRC_RTX_4070_FAM}",
             sm_src=f"{SRC_RTX_BLACKWELL_WP} (Table 6, p. 54: 46 SMs)",
             mem_gb_src=f"{SRC_RTX_BLACKWELL_WP} (Table 6, p. 55) & {SRC_RTX_4070_FAM}",
@@ -1841,7 +1858,7 @@ CHIP_PROFILES: dict[str, ChipProfile] = {
             tdp_src=f"{SRC_RTX_BLACKWELL_WP} (Table 6, p. 56: 200 W) & {SRC_RTX_4070_FAM}",
         ),
         live_match_names=("NVIDIA GeForce RTX 4070",),
-        live_match_policy="requires_mem_type",
+        live_match_policy="requires_memory_type",
     ),
     "rtx_4070_gddr6": ChipProfile(
         chip_id="rtx_4070_gddr6",
@@ -1867,7 +1884,7 @@ CHIP_PROFILES: dict[str, ChipProfile] = {
         ),
         spec_provenance=f"{SRC_RTX_4070_FAM} (Full Specs table); {SRC_CUDA_GPUS} (row 8.9)",
         field_provenance=_make_prov(
-            cc_src=f"{SRC_RTX_4070_FAM} (Full Specs) & {SRC_CUDA_GPUS} (row 8.9)",
+            cc_src=f"Derived: {SRC_RTX_4070_FAM} (Full Specs: Ada Lovelace) -> CC 8.9 per {SRC_CUDA_GPUS} (Ada Lovelace family)",
             cores_src=f"{SRC_RTX_4070_FAM} (Full Specs: 5888)",
             sm_src=_sm_derived(5888, 128, f"{SRC_RTX_4070_FAM} (Full Specs)", SRC_ADA_WP, "pp. 11, 29"),
             mem_gb_src=f"{SRC_RTX_4070_FAM} (Full Specs: 12 GB GDDR6)",
@@ -1876,7 +1893,7 @@ CHIP_PROFILES: dict[str, ChipProfile] = {
             tdp_src=f"{SRC_RTX_4070_FAM} (Full Specs: 200 W)",
         ),
         live_match_names=("NVIDIA GeForce RTX 4070",),
-        live_match_policy="requires_mem_type",
+        live_match_policy="requires_memory_type",
     ),
     "rtx_4060_ti_16gb": ChipProfile(
         chip_id="rtx_4060_ti_16gb",
@@ -2159,8 +2176,8 @@ CHIP_PROFILES: dict[str, ChipProfile] = {
         ),
         field_provenance=_make_prov(
             cc_src=(
-                f"{SRC_DRIVER_SOLARIS_575} (PCI ID 28B0 Ada Generation) & "
-                f"{SRC_CUDA_GPUS} (Ada Lovelace CC 8.9)"
+                f"Derived: {SRC_DC_RELNOTES_620} (NVIDIA RTX 2000E Ada Generation: NVIDIA Ada Lovelace) & "
+                f"{SRC_DRIVER_SOLARIS_575} (PCI ID 28B0) -> CC 8.9 per {SRC_CUDA_GPUS} (Ada Lovelace family)"
             ),
         ),
         live_match_names=("NVIDIA RTX 2000E Ada Generation",),
@@ -2195,8 +2212,9 @@ CHIP_PROFILES: dict[str, ChipProfile] = {
         ),
         field_provenance=_make_prov(
             cc_src=(
-                f"{SRC_RTX_5880_ADA_PAGE} (Ada Lovelace Architecture) & "
-                f"{SRC_VGPU_ADA_REF} (Ada Lovelace) & {SRC_CUDA_GPUS} (row 8.9)"
+                f"Derived: {SRC_RTX_5880_ADA_PAGE} (Ada Lovelace Architecture) & "
+                f"{SRC_DC_RELNOTES_620} (NVIDIA RTX 5880 Ada Generation: NVIDIA Ada Lovelace) & "
+                f"{SRC_VGPU_ADA_REF} -> CC 8.9 per {SRC_CUDA_GPUS} (Ada Lovelace family)"
             ),
             mem_gb_src=f"{SRC_RTX_5880_ADA_PAGE} (Specifications: 48GB GDDR6 with ECC)",
             mem_type_src=f"{SRC_RTX_5880_ADA_PAGE} (Specifications: GDDR6 with ECC)",
@@ -2297,27 +2315,31 @@ CHIP_PROFILES: dict[str, ChipProfile] = {
         memory_gb=24.0,
         memory_bus_bits=192,
         memory_type="GDDR6",
-        memory_ecc=None,
+        memory_ecc=True,
         tdp_watts=72,
         tdp_range_watts=(40, 72),
         notes=(
-            "72 W low-profile single-slot passive card (58 SMs, 49,152 KB = 48 MiB L2, 300 GB/s). "
-            "ECC status is not explicitly printed in the linked L4 datasheet/product page and remains null."
+            "72 W low-profile single-slot passive card (58 SMs, 24 GB GDDR6 ECC, 192-bit, "
+            "49,152 KB = 48 MiB L2, 300 GB/s, 40-72 W configurable TDP)."
         ),
         spec_provenance=(
-            f"{SRC_L4_PB} (PB-11316-001_v01, Table 1-2, pp. 2-3); "
+            f"{SRC_L4_PB} (PB-11316-001_v01, Tables 1-3, pp. 5-7); "
             f"{SRC_ADA_WP} (Appendix D Table 5, pp. 39-40)"
         ),
         field_provenance=_make_prov(
             cc_src=f"{SRC_CUDA_GPUS} (table row 8.9)",
             cores_src=f"{SRC_ADA_WP} (Appendix D Table 5, p. 39: 7424)",
             sm_src=f"{SRC_ADA_WP} (Appendix D Table 5, p. 39: 58 SMs)",
-            mem_gb_src=f"{SRC_L4_PB} (Table 2, p. 3: 24 GB) & {SRC_ADA_WP} (p. 40)",
-            mem_bus_src=f"{SRC_L4_PB} (Table 2, p. 3: 192 bits)",
-            mem_type_src=f"{SRC_L4_PB} (Table 2, p. 3: GDDR6)",
-            bw_src=f"{SRC_L4_PB} (Table 2, p. 3: 300 GB/sec) & {SRC_ADA_WP} (p. 40)",
+            mem_gb_src=f"{SRC_L4_PB} (PB-11316-001_v01 Table 2: 24 GB) & {SRC_ADA_WP} (p. 40)",
+            mem_bus_src=f"{SRC_L4_PB} (PB-11316-001_v01 Table 2: 192 bits)",
+            mem_type_src=f"{SRC_L4_PB} (PB-11316-001_v01 Table 2: GDDR6)",
+            ecc_src=(
+                f"{SRC_L4_PB} (PB-11316-001_v01 Table 3, p. 7: ECC support Enabled by default) "
+                f"& {SRC_ADA_WP} (Appendix D Table 5, p. 40: ECC)"
+            ),
+            bw_src=f"{SRC_L4_PB} (PB-11316-001_v01 Table 2: 300 GB/sec) & {SRC_ADA_WP} (p. 40)",
             l2_src=f"{SRC_ADA_WP} (Appendix D Table 5, p. 40: 49152 KB = 48 MiB)",
-            tdp_src=f"{SRC_L4_PB} (Table 1, p. 2: 72 W default/max, 40 W min)",
+            tdp_src=f"{SRC_L4_PB} (PB-11316-001_v01 Table 1: 72 W default/max, 40 W min)",
         ),
         live_match_names=("NVIDIA L4",),
     ),
@@ -2350,7 +2372,10 @@ CHIP_PROFILES: dict[str, ChipProfile] = {
             f"{SRC_DRIVER_SOLARIS_575} & {SRC_DRIVER_LINUX_575} (PCI ID 26BA: NVIDIA L20)"
         ),
         field_provenance=_make_prov(
-            cc_src=f"{SRC_VGPU_ADA_REF} (Ada Lovelace family -> CC 8.9 per {SRC_CUDA_GPUS})",
+            cc_src=(
+                f"Derived: {SRC_VGPU_ADA_REF} & {SRC_DC_RELNOTES_620} "
+                f"(NVIDIA Ada Lovelace architecture) -> CC 8.9 per {SRC_CUDA_GPUS} (Ada Lovelace family)"
+            ),
         ),
         live_match_names=("NVIDIA L20",),
     ),
@@ -2379,7 +2404,10 @@ CHIP_PROFILES: dict[str, ChipProfile] = {
         ),
         spec_provenance=f"{SRC_VGPU_ADA_REF} (Ada Lovelace boards list & Table 140: NVIDIA L20 Liquid-Cooled)",
         field_provenance=_make_prov(
-            cc_src=f"{SRC_VGPU_ADA_REF} (Ada Lovelace family -> CC 8.9 per {SRC_CUDA_GPUS})",
+            cc_src=(
+                f"Derived: {SRC_VGPU_ADA_REF} & {SRC_DC_RELNOTES_620} "
+                f"(NVIDIA Ada Lovelace architecture) -> CC 8.9 per {SRC_CUDA_GPUS} (Ada Lovelace family)"
+            ),
         ),
         live_match_names=("NVIDIA L20 Liquid-Cooled",),
     ),
@@ -2412,7 +2440,10 @@ CHIP_PROFILES: dict[str, ChipProfile] = {
             f"{SRC_DRIVER_SOLARIS_575} & {SRC_DRIVER_LINUX_575} (PCI ID 27B6: NVIDIA L2)"
         ),
         field_provenance=_make_prov(
-            cc_src=f"{SRC_VGPU_ADA_REF} (Ada Lovelace family -> CC 8.9 per {SRC_CUDA_GPUS})",
+            cc_src=(
+                f"Derived: {SRC_VGPU_ADA_REF} & {SRC_DC_RELNOTES_620} "
+                f"(NVIDIA Ada Lovelace architecture) -> CC 8.9 per {SRC_CUDA_GPUS} (Ada Lovelace family)"
+            ),
         ),
         live_match_names=("NVIDIA L2",),
     ),
@@ -2874,7 +2905,7 @@ CHIP_PROFILES: dict[str, ChipProfile] = {
             tdp_src=f"{SRC_RTX_3060_FAM} (Full Specs: 200 W)",
         ),
         live_match_names=("NVIDIA GeForce RTX 3060 Ti",),
-        live_match_policy="requires_mem_type",
+        live_match_policy="requires_memory_type",
     ),
     "rtx_3060_ti_gddr6x": ChipProfile(
         chip_id="rtx_3060_ti_gddr6x",
@@ -2909,7 +2940,7 @@ CHIP_PROFILES: dict[str, ChipProfile] = {
             tdp_src=f"{SRC_RTX_3060_FAM} (Full Specs: 200 W)",
         ),
         live_match_names=("NVIDIA GeForce RTX 3060 Ti",),
-        live_match_policy="requires_mem_type",
+        live_match_policy="requires_memory_type",
     ),
     "rtx_3060_12gb": ChipProfile(
         chip_id="rtx_3060_12gb",
@@ -3090,6 +3121,11 @@ CHIP_PROFILES: dict[str, ChipProfile] = {
         ds_loc="Specifications table, p. 1 (MAR22)",
         wp_url=SRC_AMPERE_GA102_WP,
         wp_page="p. 14",
+        cc_src=(
+            f"Derived: {SRC_RTX_A5500_DS} & {SRC_DC_RELNOTES_620} "
+            f"(NVIDIA RTX A5500: NVIDIA Ampere architecture workstation GPU) "
+            f"-> CC 8.6 per {SRC_CUDA_GPUS} (Ampere workstation family)"
+        ),
         notes="24 GB GDDR6 ECC workstation card (80 SMs, 768 GB/s, 230 W). L2 cache unpublished in datasheet.",
         live_match_names=("NVIDIA RTX A5500",),
     ),
@@ -3130,6 +3166,11 @@ CHIP_PROFILES: dict[str, ChipProfile] = {
         ds_loc="Specifications table, p. 2 (2564322. FEB23)",
         wp_url=SRC_AMPERE_GA102_WP,
         wp_page="p. 14",
+        cc_src=(
+            f"Derived: {SRC_RTX_A4500_DS} & {SRC_DC_RELNOTES_620} "
+            f"(NVIDIA RTX A4500: NVIDIA Ampere architecture workstation GPU) "
+            f"-> CC 8.6 per {SRC_CUDA_GPUS} (Ampere workstation family)"
+        ),
         notes="20 GB GDDR6 ECC workstation card (56 SMs, 640 GB/s, 200 W). L2 cache unpublished in datasheet.",
         live_match_names=("NVIDIA RTX A4500",),
     ),
@@ -3171,18 +3212,20 @@ CHIP_PROFILES: dict[str, ChipProfile] = {
         memory_ecc=None,
         tdp_watts=None,
         notes=(
-            "Distinct Ampere workstation identity confirmed in NVIDIA 575.64 driver supportedchips "
-            "tables (PCI ID 24B1 10DE 1658, adjacent to RTX A4000 24B0). No standalone public "
-            "NVIDIA datasheet is published, so all unpublished hardware fields remain null."
+            "Distinct Ampere workstation identity confirmed in NVIDIA Datacenter Driver release notes "
+            "(NVIDIA RTX A4000H: NVIDIA Ampere architecture) and 575.64 driver supportedchips tables "
+            "(PCI ID 24B1 10DE 1658). No standalone public NVIDIA hardware datasheet is published, "
+            "so all unpublished hardware fields remain null."
         ),
         spec_provenance=(
+            f"{SRC_DC_RELNOTES_620} (NVIDIA RTX A4000H: NVIDIA Ampere architecture); "
             f"{SRC_DRIVER_SOLARIS_575} & {SRC_DRIVER_LINUX_575} "
-            f"(PCI ID 24B1 10DE 1658: NVIDIA RTX A4000H); {SRC_CUDA_GPUS} (row 8.6)"
+            f"(PCI ID 24B1 10DE 1658: NVIDIA RTX A4000H); {SRC_CUDA_GPUS} (Ampere workstation family)"
         ),
         field_provenance=_make_prov(
             cc_src=(
-                f"{SRC_DRIVER_SOLARIS_575} (PCI ID 24B1 Ampere GA104-class RTX A4000H) & "
-                f"{SRC_CUDA_GPUS} (row 8.6)"
+                f"Derived: {SRC_DC_RELNOTES_620} (NVIDIA RTX A4000H: NVIDIA Ampere architecture) & "
+                f"{SRC_DRIVER_SOLARIS_575} (PCI ID 24B1) -> CC 8.6 per {SRC_CUDA_GPUS} (Ampere workstation family)"
             ),
         ),
         live_match_names=("NVIDIA RTX A4000H",),
@@ -3246,6 +3289,11 @@ CHIP_PROFILES: dict[str, ChipProfile] = {
         ds_loc="Specifications table, p. 2 (APR24)",
         wp_url=SRC_AMPERE_GA102_WP,
         wp_page="p. 14",
+        cc_src=(
+            f"Derived: {SRC_RTX_A1000_DS} & {SRC_DC_RELNOTES_620} "
+            f"(NVIDIA RTX A1000: NVIDIA Ampere architecture workstation GPU) "
+            f"-> CC 8.6 per {SRC_CUDA_GPUS} (Ampere workstation family)"
+        ),
         notes="Single-slot 50 W low-profile workstation card (18 SMs, 8 GB GDDR6, 192 GB/s). L2 cache unpublished.",
         live_match_names=("NVIDIA RTX A1000",),
     ),
@@ -3266,6 +3314,11 @@ CHIP_PROFILES: dict[str, ChipProfile] = {
         ds_loc="Specifications table, p. 2 (3279761. May24)",
         wp_url=SRC_AMPERE_GA102_WP,
         wp_page="p. 14",
+        cc_src=(
+            f"Derived: {SRC_RTX_A400_DS} & {SRC_DC_RELNOTES_620} "
+            f"(NVIDIA RTX A400: NVIDIA Ampere architecture workstation GPU) "
+            f"-> CC 8.6 per {SRC_CUDA_GPUS} (Ampere workstation family)"
+        ),
         notes="Single-slot 50 W entry workstation card (6 SMs, 4 GB GDDR6, 96 GB/s). L2 cache unpublished.",
         live_match_names=("NVIDIA RTX A400",),
     ),
@@ -3412,11 +3465,11 @@ CHIP_PROFILES: dict[str, ChipProfile] = {
         memory_ecc=None,
         tdp_watts=None,
         notes=(
-            "Distinct Ampere datacenter identity confirmed in NVIDIA 575.64 driver supportedchips "
-            "tables (PCI ID 2237 10DE 152F, adjacent to A40 2235 and A10M 2238). NVIDIA does not "
-            "publish a standalone public A10G hardware datasheet, so all curated spec fields "
-            "remain null in unknown_fields (no cloud/third-party numbers are promoted into "
-            "curated NVIDIA facts)."
+            "Distinct Ampere datacenter identity confirmed in NVIDIA Datacenter Driver release notes "
+            "(NVIDIA A10, A10M, A10G: NVIDIA Ampere architecture) and 575.64 driver supportedchips "
+            "tables (PCI ID 2237 10DE 152F). NVIDIA does not publish a standalone public A10G "
+            "hardware datasheet, so all curated spec fields remain null in unknown_fields (no "
+            "cloud/third-party numbers are promoted into curated NVIDIA facts)."
         ),
         external_notes=(
             f"Non-NVIDIA external cloud documentation ({SRC_AWS_G5}, Features -> AWS NVIDIA A10G "
@@ -3424,13 +3477,14 @@ CHIP_PROFILES: dict[str, ChipProfile] = {
             f"Tensor Cores per A10G GPU on EC2 G5 instances. Kept strictly separate from NVIDIA-primary curated facts."
         ),
         spec_provenance=(
+            f"{SRC_DC_RELNOTES_620} (NVIDIA A10, A10M, A10G: NVIDIA Ampere architecture); "
             f"{SRC_DRIVER_SOLARIS_575} & {SRC_DRIVER_LINUX_575} "
-            f"(PCI ID 2237 10DE 152F: NVIDIA A10G); {SRC_CUDA_GPUS} (Ampere GA10x CC 8.6)"
+            f"(PCI ID 2237 10DE 152F: NVIDIA A10G); {SRC_CUDA_GPUS} (Ampere A10 family)"
         ),
         field_provenance=_make_prov(
             cc_src=(
-                f"{SRC_DRIVER_SOLARIS_575} (PCI ID 2237 Ampere GA102-class NVIDIA A10G) & "
-                f"{SRC_CUDA_GPUS} (row 8.6)"
+                f"Derived: {SRC_DC_RELNOTES_620} (NVIDIA A10, A10M, A10G: NVIDIA Ampere architecture) & "
+                f"{SRC_DRIVER_SOLARIS_575} (PCI ID 2237) -> CC 8.6 per {SRC_CUDA_GPUS} (NVIDIA A10 family)"
             ),
         ),
         live_match_names=("NVIDIA A10G",),
@@ -3453,18 +3507,20 @@ CHIP_PROFILES: dict[str, ChipProfile] = {
         memory_ecc=None,
         tdp_watts=None,
         notes=(
-            "Distinct Ampere datacenter identity confirmed in NVIDIA 575.64 driver supportedchips "
-            "tables (PCI ID 2238 10DE 1677, adjacent to A10G 2237). NVIDIA does not publish a "
-            "standalone public hardware datasheet for A10M, so all unpublished specs remain null."
+            "Distinct Ampere datacenter identity confirmed in NVIDIA Datacenter Driver release notes "
+            "(NVIDIA A10, A10M, A10G: NVIDIA Ampere architecture) and 575.64 driver supportedchips "
+            "tables (PCI ID 2238 10DE 1677). NVIDIA does not publish a standalone public hardware "
+            "datasheet for A10M, so all unpublished specs remain null."
         ),
         spec_provenance=(
+            f"{SRC_DC_RELNOTES_620} (NVIDIA A10, A10M, A10G: NVIDIA Ampere architecture); "
             f"{SRC_DRIVER_SOLARIS_575} & {SRC_DRIVER_LINUX_575} "
-            f"(PCI ID 2238 10DE 1677: NVIDIA A10M); {SRC_CUDA_GPUS} (Ampere GA10x CC 8.6)"
+            f"(PCI ID 2238 10DE 1677: NVIDIA A10M); {SRC_CUDA_GPUS} (Ampere A10 family)"
         ),
         field_provenance=_make_prov(
             cc_src=(
-                f"{SRC_DRIVER_SOLARIS_575} (PCI ID 2238 Ampere GA102-class NVIDIA A10M) & "
-                f"{SRC_CUDA_GPUS} (row 8.6)"
+                f"Derived: {SRC_DC_RELNOTES_620} (NVIDIA A10, A10M, A10G: NVIDIA Ampere architecture) & "
+                f"{SRC_DRIVER_SOLARIS_575} (PCI ID 2238) -> CC 8.6 per {SRC_CUDA_GPUS} (NVIDIA A10 family)"
             ),
         ),
         live_match_names=("NVIDIA A10M",),
@@ -3537,7 +3593,7 @@ CHIP_PROFILES: dict[str, ChipProfile] = {
         ),
         spec_provenance=f"{SRC_RTX_30_LAPTOP_GB} (RTX 30 Series Laptops overview table); {SRC_AMPERE_GA102_WP} (p. 14)",
         field_provenance=_make_prov(
-            cc_src=f"{SRC_RTX_30_LAPTOP_GB} (Ampere Laptop GPU) & {SRC_CUDA_GPUS} (row 8.6)",
+            cc_src=f"Derived: {SRC_RTX_30_LAPTOP_GB} (Ampere Laptop GPU) -> CC 8.6 per {SRC_CUDA_GPUS} (Ampere GeForce family)",
             cores_src=f"{SRC_RTX_30_LAPTOP_GB} (Overview table: 7424 CUDA Cores)",
             sm_src=_sm_derived(7424, 128, f"{SRC_RTX_30_LAPTOP_GB} (Overview table)", SRC_AMPERE_GA102_WP, "p. 14"),
             mem_gb_src=f"{SRC_RTX_30_LAPTOP_GB} (Overview table: 16 GB)",
@@ -3570,7 +3626,7 @@ CHIP_PROFILES: dict[str, ChipProfile] = {
         ),
         spec_provenance=f"{SRC_RTX_30_LAPTOP_GB} (Overview & Full Specs tables); {SRC_AMPERE_GA102_WP} (p. 14)",
         field_provenance=_make_prov(
-            cc_src=f"{SRC_RTX_30_LAPTOP_GB} (Full Specs: Ampere) & {SRC_CUDA_GPUS} (row 8.6)",
+            cc_src=f"Derived: {SRC_RTX_30_LAPTOP_GB} (Full Specs: Ampere) -> CC 8.6 per {SRC_CUDA_GPUS} (Ampere GeForce family)",
             cores_src=f"{SRC_RTX_30_LAPTOP_GB} (Full Specs table: 6144 CUDA Cores)",
             sm_src=_sm_derived(6144, 128, f"{SRC_RTX_30_LAPTOP_GB} (Full Specs table)", SRC_AMPERE_GA102_WP, "p. 14"),
             mem_gb_src=f"{SRC_RTX_30_LAPTOP_GB} (Full Specs table: 16 GB GDDR6)",
@@ -3606,7 +3662,7 @@ CHIP_PROFILES: dict[str, ChipProfile] = {
         ),
         spec_provenance=f"{SRC_RTX_30_LAPTOP_GB} (Overview & Full Specs tables); {SRC_AMPERE_GA102_WP} (p. 14)",
         field_provenance=_make_prov(
-            cc_src=f"{SRC_RTX_30_LAPTOP_GB} (Full Specs: Ampere) & {SRC_CUDA_GPUS} (row 8.6)",
+            cc_src=f"Derived: {SRC_RTX_30_LAPTOP_GB} (Full Specs: Ampere) -> CC 8.6 per {SRC_CUDA_GPUS} (Ampere GeForce family)",
             cores_src=f"{SRC_RTX_30_LAPTOP_GB} (Full Specs table: 6144 CUDA Cores)",
             sm_src=_sm_derived(6144, 128, f"{SRC_RTX_30_LAPTOP_GB} (Full Specs table)", SRC_AMPERE_GA102_WP, "p. 14"),
             mem_gb_src=f"{SRC_RTX_30_LAPTOP_GB} (Full Specs table: 8 GB GDDR6)",
@@ -3641,7 +3697,7 @@ CHIP_PROFILES: dict[str, ChipProfile] = {
         ),
         spec_provenance=f"{SRC_RTX_30_LAPTOP_GB} (Overview table); {SRC_AMPERE_GA102_WP} (p. 14)",
         field_provenance=_make_prov(
-            cc_src=f"{SRC_RTX_30_LAPTOP_GB} (Ampere Laptop GPU) & {SRC_CUDA_GPUS} (row 8.6)",
+            cc_src=f"Derived: {SRC_RTX_30_LAPTOP_GB} (Ampere Laptop GPU) -> CC 8.6 per {SRC_CUDA_GPUS} (Ampere GeForce family)",
             cores_src=f"{SRC_RTX_30_LAPTOP_GB} (Overview table: 5888 CUDA Cores)",
             sm_src=_sm_derived(5888, 128, f"{SRC_RTX_30_LAPTOP_GB} (Overview table)", SRC_AMPERE_GA102_WP, "p. 14"),
             mem_gb_src=f"{SRC_RTX_30_LAPTOP_GB} (Overview table: 8 GB)",
@@ -3673,7 +3729,7 @@ CHIP_PROFILES: dict[str, ChipProfile] = {
         ),
         spec_provenance=f"{SRC_RTX_30_LAPTOP_GB} (Full Specs table); {SRC_AMPERE_GA102_WP} (p. 14)",
         field_provenance=_make_prov(
-            cc_src=f"{SRC_RTX_30_LAPTOP_GB} (Full Specs: Ampere) & {SRC_CUDA_GPUS} (row 8.6)",
+            cc_src=f"Derived: {SRC_RTX_30_LAPTOP_GB} (Full Specs: Ampere) -> CC 8.6 per {SRC_CUDA_GPUS} (Ampere GeForce family)",
             cores_src=f"{SRC_RTX_30_LAPTOP_GB} (Full Specs table: 5120 CUDA Cores)",
             sm_src=_sm_derived(5120, 128, f"{SRC_RTX_30_LAPTOP_GB} (Full Specs table)", SRC_AMPERE_GA102_WP, "p. 14"),
             mem_gb_src=f"{SRC_RTX_30_LAPTOP_GB} (Full Specs table: 8 GB GDDR6)",
@@ -3707,7 +3763,7 @@ CHIP_PROFILES: dict[str, ChipProfile] = {
         ),
         spec_provenance=f"{SRC_RTX_30_LAPTOP_GB} (Full Specs table); {SRC_AMPERE_GA102_WP} (p. 14)",
         field_provenance=_make_prov(
-            cc_src=f"{SRC_RTX_30_LAPTOP_GB} (Full Specs: Ampere) & {SRC_CUDA_GPUS} (row 8.6)",
+            cc_src=f"Derived: {SRC_RTX_30_LAPTOP_GB} (Full Specs: Ampere) -> CC 8.6 per {SRC_CUDA_GPUS} (Ampere GeForce family)",
             cores_src=f"{SRC_RTX_30_LAPTOP_GB} (Full Specs table: 3840 CUDA Cores)",
             sm_src=_sm_derived(3840, 128, f"{SRC_RTX_30_LAPTOP_GB} (Full Specs table)", SRC_AMPERE_GA102_WP, "p. 14"),
             mem_gb_src=f"{SRC_RTX_30_LAPTOP_GB} (Full Specs table: 6 GB GDDR6)",
@@ -3741,7 +3797,7 @@ CHIP_PROFILES: dict[str, ChipProfile] = {
         ),
         spec_provenance=f"{SRC_RTX_30_LAPTOP_GB} (Full Specs table); {SRC_AMPERE_GA102_WP} (p. 14)",
         field_provenance=_make_prov(
-            cc_src=f"{SRC_RTX_30_LAPTOP_GB} (Full Specs: Ampere) & {SRC_CUDA_GPUS} (row 8.6)",
+            cc_src=f"Derived: {SRC_RTX_30_LAPTOP_GB} (Full Specs: Ampere) -> CC 8.6 per {SRC_CUDA_GPUS} (Ampere GeForce family)",
             cores_src=f"{SRC_RTX_30_LAPTOP_GB} (Full Specs table: 2560 CUDA Cores)",
             sm_src=_sm_derived(2560, 128, f"{SRC_RTX_30_LAPTOP_GB} (Full Specs table)", SRC_AMPERE_GA102_WP, "p. 14"),
             mem_gb_src=f"{SRC_RTX_30_LAPTOP_GB} (Full Specs table: 4 GB GDDR6)",
@@ -3779,7 +3835,7 @@ CHIP_PROFILES: dict[str, ChipProfile] = {
         ),
         spec_provenance=f"{SRC_RTX_30_LAPTOP_GB} (Full Specs table); {SRC_AMPERE_GA102_WP} (p. 14); {SRC_DRIVER_LINUX_610} (PCI ID 25AB)",
         field_provenance=_make_prov(
-            cc_src=f"{SRC_RTX_30_LAPTOP_GB} (Full Specs: Ampere) & {SRC_CUDA_GPUS} (row 8.6)",
+            cc_src=f"Derived: {SRC_RTX_30_LAPTOP_GB} (Full Specs: Ampere) -> CC 8.6 per {SRC_CUDA_GPUS} (Ampere GeForce family)",
             cores_src=f"{SRC_RTX_30_LAPTOP_GB} (Full Specs table: 2048 CUDA Cores)",
             sm_src=_sm_derived(2048, 128, f"{SRC_RTX_30_LAPTOP_GB} (Full Specs table)", SRC_AMPERE_GA102_WP, "p. 14"),
             mem_gb_src=f"{SRC_RTX_30_LAPTOP_GB} (Full Specs table: 4 GB GDDR6)",
@@ -3819,7 +3875,7 @@ CHIP_PROFILES: dict[str, ChipProfile] = {
         ),
         spec_provenance=f"{SRC_RTX_30_LAPTOP_GB} (Overview table: 4 GB or 6 GB GDDR6); {SRC_CUDA_GPUS} (row 8.6); {SRC_DRIVER_LINUX_610} (PCI IDs 25AC/25EC)",
         field_provenance=_make_prov(
-            cc_src=f"{SRC_RTX_30_LAPTOP_GB} (Ampere Laptop GPU) & {SRC_CUDA_GPUS} (row 8.6)",
+            cc_src=f"Derived: {SRC_RTX_30_LAPTOP_GB} (Ampere Laptop GPU) -> CC 8.6 per {SRC_CUDA_GPUS} (Ampere GeForce family)",
             mem_gb_src=f"{SRC_RTX_30_LAPTOP_GB} (Overview table: 4 GB or 6 GB)",
             mem_type_src=f"{SRC_RTX_30_LAPTOP_GB} (Overview table: GDDR6)",
         ),
@@ -4050,15 +4106,15 @@ REFERENCE_ONLY_CHIP_PROFILES: dict[str, ChipProfile] = {
         memory_gb=80.0,
         memory_bus_bits=5120,
         memory_type="HBM3",
-        memory_ecc=None,
+        memory_ecc=True,
         tdp_watts=700,
         notes=(
-            "Reference-only sm_90 SXM5 SKU (132 SMs, 80 GB HBM3, 3.35 TB/s, 50 MB L2, up to 700 W). "
+            "Reference-only sm_90 SXM5 SKU (132 SMs, 80 GB HBM3 ECC, 3.35 TB/s, 50 MB L2, up to 700 W). "
             "Not a supported cuda-xray analysis target."
         ),
         spec_provenance=(
-            f"{SRC_H100_WP} (p. 18: 132 SMs, 16896 FP32 cores, 10x 512-bit = 5120-bit, 50 MB L2); "
-            f"{SRC_H100_PAGE} (Specifications table: 80GB, 3.35TB/s, Up to 700W)"
+            f"{SRC_H100_WP} (p. 18: 132 SMs, 16896 FP32 cores, 10x 512-bit = 5120-bit, 50 MB L2; "
+            f"p. 38: sideband ECC on HBM3); {SRC_H100_PAGE} (Specifications table: 80GB, 3.35TB/s, Up to 700W)"
         ),
         field_provenance=_make_prov(
             cc_src=f"{SRC_CUDA_GPUS} (table row 9.0)",
@@ -4067,6 +4123,7 @@ REFERENCE_ONLY_CHIP_PROFILES: dict[str, ChipProfile] = {
             mem_gb_src=f"{SRC_H100_WP} (p. 18: 80 GB HBM3) & {SRC_H100_PAGE}",
             mem_bus_src=f"Derived from {SRC_H100_WP} p. 18 (10 x 512-bit Memory Controllers = 5120-bit)",
             mem_type_src=f"{SRC_H100_WP} (p. 18: HBM3)",
+            ecc_src=f"{SRC_H100_WP} (p. 38: sideband ECC on HBM3)",
             bw_src=f"{SRC_H100_PAGE} (Specifications table: 3.35TB/s = 3,350 GB/s)",
             l2_src=f"{SRC_H100_WP} (p. 18: 50 MB L2 Cache)",
             tdp_src=f"{SRC_H100_PAGE} (Specifications table: Up to 700W configurable)",
@@ -4088,23 +4145,32 @@ REFERENCE_ONLY_CHIP_PROFILES: dict[str, ChipProfile] = {
         memory_gb=80.0,
         memory_bus_bits=5120,
         memory_type="HBM2e",
-        memory_ecc=None,
+        memory_ecc=True,
         tdp_watts=350,
         notes=(
-            "Reference-only sm_90 PCIe SKU (114 SMs, 80 GB HBM2e, 2.0 TB/s, 50 MB L2, 350 W). "
-            "Not a supported cuda-xray analysis target."
+            "Reference-only sm_90 PCIe SKU (114 SMs, 80 GB HBM2e ECC, 5,120-bit, 2,000 GB/s, "
+            "50 MB L2, 350 W TDP). Final memory, bus, ECC, bandwidth, and TDP confirmed in "
+            "NVIDIA H100 PCIe Product Brief PB-11133-001_v01. Not a supported cuda-xray analysis target."
         ),
-        spec_provenance=f"{SRC_H100_WP} (p. 18: 114 SMs, 14592 FP32 cores, 50 MB L2); {SRC_CUDA_GPUS} (row 9.0)",
+        spec_provenance=(
+            f"{SRC_H100_PCIE_PB} (PB-11133-001_v01 Tables 1-3: 80 GB HBM2e, 5,120-bit, 2,000 GB/s, "
+            f"350 W, ECC Enabled); {SRC_H100_WP} (p. 18: 114 SMs, 14592 FP32 cores, 50 MB L2; "
+            f"p. 38: sideband ECC on HBM2e); {SRC_CUDA_GPUS} (row 9.0)"
+        ),
         field_provenance=_make_prov(
             cc_src=f"{SRC_CUDA_GPUS} (table row 9.0)",
             cores_src=f"Derived from {SRC_H100_WP} p. 18 (114 SMs * 128 FP32 CUDA Cores/SM = 14,592)",
             sm_src=f"{SRC_H100_WP} (p. 18: 114 SMs)",
-            mem_gb_src=f"{SRC_H100_WP} (H100 PCIe 80 GB HBM2e)",
-            mem_bus_src=f"Derived from {SRC_H100_WP} (10 x 512-bit controllers = 5120-bit)",
-            mem_type_src=f"{SRC_H100_WP} (HBM2e)",
-            bw_src=f"{SRC_H100_WP} (H100 PCIe: 2 TB/s = 2,000 GB/s)",
+            mem_gb_src=f"{SRC_H100_PCIE_PB} (PB-11133-001_v01 Table 2: 80 GB HBM2e)",
+            mem_bus_src=f"{SRC_H100_PCIE_PB} (PB-11133-001_v01 Table 2: 5,120 bits)",
+            mem_type_src=f"{SRC_H100_PCIE_PB} (PB-11133-001_v01 Table 2: HBM2e)",
+            ecc_src=(
+                f"{SRC_H100_PCIE_PB} (PB-11133-001_v01 Table 3: ECC support Enabled) "
+                f"& {SRC_H100_WP} (p. 38: sideband ECC on HBM2e)"
+            ),
+            bw_src=f"{SRC_H100_PCIE_PB} (PB-11133-001_v01 Table 2: Peak memory bandwidth 2,000 GB/s)",
             l2_src=f"{SRC_H100_WP} (p. 18: 50 MB L2 Cache)",
-            tdp_src=f"{SRC_H100_WP} (H100 PCIe: 350 W)",
+            tdp_src=f"{SRC_H100_PCIE_PB} (PB-11133-001_v01 Table 1: 350 W TDP)",
         ),
         live_match_names=("NVIDIA H100 PCIe", "NVIDIA H100 80GB PCIe"),
     ),
@@ -4461,16 +4527,18 @@ CATALOG_GAPS_AND_EXCLUSIONS: tuple[dict[str, str], ...] = (
         "primary_source": f"{SRC_PRO_LAPTOP_CMP}; {SRC_RTX_30_LAPTOP_GB}",
     },
     {
-        "item": "Regional / Export & Out-of-Scope Datacenter Variants (A800 family, H800, H20/H20-3e, GH200, Vera Rubin, Embedded Modules)",
+        "item": "Regional / Export & Specialized Datacenter/Laptop Variants (RTX 3050 A Laptop, A100-SXM-64GB, A800, H800, H20/H20-3e, GH200, Vera Rubin, Embedded Modules)",
         "arch": "sm_80 / sm_86 / sm_89 / sm_90 / sm_107",
         "reason": (
-            "A800 (40/80GB PCIe/SXM4/Active), H800, H20/H20-3e (regional Hopper), GH200 "
-            "(Grace Hopper), VR NVL72 (CC 10.7), and embedded MXM modules (RTX A4500/A2000/A1000/"
-            "A500/2000 Ada Embedded GPU) are either out-of-scope datacenter/embedded variants without "
-            "standalone public NVIDIA spec sheets or regional reference-only SKUs. Live resolution "
-            "treats them as unlisted and preserves raw live properties."
+            "GeForce RTX 3050 A Laptop GPU (Ada-architecture OEM laptop refresh distinct from Ampere "
+            "RTX 3050 Laptop GPUs), NVIDIA A100-SXM-64GB (specialized SXM variant omitted from "
+            "standard A100 40/80 GB datasheets), A800 (40/80GB PCIe/SXM4/Active), H800, H20/H20-3e "
+            "(regional Hopper), GH200 (Grace Hopper), VR NVL72 (CC 10.7), and embedded MXM modules "
+            "(RTX A4500/A2000/A1000/A500/2000 Ada Embedded GPU) are either out-of-scope or specialized "
+            "variants without standalone public NVIDIA spec sheets. Live resolution treats them as "
+            "unlisted and preserves raw live properties."
         ),
-        "primary_source": f"{SRC_DRIVER_SOLARIS_575}; {SRC_DRIVER_LINUX_575}; {SRC_CUDA_GPUS}",
+        "primary_source": f"{SRC_DRIVER_LINUX_610}; {SRC_DRIVER_SOLARIS_575}; {SRC_DRIVER_LINUX_575}; {SRC_CUDA_GPUS}",
     },
     {
         "item": "Unpublished Physical Hardware Specs on Curated Identities (Strictly NVIDIA-Primary Only)",
