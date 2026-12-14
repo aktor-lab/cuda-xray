@@ -573,7 +573,7 @@ def _cmd_tokens(raw_cmd: Any) -> list[str]:
 _PURE_RUNTIME_PLACEHOLDERS: frozenset[str] = frozenset({
     "{variant}", "{kernel}", "{inputs_dir}", "{output_file}", "{canary_bytes}",
     "{output_bytes}", "{shape_json}", "{l2_flush_mib}", "{warmup}", "{slot}",
-    "{iters}", "{rounds}",
+    "{iters}", "{rounds}", "{run_nonce}",
 })
 _RE_BRACED_TOKEN = re.compile(r"\{[A-Za-z0-9_]+\}")
 _SCRIPT_SUFFIXES: tuple[str, ...] = (".py", ".sh", ".bash", ".pl", ".rb", ".so", ".cubin", ".ptx", ".bin", ".out", ".exe")
@@ -605,6 +605,27 @@ def _is_pure_runtime_placeholder(tok: str, shape: dict[str, Any]) -> bool:
     return False
 
 
+def resolve_argv0_executable(tok: str) -> Path:
+    """Resolve command `argv[0]` with exact POSIX `execvp` semantics.
+
+    - If `tok` contains a path separator (`/` or `os.sep`), resolve `Path(tok)` directly.
+    - If `tok` is a bare command name (no separator), resolve ONLY via `PATH` (`shutil.which`),
+      NEVER hashing a same-named local file in CWD outside `PATH`!
+    """
+    if not tok or not str(tok).strip():
+        raise ValueError("empty executable token in command argv[0]")
+    has_sep = (os.sep in tok) or (bool(os.altsep) and os.altsep in tok) or ("/" in tok)
+    if has_sep:
+        p = Path(tok)
+        if not p.is_file():
+            raise FileNotFoundError(f"Command executable not found on disk: {tok!r}")
+        return p.resolve()
+    w = shutil.which(tok)
+    if not w or not Path(w).is_file():
+        raise FileNotFoundError(f"Bare executable {tok!r} not found on PATH")
+    return Path(w).resolve()
+
+
 def _hash_invoked_files(
     cmd_tokens: Sequence[str],
     *,
@@ -613,7 +634,8 @@ def _hash_invoked_files(
 ) -> list[dict[str, str]]:
     """Hash ALL literal AND shape/variant-expanded executable/script files in a command argv.
 
-    Rejects dynamic/unresolved executable paths (e.g. `adapter-{slot}.py`) and missing expanded
+    Resolves `argv[0]` with exact POSIX `execvp` semantics (`resolve_argv0_executable`), rejects
+    dynamic/unresolved executable paths (e.g. `adapter-{slot}.py`), and rejects missing expanded
     adapters/scripts so edits or deletions ALWAYS invalidate the diff receipt before timing.
     """
     hashed: list[dict[str, str]] = []
@@ -621,7 +643,7 @@ def _hash_invoked_files(
     shape_list = list(shapes) or [{}]
 
     for idx, tok in enumerate(cmd_tokens):
-        if tok.startswith("-"):
+        if idx > 0 and tok.startswith("-"):
             continue
         has_braces = "{" in tok or "}" in tok
         if has_braces:
@@ -645,32 +667,28 @@ def _hash_invoked_files(
                     continue
                 if not looks_like_exec_or_script:
                     continue
-                cand: Path | None = None
-                p = Path(expanded)
-                if p.is_file():
+                if idx == 0:
+                    cand = resolve_argv0_executable(expanded)
+                else:
+                    p = Path(expanded)
+                    if not p.is_file():
+                        raise FileNotFoundError(
+                            f"Expanded invoked script/file not found on disk: {tok!r} -> {expanded!r}"
+                        )
                     cand = p.resolve()
-                elif idx == 0:
-                    w = shutil.which(expanded)
-                    if w and Path(w).is_file():
-                        cand = Path(w).resolve()
-                if cand is None:
-                    raise FileNotFoundError(
-                        f"Expanded invoked executable/script not found on disk: {tok!r} -> {expanded!r}"
-                    )
                 s = str(cand)
                 if s not in seen:
                     seen.add(s)
                     hashed.append({"path": s, "sha256": _sha256_file(cand)})
             continue
 
-        cand = None
-        p = Path(tok)
-        if p.is_file():
-            cand = p.resolve()
-        elif idx == 0:
-            w = shutil.which(tok)
-            if w and Path(w).is_file():
-                cand = Path(w).resolve()
+        cand: Path | None = None
+        if idx == 0:
+            cand = resolve_argv0_executable(tok)
+        else:
+            p = Path(tok)
+            if p.is_file():
+                cand = p.resolve()
         if cand is not None:
             s = str(cand)
             if s not in seen:
@@ -785,12 +803,14 @@ def build_canonical_spec_manifest(
             "toolchain": v.get("toolchain"),
         })
 
+    base_output_elements = _eval_element_expr(output_elements, base_shape)
     manifest = {
         "spec_id": str(spec.get("id") or "").strip() or "unnamed-spec",
         "device": dev,
         "toolchain": spec.get("toolchain"),
         "output_dtype": dtype,
         "output_elements": output_elements,
+        "base_output_elements": base_output_elements,
         "parity_mode": parity_mode,
         "tolerance": {"atol": atol, "rtol": rtol, "allow_nonfinite": allow_nonfinite},
         "canary_bytes": canary_bytes,
@@ -800,6 +820,7 @@ def build_canonical_spec_manifest(
             "base_shape": base_shape,
             "output_dtype": dtype,
             "output_elements": output_elements,
+            "base_output_elements": base_output_elements,
             "inputs": inputs_norm,
         }),
         "inputs": inputs_norm,
@@ -820,6 +841,7 @@ def _subprocess_variant_exec(
     expected_device: dict[str, Any] | None = None,
     expected_dtype: str | None = None,
     expected_output_elements: int | None = None,
+    observed_devices: list[str] | None = None,
 ) -> tuple[bool, bytes, dict[str, bytes] | None, str]:
     """Execute an external diff-runner command, requiring affirmative JSON metadata, exact identity/counts, and ALL input post-images."""
     cmd_tmpl = variant.get("diff_cmd") or variant.get("cmd")
@@ -858,6 +880,12 @@ def _subprocess_variant_exec(
             for k, v in subs.items():
                 r = r.replace("{" + k + "}", v)
             cmd.append(r)
+
+        # Execute the EXACT canonical resolved argv[0] that was hashed in canonical_manifest!
+        try:
+            cmd[0] = str(resolve_argv0_executable(cmd[0]))
+        except (ValueError, FileNotFoundError) as exc:
+            return False, b"", None, str(exc)
 
         try:
             proc = subprocess.run(cmd, capture_output=True, text=True, timeout=120, check=False)
@@ -910,11 +938,19 @@ def _subprocess_variant_exec(
                 if norm_got.endswith("a") and norm_exp.endswith("a") and norm_got != norm_exp:
                     return False, b"", None, f"diff runner sm_arch mismatch: got {norm_got!r}, expected {norm_exp!r}"
 
+            got_dev = str(obj.get("device") or "").strip()
+            if not got_dev:
+                return False, b"", None, "diff runner omitted required non-empty 'device' field"
             exp_dev = str(expected_device.get("name") or "").strip()
             if exp_dev and exp_dev != "unknown-device":
-                got_dev = str(obj.get("device") or "").strip()
-                if not got_dev or got_dev != exp_dev:
+                if got_dev != exp_dev:
                     return False, b"", None, f"diff runner device mismatch: got {got_dev!r}, expected {exp_dev!r}"
+            if observed_devices is not None:
+                if observed_devices and observed_devices[0] != got_dev:
+                    return False, b"", None, (
+                        f"diff runner reported inconsistent device {got_dev!r} vs earlier {observed_devices[0]!r}"
+                    )
+                observed_devices.append(got_dev)
 
         if expected_dtype:
             got_dtype = str(obj.get("dtype") or "").strip().lower()
@@ -1031,6 +1067,8 @@ def run_diff_test(
     output_expr = manifest["output_elements"]
     input_specs = manifest["inputs"]
 
+    observed_devices: list[str] = []
+
     def _invoke(
         v: dict[str, Any],
         shp: dict[str, Any],
@@ -1052,6 +1090,7 @@ def run_diff_test(
             expected_device=manifest["device"],
             expected_dtype=dtype,
             expected_output_elements=oelems,
+            observed_devices=observed_devices,
         )
 
     def _check_inputs_immutable(
@@ -1316,6 +1355,7 @@ def run_diff_test(
         "tolerance": manifest["tolerance"],
         "canary_bytes_each_side": canary_bytes,
         "device": manifest["device"],
+        "observed_device_name": observed_devices[0] if observed_devices else None,
         "device_digest": _canonical_digest(manifest["device"]),
         "workload_digest": manifest["workload_digest"],
         "shapes_digest": _canonical_digest(manifest["cases"]),

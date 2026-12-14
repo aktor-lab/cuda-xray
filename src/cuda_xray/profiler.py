@@ -787,6 +787,8 @@ def parse_nsys_timeline(
         "multi_device": False,
         "device_count": None,
         "exclusive_available": False,
+        "gpu_trace_span_established": False,
+        "whole_application_e2e_established": False,
         "application_e2e_established": False,
         "e2e_denominator": "summary_kernel_sum_unknown_exclusivity",
         "top_kernels": per_kernel[:top_n],
@@ -980,8 +982,16 @@ def _analyze_launch_events(
         "multi_device": multi_device,
         "device_count": len(by_device),
         "exclusive_available": not multi_device,
-        "application_e2e_established": bool(top_rows or mem_rows) and (not multi_device),
-        "e2e_denominator": "sum_of_per_device_wall_spans_us" if multi_device else "single_device_wall_span_us",
+        "gpu_trace_span_established": bool(top_rows or mem_rows) and (not multi_device),
+        "whole_application_e2e_established": False,
+        "application_e2e_established": bool(top_rows or mem_rows) and (not multi_device),  # Deprecated alias for gpu_trace_span_established
+        "e2e_denominator": "sum_of_per_device_wall_spans_us" if multi_device else "single_device_gpu_trace_span_us",
+        "e2e_scope_note": (
+            "Single-device GPU trace span measures GPU timeline span only; proving whole-application wall-clock E2E "
+            "latency requires host/application end-to-end timing correlation."
+            if not multi_device
+            else f"Multi-device trace ({len(by_device)} devices): summed per-device spans do not establish application E2E latency."
+        ),
         "devices": per_device_summary,
         "top_kernels": top_rows,
         "memory_ops": mem_rows,

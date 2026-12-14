@@ -87,12 +87,16 @@ elif mode == "bench":
     med = 100.0 if var == "A" else {cand_us}
     print(json.dumps({{
         "ok": True,
+        "mode": "bench",
         "variant": var,
         "sm_arch": "sm_120",
         "device": "lab",
+        "dtype": "f32",
         "n": n,
+        "output_elements": n,
         "slot": slot,
         "warmup": warm,
+        "iters": 3,
         "median_us": med,
         "raw_samples_us": [med, med, med],
         "l2_cache_bytes": 96 << 20,
@@ -137,12 +141,16 @@ def _good_bench_slot(v: dict, slot: str, warm: bool, mib: int, *, n: int = 4096)
     med = 100.0 if v["label"] == "A" else 80.0
     return {
         "ok": True,
+        "mode": "bench",
         "variant": v["label"],
         "sm_arch": "sm_120",
         "device": "lab",
+        "dtype": "f32",
         "n": n,
+        "output_elements": n,
         "slot": slot,
         "warmup": 2,
+        "iters": 3,
         "median_us": med,
         "raw_samples_us": [med, med, med],
         "l2_cache_bytes": 96 << 20,
@@ -599,13 +607,13 @@ class TestRecheck1_P1_6_7_8_P2_CaptureCacheLiveAndBudget(unittest.TestCase):
             self.assertEqual(e0["dynamic_shared_mem_bytes"], 0)
             self.assertEqual(e0["static_shared_mem_bytes"], 1000)
 
-            # Replay rejects wrong-kernel JSON and missing-kernel JSON; accepts matching kernel!
+            # Replay rejects wrong-kernel JSON, missing-kernel JSON, and kernel-only JSON; accepts matching shape_id!
             r_wrong = replay_capture(cap_ns, replay_cmd_template=["echo", '{"ok":true,"kernel":"wrong"}'])
             self.assertFalse(r_wrong["ok"])
             self.assertFalse(r_wrong["verified"])
             r_nok = replay_capture(cap_ns, replay_cmd_template=["echo", '{"ok":true}'])
             self.assertFalse(r_nok["ok"])
-            r_ok = replay_capture(cap_ns, replay_cmd_template=["echo", '{"ok":true,"kernel":"{kernel}"}'])
+            r_ok = replay_capture(cap_ns, replay_cmd_template=["echo", '{"ok":true,"kernel":"{kernel}","shape_id":"{shape_id}"}'])
             self.assertTrue(r_ok["ok"])
             self.assertTrue(r_ok["verified"])
 

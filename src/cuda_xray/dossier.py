@@ -15,12 +15,15 @@ from __future__ import annotations
 from contextlib import contextmanager
 from datetime import datetime, timezone
 import fcntl
+import functools
 import hashlib
 import json
 import math
 import os
 from pathlib import Path
 import re
+import shutil
+import subprocess
 from typing import Any, Iterator, Sequence
 
 from .analyzer import demangle_short_name
@@ -132,23 +135,74 @@ ARCH_STALL_MENUS: dict[str, dict[str, str]] = {
 }
 
 
-def canonical_kernel_id(name: str) -> str:
-    """Canonicalize kernel symbol by demangling and stripping template args & whitespace."""
+@functools.lru_cache(maxsize=512)
+def _demangle_full(name: str) -> str:
+    """Losslessly demangle an Itanium C++ symbol via `c++filt` (if available), preserving namespaces, templates, and case."""
     s = str(name or "").strip()
+    if not s.startswith("_Z"):
+        return s
+    cppfilt = shutil.which("c++filt")
+    if not cppfilt:
+        return s
+    try:
+        proc = subprocess.run([cppfilt, s], capture_output=True, text=True, timeout=2, check=False)
+        out = (proc.stdout or "").strip()
+        if proc.returncode == 0 and out:
+            return out
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return s
+
+
+def canonical_kernel_id(name: str) -> str:
+    """Losslessly normalize a C++/CUDA kernel identity while PRESERVING namespaces, template arguments, and exact case.
+
+    Strips only return-type prefixes, trailing parameter lists `(...)`, and whitespace around `::`, `<`, `>`, `,`.
+    Distinguishes `one::reduce<float>` from `two::reduce<int>`, `foo<int>` from `foo<double>`, and `B` from `b`.
+    """
+    s = _demangle_full(str(name or "").strip())
     if not s:
         return ""
-    short = demangle_short_name(s)
-    # Strip balanced <...> template suffix if present
+    # Strip trailing parameter list `(...)` at angle-bracket depth 0
     out: list[str] = []
-    depth = 0
-    for ch in short:
+    angle_depth = 0
+    for ch in s:
         if ch == "<":
-            depth += 1
-        elif ch == ">":
-            depth = max(0, depth - 1)
-        elif depth == 0:
+            angle_depth += 1
             out.append(ch)
-    return "".join(out).strip().lower()
+        elif ch == ">":
+            angle_depth = max(0, angle_depth - 1)
+            out.append(ch)
+        elif ch == "(" and angle_depth == 0:
+            break
+        else:
+            out.append(ch)
+    head = "".join(out).strip()
+    # Strip leading return type / storage specifiers at angle-bracket depth 0
+    parts: list[str] = []
+    cur: list[str] = []
+    angle_depth = 0
+    for ch in head:
+        if ch == "<":
+            angle_depth += 1
+            cur.append(ch)
+        elif ch == ">":
+            angle_depth = max(0, angle_depth - 1)
+            cur.append(ch)
+        elif ch.isspace() and angle_depth == 0:
+            if cur:
+                parts.append("".join(cur))
+                cur = []
+        else:
+            cur.append(ch)
+    if cur:
+        parts.append("".join(cur))
+    ident = parts[-1] if parts else head
+    ident = re.sub(r"\s*::\s*", "::", ident)
+    ident = re.sub(r"\s*,\s*", ",", ident)
+    ident = re.sub(r"\s*<\s*", "<", ident)
+    ident = re.sub(r"\s*>\s*", ">", ident)
+    return ident.strip()
 
 
 def get_arch_stall_menu(arch: str) -> dict[str, str]:
@@ -511,25 +565,34 @@ def evaluate_pre_gate(
 # --------------------------------------------------------------------------- Exact Kernel Matching Helpers
 
 def _match_kernel_entry(entries: Sequence[dict[str, Any]], kernel_name: str) -> tuple[dict[str, Any] | None, str]:
-    """Match target kernel strictly (never falls back to entries[0]).
+    """Match target kernel strictly using lossless qualified/mangled identity (preserving namespaces, templates, and case).
 
+    Never falls back to `entries[0]`, never strips namespaces/templates, and never folds case (`b` != `B`).
     Returns `(matched_entry, status)` where status is `"matched"`, `"missing"`, or `"ambiguous"`.
     """
     if not entries:
         return None, "missing"
     raw_target = str(kernel_name or "").strip()
+    if not raw_target:
+        return None, "missing"
     ctarget = canonical_kernel_id(raw_target)
 
+    # Pass 1: exact raw symbol match (case-sensitive)
     exact = [e for e in entries if str(e.get("kernel") or "").strip() == raw_target]
     if len(exact) == 1:
         return exact[0], "matched"
     if len(exact) > 1:
         return None, "ambiguous"
 
-    canon = [
-        e for e in entries
-        if canonical_kernel_id(str(e.get("kernel") or e.get("short_name") or "")) == ctarget
-    ]
+    # Pass 2: lossless qualified C++ identity match (proven mangled<->demangled equivalence via c++filt,
+    # preserving namespaces, template args, and exact case). Only inspect `short_name` if `kernel` is absent.
+    def _entry_ident(e: dict[str, Any]) -> str:
+        raw_k = str(e.get("kernel") or "").strip()
+        if raw_k:
+            return canonical_kernel_id(raw_k)
+        return canonical_kernel_id(str(e.get("short_name") or "").strip())
+
+    canon = [e for e in entries if _entry_ident(e) == ctarget]
     if len(canon) == 1:
         return canon[0], "matched"
     if len(canon) > 1:
@@ -747,9 +810,9 @@ def build_dossier(
             tl_match_status = "failed_profile"
         elif isinstance(tl.get("top_kernels"), list) and tl["top_kernels"]:
             matched_tl, tl_match_status = _match_kernel_entry(tl["top_kernels"], kernel_name)
-            # Only trust timeline share when exclusivity AND application E2E denominator are genuinely established!
+            # Only trust timeline share when single-device GPU trace span exclusivity is established!
             tl_e2e_established = bool(
-                tl.get("application_e2e_established", False)
+                tl.get("gpu_trace_span_established", tl.get("application_e2e_established", False))
                 and not tl.get("multi_device", False)
             )
 

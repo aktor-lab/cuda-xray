@@ -240,8 +240,10 @@ class TestP0_3_TimingIntegrityAndDrift(unittest.TestCase):
 
             # 2. Matching identity, but runner reports 256 MiB L2 while only flushing 160 MiB -> REFUSED_L2_FLUSH_UNVERIFIED
             def underflush_runner(v, slot, warm, mib):
+                med = 100.0 if v["label"] == "A" else 80.0
                 return dict(
-                    ok=True, median_us=100.0 if v["label"] == "A" else 80.0,
+                    ok=True, mode="bench", dtype="f32", output_elements=4096,
+                    median_us=med, raw_samples_us=[med, med, med], iters=3,
                     l2_flushed_bytes=160 << 20, l2_cache_bytes=256 << 20,
                     sm_arch="sm_120a", device="NVIDIA GeForce RTX 5090", variant=v["label"], n=4096,
                     slot=slot, warmup=2,
@@ -255,8 +257,10 @@ class TestP0_3_TimingIntegrityAndDrift(unittest.TestCase):
 
             # 3. Missing hardware telemetry (null clock/power/temp) -> REFUSED_MISSING_TELEMETRY
             def no_telem_runner(v, slot, warm, mib):
+                med = 100.0 if v["label"] == "A" else 80.0
                 return dict(
-                    ok=True, median_us=100.0 if v["label"] == "A" else 80.0,
+                    ok=True, mode="bench", dtype="f32", output_elements=4096,
+                    median_us=med, raw_samples_us=[med, med, med], iters=3,
                     l2_flushed_bytes=mib << 20, l2_cache_bytes=96 << 20,
                     sm_arch="sm_120a", device="NVIDIA GeForce RTX 5090", variant=v["label"], n=4096,
                     slot=slot, warmup=2,
@@ -273,7 +277,8 @@ class TestP0_3_TimingIntegrityAndDrift(unittest.TestCase):
             def step_runner(v, slot, warm, mib):
                 dur = 100.0 if warm else (next(a_times) if v["label"] == "A" else 80.0)
                 return dict(
-                    ok=True, median_us=dur,
+                    ok=True, mode="bench", dtype="f32", output_elements=4096,
+                    median_us=dur, raw_samples_us=[dur, dur, dur], iters=3,
                     l2_flushed_bytes=mib << 20, l2_cache_bytes=96 << 20,
                     sm_arch="sm_120a", device="NVIDIA GeForce RTX 5090", variant=v["label"], n=4096,
                     slot=slot, warmup=2,

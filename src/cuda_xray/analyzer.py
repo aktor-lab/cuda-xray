@@ -1034,14 +1034,22 @@ def analyze_file(
                 norm_sass = sass_arch
             if norm_sass != norm_arch:
                 return _fail(f"Sidecar SASS target mismatch: SASS targets `{norm_sass}` vs `{norm_arch}`.")
+        if ptx_arch:
+            try:
+                norm_ptx = normalize_arch(ptx_arch)
+            except ValueError:
+                norm_ptx = ptx_arch
+            if norm_ptx != norm_arch:
+                return _fail(f"Sidecar PTX target mismatch: PTX targets `{norm_ptx}` vs `{norm_arch}`.")
 
-    # Verify sidecar ptxas_log target, symbols, and register counts agree with cubin ELF / resource usage!
+    # Verify sidecar ptxas_log, SASS, and PTX target, symbols, registers, normalized SMEM, and ELF barriers agree with cubin!
     cubin_known_symbols = (
         set(ru_map.keys())
         | set((elf_info.get("regcount_by_fn") or {}).keys())
         | set((elf_info.get("barriers_by_fn") or {}).keys())
         | set(elf_info.get("text_fns") or [])
     )
+    arch_spec_req = get_arch_spec(norm_arch)
     for pe in ptxas_entries:
         pe_arch = pe.get("arch")
         if pe_arch:
@@ -1067,10 +1075,30 @@ def analyze_file(
                 return _fail(
                     f"Sidecar ptxas resource mismatch for `{pe['kernel']}`: log reports {pe['registers']} regs vs cubin {cubin_regs} regs."
                 )
+            if pe["kernel"] in ru_map and ru_map[pe["kernel"]].get("cubin_shared_bytes") is not None:
+                raw_sh = int(ru_map[pe["kernel"]]["cubin_shared_bytes"])
+                inc_res = arch_spec_req.cubin_shared_includes_reserved or bool(elf_info.get("has_reserved_smem_alias"))
+                cubin_user_smem = (
+                    raw_sh - arch_spec_req.reserved_smem_per_block_bytes
+                    if (inc_res and raw_sh >= arch_spec_req.reserved_smem_per_block_bytes)
+                    else raw_sh
+                )
+                if int(pe.get("smem_bytes", 0)) != cubin_user_smem:
+                    return _fail(
+                        f"Sidecar ptxas SMEM mismatch for `{pe['kernel']}`: log reports {pe.get('smem_bytes')} B vs normalized cubin {cubin_user_smem} B."
+                    )
+            elf_bars = (elf_info.get("barriers_by_fn") or {}).get(pe["kernel"])
+            if elf_bars is not None and pe.get("barriers_ptxas") is not None and int(pe["barriers_ptxas"]) != int(elf_bars):
+                return _fail(
+                    f"Sidecar ptxas barrier mismatch for `{pe['kernel']}`: log reports {pe['barriers_ptxas']} barriers vs ELF EIATTR_NUM_BARRIERS {elf_bars}."
+                )
     if ext == ".cubin" and cubin_known_symbols:
         for s_fn in sass_map:
             if s_fn != "<anonymous>" and s_fn not in cubin_known_symbols:
                 return _fail(f"Sidecar SASS symbol `{s_fn}` does not exist in cubin symbols {sorted(cubin_known_symbols)}.")
+        for p_fn in ptx_map:
+            if p_fn not in cubin_known_symbols:
+                return _fail(f"Sidecar PTX symbol `{p_fn}` does not exist in cubin symbols {sorted(cubin_known_symbols)}.")
 
     ordered_names: list[str] = []
     seen_names: set[str] = set()

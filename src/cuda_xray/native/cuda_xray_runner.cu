@@ -23,6 +23,7 @@
 
 #include <algorithm>
 #include <cerrno>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -264,9 +265,10 @@ int main(int argc, char** argv) {
     std::string mode = "bench";
     std::string variant = "base";
     std::string slot_id;
+    std::string run_nonce;
     std::string input_a_path, input_b_path, output_file_path;
     int64_t device_id_64 = 0;
-    uint64_t n_elems = 1ULL << 20;
+    uint64_t n_elems = 0;
     bool n_provided = false;
     uint64_t warmup = 5;
     uint64_t iters = 20;
@@ -290,6 +292,8 @@ int main(int argc, char** argv) {
             variant = next_val("--variant");
         } else if (arg == "--slot") {
             slot_id = next_val("--slot");
+        } else if (arg == "--run-nonce") {
+            run_nonce = next_val("--run-nonce");
         } else if (arg == "--device") {
             if (!parse_strict_i64(next_val("--device"), device_id_64) || device_id_64 < 0 || device_id_64 > std::numeric_limits<int>::max()) {
                 std::fprintf(stderr, "{\"ok\":false,\"error\":\"invalid --device value\"}\n");
@@ -345,6 +349,10 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "{\"ok\":false,\"error\":\"unknown variant: %s (expected base or vec4)\"}\n", variant.c_str());
         return 2;
     }
+    if (!n_provided || n_elems == 0) {
+        std::fprintf(stderr, "{\"ok\":false,\"error\":\"explicit positive --n is required in both diff and bench modes\"}\n");
+        return 2;
+    }
 
     int count = 0;
     CUDA_CHECK(cudaGetDeviceCount(&count));
@@ -383,7 +391,7 @@ int main(int argc, char** argv) {
             return 2;
         }
         size_t eff_n_sz = out_bytes / sizeof(float);
-        if (n_provided && static_cast<uint64_t>(eff_n_sz) != n_elems) {
+        if (static_cast<uint64_t>(eff_n_sz) != n_elems) {
             std::fprintf(
                 stderr,
                 "{\"ok\":false,\"error\":\"requested --n %llu does not match output buffer element count %zu\"}\n",
@@ -511,18 +519,25 @@ int main(int argc, char** argv) {
     CUDA_CHECK(cudaFree(d_b));
     CUDA_CHECK(cudaFree(d_a));
 
+    double ts_sec = std::chrono::duration<double>(
+                        std::chrono::system_clock::now().time_since_epoch())
+                        .count();
     std::printf(
         "{\"ok\":true,\"mode\":\"bench\",\"variant\":\"%s\",\"sm_arch\":\"sm_%d%d\","
-        "\"device\":\"%s\",\"dtype\":\"f32\",\"n\":%zu,\"output_elements\":%zu,"
-        "\"warmup\":%llu,\"iters\":%llu,\"median_us\":%.4f,"
+        "\"device\":\"%s\",\"device_index\":%d,\"dtype\":\"f32\",\"n\":%zu,\"output_elements\":%zu,"
+        "\"warmup\":%llu,\"iters\":%llu,\"median_us\":%.4f,\"timestamp\":%.6f,"
         "\"l2_cache_bytes\":%d,\"l2_flushed_bytes\":%zu",
-        variant.c_str(), prop.major, prop.minor, dev_name.c_str(),
+        variant.c_str(), prop.major, prop.minor, dev_name.c_str(), device_id,
         n_sz, n_sz,
         static_cast<unsigned long long>(warmup), static_cast<unsigned long long>(iters),
-        med_us, prop.l2CacheSize, flush_bytes);
+        med_us, ts_sec, prop.l2CacheSize, flush_bytes);
     if (!slot_id.empty()) {
         std::string esc_slot = json_escape(slot_id);
         std::printf(",\"slot\":\"%s\"", esc_slot.c_str());
+    }
+    if (!run_nonce.empty()) {
+        std::string esc_nonce = json_escape(run_nonce);
+        std::printf(",\"run_nonce\":\"%s\"", esc_nonce.c_str());
     }
     std::printf(",\"raw_samples_us\":[");
     for (size_t i = 0; i < samples_us.size(); ++i) {

@@ -21,6 +21,7 @@ import json
 import math
 import os
 from pathlib import Path
+import secrets
 import statistics
 import subprocess
 from typing import Any, Callable, Iterator, Sequence
@@ -29,6 +30,7 @@ from .chip_profiles import ChipProfile, base_arch, normalize_arch, required_l2_f
 from .diff_tester import (
     _canonical_digest,
     build_canonical_spec_manifest,
+    resolve_argv0_executable,
     verify_diff_receipt,
 )
 from .stats import holm_bonferroni_adjust, paired_speedup_stats
@@ -101,17 +103,24 @@ def save_pick_entry(
     return path
 
 
+def _compute_cache_entry_sha256(entry: dict[str, Any]) -> str:
+    body = {k: v for k, v in entry.items() if k != "entry_sha256"}
+    return _canonical_digest(body)
+
+
 def _validate_cache_entry(entry: Any) -> bool:
     if not isinstance(entry, dict):
         return False
     req = (
         "schema", "spec_id", "sm_arch", "workload_digest", "manifest_sha256",
         "winner_label", "winner_binary_sha256", "baseline_label", "diff_receipt_sha256",
-        "device", "variant_labels", "variant_hashes",
+        "device", "toolchain", "variant_labels", "variant_hashes", "entry_sha256",
     )
     if any(not entry.get(k) for k in req):
         return False
     if entry.get("schema") != PICK_SCHEMA:
+        return False
+    if entry.get("entry_sha256") != _compute_cache_entry_sha256(entry):
         return False
     vlabels = entry.get("variant_labels")
     vhashes = entry.get("variant_hashes")
@@ -123,9 +132,21 @@ def _validate_cache_entry(entry: Any) -> bool:
         return False
     if vhashes.get(w_lbl) != entry.get("winner_binary_sha256"):
         return False
+    dev = entry.get("device")
+    if not isinstance(dev, dict) or not str(dev.get("name") or "").strip() or not dev.get("sm_arch"):
+        return False
+    tc = entry.get("toolchain")
+    if not isinstance(tc, dict) or not check_ab_toolchains(tc, tc, require_known=True)["ok"]:
+        return False
     try:
-        normalize_arch(str(entry["sm_arch"]))
+        norm_entry_sm = normalize_arch(str(entry["sm_arch"]))
+        norm_dev_sm = normalize_arch(str(dev["sm_arch"]))
+        norm_tc_sm = normalize_arch(str(tc.get("sm_arch") or ""))
     except ValueError:
+        return False
+    if norm_dev_sm != norm_entry_sm:
+        return False
+    if base_arch(norm_tc_sm) != base_arch(norm_entry_sm):
         return False
     return True
 
@@ -144,15 +165,39 @@ def read_pick(
 ) -> dict[str, Any] | None:
     """Engine-side helper: return verified cached winner ONLY on exact full-manifest, SM, workload, binary SHA, and identity match.
 
-    Requires `manifest_sha256` (or `spec` from which the canonical manifest is derived), `workload_digest`,
-    AND `expected_winner_sha256` so device, compiler flag, function-name, or corrupted-entry changes always miss.
+    Whenever `spec` is supplied, recomputes its canonical manifest and rejects any conflict with a supplied
+    `manifest_sha256`, `spec_id`, `sm_arch`, `workload_digest`, `device`, or `toolchain`.
     """
     eff_manifest_sha = manifest_sha256
-    if not eff_manifest_sha and spec is not None:
+    eff_device_name = expected_device_name
+    eff_toolchain = expected_toolchain
+    if spec is not None:
         try:
-            eff_manifest_sha = _canonical_digest(build_canonical_spec_manifest(spec))
+            spec_manifest = build_canonical_spec_manifest(spec)
         except (ValueError, FileNotFoundError):
             return None
+        computed_msha = _canonical_digest(spec_manifest)
+        # Never ignore a changed spec when an older manifest_sha256 is also provided!
+        if eff_manifest_sha and eff_manifest_sha != computed_msha:
+            return None
+        eff_manifest_sha = computed_msha
+        if spec_manifest["spec_id"] != spec_id:
+            return None
+        if spec_manifest["workload_digest"] != workload_digest:
+            return None
+        if normalize_arch(spec_manifest["device"]["sm_arch"]) != normalize_arch(sm_arch):
+            return None
+        sdev_name = str(spec_manifest["device"].get("name") or "").strip()
+        if sdev_name and sdev_name != "unknown-device":
+            if eff_device_name and eff_device_name != sdev_name:
+                return None
+            eff_device_name = sdev_name
+        spec_tc = spec_manifest.get("toolchain") or (spec.get("variants") or [{}])[0].get("toolchain")
+        if spec_tc is not None:
+            if eff_toolchain is not None and not check_ab_toolchains(eff_toolchain, spec_tc, require_known=True)["ok"]:
+                return None
+            eff_toolchain = spec_tc
+
     if not spec_id or not workload_digest or not expected_winner_sha256 or not eff_manifest_sha:
         return None
     norm_sm = normalize_arch(sm_arch)
@@ -176,10 +221,10 @@ def read_pick(
         return None
     if entry.get("winner_binary_sha256") != expected_winner_sha256:
         return None
-    if expected_device_name and (entry.get("device") or {}).get("name") != expected_device_name:
+    if eff_device_name and (entry.get("device") or {}).get("name") != eff_device_name:
         return None
-    if expected_toolchain is not None:
-        tc_chk = check_ab_toolchains(entry.get("toolchain"), expected_toolchain, require_known=True)
+    if eff_toolchain is not None:
+        tc_chk = check_ab_toolchains(entry.get("toolchain"), eff_toolchain, require_known=True)
         if not tc_chk["ok"]:
             return None
     return entry
@@ -200,6 +245,7 @@ def _subprocess_bench_exec(
     *,
     warmup_iters: int = 5,
     base_shape: dict[str, Any] | None = None,
+    run_nonce: str = "",
 ) -> dict[str, Any]:
     cmd_tmpl = variant.get("bench_cmd") or variant.get("cmd")
     if not cmd_tmpl:
@@ -211,6 +257,7 @@ def _subprocess_bench_exec(
         "binary": str(variant.get("binary") or ""),
         "kernel": str(variant.get("function_name") or variant.get("kernel") or ""),
         "slot": slot_name,
+        "run_nonce": run_nonce,
         "warmup": str(max(1, int(warmup_iters))),
         "is_warmup": "1" if is_warmup else "0",
         "l2_flush_mib": str(l2_flush_mib),
@@ -225,6 +272,13 @@ def _subprocess_bench_exec(
         for k, v in subs.items():
             r = r.replace("{" + k + "}", v)
         cmd.append(r)
+
+    # Execute the EXACT canonical PATH-resolved argv[0] hashed in canonical_manifest!
+    try:
+        cmd[0] = str(resolve_argv0_executable(cmd[0]))
+    except (ValueError, FileNotFoundError) as exc:
+        return {"ok": False, "error": str(exc)}
+
     try:
         proc = subprocess.run(cmd, capture_output=True, text=True, timeout=180, check=False)
     except (OSError, subprocess.SubprocessError) as exc:
@@ -357,18 +411,26 @@ def _validate_slot_identity(
     expected_fn: str,
     expected_sm: str,
     expected_device_name: str,
+    observed_device_name: str | None,
     expected_base_shape: dict[str, Any],
+    expected_dtype: str,
+    expected_output_elements: int,
     expected_warmup: int,
     slot: str,
+    run_nonce: str,
     prev_timestamp: float | None = None,
-) -> tuple[list[str], float | None]:
-    """Strictly require full normalized identity, dimensions, freshness, warmup, and raw-sample consistency on EVERY timed slot."""
+) -> tuple[list[str], float | None, float | None, list[float], str | None]:
+    """Strictly require full normalized identity, tested-vs-timed workload match, freshness, warmup,
+    and valid positive `raw_samples_us`; ALWAYS returns recomputed median from `raw_samples_us` only!
+    """
     errs: list[str] = []
     if res.get("ok") is not True:
         errs.append(f"{slot}: runner did not report ok=true ({res.get('error') or res.get('ok')!r})")
-    dur = _finite_pos(res.get("median_us"))
-    if dur is None:
-        errs.append(f"{slot}: invalid or non-positive median_us={res.get('median_us')!r}")
+
+    # Mode reconciliation: require affirmative 'bench' mode if present or reject wrong mode!
+    rep_mode = res.get("mode")
+    if rep_mode is None or str(rep_mode).strip().lower() != "bench":
+        errs.append(f"{slot}: runner missing or mismatched mode={rep_mode!r}, expected 'bench'")
 
     # Mandatory variant match
     rep_var = res.get("variant")
@@ -392,13 +454,26 @@ def _validate_slot_identity(
         except ValueError:
             errs.append(f"{slot}: runner reported invalid sm_arch={rep_sm!r}")
 
-    # Mandatory device name match
-    rep_dev = res.get("device")
-    if rep_dev is None or str(rep_dev).strip() == "":
-        errs.append(f"{slot}: runner omitted required 'device' field")
-    elif expected_device_name and expected_device_name != "unknown-device":
-        if str(rep_dev).strip() != expected_device_name.strip():
-            errs.append(f"{slot}: runner reported device={rep_dev!r}, expected {expected_device_name!r}")
+    # Mandatory device name match AND cross-arm/cross-stage same-device consistency (even when spec omits device.name!)
+    rep_dev_raw = res.get("device")
+    got_dev: str | None = str(rep_dev_raw).strip() if rep_dev_raw is not None else ""
+    if not got_dev:
+        errs.append(f"{slot}: runner omitted required non-empty 'device' field")
+        got_dev = None
+    else:
+        if expected_device_name and expected_device_name != "unknown-device" and got_dev != expected_device_name.strip():
+            errs.append(f"{slot}: runner reported device={got_dev!r}, expected {expected_device_name!r}")
+        if observed_device_name and got_dev != observed_device_name:
+            errs.append(
+                f"{slot}: runner reported device={got_dev!r}, inconsistent with earlier/diff device {observed_device_name!r}"
+            )
+
+    # Mandatory dtype reconciliation against diff-tested output_dtype!
+    rep_dtype = res.get("dtype")
+    if rep_dtype is None or str(rep_dtype).strip() == "":
+        errs.append(f"{slot}: runner omitted required 'dtype' field (expected {expected_dtype!r})")
+    elif str(rep_dtype).strip().lower() != expected_dtype.lower():
+        errs.append(f"{slot}: runner reported dtype={rep_dtype!r}, expected {expected_dtype!r}")
 
     # Mandatory case-insensitive workload dimension matching (catches omitted dims AND uppercase N=123!)
     res_lower_vals: dict[str, list[Any]] = {}
@@ -424,18 +499,42 @@ def _validate_slot_identity(
             except (TypeError, ValueError):
                 errs.append(f"{slot}: runner reported non-integer {dk}={got_v!r}")
 
-    # Slot freshness: slot ID must match if present (and reject missing slot or stale timestamp <= 0 / backwards!)
+    # Reconcile timed output element count against diff-tested `base_output_elements`!
+    raw_out_elems = res.get("output_elements")
+    if raw_out_elems is None:
+        raw_out_elems = res.get("elements")
+    if raw_out_elems is None or isinstance(raw_out_elems, bool):
+        errs.append(
+            f"{slot}: runner omitted required 'output_elements' (expected diff-tested count {expected_output_elements})"
+        )
+    else:
+        try:
+            if int(raw_out_elems) != int(expected_output_elements):
+                errs.append(
+                    f"{slot}: runner timed output_elements={int(raw_out_elems)} != diff-tested workload {expected_output_elements}"
+                )
+        except (TypeError, ValueError):
+            errs.append(f"{slot}: runner reported non-integer output_elements={raw_out_elems!r}")
+
+    # Mandatory slot freshness & run_nonce binding + strictly increasing timestamps!
     rep_slot = res.get("slot")
-    if rep_slot is not None and str(rep_slot) != slot:
+    if rep_slot is None or str(rep_slot).strip() == "":
+        errs.append(f"{slot}: runner omitted required 'slot' field (expected {slot!r})")
+    elif str(rep_slot) != slot:
         errs.append(f"{slot}: stale or mismatched slot id {rep_slot!r} (expected {slot!r})")
+
+    rep_nonce = res.get("run_nonce")
+    if rep_nonce is not None and str(rep_nonce) != run_nonce:
+        errs.append(f"{slot}: stale or mismatched run_nonce {rep_nonce!r} (expected {run_nonce!r})")
+
     cur_ts: float | None = prev_timestamp
     if "timestamp" in res and res["timestamp"] is not None:
         ts_v = _finite_pos(res["timestamp"])
         if ts_v is None:
             errs.append(f"{slot}: invalid or non-positive timestamp={res['timestamp']!r}")
         else:
-            if prev_timestamp is not None and ts_v < prev_timestamp:
-                errs.append(f"{slot}: non-monotonic timestamp {ts_v} < previous {prev_timestamp}")
+            if prev_timestamp is not None and ts_v <= prev_timestamp:
+                errs.append(f"{slot}: non-increasing/repeated timestamp {ts_v} <= previous {prev_timestamp}")
             cur_ts = ts_v
 
     # Warmup requirement
@@ -450,27 +549,50 @@ def _validate_slot_identity(
         except (TypeError, ValueError):
             errs.append(f"{slot}: runner reported invalid warmup={rep_w!r}")
 
-    # Raw sample sanity & consistency with reported median_us
-    if "raw_samples_us" in res and res["raw_samples_us"] is not None:
-        raw_s = res["raw_samples_us"]
-        if not isinstance(raw_s, list) or len(raw_s) == 0:
-            errs.append(f"{slot}: raw_samples_us must be a non-empty list of positive finite numbers")
-        else:
-            parsed_s: list[float] = []
-            for sv in raw_s:
-                fv = _finite_pos(sv)
-                if fv is None:
-                    errs.append(f"{slot}: raw_samples_us contains non-positive or non-finite value {sv!r}")
-                    break
-                parsed_s.append(fv)
-            if len(parsed_s) == len(raw_s) and dur is not None:
-                calc_med = statistics.median(parsed_s)
-                if abs(calc_med - dur) > max(1e-3, 0.01 * dur):
-                    errs.append(
-                        f"{slot}: median_us={dur} inconsistent with median(raw_samples_us)={calc_med:.4f}"
-                    )
+    # MANDATORY valid positive raw_samples_us; check iteration count; recompute median ONLY from raw samples!
+    parsed_s: list[float] = []
+    recomputed_med: float | None = None
+    raw_s = res.get("raw_samples_us")
+    if not isinstance(raw_s, list) or len(raw_s) == 0:
+        errs.append(f"{slot}: runner omitted required non-empty 'raw_samples_us' list")
+    else:
+        for sv in raw_s:
+            fv = _finite_pos(sv)
+            if fv is None:
+                errs.append(f"{slot}: raw_samples_us contains non-positive or non-finite value {sv!r}")
+                break
+            parsed_s.append(fv)
+        if len(parsed_s) == len(raw_s):
+            recomputed_med = float(statistics.median(parsed_s))
 
-    return errs, cur_ts
+    # Reconcile reported `iters` against actual `len(raw_samples_us)`!
+    if "iters" in res and res["iters"] is not None:
+        rep_iters = res["iters"]
+        if isinstance(rep_iters, bool):
+            errs.append(f"{slot}: invalid boolean iters={rep_iters!r}")
+        else:
+            try:
+                it_i = int(rep_iters)
+                if it_i < 1:
+                    errs.append(f"{slot}: iters={it_i} must be >= 1")
+                elif parsed_s and len(parsed_s) != it_i:
+                    errs.append(f"{slot}: iters={it_i} disagrees with len(raw_samples_us)={len(parsed_s)}")
+            except (TypeError, ValueError):
+                errs.append(f"{slot}: invalid non-integer iters={rep_iters!r}")
+
+    # Reconcile reported `median_us` (if present) tightly against recomputed raw-sample median!
+    if "median_us" in res and res["median_us"] is not None:
+        rep_dur = _finite_pos(res.get("median_us"))
+        if rep_dur is None:
+            errs.append(f"{slot}: invalid or non-positive median_us={res.get('median_us')!r}")
+        elif recomputed_med is not None:
+            # Strict 0.01% formatting tolerance ONLY — rejects biased medians like 100.9 vs [100,100,100]!
+            if abs(recomputed_med - rep_dur) > max(1e-6, 1e-4 * recomputed_med):
+                errs.append(
+                    f"{slot}: reported median_us={rep_dur} conflicts with recomputed median(raw_samples_us)={recomputed_med:.6f}"
+                )
+
+    return errs, cur_ts, recomputed_med, parsed_s, got_dev
 
 
 def run_pick(
@@ -639,8 +761,12 @@ def run_pick(
         }
     min_flush_bytes = max(128 * 1024 * 1024 + 1, eff_flush_mib * 1024 * 1024)
 
+    run_nonce = secrets.token_hex(8)
+
     def _default_bench(v: dict[str, Any], slot: str, is_w: bool, fm: int) -> dict[str, Any]:
-        return _subprocess_bench_exec(v, slot, is_w, fm, warmup_iters=max(1, int(warmup)), base_shape=base_shape)
+        return _subprocess_bench_exec(
+            v, slot, is_w, fm, warmup_iters=max(1, int(warmup)), base_shape=base_shape, run_nonce=run_nonce
+        )
 
     exec_bench = bench_fn or _default_bench
     by_label = {str(v["label"]): v for v in variants}
@@ -648,8 +774,10 @@ def run_pick(
     labels = [str(v["label"]) for v in variants]
     base_label = labels[0]
     expected_dev_name = str(manifest["device"].get("name") or "unknown-device")
+    expected_dtype = str(manifest["output_dtype"])
+    expected_out_elems = int(manifest["base_output_elements"])
 
-    # 4. Warmup phase (note: external CUDA subprocesses also receive `{warmup}` to warm their own measured context)
+    # 4. Warmup phase (note: external CUDA subprocesses also receive `{warmup}` and `{run_nonce}`)
     warmup_runs: list[dict[str, Any]] = []
     for w_idx in range(max(1, int(warmup))):
         for lbl in labels:
@@ -665,7 +793,7 @@ def run_pick(
                     "errors": [f"Warmup failed for {lbl}: {res.get('error', 'unknown error')}"],
                 }
 
-    # 5. Timed warm palindromic ABBA rounds with strict per-slot identity, actual L2, and telemetry checks
+    # 5. Timed warm palindromic ABBA rounds with strict per-slot identity, raw-sample-only medians, actual L2, and telemetry
     schedule = build_palindromic_schedule(labels, rounds)
     execution_order: list[str] = []
     raw_samples: list[dict[str, Any]] = []
@@ -673,6 +801,11 @@ def run_pick(
     base_within_drifts: list[float] = []
     base_all_slots: list[float] = []
     observed_l2_bytes_list: list[int] = []
+    observed_bench_device: str | None = (
+        str(receipt_obj["observed_device_name"]).strip()
+        if receipt_obj.get("observed_device_name")
+        else None
+    )
     prev_timestamp: float | None = None
     req_warmup = max(1, int(warmup))
 
@@ -688,18 +821,22 @@ def run_pick(
                     if res.get(tk) is None and telem.get(tk) is not None:
                         res[tk] = telem[tk]
 
-            slot_errs, prev_timestamp = _validate_slot_identity(
+            slot_errs, prev_timestamp, recomputed_med, parsed_raw_samples, got_dev = _validate_slot_identity(
                 res,
                 expected_label=lbl,
                 expected_fn=manifest_by_label[lbl]["function_name"],
                 expected_sm=norm_sm,
                 expected_device_name=expected_dev_name,
+                observed_device_name=observed_bench_device,
                 expected_base_shape=base_shape,
+                expected_dtype=expected_dtype,
+                expected_output_elements=expected_out_elems,
                 expected_warmup=req_warmup,
                 slot=slot,
+                run_nonce=run_nonce,
                 prev_timestamp=prev_timestamp,
             )
-            if slot_errs:
+            if slot_errs or recomputed_med is None:
                 return {
                     "schema": PICK_SCHEMA,
                     "ok": False,
@@ -709,8 +846,10 @@ def run_pick(
                     "cold_l2_verified": False,
                     "execution_order": execution_order,
                     "raw_samples": raw_samples,
-                    "errors": slot_errs,
+                    "errors": slot_errs or [f"{slot}: unable to recompute median from raw_samples_us"],
                 }
+            if observed_bench_device is None and got_dev:
+                observed_bench_device = got_dev
 
             # STRICTLY REQUIRE actual runner-reported positive L2 cache size (NEVER fall back to spec L2!)
             rep_l2_raw = res.get("l2_cache_bytes")
@@ -771,7 +910,8 @@ def run_pick(
                     ],
                 }
 
-            dur = float(res["median_us"])
+            # ALWAYS compute inference and drift strictly from the recomputed median of `raw_samples_us`!
+            dur = recomputed_med
             round_vals[lbl].append(dur)
             if lbl == base_label:
                 base_all_slots.append(dur)
@@ -779,7 +919,10 @@ def run_pick(
                 "round": r_idx,
                 "slot": slot,
                 "variant": lbl,
+                "device": got_dev,
                 "median_us": dur,
+                "recomputed_median_us": dur,
+                "reported_median_us": _finite_pos(res.get("median_us")),
                 "l2_cache_bytes": rep_l2_b,
                 "l2_flushed_bytes": flushed,
                 "warmup": int(res["warmup"]),
@@ -787,7 +930,7 @@ def run_pick(
                 "clock_mem_mhz": _finite_pos(res.get("clock_mem_mhz")),
                 "power_w": _finite_pos(res.get("power_w")),
                 "temp_c": _finite_pos(res.get("temp_c")),
-                "runner_raw_samples_us": res.get("raw_samples_us"),
+                "runner_raw_samples_us": parsed_raw_samples,
             })
 
         for lbl in labels:
@@ -890,13 +1033,19 @@ def run_pick(
         }
 
     winner_sha = manifest_by_label[winner_label]["binary_sha256"]
+    eff_cached_dev = dict(manifest["device"])
+    if observed_bench_device and (not eff_cached_dev.get("name") or eff_cached_dev.get("name") == "unknown-device"):
+        eff_cached_dev["name"] = observed_bench_device
     cache_entry = {
         "schema": PICK_SCHEMA,
         "spec_id": spec_id,
         "sm_arch": norm_sm,
-        "device": manifest["device"],
+        "device": eff_cached_dev,
+        "observed_device_name": observed_bench_device,
         "toolchain": manifest.get("toolchain") or variants[0].get("toolchain"),
         "base_shape": base_shape,
+        "base_output_elements": expected_out_elems,
+        "output_dtype": expected_dtype,
         "workload_digest": workload_digest,
         "shapes_digest": receipt_obj["shapes_digest"],
         "manifest_sha256": manifest_sha256,
@@ -910,9 +1059,11 @@ def run_pick(
         "actual_l2_bytes_observed": max_observed_l2_bytes,
         "rounds": len(schedule),
         "warmup": req_warmup,
+        "run_nonce": run_nonce,
         "winner_stats": winner_stats,
         "picked_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
     }
+    cache_entry["entry_sha256"] = _compute_cache_entry_sha256(cache_entry)
 
     saved_path: str | None = None
     if write_cache:

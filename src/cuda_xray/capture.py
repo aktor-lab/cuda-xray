@@ -523,10 +523,38 @@ def replay_capture(
                 except ValueError:
                     continue
 
+        def _parse_dim3_receipt(val: Any) -> list[int] | None:
+            if isinstance(val, str):
+                parts = [p.strip() for p in val.split(",") if p.strip()]
+                if 1 <= len(parts) <= 3:
+                    try:
+                        nums = [int(p) for p in parts]
+                        while len(nums) < 3:
+                            nums.append(1)
+                        return nums
+                    except ValueError:
+                        return None
+                return None
+            if isinstance(val, (list, tuple)) and 1 <= len(val) <= 3:
+                try:
+                    nums = [int(x) for x in val]
+                    while len(nums) < 3:
+                        nums.append(1)
+                    return nums
+                except (TypeError, ValueError):
+                    return None
+            if isinstance(val, dict):
+                try:
+                    return [int(val.get("x", 1)), int(val.get("y", 1)), int(val.get("z", 1))]
+                except (TypeError, ValueError):
+                    return None
+            return None
+
         exited_zero = rc == 0
         identity_err: str | None = None
         if parsed_json is not None and parsed_json.get("ok") is True:
-            # Bind JSON verification receipt to kernel identity, shape_id, and reported shape dimensions!
+            # Bind JSON verification receipt to kernel identity AND (shape_id OR complete geometry + shapes),
+            # while rejecting ANY contradictory nested shapes, grid, block, or shared_mem_bytes!
             rep_kernel = parsed_json.get("kernel")
             rep_sid = parsed_json.get("shape_id")
             if rep_kernel is None and rep_sid is None:
@@ -536,14 +564,60 @@ def replay_capture(
                     allowed_k = {str(entry["kernel"]), str(entry.get("short_name") or demangle_short_name(entry["kernel"]))}
                     if str(rep_kernel) not in allowed_k:
                         identity_err = f"replay JSON reported mismatched kernel {rep_kernel!r} (expected {sorted(allowed_k)})"
-                if identity_err is None and rep_sid is not None and str(rep_sid) != str(entry.get("shape_id")):
-                    identity_err = f"replay JSON reported mismatched shape_id {rep_sid!r} (expected {entry.get('shape_id')!r})"
+                sid_matched = False
+                if identity_err is None and rep_sid is not None:
+                    if str(rep_sid) != str(entry.get("shape_id")):
+                        identity_err = f"replay JSON reported mismatched shape_id {rep_sid!r} (expected {entry.get('shape_id')!r})"
+                    else:
+                        sid_matched = True
+
+                # Check grid & block whenever present
+                grid_matched = False
+                block_matched = False
+                if identity_err is None and "grid" in parsed_json and parsed_json["grid"] is not None:
+                    got_g = _parse_dim3_receipt(parsed_json["grid"])
+                    if got_g != grid:
+                        identity_err = f"replay JSON reported mismatched grid {parsed_json['grid']!r} (expected {grid})"
+                    else:
+                        grid_matched = True
+                if identity_err is None and "block" in parsed_json and parsed_json["block"] is not None:
+                    got_b = _parse_dim3_receipt(parsed_json["block"])
+                    if got_b != block:
+                        identity_err = f"replay JSON reported mismatched block {parsed_json['block']!r} (expected {block})"
+                    else:
+                        block_matched = True
+                if identity_err is None and "shared_mem_bytes" in parsed_json and parsed_json["shared_mem_bytes"] is not None:
+                    if isinstance(parsed_json["shared_mem_bytes"], bool) or int(parsed_json["shared_mem_bytes"]) != int(entry.get("shared_mem_bytes") or 0):
+                        identity_err = f"replay JSON reported mismatched shared_mem_bytes {parsed_json['shared_mem_bytes']!r}"
+
+                # Check BOTH top-level AND nested `shapes` dict for contradictions AND completeness!
+                nested_shapes = parsed_json.get("shapes")
+                if identity_err is None and nested_shapes is not None and not isinstance(nested_shapes, dict):
+                    identity_err = f"replay JSON 'shapes' must be an object, got {type(nested_shapes).__name__}"
+                if identity_err is None and isinstance(nested_shapes, dict):
+                    for nsk, nsv in nested_shapes.items():
+                        if nsk in shapes and str(nsv) != str(shapes[nsk]):
+                            identity_err = f"replay JSON nested shapes[{nsk!r}]={nsv!r} != expected {shapes[nsk]!r}"
+                            break
                 if identity_err is None:
                     for sk, sv in shapes.items():
                         if sk in parsed_json and parsed_json[sk] is not None:
                             if str(parsed_json[sk]) != str(sv):
                                 identity_err = f"replay JSON reported {sk}={parsed_json[sk]!r} != expected {sv!r}"
                                 break
+
+                # Require EITHER matching `shape_id` OR complete geometry (grid+block) + all semantic shapes!
+                if identity_err is None and not sid_matched:
+                    all_shapes_present = all(
+                        (sk in parsed_json and parsed_json[sk] is not None)
+                        or (isinstance(nested_shapes, dict) and sk in nested_shapes and nested_shapes[sk] is not None)
+                        for sk in shapes
+                    )
+                    if not (grid_matched and block_matched and all_shapes_present):
+                        identity_err = (
+                            "replay JSON receipt incomplete: must provide matching 'shape_id' OR complete "
+                            "equivalent geometry ('grid' and 'block') and all semantic shape dimensions"
+                        )
 
         verified = exited_zero and (parsed_json is not None and parsed_json.get("ok") is True) and (identity_err is None)
         ok = verified if require_json_verification else (

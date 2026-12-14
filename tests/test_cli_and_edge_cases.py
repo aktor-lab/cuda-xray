@@ -104,12 +104,16 @@ class TestAdditionalNegativePaths(unittest.TestCase):
             def _mk_slot(v, s, fm, *, median_us=100.0, power_w=300.0, temp_c=65.0, warmup=2):
                 return {
                     "ok": True,
+                    "mode": "bench",
                     "variant": v["label"],
                     "sm_arch": "sm_120",
                     "device": "NVIDIA RTX PRO 6000 Blackwell",
+                    "dtype": "f32",
                     "M": 32, "N": 64, "K": 32,
-                    "slot": s, "warmup": warmup,
+                    "output_elements": 32 * 64,
+                    "slot": s, "warmup": warmup, "iters": 3,
                     "median_us": median_us,
+                    "raw_samples_us": [median_us, median_us, median_us],
                     "l2_cache_bytes": 128 * 1024 * 1024,
                     "l2_flushed_bytes": fm * 1024 * 1024,
                     "clock_sm_mhz": 2500.0, "power_w": power_w, "temp_c": temp_c,
@@ -244,9 +248,11 @@ class TestCLISubprocessEndToEnd(unittest.TestCase):
             bench_runner.write_text(
                 "import json, sys\n"
                 "lbl, fm, w, slot = sys.argv[1], int(sys.argv[2]), int(sys.argv[3]), sys.argv[4]\n"
-                "print(json.dumps({'ok': True, 'variant': lbl, 'sm_arch': 'sm_120', 'device': 'NVIDIA GeForce RTX 5090', "
-                "'M': 32, 'N': 32, 'K': 32, 'slot': slot, 'warmup': w, "
-                "'median_us': 100.0 if lbl == 'base' else 80.0, "
+                "med = 100.0 if lbl == 'base' else 80.0\n"
+                "print(json.dumps({'ok': True, 'mode': 'bench', 'variant': lbl, 'sm_arch': 'sm_120', "
+                "'device': 'NVIDIA GeForce RTX 5090', 'dtype': 'f32', 'M': 32, 'N': 32, 'K': 32, "
+                "'output_elements': 1024, 'slot': slot, 'warmup': w, 'iters': 3, "
+                "'median_us': med, 'raw_samples_us': [med, med, med], "
                 "'l2_cache_bytes': 96 * 1024 * 1024, 'l2_flushed_bytes': fm * 1024 * 1024, "
                 "'clock_sm_mhz': 2500.0, 'power_w': 300.0, 'temp_c': 62.0}))\n",
                 encoding="utf-8",
