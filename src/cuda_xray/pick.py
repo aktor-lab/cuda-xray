@@ -17,6 +17,7 @@ from __future__ import annotations
 from contextlib import contextmanager
 from datetime import datetime, timezone
 import fcntl
+import hashlib
 import inspect
 import json
 import math
@@ -57,6 +58,12 @@ TelemetryFn = Callable[[str], "dict[str, Any]"]
 def _resolve_cache_path(cache_path: Path | str | None = None) -> Path:
     raw = str(cache_path) if cache_path is not None else os.environ.get(CACHE_ENV, DEFAULT_CACHE)
     return Path(raw).expanduser().resolve()
+
+
+def _snapshot_file_sha256(path: Path) -> tuple[bool, str | None]:
+    if not path.is_file():
+        return False, None
+    return True, hashlib.sha256(path.read_bytes()).hexdigest()
 
 
 @contextmanager
@@ -684,11 +691,15 @@ def _validate_slot_identity(
                 )
             cur_ts = ts_v
 
-    # Warmup requirement (strict integer)
+    # Warmup requirement (strict integer); if runner also reports `warmup_executed`, require it >= req_w
     req_w = max(1, int(expected_warmup))
     got_w, w_err = require_strict_int(res.get("warmup"), "warmup", min_val=req_w)
     if w_err is not None or got_w is None:
         errs.append(f"{slot}: runner invalid/missing {w_err}")
+    if "warmup_executed" in res and res["warmup_executed"] is not None:
+        got_we, we_err = require_strict_int(res.get("warmup_executed"), "warmup_executed", min_val=req_w)
+        if we_err is not None or got_we is None:
+            errs.append(f"{slot}: runner invalid {we_err}")
 
     # MANDATORY valid positive raw_samples_us; MANDATORY integral iters == len(raw_samples_us); recompute median ONLY from raw samples!
     parsed_s: list[float] = []
@@ -824,103 +835,157 @@ def run_pick(
     if not device.get("sm_arch"):
         raise ValueError("pick spec requires device.sm_arch")
     norm_sm = normalize_arch(device["sm_arch"])
+
+    eff_cache_path = _resolve_cache_path(cache_path)
+    cache_existed_before, cache_sha256_before = _snapshot_file_sha256(eff_cache_path)
+    prov_manifest_sha256: str | None = None
+    prov_workload_digest: str | None = None
+    prov_shapes_digest: str | None = None
+    prov_receipt_sha256: str | None = None
+    prov_variant_labels: list[str] | None = None
+    prov_variant_hashes: dict[str, str] | None = None
+    prov_obs_dev: tuple[str, int, str] | None = None
+    prov_run_nonce: str | None = None
+
+    def _finalize(payload: dict[str, Any]) -> dict[str, Any]:
+        c_after_exists, c_after_sha = _snapshot_file_sha256(eff_cache_path)
+        out = dict(payload)
+        if prov_manifest_sha256 is not None:
+            out.setdefault("manifest_sha256", prov_manifest_sha256)
+        if prov_workload_digest is not None:
+            out.setdefault("workload_digest", prov_workload_digest)
+        if prov_shapes_digest is not None:
+            out.setdefault("shapes_digest", prov_shapes_digest)
+        if prov_receipt_sha256 is not None:
+            out.setdefault("diff_receipt_sha256", prov_receipt_sha256)
+            out.setdefault("diff_receipt_digest", prov_receipt_sha256)
+        if prov_variant_labels is not None:
+            out.setdefault("variant_labels", list(prov_variant_labels))
+        if prov_variant_hashes is not None:
+            out.setdefault("variant_hashes", dict(prov_variant_hashes))
+        if prov_obs_dev is not None:
+            out.setdefault("observed_device_name", prov_obs_dev[0])
+            out.setdefault("observed_device_index", prov_obs_dev[1])
+            out.setdefault("observed_device_uuid", prov_obs_dev[2])
+        if prov_run_nonce is not None:
+            out.setdefault("run_nonce", prov_run_nonce)
+        out.setdefault("resolved_cache_path", str(eff_cache_path))
+        out["cache_existed_before"] = cache_existed_before
+        out["cache_sha256_before"] = cache_sha256_before
+        out["cache_existed_after"] = c_after_exists
+        out["cache_sha256_after"] = c_after_sha
+        out["cache_preserved_byte_for_byte"] = (
+            cache_existed_before == c_after_exists and cache_sha256_before == c_after_sha
+        )
+        return out
+
     if int(rounds) < 2:
-        return {
+        return _finalize({
             "schema": PICK_SCHEMA,
             "ok": False,
             "status": "REFUSED_INSUFFICIENT_ROUNDS",
             "spec_id": spec_id,
             "sm_arch": norm_sm,
             "errors": [f"rounds={rounds} < 2; at least 2 paired ABBA rounds are required for Student-t inference."],
-        }
+        })
 
     # 1. Mandatory diff-test receipt verification BEFORE any warmup or benchmark calls!
     if diff_receipt is None:
-        return {
+        return _finalize({
             "schema": PICK_SCHEMA,
             "ok": False,
             "status": "REFUSED_DIFF_TEST",
             "spec_id": spec_id,
             "sm_arch": norm_sm,
             "errors": ["Mandatory diff-test receipt missing; run `cuda-xray diff-test` before `pick`."],
-        }
+        })
     if isinstance(diff_receipt, (str, Path)):
         p_rec = Path(diff_receipt)
         if not p_rec.is_file():
-            return {
+            return _finalize({
                 "schema": PICK_SCHEMA,
                 "ok": False,
                 "status": "REFUSED_DIFF_TEST",
                 "spec_id": spec_id,
                 "sm_arch": norm_sm,
                 "errors": [f"Diff-test receipt file not found: {p_rec}"],
-            }
+            })
         try:
             receipt_obj = json.loads(p_rec.read_text(encoding="utf-8"))
         except ValueError as exc:
-            return {
+            return _finalize({
                 "schema": PICK_SCHEMA,
                 "ok": False,
                 "status": "REFUSED_DIFF_TEST",
                 "spec_id": spec_id,
                 "sm_arch": norm_sm,
                 "errors": [f"Malformed diff-test receipt JSON: {exc}"],
-            }
+            })
     else:
         receipt_obj = dict(diff_receipt)
 
+    if isinstance(receipt_obj, dict):
+        if receipt_obj.get("receipt_sha256"):
+            prov_receipt_sha256 = str(receipt_obj["receipt_sha256"])
+        if receipt_obj.get("shapes_digest"):
+            prov_shapes_digest = str(receipt_obj["shapes_digest"])
+
     diff_ok, diff_errors = verify_diff_receipt(receipt_obj, spec=spec, device=device, require_pick_eligible=True)
     if not diff_ok:
-        return {
+        return _finalize({
             "schema": PICK_SCHEMA,
             "ok": False,
             "status": "REFUSED_DIFF_TEST",
             "spec_id": spec_id,
             "sm_arch": norm_sm,
             "errors": diff_errors,
-        }
+        })
 
     manifest = build_canonical_spec_manifest(spec, device=device)
     manifest_sha256 = _canonical_digest(manifest)
     workload_digest = manifest["workload_digest"]
     base_shape = manifest["base_shape"]
+    prov_manifest_sha256 = manifest_sha256
+    prov_workload_digest = workload_digest
+    prov_variant_labels = [str(v["label"]) for v in manifest["variants"]]
+    prov_variant_hashes = {str(v["label"]): str(v["binary_sha256"]) for v in manifest["variants"]}
 
     # 2. Enforce known A/B toolchains AND exact target SM compatibility for EVERY variant!
     base_tc = variants[0].get("toolchain") or spec.get("toolchain")
     for idx_v, v_obj in enumerate(variants):
         v_tc = v_obj.get("toolchain") or spec.get("toolchain")
         if not isinstance(v_tc, dict) or not v_tc:
-            return {
+            return _finalize({
                 "schema": PICK_SCHEMA,
                 "ok": False,
                 "status": "REFUSED_TOOLCHAIN_MISMATCH",
                 "spec_id": spec_id,
                 "sm_arch": norm_sm,
                 "errors": [f"Variant {v_obj.get('label')!r} missing required toolchain metadata (CUDA/SM/C++/flags)."],
-            }
+            })
         tc_sm = v_tc.get("sm_arch")
         if not tc_sm:
-            return {
+            return _finalize({
                 "schema": PICK_SCHEMA,
                 "ok": False,
                 "status": "REFUSED_TOOLCHAIN_MISMATCH",
                 "spec_id": spec_id,
                 "sm_arch": norm_sm,
                 "errors": [f"Variant {v_obj.get('label')!r} toolchain missing required 'sm_arch'."],
-            }
+            })
         try:
             norm_tc_sm = normalize_arch(str(tc_sm))
         except ValueError as exc:
-            return {
+            return _finalize({
                 "schema": PICK_SCHEMA,
                 "ok": False,
                 "status": "REFUSED_TOOLCHAIN_MISMATCH",
                 "spec_id": spec_id,
                 "sm_arch": norm_sm,
                 "errors": [f"Variant {v_obj.get('label')!r} toolchain has invalid sm_arch {tc_sm!r}: {exc}"],
-            }
+            })
         if norm_tc_sm != norm_sm and base_arch(norm_tc_sm) != base_arch(norm_sm):
-            return {
+            return _finalize({
                 "schema": PICK_SCHEMA,
                 "ok": False,
                 "status": "REFUSED_TOOLCHAIN_MISMATCH",
@@ -929,11 +994,11 @@ def run_pick(
                 "errors": [
                     f"Variant {v_obj.get('label')!r} toolchain targets {norm_tc_sm!r}, incompatible with device target {norm_sm!r}."
                 ],
-            }
+            })
         if idx_v > 0:
             tc_res = check_ab_toolchains(base_tc, v_tc, require_known=True)
             if not tc_res["ok"]:
-                return {
+                return _finalize({
                     "schema": PICK_SCHEMA,
                     "ok": False,
                     "status": "REFUSED_TOOLCHAIN_MISMATCH",
@@ -941,14 +1006,14 @@ def run_pick(
                     "sm_arch": norm_sm,
                     "toolchain_check": tc_res,
                     "errors": [tc_res["message"]],
-                }
+                })
 
     # 3. Enforce cold-L2 flush strictly > 128 MiB AND strictly > device L2 size
     chip_prof: ChipProfile | None = resolve_chip_profile(device["chip"]) if device.get("chip") else None
     spec_l2_mib = float(device.get("l2_cache_mib") or (chip_prof.l2_cache_mib if chip_prof else 128.0))
     eff_flush_mib = required_l2_flush_mib(chip=chip_prof, device_l2_mib=spec_l2_mib, requested_mib=l2_flush_mib)
     if eff_flush_mib <= 128 or eff_flush_mib <= spec_l2_mib:
-        return {
+        return _finalize({
             "schema": PICK_SCHEMA,
             "ok": False,
             "status": "REFUSED_L2_FLUSH",
@@ -959,10 +1024,11 @@ def run_pick(
             "errors": [
                 f"l2_flush_mib={eff_flush_mib} must be strictly > 128 MiB AND strictly > device L2 ({spec_l2_mib} MiB)."
             ],
-        }
+        })
     min_flush_bytes = max(128 * 1024 * 1024 + 1, eff_flush_mib * 1024 * 1024)
 
     run_nonce = secrets.token_hex(8)
+    prov_run_nonce = run_nonce
     _bench_accepts_nonce = False
     if bench_fn is not None:
         try:
@@ -1015,7 +1081,7 @@ def run_pick(
         or r_duuid_err is not None
         or r_duuid is None
     ):
-        return {
+        return _finalize({
             "schema": PICK_SCHEMA,
             "ok": False,
             "status": "REFUSED_DIFF_TEST",
@@ -1025,26 +1091,41 @@ def run_pick(
                 "Diff receipt missing complete validated device identity (non-placeholder observed_device_name, exact integer "
                 "observed_device_index, valid CUDA observed_device_uuid); refusing before warmup."
             ],
-        }
+        })
     observed_dev_sig: tuple[str, int, str] = (r_dname, r_didx, r_duuid)
+    prov_obs_dev = observed_dev_sig
 
-    # 4. Warmup phase (every warmup slot gets its own fresh per-slot nonce)
+    # 4. Warmup phase (every warmup slot gets its own fresh per-slot nonce and controller window)
+    req_warmup = max(1, int(warmup))
     warmup_runs: list[dict[str, Any]] = []
-    for w_idx in range(max(1, int(warmup))):
+    for w_idx in range(req_warmup):
         for lbl in labels:
             w_slot = f"warmup_{w_idx}_{lbl}"
             w_nonce = f"{run_nonce}:{w_slot}:{secrets.token_hex(4)}"
+            w_start_s = time.time()
             res = _invoke_bench(by_label[lbl], w_slot, True, eff_flush_mib, w_nonce)
-            warmup_runs.append({"slot": w_slot, "variant": lbl, "ok": res.get("ok") is True})
+            w_end_s = time.time()
+            warmup_runs.append({
+                "slot": w_slot,
+                "run_nonce": w_nonce,
+                "variant": lbl,
+                "ok": res.get("ok") is True,
+                "controller_start_s": w_start_s,
+                "controller_end_s": w_end_s,
+                "warmup_requested": req_warmup,
+                "warmup_executed": res.get("warmup_executed", res.get("warmup")),
+                "prewarm_iters_executed": res.get("prewarm_iters_executed"),
+            })
             if res.get("ok") is not True:
-                return {
+                return _finalize({
                     "schema": PICK_SCHEMA,
                     "ok": False,
                     "status": "WARMUP_FAILED",
                     "spec_id": spec_id,
                     "sm_arch": norm_sm,
+                    "warmup_runs": warmup_runs,
                     "errors": [f"Warmup failed for {lbl}: {res.get('error', 'unknown error')}"],
-                }
+                })
 
     # 5. Timed warm palindromic ABBA rounds with per-slot nonce, full device UUID/ordinal identity,
     #    positive non-overlapping measurement intervals contained within controller invocation,
@@ -1060,7 +1141,6 @@ def run_pick(
     prev_start_s: float | None = None
     prev_end_s: float | None = None
     prev_timestamp: float | None = None
-    req_warmup = max(1, int(warmup))
 
     for r_idx, seq in enumerate(schedule):
         round_vals: dict[str, list[float]] = {lbl: [] for lbl in labels}
@@ -1076,7 +1156,8 @@ def run_pick(
                 for tk in (
                     "clock_sm_mhz", "clock_mem_mhz", "power_w", "temp_c",
                     "telemetry_device_uuid", "telemetry_sample_intervals_s",
-                    "telemetry_timestamps_s", "telemetry_timestamp_s", "telemetry",
+                    "telemetry_timestamps_s", "telemetry_timestamp_s",
+                    "telemetry_samples", "telemetry",
                 ):
                     if res.get(tk) is None and telem.get(tk) is not None:
                         res[tk] = telem[tk]
@@ -1110,78 +1191,105 @@ def run_pick(
                 prev_timestamp=prev_timestamp,
             )
             if slot_errs or recomputed_med is None or got_dev_sig is None:
-                return {
+                return _finalize({
                     "schema": PICK_SCHEMA,
                     "ok": False,
                     "status": "REFUSED_RUNNER_MISMATCH",
                     "spec_id": spec_id,
                     "sm_arch": norm_sm,
                     "cold_l2_verified": False,
+                    "warmup_runs": warmup_runs,
                     "execution_order": execution_order,
                     "raw_samples": raw_samples,
                     "errors": slot_errs or [f"{slot}: unable to recompute median from raw_samples_us"],
-                }
+                })
             if observed_dev_sig is None:
                 observed_dev_sig = got_dev_sig
 
             # STRICTLY REQUIRE exact integral runner-reported positive L2 cache size (NEVER fall back to spec L2!)
             rep_l2_b, l2_err = require_strict_int(res.get("l2_cache_bytes"), "l2_cache_bytes", min_val=1)
             if l2_err is not None or rep_l2_b is None:
-                return {
+                return _finalize({
                     "schema": PICK_SCHEMA,
                     "ok": False,
                     "status": "REFUSED_L2_FLUSH_UNVERIFIED",
                     "spec_id": spec_id,
                     "sm_arch": norm_sm,
                     "cold_l2_verified": False,
+                    "warmup_runs": warmup_runs,
                     "execution_order": execution_order,
                     "raw_samples": raw_samples,
                     "errors": [
                         f"Timed run {slot} invalid/omitted required measured {l2_err or 'l2_cache_bytes'}; cannot verify cold-L2 eviction."
                     ],
-                }
+                })
             if observed_l2_bytes_list and rep_l2_b != observed_l2_bytes_list[0]:
-                return {
+                return _finalize({
                     "schema": PICK_SCHEMA,
                     "ok": False,
                     "status": "REFUSED_L2_FLUSH_UNVERIFIED",
                     "spec_id": spec_id,
                     "sm_arch": norm_sm,
                     "cold_l2_verified": False,
+                    "warmup_runs": warmup_runs,
                     "execution_order": execution_order,
                     "raw_samples": raw_samples,
                     "errors": [
                         f"Timed run {slot} reported inconsistent l2_cache_bytes={rep_l2_b} vs earlier {observed_l2_bytes_list[0]}; "
                         "device L2 must remain consistent across all timed slots."
                     ],
-                }
+                })
             observed_l2_bytes_list.append(rep_l2_b)
             max_observed_l2_bytes = max(observed_l2_bytes_list)
             required_bytes_now = max(min_flush_bytes, max_observed_l2_bytes + 1)
 
             flushed, fl_err = require_strict_int(res.get("l2_flushed_bytes"), "l2_flushed_bytes", min_val=1)
             if fl_err is not None or flushed is None or flushed < required_bytes_now:
-                return {
+                return _finalize({
                     "schema": PICK_SCHEMA,
                     "ok": False,
                     "status": "REFUSED_L2_FLUSH_UNVERIFIED",
                     "spec_id": spec_id,
                     "sm_arch": norm_sm,
                     "cold_l2_verified": False,
+                    "warmup_runs": warmup_runs,
                     "execution_order": execution_order,
                     "raw_samples": raw_samples,
                     "errors": [
                         f"Timed run {slot} reported l2_flushed_bytes={res.get('l2_flushed_bytes')!r} < required {required_bytes_now} B "
                         f"(must be an exact integer exceeding both 128 MiB and actual device L2 {max_observed_l2_bytes} B)."
                     ],
-                }
+                })
+
+            # Retain complete raw per-reading telemetry provenance, controller windows, and warmup details
+            telem_blk = res.get("telemetry") if isinstance(res.get("telemetry"), dict) else {}
+            raw_telem_intervals = (
+                res.get("telemetry_sample_intervals_s")
+                if isinstance(res.get("telemetry_sample_intervals_s"), list)
+                else (telem_blk.get("sample_intervals_s") if isinstance(telem_blk.get("sample_intervals_s"), list) else [])
+            )
+            raw_telem_timestamps = (
+                res.get("telemetry_timestamps_s")
+                if isinstance(res.get("telemetry_timestamps_s"), list)
+                else (telem_blk.get("timestamps_s") if isinstance(telem_blk.get("timestamps_s"), list) else [])
+            )
+            raw_telem_samples = (
+                res.get("telemetry_samples")
+                if isinstance(res.get("telemetry_samples"), list)
+                else (telem_blk.get("samples") if isinstance(telem_blk.get("samples"), list) else [])
+            )
+            raw_telem_uuid = (
+                res.get("telemetry_device_uuid")
+                or telem_blk.get("device_uuid")
+                or telem_blk.get("uuid")
+            )
 
             # ALWAYS compute inference and drift strictly from the recomputed median of `raw_samples_us`!
             dur = recomputed_med
             round_vals[lbl].append(dur)
             if lbl == base_label:
                 base_all_slots.append(dur)
-            raw_samples.append({
+            sample_rec: dict[str, Any] = {
                 "round": r_idx,
                 "slot": slot,
                 "run_nonce": slot_nonce,
@@ -1189,22 +1297,35 @@ def run_pick(
                 "device": got_dev_sig[0],
                 "device_index": got_dev_sig[1],
                 "device_uuid": got_dev_sig[2],
+                "controller_start_s": inv_start_s,
+                "controller_end_s": inv_end_s,
                 "measurement_start_s": prev_start_s,
                 "measurement_end_s": prev_end_s,
                 "telemetry_provenance_ok": telem_prov_ok,
+                "telemetry_device_uuid": raw_telem_uuid,
+                "telemetry_sample_intervals_s": raw_telem_intervals,
+                "telemetry_timestamps_s": raw_telem_timestamps,
+                "telemetry_samples": raw_telem_samples,
+                "telemetry_sample_count": len(raw_telem_samples) if raw_telem_samples else len(raw_telem_intervals),
                 "median_us": dur,
                 "recomputed_median_us": dur,
                 "reported_median_us": _finite_pos(res.get("median_us")),
                 "l2_cache_bytes": rep_l2_b,
                 "l2_flushed_bytes": flushed,
+                "warmup_requested": req_warmup,
                 "warmup": int(res["warmup"]),
+                "warmup_executed": res.get("warmup_executed", int(res["warmup"])),
+                "prewarm_iters_executed": res.get("prewarm_iters_executed"),
                 "iters": int(res["iters"]),
                 "clock_sm_mhz": _finite_pos(res.get("clock_sm_mhz")),
                 "clock_mem_mhz": _finite_pos(res.get("clock_mem_mhz")),
                 "power_w": _finite_pos(res.get("power_w")),
                 "temp_c": _finite_pos(res.get("temp_c")),
                 "runner_raw_samples_us": parsed_raw_samples,
-            })
+            }
+            if res.get("input_digest_sha256") is not None:
+                sample_rec["input_digest_sha256"] = str(res["input_digest_sha256"])
+            raw_samples.append(sample_rec)
 
         for lbl in labels:
             per_round_variant_us[lbl].append(sum(round_vals[lbl]) / len(round_vals[lbl]))
@@ -1233,19 +1354,28 @@ def run_pick(
     )
     if not drift["ok"]:
         status = "REFUSED_MISSING_TELEMETRY" if not drift["telemetry_complete"] else "REJECTED_DRIFT"
-        return {
+        return _finalize({
             "schema": PICK_SCHEMA,
             "ok": False,
             "status": status,
+            "winner_selected": False,
+            "cache_written": False,
             "spec_id": spec_id,
             "sm_arch": norm_sm,
+            "device": manifest["device"],
+            "base_shape": base_shape,
             "l2_flush_mib": eff_flush_mib,
+            "actual_l2_bytes_observed": max_observed_l2_bytes,
             "cold_l2_verified": True,
+            "warmup_count": len(warmup_runs),
+            "warmup_runs": warmup_runs,
+            "rounds": len(schedule),
             "execution_order": execution_order,
             "raw_samples": raw_samples,
             "drift": drift,
+            "cache_path": None,
             "errors": list(drift["violations"]),
-        }
+        })
 
     # 7. Exact log-space paired Student-t CIs + Holm-Bonferroni multiplicity correction across candidates
     base_rounds = per_round_variant_us[base_label]
@@ -1286,18 +1416,18 @@ def run_pick(
     # 8. Re-verify receipt & on-disk artifacts RIGHT BEFORE finalizing decision or saving cache (TOCTOU guard!)
     re_ok, re_errs = verify_diff_receipt(receipt_obj, spec=spec, device=device, require_pick_eligible=True)
     if not re_ok:
-        return {
+        return _finalize({
             "schema": PICK_SCHEMA,
             "ok": False,
             "status": "REFUSED_DIFF_TEST",
             "spec_id": spec_id,
             "sm_arch": norm_sm,
             "errors": ["Pre-save re-verification failed: " + "; ".join(re_errs)],
-        }
+        })
 
     # Explicit NO_WINNER on tied, near-tied, or inconclusive evidence: NEVER default to baseline and NEVER write/overwrite cache!
     if winner_label is None or winner_stats is None:
-        return {
+        return _finalize({
             "schema": PICK_SCHEMA,
             "ok": True,
             "status": "NO_WINNER",
@@ -1323,6 +1453,7 @@ def run_pick(
             "actual_l2_bytes_observed": max_observed_l2_bytes,
             "cold_l2_verified": True,
             "warmup_count": len(warmup_runs),
+            "warmup_runs": warmup_runs,
             "rounds": len(schedule),
             "execution_order": execution_order,
             "raw_samples": raw_samples,
@@ -1333,7 +1464,7 @@ def run_pick(
             "winner_binary_sha256": None,
             "winner_stats": None,
             "cache_path": None,
-        }
+        })
 
     winner_sha = manifest_by_label[winner_label]["binary_sha256"]
     eff_cached_dev = dict(manifest["device"])
@@ -1386,7 +1517,7 @@ def run_pick(
             )
         )
 
-    return {
+    return _finalize({
         "schema": PICK_SCHEMA,
         "ok": True,
         "status": "PICKED",
@@ -1408,6 +1539,7 @@ def run_pick(
         "actual_l2_bytes_observed": max_observed_l2_bytes,
         "cold_l2_verified": True,
         "warmup_count": len(warmup_runs),
+        "warmup_runs": warmup_runs,
         "rounds": len(schedule),
         "execution_order": execution_order,
         "raw_samples": raw_samples,
@@ -1418,4 +1550,4 @@ def run_pick(
         "winner_binary_sha256": winner_sha,
         "winner_stats": winner_stats,
         "cache_path": saved_path,
-    }
+    })

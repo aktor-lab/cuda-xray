@@ -2,9 +2,11 @@
 
 Supports arbitrary CUDA engines via:
   1. LD_PRELOAD interceptor (`native/cuda_xray_capture_hook.c`) capturing dynamically linked
-     `cudaLaunchKernel` (`--cudart=shared`) and `cuLaunchKernel` into JSONL (note: static
-     `cudart_static` binds `cudaLaunchKernel` locally outside LD_PRELOAD, and driver handles
-     do not expose semantic tensor shapes)
+     `cudaLaunchKernel` (pre-CUDA 13.1 `--cudart=shared` or explicit `cudaLaunchKernel` calls)
+     and `cuLaunchKernel` into JSONL (note: CUDA 13.1+ `nvcc --cudart=shared` `<<<...>>>` lowers
+     to versioned internal `__cudaLaunchKernel@libcudart.so.13` taking opaque `cudaKernel_t` and
+     is UNSUPPORTED by LD_PRELOAD; static `cudart_static` also binds locally outside LD_PRELOAD;
+     use Nsight Systems `--from-nsys` / `profile --nsys-sqlite` or `native/cuda_xray_hook.h`)
   2. Header-only C++/CUDA macro (`native/cuda_xray_hook.h`) emitting semantic tensor shapes
      (`M, N, K`, dtypes, grid/block/smem) to `CUDA_XRAY_CAPTURE_OUT`
   3. Direct ingestion of capture JSONL (`--from-jsonl`) OR Nsight Systems `cuda_gpu_trace` CSV
@@ -540,16 +542,27 @@ def capture_from_command(
     manifest["nsys_discovered"] = discover_nsys()
     if ld_preload:
         manifest["interposition_limitations"] = (
-            "LD_PRELOAD intercepts dynamically linked cudaLaunchKernel (--cudart=shared) and cuLaunchKernel; "
-            "static cudart_static binaries bypass dynamic interposition, and driver CUfunction handles lack semantic tensor shapes "
-            "(use native/cuda_xray_hook.h for semantic shapes)."
+            "LD_PRELOAD intercepts dynamically linked cudaLaunchKernel and cuLaunchKernel ONLY; "
+            "CUDA 13.1+ shared-runtime `<<<...>>>` launches (`nvcc --cudart=shared`) lower to symbol-versioned "
+            "`__cudaLaunchKernel@libcudart.so.13` taking opaque `cudaKernel_t` and are UNSUPPORTED by LD_PRELOAD "
+            "(static cudart_static binaries also bypass dynamic interposition). Use Nsight Systems "
+            "(`cuda-xray capture --from-nsys` / `cuda-xray profile --nsys-sqlite`) or compile-time "
+            "`native/cuda_xray_hook.h` for CUDA 13.1+ and semantic tensor shapes."
         )
     if parse_err is not None:
         manifest["error"] = parse_err
     elif rc != 0:
         manifest["error"] = (stderr or stdout).strip()[-400:]
     elif not records:
-        manifest["error"] = "Command succeeded but zero matching kernel launches were captured."
+        if ld_preload:
+            manifest["error"] = (
+                "Command succeeded but zero matching kernel launches were captured via LD_PRELOAD. "
+                "Note: CUDA 13.1+ shared-runtime `<<<...>>>` (`__cudaLaunchKernel@libcudart.so.13`) and static "
+                "`cudart_static` binaries are unsupported by LD_PRELOAD; use Nsight Systems (`--from-nsys` / "
+                "`profile --nsys-sqlite`) or `native/cuda_xray_hook.h`."
+            )
+        else:
+            manifest["error"] = "Command succeeded but zero matching kernel launches were captured."
     if out_path is not None:
         p = Path(out_path)
         p.parent.mkdir(parents=True, exist_ok=True)

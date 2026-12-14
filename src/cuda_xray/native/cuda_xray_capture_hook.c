@@ -7,6 +7,12 @@
  *   CUDA_XRAY_CAPTURE_OUT=/tmp/launches.jsonl LD_PRELOAD=./libcuda_xray_capture.so ./my_engine ...
  *
  * Limitations (explicitly recorded per JSONL event):
+ *   - CUDA 13.1+ shared-runtime `<<<...>>>` kernels (compiled with `nvcc --cudart=shared`) are
+ *     UNSUPPORTED by LD_PRELOAD interposition: CUDA 13.1 lowers `<<<...>>>` to symbol-versioned
+ *     internal `__cudaLaunchKernel@libcudart.so.13` / `__cudaLaunchKernel_ptsz@libcudart.so.13`
+ *     taking an opaque `cudaKernel_t` handle (not host `const void*`), bypassing `cudaLaunchKernel`.
+ *     Use Nsight Systems (`cuda-xray capture --from-nsys` / `cuda-xray profile --nsys-sqlite`)
+ *     or compile-time `native/cuda_xray_hook.h` for CUDA 13.1+ binaries.
  *   - Static cudart_static binaries bind cudaLaunchKernel locally outside LD_PRELOAD.
  *   - Driver cuLaunchKernel receives an opaque CUfunction handle whose kernel name cannot be
  *     symbol-resolved via dladdr unless cuFuncGetName is available; semantic tensor shapes

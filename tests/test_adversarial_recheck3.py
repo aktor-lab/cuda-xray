@@ -684,16 +684,18 @@ class TestRecheck3_P1_4_GpuSpanSeparateFromApplicationE2E(unittest.TestCase):
                 profile={"ok": True, "timeline": tl},
                 world_model_path=wm,
             )
-            self.assertTrue(d_gpu["ok"], d_gpu)
-            self.assertEqual(d_gpu["gate"]["share_scope"], "gpu_trace_span")
+            # P0-1: GPU-only trace span is DIAGNOSTIC ONLY and MUST NOT authorize optimization!
+            self.assertFalse(d_gpu["ok"], d_gpu)
+            self.assertEqual(d_gpu["gate"]["status"], "BLOCK_MISSING_EVIDENCE")
+            self.assertEqual(d_gpu["gate"]["share_scope"], "gpu_trace_span_diagnostic_only")
             self.assertTrue(d_gpu["gate"]["gpu_trace_span_established"])
             self.assertFalse(d_gpu["gate"]["whole_application_e2e_established"])
             self.assertEqual(d_gpu["gate"]["gpu_span_share_pct"], 50.0)
             self.assertIsNone(d_gpu["gate"]["e2e_share_pct"])
             self.assertIn("gpu_span_share=`50.0`%", d_gpu["markdown"])
-            self.assertIn("GPU-only trace span; app E2E unverified", d_gpu["markdown"])
-            self.assertNotIn("e2e_share=`50.0`%", d_gpu["markdown"])
-            self.assertIn("GPU trace span share", d_gpu["gate"]["reason"])
+            self.assertIn("diagnostic only; does not authorize", d_gpu["markdown"])
+            self.assertNotIn("app_e2e_share=`50.0`%", d_gpu["markdown"])
+            self.assertIn("diagnostic only", d_gpu["gate"]["reason"])
 
             # Positive control: explicit caller-supplied verified application E2E share -> labeled application_e2e!
             g_app = evaluate_pre_gate(sol_bw_pct=86.0, e2e_share_pct=12.0)

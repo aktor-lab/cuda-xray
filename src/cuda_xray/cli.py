@@ -20,10 +20,10 @@ from .chip_profiles import TARGET_ARCHS, build_chip_info
 from .diff_tester import run_diff_test
 from .dossier import (
     STRICT_MAX_DOSSIER_BYTES,
+    _resolve_query_against_sources,
     build_dossier,
     count_failed_structural_attempts,
     load_world_model,
-    reconcile_world_model_target,
     record_attempt,
 )
 from .pick import read_pick, run_pick
@@ -89,6 +89,8 @@ def _cmd_profile(args: argparse.Namespace) -> int:
     res = run_profile(
         ncu_csv_path=args.ncu_csv,
         nsys_csv_path=args.nsys_csv,
+        nsys_sqlite_path=args.nsys_sqlite,
+        app_wall_ms=args.app_wall_ms,
         cmd=cmd,
         fallback_cmd=fallback_cmd,
         kernel_filter=args.kernel,
@@ -185,6 +187,7 @@ def _cmd_dossier(args: argparse.Namespace) -> int:
         world_model_path=args.world_model,
         hypothesis=args.hypothesis,
         hypothesis_class=args.hypothesis_class,
+        sol_headroom_strict=args.strict_sol_headroom,
         max_bytes=args.max_bytes,
     )
     # --force may print/write diagnostics even when blocked, but NEVER authorizes exit code 0!
@@ -225,9 +228,7 @@ def _cmd_world_model(args: argparse.Namespace) -> int:
         recorded_entry = wm["attempts"][-1] if wm.get("attempts") else {}
         recorded_ct = str(recorded_entry.get("canonical_target") or wm.get("canonical_target") or "")
         rec_aliases = recorded_entry.get("proven_aliases") or []
-        eff_ct, eff_al, inc_head, is_amb, _ = reconcile_world_model_target(
-            wm, recorded_ct, source_aliases=rec_aliases
-        )
+        res_wm = _resolve_query_against_sources(wm, recorded_ct, extra_aliases=rec_aliases)
         _emit_json({
             "file": str(args.file),
             "target": wm["target"],
@@ -235,9 +236,13 @@ def _cmd_world_model(args: argparse.Namespace) -> int:
             "attempts": len(wm["attempts"]),
             "failed_structural_attempts": (
                 None
-                if is_amb
+                if res_wm["is_ambiguous"]
                 else count_failed_structural_attempts(
-                    wm, target=eff_ct, proven_aliases=sorted(eff_al), include_bare_head=inc_head
+                    wm,
+                    target=res_wm["resolved_target"],
+                    proven_aliases=sorted(res_wm["group_aliases"]),
+                    verified_spellings=sorted(res_wm["verified_spellings"]),
+                    include_bare_head=bool(res_wm["include_head_match"]),
                 )
             ),
         })
@@ -339,6 +344,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_pr = sub.add_parser("profile", help="Profile via Nsight Compute/Systems or parse logs with explicit ERR_NVGPUCTRPERM fallback")
     p_pr.add_argument("--ncu-csv", default=None)
     p_pr.add_argument("--nsys-csv", default=None)
+    p_pr.add_argument("--nsys-sqlite", default=None, help="Ingest Nsight Systems exported .sqlite directly (mangled + demangled + geometry linkage)")
+    p_pr.add_argument("--app-wall-ms", type=float, default=None, help="Verified same-run whole-application wall time in ms (including startup/host work) for app E2E share")
     p_pr.add_argument("--kernel", default=None)
     p_pr.add_argument("--chip", default=None)
     p_pr.add_argument("--ideal-bytes", type=float, default=None)
@@ -389,6 +396,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_dos.add_argument("--world-model", required=True, help="Required persistent world-model JSON path (enforces hard 2-attempt cap)")
     p_dos.add_argument("--hypothesis", default="")
     p_dos.add_argument("--hypothesis-class", default="structural", choices=("structural", "byte_volume", "algorithmic", "fusion"))
+    p_dos.add_argument("--strict-sol-headroom", action="store_true", help="Require strict >15%% SOL headroom (campaign policy) instead of general >=15%% threshold")
     p_dos.add_argument("--max-bytes", type=int, default=STRICT_MAX_DOSSIER_BYTES)
     p_dos.add_argument("--out", default=None)
     p_dos.add_argument("--json-out", default=None)

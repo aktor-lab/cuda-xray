@@ -22,6 +22,7 @@ import io
 import json
 import math
 import re
+import sqlite3
 import subprocess
 import tempfile
 from pathlib import Path
@@ -1023,6 +1024,258 @@ def _analyze_launch_events(
     return out_tl
 
 
+def parse_nsys_sqlite(
+    sqlite_path: Path | str,
+    *,
+    top_n: int = 10,
+    gap_threshold_us: float = 5.0,
+    app_wall_us: float | None = None,
+) -> dict[str, Any]:
+    """Read-only Nsight Systems SQLite parser joining CUPTI_ACTIVITY_KIND_KERNEL with StringIds.
+
+    Extracts lossless `mangledName` (matching offline cubin/ELF symbols including NVCC anonymous-namespace
+    TU tags), Nsight `demangledName`, device/context metadata, per-geometry launch breakdown, CUDA Graph IDs,
+    diagnostic `runtime_api_span_us`, and (ONLY when same-run `app_wall_us` is explicitly verified)
+    `whole_application_e2e_established=True` with `app_e2e_share_pct` distinct from diagnostic `gpu_span_share_pct`.
+    """
+    p = Path(sqlite_path).resolve()
+    if not p.is_file():
+        return {
+            "ok": False,
+            "mode": "nsys_sqlite",
+            "error": f"Nsight Systems SQLite file not found: {p}",
+            "multi_device": False,
+            "device_count": 0,
+            "gpu_trace_span_established": False,
+            "whole_application_e2e_established": False,
+            "application_e2e_established": False,
+            "top_kernels": [],
+            "memory_ops": [],
+        }
+
+    uri = f"file:{p}?mode=ro"
+    con = sqlite3.connect(uri, uri=True)
+    try:
+        cur = con.cursor()
+        tables = {r[0] for r in cur.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
+        if "CUPTI_ACTIVITY_KIND_KERNEL" not in tables or "StringIds" not in tables:
+            return {
+                "ok": False,
+                "mode": "nsys_sqlite",
+                "error": f"SQLite file {p} lacks CUPTI_ACTIVITY_KIND_KERNEL or StringIds tables",
+                "multi_device": False,
+                "device_count": 0,
+                "gpu_trace_span_established": False,
+                "whole_application_e2e_established": False,
+                "application_e2e_established": False,
+                "top_kernels": [],
+                "memory_ops": [],
+            }
+
+        k_cols = {r[1] for r in cur.execute("PRAGMA table_info(CUPTI_ACTIVITY_KIND_KERNEL)").fetchall()}
+        has_mangled = "mangledName" in k_cols
+        has_demangled = "demangledName" in k_cols
+        has_short = "shortName" in k_cols
+        has_ctx = "contextId" in k_cols
+        has_graph = "graphId" in k_cols
+        has_gnode = "graphNodeId" in k_cols
+        has_regs = "registersPerThread" in k_cols
+
+        sel_m = "s_m.value" if has_mangled else "NULL"
+        sel_d = "s_d.value" if has_demangled else "NULL"
+        sel_s = "s_s.value" if has_short else "NULL"
+        sel_ctx = "k.contextId" if has_ctx else "NULL"
+        sel_gid = "k.graphId" if has_graph else "NULL"
+        sel_gnode = "k.graphNodeId" if has_gnode else "NULL"
+        sel_regs = "k.registersPerThread" if has_regs else "NULL"
+
+        join_m = "LEFT JOIN StringIds s_m ON k.mangledName = s_m.id" if has_mangled else ""
+        join_d = "LEFT JOIN StringIds s_d ON k.demangledName = s_d.id" if has_demangled else ""
+        join_s = "LEFT JOIN StringIds s_s ON k.shortName = s_s.id" if has_short else ""
+
+        rows = cur.execute(
+            f"""
+            SELECT k.start, k.end, k.deviceId, {sel_ctx},
+                   {sel_m}, {sel_d}, {sel_s},
+                   k.gridX, k.gridY, k.gridZ, k.blockX, k.blockY, k.blockZ,
+                   k.staticSharedMemory, k.dynamicSharedMemory,
+                   {sel_gid}, {sel_gnode}, {sel_regs}
+            FROM CUPTI_ACTIVITY_KIND_KERNEL k
+            {join_m}
+            {join_d}
+            {join_s}
+            ORDER BY k.start ASC
+            """
+        ).fetchall()
+
+        events: list[dict[str, Any]] = []
+        meta_by_key: dict[str, dict[str, Any]] = {}
+        geom_by_key: dict[str, dict[tuple[Any, ...], dict[str, Any]]] = {}
+
+        for r in rows:
+            st_ns, en_ns = int(r[0]), int(r[1])
+            if en_ns <= st_ns:
+                continue
+            dev_id = str(r[2]) if r[2] is not None else "0"
+            ctx_id = int(r[3]) if r[3] is not None else None
+            mangled = str(r[4] or "").strip()
+            demangled = str(r[5] or "").strip()
+            short_n = str(r[6] or "").strip()
+            grid = [int(r[7] or 1), int(r[8] or 1), int(r[9] or 1)]
+            block = [int(r[10] or 1), int(r[11] or 1), int(r[12] or 1)]
+            stat_smem = int(r[13] or 0)
+            dyn_smem = int(r[14] or 0)
+            gid = r[15]
+            gnode = r[16]
+            regs = int(r[17]) if r[17] is not None else None
+            is_graph = bool((gid is not None and int(gid) > 0) or (gnode is not None and int(gnode) > 0)) if (has_graph or has_gnode) else None
+
+            key = mangled or demangled or short_n or "<unknown>"
+            st_us = st_ns / 1000.0
+            en_us = en_ns / 1000.0
+            dur_us = (en_ns - st_ns) / 1000.0
+            events.append({
+                "name": key,
+                "start_us": st_us,
+                "end_us": en_us,
+                "duration_us": dur_us,
+                "device": dev_id,
+                "is_memory_op": False,
+                "is_graph": is_graph,
+            })
+
+            mrec = meta_by_key.setdefault(key, {
+                "mangled_name": mangled or None,
+                "demangled_names": set(),
+                "short_name": short_n or demangle_short_name(key),
+                "device_ids": set(),
+                "context_ids": set(),
+                "registers_per_thread": regs,
+            })
+            if demangled:
+                mrec["demangled_names"].add(demangled)
+            mrec["device_ids"].add(dev_id)
+            if ctx_id is not None:
+                mrec["context_ids"].add(ctx_id)
+
+            gkey = (tuple(grid), tuple(block), stat_smem, dyn_smem)
+            grec = geom_by_key.setdefault(key, {}).setdefault(gkey, {
+                "grid": grid,
+                "block": block,
+                "static_shared_mem_bytes": stat_smem,
+                "dynamic_shared_mem_bytes": dyn_smem,
+                "shared_mem_bytes": stat_smem + dyn_smem,
+                "calls": 0,
+                "total_us": 0.0,
+            })
+            grec["calls"] += 1
+            grec["total_us"] += dur_us
+
+        # Include CUDA memcpy / memset activity tables so GPU span matches cuda_gpu_trace CSV!
+        for mem_tbl, label in (("CUPTI_ACTIVITY_KIND_MEMCPY", "[CUDA memcpy]"), ("CUPTI_ACTIVITY_KIND_MEMSET", "[CUDA memset]")):
+            if mem_tbl in tables:
+                m_cols = {r[1] for r in cur.execute(f"PRAGMA table_info({mem_tbl})").fetchall()}
+                if {"start", "end"}.issubset(m_cols):
+                    sel_dev = "deviceId" if "deviceId" in m_cols else "'0'"
+                    for st_ns, en_ns, d_id in cur.execute(f"SELECT start, end, {sel_dev} FROM {mem_tbl}").fetchall():
+                        if en_ns > st_ns:
+                            events.append({
+                                "name": label,
+                                "start_us": int(st_ns) / 1000.0,
+                                "end_us": int(en_ns) / 1000.0,
+                                "duration_us": (int(en_ns) - int(st_ns)) / 1000.0,
+                                "device": str(d_id) if d_id is not None else "0",
+                                "is_memory_op": True,
+                                "is_graph": None,
+                            })
+
+        # Diagnostic runtime API span (lower bound on process lifetime; NOT full process wall time!)
+        runtime_api_span_us: float | None = None
+        if "CUPTI_ACTIVITY_KIND_RUNTIME" in tables:
+            rt_row = cur.execute("SELECT MIN(start), MAX(end) FROM CUPTI_ACTIVITY_KIND_RUNTIME").fetchone()
+            if rt_row and rt_row[0] is not None and rt_row[1] is not None and int(rt_row[1]) > int(rt_row[0]):
+                runtime_api_span_us = round((int(rt_row[1]) - int(rt_row[0])) / 1000.0, 3)
+    finally:
+        con.close()
+
+    tl = _analyze_launch_events(events, top_n=top_n, gap_threshold_us=gap_threshold_us)
+    tl["mode"] = "nsys_sqlite"
+    tl["sqlite_path"] = str(p)
+    tl["runtime_api_span_us"] = runtime_api_span_us
+
+    # Verify same-run whole-application E2E denominator ONLY when explicitly supplied and valid (>= GPU span, single device)
+    eff_app_wall_us: float | None = None
+    if app_wall_us is not None:
+        aw = float(app_wall_us)
+        if not math.isfinite(aw) or aw <= 0.0:
+            raise ValueError(f"app_wall_us must be finite and > 0, got {app_wall_us!r}")
+        if not tl.get("multi_device") and tl.get("wall_span_us") is not None and aw >= float(tl["wall_span_us"]):
+            eff_app_wall_us = aw
+            tl["whole_application_e2e_established"] = True
+            tl["application_e2e_established"] = True
+            tl["app_wall_us"] = round(aw, 3)
+            tl["app_e2e_denominator"] = "same_run_process_wall_us"
+            tl["e2e_scope_note"] = (
+                f"Verified same-run whole-application wall time ({aw / 1000.0:.3f} ms) supplied alongside SQLite trace; "
+                "app_e2e_share_pct uses whole-application wall denominator while gpu_span_share_pct remains diagnostic GPU-only span."
+            )
+        elif tl.get("wall_span_us") is not None and aw < float(tl["wall_span_us"]):
+            raise ValueError(
+                f"app_wall_us ({aw:.3f} us) cannot be smaller than traced GPU span ({tl['wall_span_us']:.3f} us)"
+            )
+
+    # Enrich each top_kernel entry with lossless SQLite mangled/demangled verified bindings and per-geometry breakdown!
+    wall_denom = max(float(tl.get("wall_span_us") or 0.0), 1e-9)
+    for row in tl.get("top_kernels") or []:
+        kkey = str(row.get("kernel") or "")
+        meta = meta_by_key.get(kkey) or {}
+        mangled = meta.get("mangled_name")
+        demangled_list = sorted(meta.get("demangled_names") or ())
+        row["mangled_name"] = mangled
+        row["demangled_name"] = demangled_list[0] if len(demangled_list) == 1 else (demangled_list[0] if demangled_list else None)
+        row["demangled_names"] = demangled_list
+        row["device_ids"] = sorted(meta.get("device_ids") or ())
+        row["context_ids"] = sorted(meta.get("context_ids") or ())
+        row["registers_per_thread"] = meta.get("registers_per_thread")
+        bindings: list[dict[str, Any]] = []
+        if mangled:
+            for dn in demangled_list:
+                bindings.append({
+                    "mangled_name": mangled,
+                    "demangled_name": dn,
+                    "source": "nsys_sqlite",
+                    "device_ids": row["device_ids"],
+                    "context_ids": row["context_ids"],
+                })
+        row["verified_symbol_bindings"] = bindings
+        row["gpu_span_share_pct"] = row.get("exclusive_share_pct")
+        if eff_app_wall_us is not None:
+            excl_us = float(row.get("exclusive_us") or 0.0)
+            row["app_e2e_share_pct"] = 100.0 * excl_us / eff_app_wall_us
+            row["raw_app_e2e_share_pct"] = 100.0 * float(row.get("total_us") or 0.0) / eff_app_wall_us
+        else:
+            row["app_e2e_share_pct"] = None
+            row["raw_app_e2e_share_pct"] = None
+
+        geoms: list[dict[str, Any]] = []
+        for g in sorted((geom_by_key.get(kkey) or {}).values(), key=lambda x: x["total_us"], reverse=True):
+            gtot = float(g["total_us"])
+            geoms.append({
+                "grid": g["grid"],
+                "block": g["block"],
+                "static_shared_mem_bytes": g["static_shared_mem_bytes"],
+                "dynamic_shared_mem_bytes": g["dynamic_shared_mem_bytes"],
+                "shared_mem_bytes": g["shared_mem_bytes"],
+                "calls": g["calls"],
+                "total_us": round(gtot, 3),
+                "gpu_span_share_pct": (100.0 * gtot / wall_denom) if not tl.get("multi_device") else None,
+                "app_e2e_share_pct": (100.0 * gtot / eff_app_wall_us) if eff_app_wall_us is not None else None,
+            })
+        row["geometries"] = geoms
+
+    return tl
+
+
 # --------------------------------------------------------------------------- Validated Fallback Runner Parser
 
 def _parse_fallback_timing_stdout(stdout: str) -> dict[str, Any]:
@@ -1062,6 +1315,8 @@ def run_profile(
     *,
     ncu_csv_path: Path | str | None = None,
     nsys_csv_path: Path | str | None = None,
+    nsys_sqlite_path: Path | str | None = None,
+    app_wall_ms: float | None = None,
     cmd: Sequence[str] | None = None,
     fallback_cmd: Sequence[str] | None = None,
     kernel_filter: str | None = None,
@@ -1077,6 +1332,7 @@ def run_profile(
     run_fn = runner or _default_run
     chip_prof: ChipProfile | None = resolve_chip_profile(chip) if chip else None
     peak_bw_gbs = chip_prof.peak_dram_bw_gbs if chip_prof else None
+    app_wall_us = (float(app_wall_ms) * 1000.0) if app_wall_ms is not None else None
 
     discovered_ncu = discover_ncu(explicit=ncu_path, opt_root=opt_root)
     discovered_nsys = discover_nsys(explicit=nsys_path, opt_root=opt_root)
@@ -1094,19 +1350,24 @@ def run_profile(
     missing_metrics: list[str] = []
     warnings: list[str] = []
 
-    # 1. Nsight Systems E2E timeline (using unique temp dir, no cwd overwrite)
-    if nsys_csv_path is not None:
+    # 1. Nsight Systems E2E timeline (prefer lossless SQLite when provided or generated, no cwd overwrite)
+    if nsys_sqlite_path is not None:
+        timeline = parse_nsys_sqlite(nsys_sqlite_path, top_n=top_n, app_wall_us=app_wall_us)
+    elif nsys_csv_path is not None:
         timeline = parse_nsys_timeline(read_text_maybe_gz(nsys_csv_path), top_n=top_n)
     elif cmd and discovered_nsys:
         with tempfile.TemporaryDirectory(prefix="cuda_xray_nsys_") as tmpdir:
             rep_base = Path(tmpdir) / "trace"
-            nsys_cmd = [discovered_nsys, "profile", "-o", str(rep_base), "--stats=false", *list(cmd)]
+            nsys_cmd = [discovered_nsys, "profile", "--trace=cuda", "--sample=none", "--cpuctxsw=none", "-o", str(rep_base), "--stats=false", *list(cmd)]
             rc, out, err = run_fn(nsys_cmd)
             rep_file = rep_base.with_suffix(".nsys-rep")
             if rc == 0 and rep_file.is_file():
-                stats_cmd = [discovered_nsys, "stats", "--quiet", "--report", "cuda_gpu_trace", "--format", "csv", str(rep_file)]
+                stats_cmd = [discovered_nsys, "stats", "--quiet", "--force-export=true", "--report", "cuda_gpu_trace", "--format", "csv", str(rep_file)]
                 rc_s, out_s, err_s = run_fn(stats_cmd)
-                if rc_s == 0 and out_s.strip():
+                sqlite_file = rep_base.with_suffix(".sqlite")
+                if sqlite_file.is_file():
+                    timeline = parse_nsys_sqlite(sqlite_file, top_n=top_n, app_wall_us=app_wall_us)
+                elif rc_s == 0 and out_s.strip():
                     timeline = parse_nsys_timeline(out_s, top_n=top_n)
                 else:
                     warnings.append(f"nsys stats export failed (rc={rc_s}): {(err_s or out_s).strip()[:200]}")

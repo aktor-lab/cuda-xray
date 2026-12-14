@@ -249,22 +249,45 @@ def _is_bare_unqualified_name(name: str) -> bool:
     return (not any(tok in s for tok in ("::", "<", ">", "(", ")"))) and (not any(ch.isspace() for ch in s))
 
 
+_NVCC_ANON_TU_RE = re.compile(r"_GLOBAL__N__([0-9a-fA-F]+_\d+_[A-Za-z0-9_]+)")
+
+
 def canonical_kernel_id(name: str) -> str:
     """Losslessly normalize a C++/CUDA kernel identity while PRESERVING namespaces (including anonymous and spaced
-    namespaces), template arguments, complete overload parameter signatures, and exact case.
+    namespaces, and NVCC translation-unit anonymous tags `_GLOBAL__N__<tu_tag>`), template arguments, complete
+    overload parameter signatures, and exact case.
 
     Strips only return-type prefixes and superficial spacing (`const float*` == `float const*`, `int *` == `int*`).
     Distinguishes `(anonymous namespace)::foo(int*)` from `(anonymous namespace)::bar(float*)`,
+    distinct NVCC anonymous translation units (`tu1.cu` vs `tu2.cu`),
     `ns::sub::foo(int*)` from `ns::sub::bar(int*)`, `_Z3fooPi` from `_Z3fooPf`, `foo<int>` from `foo<double>`, and `B` from `b`.
     """
-    s = _demangle_full(str(name or "").strip())
+    raw_in = str(name or "").strip()
+    if not raw_in:
+        return ""
+    nvcc_tu_tag: str | None = None
+    if raw_in.startswith("_Z"):
+        m_tu = _NVCC_ANON_TU_RE.search(raw_in)
+        if m_tu:
+            nvcc_tu_tag = m_tu.group(1)
+
+    s = _demangle_full(raw_in)
     if not s:
         return ""
     head, inner_params = _split_trailing_param_list(s)
 
-    # Protect `(anonymous namespace)` and collapse spaced `::`, `<`, `>`, `,` BEFORE stripping leading return type!
+    # Protect `(anonymous namespace)` (and any existing `[tu:...]` tag) and collapse spaced `::`, `<`, `>`, `,`
+    # BEFORE stripping leading return type!
     ANON_SENTINEL = "__CUDA_XRAY_ANON_NS__"
-    norm_head = re.sub(r"\(\s*anonymous\s+namespace\s*\)", ANON_SENTINEL, head)
+    tu_sentinels: list[tuple[str, str]] = []
+
+    def _stash_tu(match: re.Match[str]) -> str:
+        tok = f"__CUDA_XRAY_ANON_TU_{len(tu_sentinels)}__"
+        tu_sentinels.append((tok, f"(anonymous namespace [tu:{match.group(1)}])"))
+        return tok
+
+    norm_head = re.sub(r"\(\s*anonymous\s+namespace\s+\[tu:([A-Za-z0-9_]+)\]\s*\)", _stash_tu, head)
+    norm_head = re.sub(r"\(\s*anonymous\s+namespace\s*\)", ANON_SENTINEL, norm_head)
     norm_head = re.sub(r"\s*::\s*", "::", norm_head)
     norm_head = re.sub(r"\s*,\s*", ",", norm_head)
     norm_head = re.sub(r"\s*<\s*", "<", norm_head)
@@ -296,7 +319,11 @@ def canonical_kernel_id(name: str) -> str:
             cur.append(ch)
     if cur:
         parts.append("".join(cur))
-    ident = (parts[-1] if parts else norm_head).replace(ANON_SENTINEL, "(anonymous namespace)").strip()
+    anon_rep = f"(anonymous namespace [tu:{nvcc_tu_tag}])" if nvcc_tu_tag else "(anonymous namespace)"
+    ident = (parts[-1] if parts else norm_head).replace(ANON_SENTINEL, anon_rep)
+    for tok, orig in tu_sentinels:
+        ident = ident.replace(tok, orig)
+    ident = ident.strip()
 
     if inner_params is not None:
         norm_params = _normalize_cpp_params(inner_params)
@@ -434,7 +461,29 @@ def _validate_world_model_obj(data: Any, path: Path) -> dict[str, Any]:
         for ak, av in pmap.items():
             if not isinstance(ak, str) or not ak.strip() or not isinstance(av, list) or not all(isinstance(x, str) and x.strip() for x in av):
                 raise ValueError(f"Malformed world-model {path}: invalid proven_alias_map entry {ak!r}: {av!r}")
+    vmap = data.get("verified_symbol_map")
+    if vmap is not None:
+        if not isinstance(vmap, dict):
+            raise ValueError(f"Malformed world-model {path}: 'verified_symbol_map' must be an object")
+        for vk, vv in vmap.items():
+            if not isinstance(vk, str) or not vk.strip() or not isinstance(vv, list) or not all(isinstance(x, str) and x.strip() for x in vv):
+                raise ValueError(f"Malformed world-model {path}: invalid verified_symbol_map entry {vk!r}: {vv!r}")
     return data
+
+
+def _merge_verified_symbol_map(wm: dict[str, Any], spelling: str, target_id: str) -> bool:
+    """Persist SQLite/ELF-verified `demangled_spelling -> [canonical_mangled_target, ...]` binding."""
+    cs = canonical_kernel_id(str(spelling or "").strip())
+    ct = canonical_kernel_id(str(target_id or "").strip())
+    if not cs or not ct or cs == ct:
+        return False
+    vmap = wm.setdefault("verified_symbol_map", {})
+    cur = list(vmap.get(cs) or [])
+    if ct not in cur:
+        cur.append(ct)
+        vmap[cs] = sorted(set(cur))
+        return True
+    return False
 
 
 def _merge_proven_alias_map(wm: dict[str, Any], target_id: str, aliases: Sequence[str] | set[str]) -> bool:
@@ -475,11 +524,12 @@ def _world_model_known_targets(wm: dict[str, Any]) -> tuple[set[str], set[str]]:
         all_targets.add(canonical_kernel_id(str(wm["canonical_target"])))
     elif wm.get("target"):
         all_targets.add(canonical_kernel_id(str(wm["target"])))
-    for mapped_list in (wm.get("proven_alias_map") or {}).values():
-        for mt in mapped_list or []:
-            cmt = canonical_kernel_id(str(mt))
-            if cmt:
-                all_targets.add(cmt)
+    for map_key in ("proven_alias_map", "verified_symbol_map"):
+        for mapped_list in (wm.get(map_key) or {}).values():
+            for mt in mapped_list or []:
+                cmt = canonical_kernel_id(str(mt))
+                if cmt:
+                    all_targets.add(cmt)
     attempt_targets.discard("")
     all_targets.discard("")
     return attempt_targets, all_targets
@@ -492,16 +542,19 @@ def _build_effective_alias_graph(
     source_entries: Sequence[dict[str, Any]] = (),
     extra_target: str = "",
     extra_aliases: Sequence[str] | set[str] = (),
-) -> tuple[dict[str, set[str]], dict[str, set[str]], set[str], Any]:
-    """Build transitive explicit alias + head graph from `wm['proven_alias_map']`, attempt aliases, and current source entries.
+) -> tuple[dict[str, set[str]], dict[str, set[str]], set[str], dict[str, set[str]], Any]:
+    """Build transitive explicit alias + verified SQLite/ELF symbol + head graph from world-model and current source entries.
 
-    Returns `(raw_targets_by_alias, resolved_targets_by_alias, cyclic_aliases, resolve_node)`:
+    Returns `(raw_targets_by_alias, resolved_targets_by_alias, cyclic_aliases, verified_by_spelling, resolve_node)`:
       - Parameterless heads (`ak == _strip_param_list(target)`) and self-aliases are never treated as explicit aliases.
-      - `resolve_node(node)` is the SINGLE shared node resolver for queries, profile rows, and history records:
-        it combines direct head overloads (`overloads_by_head`) AND transitive explicit alias edges (`raw_by_alias`)
-        simultaneously and detects cycles conservatively.
+      - `verified_by_spelling` maps SQLite/ELF-verified demangled trace spellings (such as Nsight's
+        `<unnamed>::...<(int)40,(int)8,(bool)0>`) to their exact TU-qualified mangled canonical target(s);
+        if multiple distinct translation units share one demangled spelling, `resolve_node` returns all of them
+        so ambiguous anonymous scopes fail closed (`BLOCK_AMBIGUOUS_KERNEL`).
+      - `resolve_node(node)` is the SINGLE shared node resolver for queries, profile rows, and history records.
     """
     raw_by_alias: dict[str, set[str]] = {}
+    verified_by_spelling: dict[str, set[str]] = {}
 
     def _add_link(alias_raw: str, target_raw: str) -> None:
         ct = canonical_kernel_id(str(target_raw or "").strip())
@@ -513,11 +566,24 @@ def _build_effective_alias_graph(
             return
         raw_by_alias.setdefault(ca, set()).add(ct)
 
+    def _add_verified_binding(spelling_raw: str, target_raw: str) -> None:
+        cs = canonical_kernel_id(str(spelling_raw or "").strip())
+        ct = canonical_kernel_id(str(target_raw or "").strip())
+        if not cs or not ct or cs == ct:
+            return
+        verified_by_spelling.setdefault(cs, set()).add(ct)
+
     pmap = wm.get("proven_alias_map")
     if isinstance(pmap, dict):
         for ak, av in pmap.items():
             for mt in (av or []):
                 _add_link(str(ak), str(mt))
+
+    vmap = wm.get("verified_symbol_map")
+    if isinstance(vmap, dict):
+        for vk, vv in vmap.items():
+            for mt in (vv or []):
+                _add_verified_binding(str(vk), str(mt))
 
     for a in (wm.get("attempts") or []):
         rt = str(a.get("canonical_target") or a.get("target") or wm.get("target") or "").strip()
@@ -528,16 +594,24 @@ def _build_effective_alias_graph(
         ecid = _entry_canonical_id(e)
         for al in (e.get("proven_aliases") or []):
             _add_link(str(al), ecid)
+        for vb in (e.get("verified_symbol_bindings") or []):
+            if isinstance(vb, dict):
+                vm = str(vb.get("mangled_name") or "").strip()
+                vd = str(vb.get("demangled_name") or "").strip()
+                if vm and vd:
+                    _add_verified_binding(vd, vm)
 
     if extra_target:
         for al in extra_aliases:
             _add_link(str(al), extra_target)
 
-    # Index overloads by complete head across ALL known targets (including raw alias endpoints)
+    # Index overloads by complete head across ALL known targets (including raw alias & verified endpoints)
     universe: set[str] = set(all_targets)
     for ak, raw_ts in raw_by_alias.items():
         universe.add(ak)
         universe.update(raw_ts)
+    for vk, v_ts in verified_by_spelling.items():
+        universe.update(v_ts)
 
     overloads_by_head: dict[str, set[str]] = {}
     for wt in universe:
@@ -551,12 +625,26 @@ def _build_effective_alias_graph(
         cn = canonical_kernel_id(node)
         if not cn:
             return set(), False
+        if cn in visiting:
+            return set(), True
+
+        # Check SQLite/ELF-verified demangled -> mangled bindings FIRST (before concrete-overload terminal return)
+        v_targets = verified_by_spelling.get(cn, set())
+        if v_targets:
+            next_visiting = visiting | {cn}
+            v_terms: set[str] = set()
+            v_cyc = False
+            for nxt in v_targets:
+                sub_terms, sub_cyc = _resolve_node(nxt, next_visiting)
+                v_terms.update(sub_terms)
+                if sub_cyc:
+                    v_cyc = True
+            return v_terms, v_cyc
+
         # Concrete full overload signature is always a terminal identity
         nh = _strip_param_list(cn)
         if cn != nh:
             return {cn}, False
-        if cn in visiting:
-            return set(), True
 
         next_visiting = visiting | {cn}
         ovs = overloads_by_head.get(nh, set())
@@ -581,7 +669,7 @@ def _build_effective_alias_graph(
         if cyc:
             cyclic_aliases.add(ak)
 
-    return raw_by_alias, resolved_by_alias, cyclic_aliases, _resolve_node
+    return raw_by_alias, resolved_by_alias, cyclic_aliases, verified_by_spelling, _resolve_node
 
 
 def _collect_source_groups(
@@ -634,6 +722,8 @@ def _collect_source_groups(
             }
             if d_aliases:
                 dos_entry["proven_aliases"] = d_aliases
+            if isinstance(dossier.get("verified_symbol_bindings"), list) and dossier["verified_symbol_bindings"]:
+                dos_entry["verified_symbol_bindings"] = list(dossier["verified_symbol_bindings"])
             source_groups.append(("dossier", [dos_entry]))
             meta["dossier_canonical"] = dcid
 
@@ -711,6 +801,8 @@ def _resolve_query_against_sources(
         group_aliases: set[str] | None = None,
         source_proven_aliases: set[str] | None = None,
         source_proven_alias_links: Sequence[tuple[str, str]] = (),
+        verified_spellings: set[str] | None = None,
+        source_verified_symbol_links: Sequence[tuple[str, str]] = (),
         include_head_match: bool = False,
         is_ambiguous: bool = False,
         conflict_note: str = "",
@@ -722,6 +814,8 @@ def _resolve_query_against_sources(
             "group_aliases": set(group_aliases or ()),
             "source_proven_aliases": set(source_proven_aliases or ()),
             "source_proven_alias_links": list(source_proven_alias_links),
+            "verified_spellings": set(verified_spellings or ()),
+            "source_verified_symbol_links": list(source_verified_symbol_links),
             "include_head_match": include_head_match,
             "is_ambiguous": is_ambiguous,
             "conflict_note": conflict_note,
@@ -742,7 +836,7 @@ def _resolve_query_against_sources(
     init_extra_target = req_id if req_has_params else ""
     init_extra_aliases: Sequence[str] | set[str] = extra_aliases if req_has_params else ()
 
-    raw_by_alias, resolved_by_alias, cyclic_aliases, resolve_node = _build_effective_alias_graph(
+    raw_by_alias, resolved_by_alias, cyclic_aliases, verified_by_spelling, resolve_node = _build_effective_alias_graph(
         wm,
         all_targets=all_targets,
         source_entries=all_source_entries,
@@ -777,12 +871,12 @@ def _resolve_query_against_sources(
                 f"(destinations={sorted(q_terms)})"
             ),
         )
-    if req_id in raw_by_alias and len(q_terms) != 1:
+    if (req_id in raw_by_alias or req_id in verified_by_spelling) and len(q_terms) != 1:
         return _result(
             resolved_target=req_id,
             is_ambiguous=True,
             conflict_note=(
-                f"Ambiguous explicit alias query {requested_query!r} maps to multiple destinations {sorted(q_terms)}"
+                f"Ambiguous explicit alias or verified symbol query {requested_query!r} maps to multiple destinations {sorted(q_terms)}"
             ),
         )
     if len(q_terms) == 0:
@@ -844,7 +938,7 @@ def _resolve_query_against_sources(
     # If extra_aliases were supplied for a parameterless target (e.g., record_attempt with --proven-alias),
     # re-verify the graph with `extra_target=eff_target` so extra_aliases cannot introduce a cycle or conflict!
     if extra_aliases and not init_extra_target:
-        raw_by_alias, resolved_by_alias, cyclic_aliases, resolve_node = _build_effective_alias_graph(
+        raw_by_alias, resolved_by_alias, cyclic_aliases, verified_by_spelling, resolve_node = _build_effective_alias_graph(
             wm,
             all_targets=all_targets | {eff_target},
             source_entries=all_source_entries,
@@ -859,11 +953,11 @@ def _resolve_query_against_sources(
                 is_ambiguous=True,
                 conflict_note=f"Cyclic alias chain introduced for {requested_query!r} (destinations={sorted(q2_terms)})",
             )
-        if req_id in raw_by_alias and len(q2_terms) != 1:
+        if (req_id in raw_by_alias or req_id in verified_by_spelling) and len(q2_terms) != 1:
             return _result(
                 resolved_target=req_id,
                 is_ambiguous=True,
-                conflict_note=f"Ambiguous explicit alias {requested_query!r} maps to multiple destinations {sorted(q2_terms)}",
+                conflict_note=f"Ambiguous explicit alias or verified symbol {requested_query!r} maps to multiple destinations {sorted(q2_terms)}",
             )
         if len(q2_terms & all_resolved_source_dests) > 1:
             return _result(
@@ -972,9 +1066,35 @@ def _resolve_query_against_sources(
             continue
         group_aliases.add(ak)
 
+    # Step 6b: Collect uniquely attributable SQLite/ELF-verified spellings for `eff_target`;
+    #          block if historical attempts were recorded under an ambiguous multi-TU demangled spelling!
+    group_verified_spellings: set[str] = set()
+    for vk in verified_by_spelling:
+        if vk == eff_target:
+            continue
+        v_terms, v_cyc = resolve_node(vk)
+        if eff_target not in v_terms:
+            continue
+        if v_cyc or len(v_terms) != 1:
+            if check_history_attribution and vk in attempt_targets:
+                return _result(
+                    resolved_target=eff_target,
+                    is_ambiguous=True,
+                    conflict_note=(
+                        f"Ambiguous or cyclic historical attempts under verified spelling {vk!r} "
+                        f"cannot be attributed uniquely across {sorted(v_terms)}"
+                    ),
+                    matched_by_source=matched_by_source,
+                    status_by_source=status_by_source,
+                )
+            continue
+        group_verified_spellings.add(vk)
+
     source_proven_aliases: set[str] = set()
     source_proven_alias_links: list[tuple[str, str]] = []
     seen_links: set[tuple[str, str]] = set()
+    source_verified_symbol_links: list[tuple[str, str]] = []
+    seen_verified_links: set[tuple[str, str]] = set()
     for row in matched_by_source.values():
         row_cid = _entry_canonical_id(row)
         row_head = _strip_param_list(row_cid)
@@ -987,12 +1107,21 @@ def _resolve_query_against_sources(
                         source_proven_alias_links.append((row_cid, cal))
                     if cal != eff_target and cal != resolved_head:
                         source_proven_aliases.add(cal)
+        for vb in row.get("verified_symbol_bindings") or []:
+            if isinstance(vb, dict):
+                vm = canonical_kernel_id(str(vb.get("mangled_name") or "").strip())
+                vd = canonical_kernel_id(str(vb.get("demangled_name") or "").strip())
+                if vm and vd and vm != vd and (vd, vm) not in seen_verified_links:
+                    seen_verified_links.add((vd, vm))
+                    source_verified_symbol_links.append((vd, vm))
 
     return _result(
         resolved_target=eff_target,
         group_aliases=group_aliases,
         source_proven_aliases=source_proven_aliases,
         source_proven_alias_links=source_proven_alias_links,
+        verified_spellings=group_verified_spellings,
+        source_verified_symbol_links=source_verified_symbol_links,
         include_head_match=include_head_match,
         is_ambiguous=False,
         conflict_note="",
@@ -1162,14 +1291,17 @@ def record_attempt(
             wm["canonical_target"] = eff_id
 
         # 3. Validate duplicate attempt ID BEFORE mutating alias map or disk!
+        verified_set = set(res["verified_spellings"])
         for existing in wm["attempts"]:
             ex_t = canonical_kernel_id(str(existing.get("canonical_target") or existing.get("target") or wm.get("target") or ""))
-            if str(existing.get("id")) == aid and ex_t == eff_id:
+            if str(existing.get("id")) == aid and (ex_t == eff_id or ex_t in verified_set):
                 raise ValueError(f"Duplicate attempt_id {aid!r} for target {eff_id!r}")
 
         eff_head = _strip_param_list(eff_id)
         for link_target, link_al in res["source_proven_alias_links"]:
             _merge_proven_alias_map(wm, link_target, [link_al])
+        for v_spelling, v_target in res["source_verified_symbol_links"]:
+            _merge_verified_symbol_map(wm, v_spelling, v_target)
         if extra_aliases:
             _merge_proven_alias_map(wm, eff_id, extra_aliases)
         eff_aliases = sorted(
@@ -1207,10 +1339,12 @@ def count_failed_structural_attempts(
     *,
     target: str | None = None,
     proven_aliases: Sequence[str] | None = None,
+    verified_spellings: Sequence[str] | None = None,
     include_bare_head: bool = False,
 ) -> int:
     """Count unique failed structural attempts matching `target`, its validated `proven_aliases`,
-    and (when unambiguous via `include_bare_head=True`) historical bare-head records.
+    its SQLite/ELF-verified alternate spellings (`verified_spellings`), and (when unambiguous via
+    `include_bare_head=True`) historical bare-head records.
     """
     failed_states = {"REJECT", "FAIL", "FAILED", "REVERT"}
     ctarget = canonical_kernel_id(target) if target else ""
@@ -1219,6 +1353,12 @@ def count_failed_structural_attempts(
         for al in (proven_aliases or [])
         if str(al).strip() and (not ctarget or _is_valid_proven_alias(ctarget, str(al)))
     }
+    verified_set = {
+        canonical_kernel_id(str(sp))
+        for sp in (verified_spellings or [])
+        if str(sp).strip()
+    }
+    verified_set.discard("")
     head = _strip_param_list(ctarget) if ctarget else ""
     target_has_params = bool(ctarget and _split_trailing_param_list(ctarget)[1] is not None)
     allow_head = bool(include_bare_head and ctarget and head and head != ctarget)
@@ -1231,6 +1371,10 @@ def count_failed_structural_attempts(
             continue
         rec_t = canonical_kernel_id(str(a.get("canonical_target") or a.get("target") or wm.get("target") or ""))
         if not ctarget:
+            cnt += 1
+            continue
+        # Verified SQLite/ELF demangled <-> mangled spelling equivalence takes precedence over string inequality
+        if rec_t in verified_set:
             cnt += 1
             continue
         rec_has_params = _split_trailing_param_list(rec_t)[1] is not None
@@ -1279,16 +1423,17 @@ def evaluate_pre_gate(
     overlap_ratio: float | None = None,
     failed_structural_attempts: int = 0,
     sol_headroom_min_pct: float = DEFAULT_SOL_HEADROOM_MIN_PCT,
+    sol_headroom_strict: bool = False,
     sol_saturated_pct: float = DEFAULT_SOL_SATURATED_PCT,
     e2e_share_min_pct: float = DEFAULT_E2E_SHARE_MIN_PCT,
     max_failed_attempts: int = HARD_MAX_FAILED_STRUCTURAL_ATTEMPTS,
     hypothesis_class: str = "structural",
 ) -> dict[str, Any]:
-    """Enforce >=15% SOL headroom OR >=2% verified share, 88% structural saturation veto, and persistent hard 2-attempt cap.
+    """Enforce SOL headroom (>=15% general threshold, or strict >15% when `sol_headroom_strict=True`) OR
+    >=2% verified whole-application E2E share, 88% structural saturation veto, and persistent hard 2-attempt cap.
 
-    Blocks whenever BOTH SOL% and share% are missing (`BLOCK_MISSING_EVIDENCE`).
-    Explicitly separates verified whole-application E2E share (`e2e_share_pct`) from
-    GPU-only trace span share (`gpu_span_share_pct`).
+    GPU-only trace span share (`gpu_span_share_pct`) is DIAGNOSTIC ONLY and NEVER authorizes optimization.
+    Blocks whenever BOTH measured SOL% and verified whole-application E2E share% are missing (`BLOCK_MISSING_EVIDENCE`).
     Uses exact unrounded floating-point comparisons at threshold boundaries.
     """
     eff_max_attempts = min(max(1, int(max_failed_attempts)), HARD_MAX_FAILED_STRUCTURAL_ATTEMPTS)
@@ -1298,47 +1443,51 @@ def evaluate_pre_gate(
     raw_app_e2e = _check_pct(e2e_share_pct, "e2e_share_pct")
     raw_gpu_span = _check_pct(gpu_span_share_pct, "gpu_span_share_pct")
 
-    if raw_app_e2e is not None:
-        share_scope = "application_e2e"
-        raw_share = raw_app_e2e
-    elif raw_gpu_span is not None:
-        share_scope = "gpu_trace_span"
-        raw_share = raw_gpu_span
-    else:
-        share_scope = "unmeasured"
-        raw_share = None
-
-    eff_share = raw_share
+    eff_app_e2e = raw_app_e2e
+    eff_gpu_span = raw_gpu_span
     if overlap_ratio is not None:
         ov = float(overlap_ratio)
         if not math.isfinite(ov) or ov <= 0.0:
             raise ValueError(f"overlap_ratio must be finite and > 0, got {overlap_ratio!r}")
-        if raw_share is not None:
-            eff_share = raw_share / ov
+        if raw_app_e2e is not None:
+            eff_app_e2e = raw_app_e2e / ov
+        if raw_gpu_span is not None:
+            eff_gpu_span = raw_gpu_span / ov
+
+    if raw_app_e2e is not None:
+        share_scope = "application_e2e"
+    elif raw_gpu_span is not None:
+        share_scope = "gpu_trace_span_diagnostic_only"
+    else:
+        share_scope = "unmeasured"
 
     sol_vals = [v for v in (bw, sm) if v is not None]
     max_sol = max(sol_vals) if sol_vals else None
     sol_headroom = (100.0 - max_sol) if max_sol is not None else None
+    sol_cmp = ">" if sol_headroom_strict else ">="
     warnings: list[str] = []
-
-    share_label = (
-        "application E2E share"
-        if share_scope == "application_e2e"
-        else (
-            "GPU trace span share (GPU-only; whole-application E2E unverified)"
-            if share_scope == "gpu_trace_span"
-            else "GPU trace span / application E2E share"
+    if raw_gpu_span is not None and raw_app_e2e is None:
+        warnings.append(
+            "GPU-only trace span share is diagnostic only and does NOT authorize optimization; "
+            "supply verified same-run whole-application E2E share (--app-wall-ms / --e2e-share) "
+            "or measured Nsight Compute SOL headroom."
         )
-    )
 
     base_out = {
         "max_sol_pct": round(max_sol, 4) if max_sol is not None else None,
         "sol_headroom_pct": round(sol_headroom, 4) if sol_headroom is not None else None,
+        "sol_headroom_min_pct": float(sol_headroom_min_pct),
+        "sol_headroom_strict": bool(sol_headroom_strict),
+        "sol_headroom_comparator": sol_cmp,
+        "eligibility_policy": (
+            f"measured_sol_headroom {sol_cmp} {sol_headroom_min_pct:g}% OR verified_app_e2e_share >= {e2e_share_min_pct:g}% "
+            "(gpu_trace_span diagnostic only)"
+        ),
         "share_scope": share_scope,
-        "gpu_trace_span_established": share_scope == "gpu_trace_span",
-        "whole_application_e2e_established": share_scope == "application_e2e",
-        "gpu_span_share_pct": round(eff_share, 4) if (eff_share is not None and share_scope == "gpu_trace_span") else None,
-        "e2e_share_pct": round(eff_share, 4) if (eff_share is not None and share_scope == "application_e2e") else None,
+        "gpu_trace_span_established": raw_gpu_span is not None,
+        "whole_application_e2e_established": raw_app_e2e is not None,
+        "gpu_span_share_pct": round(eff_gpu_span, 4) if eff_gpu_span is not None else None,
+        "e2e_share_pct": round(eff_app_e2e, 4) if eff_app_e2e is not None else None,
         "raw_gpu_span_share_pct": raw_gpu_span,
         "raw_e2e_share_pct": raw_app_e2e,
         "overlap_ratio": overlap_ratio,
@@ -1360,15 +1509,21 @@ def evaluate_pre_gate(
             ),
         }
 
-    # 2. Block missing evidence (never PASS_UNMEASURED!)
-    if sol_headroom is None and eff_share is None:
+    # 2. Block missing authorizing evidence (never PASS_UNMEASURED, and GPU-only trace span NEVER authorizes!)
+    if sol_headroom is None and eff_app_e2e is None:
+        diag_note = (
+            f" Observed GPU-only trace span share ({eff_gpu_span:.3f}%) is diagnostic only and does not establish whole-application E2E share."
+            if eff_gpu_span is not None
+            else ""
+        )
         return {
             **base_out,
             "passed": False,
             "status": "BLOCK_MISSING_EVIDENCE",
             "reason": (
-                "Pre-gate blocked: neither SOL% nor GPU trace span / application E2E share% evidence was supplied for this kernel. "
-                "Attach matching Nsight Compute / Systems measurements before authorizing optimization."
+                "Pre-gate blocked: neither measured SOL% nor verified whole-application E2E share% evidence was supplied for this kernel."
+                + diag_note
+                + " Attach matching Nsight Compute SOL counters or same-run whole-application wall timing (--app-wall-ms / --e2e-share) before authorizing optimization."
             ),
         }
 
@@ -1388,20 +1543,26 @@ def evaluate_pre_gate(
             ),
         }
 
-    # 4. Core headroom OR verified share gate (exact unrounded comparison)
-    headroom_ok = sol_headroom is not None and sol_headroom >= sol_headroom_min_pct
-    share_ok = eff_share is not None and eff_share >= e2e_share_min_pct
+    # 4. Core headroom OR verified whole-application E2E share gate (exact unrounded comparison)
+    headroom_ok = sol_headroom is not None and (
+        sol_headroom > sol_headroom_min_pct if sol_headroom_strict else sol_headroom >= sol_headroom_min_pct
+    )
+    share_ok = eff_app_e2e is not None and eff_app_e2e >= e2e_share_min_pct
 
     if not (headroom_ok or share_ok):
-        h_txt = f"{sol_headroom:.3f}% < {sol_headroom_min_pct:.1f}%" if sol_headroom is not None else "unmeasured"
-        s_txt = f"{eff_share:.3f}% < {e2e_share_min_pct:.1f}%" if eff_share is not None else "unmeasured"
+        h_txt = (
+            f"{sol_headroom:.3f}% {'<=' if sol_headroom_strict else '<'} {sol_headroom_min_pct:.1f}%"
+            if sol_headroom is not None
+            else "unmeasured"
+        )
+        s_txt = f"{eff_app_e2e:.3f}% < {e2e_share_min_pct:.1f}%" if eff_app_e2e is not None else "unmeasured"
         return {
             **base_out,
             "passed": False,
             "status": "BLOCK_INSUFFICIENT_ROI",
             "reason": (
-                f"Pre-gate blocked: neither SOL headroom ({h_txt}) nor {share_label} ({s_txt}) meets threshold "
-                f"(>= {sol_headroom_min_pct:.0f}% SOL headroom OR >= {e2e_share_min_pct:.0f}% share)."
+                f"Pre-gate blocked: neither measured SOL headroom ({h_txt}) nor verified application E2E share ({s_txt}) "
+                f"meets threshold ({sol_cmp} {sol_headroom_min_pct:.0f}% SOL headroom OR >= {e2e_share_min_pct:.0f}% verified app E2E share)."
             ),
         }
 
@@ -1411,9 +1572,9 @@ def evaluate_pre_gate(
         "status": "PASS",
         "reason": (
             "Pre-gate passed: "
-            + ("SOL headroom >= 15%" if headroom_ok else "")
+            + (f"measured SOL headroom {sol_cmp} {sol_headroom_min_pct:.0f}%" if headroom_ok else "")
             + (" and " if headroom_ok and share_ok else "")
-            + (f"{share_label} >= 2%" if share_ok else "")
+            + (f"verified application E2E share >= {e2e_share_min_pct:.0f}%" if share_ok else "")
             + f" (attempts {failed_structural_attempts}/{eff_max_attempts})."
         ),
     }
@@ -1606,6 +1767,7 @@ def build_dossier(
     world_model_path: Path | str | None = None,
     hypothesis: str = "",
     hypothesis_class: str = "structural",
+    sol_headroom_strict: bool = False,
     max_bytes: int = STRICT_MAX_DOSSIER_BYTES,
 ) -> dict[str, Any]:
     """Combine matched SASS/PTX analysis, matched profiler stalls/SOL, arch menu, and hard pre-gate into a <15 KB dossier."""
@@ -1663,6 +1825,8 @@ def build_dossier(
     wm_conflict_note = ""
     include_bare_head = False
     all_valid_aliases: set[str] = set()
+    all_verified_spellings: set[str] = set()
+    source_verified_links: list[tuple[str, str]] = []
     resolved_canonical_kernel = canonical_kernel_id(kernel_name)
     k_analysis: dict[str, Any] | None = None
     matched_km: dict[str, Any] | None = None
@@ -1684,6 +1848,8 @@ def build_dossier(
             )
             resolved_canonical_kernel = res["resolved_target"]
             all_valid_aliases = set(res["group_aliases"])
+            all_verified_spellings = set(res["verified_spellings"])
+            source_verified_links = list(res["source_verified_symbol_links"])
             include_bare_head = bool(res["include_head_match"])
             wm_ambiguous = bool(res["is_ambiguous"])
             wm_conflict_note = str(res["conflict_note"])
@@ -1707,11 +1873,14 @@ def build_dossier(
                 wm["target"] = resolved_canonical_kernel
                 wm["canonical_target"] = resolved_canonical_kernel
 
-            # Persist newly proven explicit aliases ONLY when resolution succeeded cleanly (never mutate on ambiguity!),
-            # binding each alias strictly to the matched row's own canonical identity (never upgrading a shortened head).
+            # Persist newly proven explicit aliases and SQLite/ELF-verified symbol bindings ONLY when resolution succeeded cleanly!
             if not wm_ambiguous and res["source_proven_alias_links"]:
                 for link_target, link_al in res["source_proven_alias_links"]:
                     if _merge_proven_alias_map(wm, link_target, [link_al]):
+                        dirty = True
+            if not wm_ambiguous and source_verified_links:
+                for v_sp, v_tgt in source_verified_links:
+                    if _merge_verified_symbol_map(wm, v_sp, v_tgt):
                         dirty = True
 
             if dirty:
@@ -1721,6 +1890,7 @@ def build_dossier(
                 wm,
                 target=resolved_canonical_kernel,
                 proven_aliases=sorted(all_valid_aliases),
+                verified_spellings=sorted(all_verified_spellings),
                 include_bare_head=include_bare_head,
             )
     except ValueError as exc:
@@ -1758,13 +1928,18 @@ def build_dossier(
     eff_overlap = overlap_ratio
     eff_app_e2e_share = e2e_share_pct
     eff_gpu_span_share: float | None = None
-    if eff_app_e2e_share is None and matched_tl is not None:
-        if tl_whole_app_e2e_established and matched_tl.get("exclusive_share_pct") is not None:
-            eff_app_e2e_share = matched_tl["exclusive_share_pct"]
-            eff_overlap = None
+    if matched_tl is not None:
+        if matched_tl.get("gpu_span_share_pct") is not None:
+            eff_gpu_span_share = matched_tl["gpu_span_share_pct"]
         elif tl_gpu_span_established and matched_tl.get("exclusive_share_pct") is not None:
             eff_gpu_span_share = matched_tl["exclusive_share_pct"]
-            eff_overlap = None
+        if eff_app_e2e_share is None and tl_whole_app_e2e_established:
+            if matched_tl.get("app_e2e_share_pct") is not None:
+                eff_app_e2e_share = matched_tl["app_e2e_share_pct"]
+                eff_overlap = None
+            elif matched_tl.get("exclusive_share_pct") is not None:
+                eff_app_e2e_share = matched_tl["exclusive_share_pct"]
+                eff_overlap = None
     eff_host_gap = host_gap_pct if host_gap_pct is not None else (tl.get("host_gap_pct") if (isinstance(tl, dict) and tl.get("ok") is not False) else None)
 
     if (
@@ -1804,6 +1979,7 @@ def build_dossier(
             gpu_span_share_pct=eff_gpu_span_share,
             overlap_ratio=eff_overlap,
             failed_structural_attempts=failed_attempts,
+            sol_headroom_strict=sol_headroom_strict,
             hypothesis_class=hypothesis_class,
         )
 
@@ -1833,10 +2009,15 @@ def build_dossier(
         max_heuristics_shown: int = 6,
         compact: bool = False,
     ) -> str:
-        if gate.get("share_scope") == "gpu_trace_span":
-            share_str = f"gpu_span_share=`{gate.get('gpu_span_share_pct')}`% (GPU-only trace span; app E2E unverified)"
-        elif gate.get("share_scope") == "application_e2e":
-            share_str = f"app_e2e_share=`{gate.get('e2e_share_pct')}`%"
+        if gate.get("share_scope") == "application_e2e":
+            diag_gpu = (
+                f" | gpu_span_share=`{gate.get('gpu_span_share_pct')}`% (diagnostic only)"
+                if gate.get("gpu_span_share_pct") is not None
+                else ""
+            )
+            share_str = f"app_e2e_share=`{gate.get('e2e_share_pct')}`%{diag_gpu}"
+        elif gate.get("share_scope") == "gpu_trace_span_diagnostic_only":
+            share_str = f"gpu_span_share=`{gate.get('gpu_span_share_pct')}`% (diagnostic only; does not authorize)"
         else:
             share_str = "gpu_span_share=`None` | app_e2e_share=`None`"
         md_lines: list[str] = [
@@ -1974,6 +2155,10 @@ def build_dossier(
         "kernel": kernel_name,
         "canonical_kernel": resolved_canonical_kernel,
         "proven_aliases": sorted(all_valid_aliases),
+        "verified_spellings": sorted(all_verified_spellings),
+        "verified_symbol_bindings": [
+            {"demangled_name": v_sp, "mangled_name": v_tgt} for v_sp, v_tgt in source_verified_links
+        ],
         "arch": norm_arch,
         "chip": chip_prof.chip_id if chip_prof else None,
         "gate": gate,

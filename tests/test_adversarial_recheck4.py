@@ -241,15 +241,18 @@ class TestRecheck4_P0_2_UnifiedIdentityAnonSpacesHistory(unittest.TestCase):
             self.assertFalse(d_split["ok"], "Cross-source split across foo(int*) and foo(float*) MUST NOT pass!")
             self.assertEqual(d_split["gate"]["status"], "BLOCK_AMBIGUOUS_KERNEL")
 
-            # Positive control: NCU has foo(int*) and Systems has _Z3fooPi -> SAME full identity -> PASSES!
+            # Positive control: NCU has foo(int*) (70% SOL => 30% headroom) and Systems has _Z3fooPi -> SAME full identity -> PASSES!
+            ncu_int_ok = parse_ncu_csv(f'{hdr}0,"void foo(int*)",sm__throughput.avg.pct_of_peak_sustained_elapsed,%,70\n')
             tl_int = parse_nsys_timeline('Start (ns),Duration (ns),Name\n0,50000,"_Z3fooPi"\n50000,50000,other\n')
             d_same = build_dossier(
                 kernel_name="foo",
-                profile={"ok": True, "kernel_metrics": ncu_int, "timeline": tl_int},
+                profile={"ok": True, "kernel_metrics": ncu_int_ok, "timeline": tl_int},
                 world_model_path=wm,
             )
             self.assertTrue(d_same["ok"], d_same)
             self.assertEqual(d_same["canonical_kernel"], "foo(int*)")
+            self.assertEqual(d_same["gate"]["gpu_span_share_pct"], 50.0)
+            self.assertFalse(d_same["gate"]["whole_application_e2e_established"])
 
             # 2. Attempt-history bypass: 2 failures on _Z3fooPi MUST block `_Z3fooPi`, `foo(int*)`, AND bare `foo`!
             wm_cap = Path(td) / "wm_cap.json"
