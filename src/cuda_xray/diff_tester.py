@@ -24,6 +24,7 @@ import os
 from pathlib import Path
 import random
 import re
+import shlex
 import shutil
 import struct
 import subprocess
@@ -580,7 +581,7 @@ def _cmd_tokens(raw_cmd: Any) -> list[str]:
     if raw_cmd is None:
         return []
     if isinstance(raw_cmd, str):
-        return raw_cmd.split()
+        return shlex.split(raw_cmd)
     return [str(t) for t in raw_cmd]
 
 
@@ -1009,8 +1010,10 @@ def _subprocess_variant_exec(
         except (ValueError, FileNotFoundError) as exc:
             return False, b"", None, str(exc)
 
+        child_env = os.environ.copy()
+        child_env["CUDA_DEVICE_ORDER"] = "PCI_BUS_ID"
         try:
-            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=120, check=False)
+            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=120, check=False, env=child_env)
         except (OSError, subprocess.SubprocessError) as exc:
             return False, b"", None, str(exc)
         if proc.returncode != 0:

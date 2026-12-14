@@ -3,8 +3,12 @@
 All confidence intervals and two-sided Student-t p-values are computed consistently in
 log-ratio space and then back-transformed to percentage speedups via `expm1(...) * 100`.
 No invalid/non-positive samples are silently dropped; paired comparisons require `n >= 2`
-matched positive finite observations. Supports Holm-Bonferroni multiplicity correction
-when selecting across multiple candidate variants.
+matched positive finite observations. Supports Holm-Bonferroni step-down multiplicity
+correction across multiple candidate variants (distinct from conservative Bonferroni
+simultaneous CIs at `alpha / m`).
+
+Full-precision unrounded floats are preserved in `*_exact` fields so downstream selection
+and `holm_bonferroni_adjust` never lose precision to display rounding.
 """
 from __future__ import annotations
 
@@ -227,15 +231,23 @@ def paired_speedup_stats(
             "candidate_median": None,
             "speedup_ratio": None,
             "speedup_pct": None,
+            "speedup_pct_exact": None,
             "geom_speedup_pct": None,
+            "geom_speedup_pct_exact": None,
             "mean_log_ratio": None,
+            "mean_log_ratio_exact": None,
             "se_log": None,
+            "se_log_exact": None,
             "drift_adjusted_se_log": None,
+            "drift_adjusted_se_log_exact": None,
             "df": 0.0,
             "alpha": float(alpha),
             "ci_low_pct": None,
+            "ci_low_pct_exact": None,
             "ci_high_pct": None,
+            "ci_high_pct_exact": None,
             "p_value": 1.0,
+            "p_value_exact": 1.0,
             "noise_floor_pct": float(min_noise_floor_pct),
             "statistically_significant": False,
         }
@@ -311,42 +323,59 @@ def paired_speedup_stats(
         "candidate_median": round(c_med_raw, 4),
         "speedup_ratio": round(speedup_ratio, 4),
         "speedup_pct": round(speedup_pct, 3),
+        "speedup_pct_exact": float(speedup_pct),
         "geom_speedup_pct": round(geom_speedup_pct, 3),
+        "geom_speedup_pct_exact": float(geom_speedup_pct),
         "mean_log_ratio": round(mean_lr, 6),
+        "mean_log_ratio_exact": float(mean_lr),
         "se_log": round(se_lr, 6),
+        "se_log_exact": float(se_lr),
         "drift_adjusted_se_log": round(adj_se_lr, 6),
+        "drift_adjusted_se_log_exact": float(adj_se_lr),
         "df": round(df, 2),
         "alpha": float(alpha),
         "t_stat": round(t_stat, 4) if math.isfinite(t_stat) else None,
         "ci_low_pct": round(ci_low_pct, 3),
+        "ci_low_pct_exact": float(ci_low_pct),
         "ci_high_pct": round(ci_high_pct, 3),
+        "ci_high_pct_exact": float(ci_high_pct),
         "p_value": round(p_val, 6),
+        "p_value_exact": float(p_val),
         "noise_floor_pct": round(eff_noise_pct, 3),
         "statistically_significant": bool(significant),
     }
 
 
 def holm_bonferroni_adjust(p_values: dict[str, float], *, alpha: float = 0.05) -> dict[str, dict[str, Any]]:
-    """Apply Holm-Bonferroni step-down multiplicity correction across candidate p-values."""
+    """Apply Holm-Bonferroni step-down multiplicity correction using full-precision floats internally.
+
+    Display keys (`raw_p_value`, `holm_adjusted_p_value`, `holm_alpha_threshold`) are rounded
+    for JSON readability; exact unrounded values are preserved in `*_exact` keys and used for
+    all step-down rejection comparisons.
+    """
     m = len(p_values)
     if m == 0:
         return {}
-    ordered = sorted(p_values.items(), key=lambda kv: float(kv[1]))
+    ordered = sorted(((k, float(v)) for k, v in p_values.items()), key=lambda kv: kv[1])
     out: dict[str, dict[str, Any]] = {}
     running_max = 0.0
     still_rejecting = True
-    for rank, (label, p) in enumerate(ordered):
+    eff_alpha = float(alpha)
+    for rank, (label, p_exact) in enumerate(ordered):
         factor = m - rank
-        p_adj = min(1.0, max(running_max, float(p) * factor))
+        p_adj = min(1.0, max(running_max, p_exact * factor))
         running_max = p_adj
-        threshold = float(alpha) / factor
-        rejected = still_rejecting and (float(p) < threshold)
+        threshold = eff_alpha / factor
+        rejected = still_rejecting and (p_exact < threshold)
         if not rejected:
             still_rejecting = False
         out[label] = {
-            "raw_p_value": round(float(p), 6),
+            "raw_p_value": round(p_exact, 6),
+            "raw_p_value_exact": p_exact,
             "holm_adjusted_p_value": round(p_adj, 6),
+            "holm_adjusted_p_value_exact": p_adj,
             "holm_alpha_threshold": round(threshold, 6),
+            "holm_alpha_threshold_exact": threshold,
             "holm_significant": bool(rejected),
         }
     return out

@@ -16,7 +16,6 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 from datetime import datetime, timezone
-import fcntl
 import hashlib
 import inspect
 import json
@@ -24,10 +23,16 @@ import math
 import os
 from pathlib import Path
 import secrets
+import shlex
 import statistics
 import subprocess
 import time
 from typing import Any, Callable, Iterator, Sequence
+
+try:
+    import fcntl  # type: ignore[import-not-found]
+except ImportError:
+    fcntl = None  # type: ignore[assignment]
 
 from .chip_profiles import ChipProfile, base_arch, normalize_arch, required_l2_flush_mib, resolve_chip_profile
 from .diff_tester import (
@@ -42,7 +47,9 @@ from .diff_tester import (
     validate_device_name,
     verify_diff_receipt,
 )
+from .gpu_guard import check_gpu_status
 from .stats import holm_bonferroni_adjust, paired_speedup_stats
+from .telemetry_collector import TelemetryCollector, ensure_pci_bus_id_env, resolve_binary_sha256
 from .toolchain import check_ab_toolchains
 
 PICK_SCHEMA = "cuda-xray-pick/3"
@@ -71,12 +78,35 @@ def _snapshot_file_sha256(path: Path) -> tuple[bool, str | None]:
 def _locked_cache(path: Path) -> Iterator[None]:
     path.parent.mkdir(parents=True, exist_ok=True)
     lock_file = path.with_suffix(path.suffix + ".lock")
-    with lock_file.open("a+", encoding="utf-8") as fh:
-        fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+    if fcntl is not None:
+        with lock_file.open("a+", encoding="utf-8") as fh:
+            fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+            try:
+                yield
+            finally:
+                fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+        return
+    # Cross-platform fallback (e.g. native Windows) using exclusive atomic lockfile creation.
+    deadline = time.monotonic() + 30.0
+    fd: int | None = None
+    while True:
         try:
-            yield
-        finally:
-            fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+            fd = os.open(str(lock_file), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+            os.write(fd, f"{os.getpid()}\n".encode("ascii"))
+            os.close(fd)
+            fd = None
+            break
+        except FileExistsError:
+            if time.monotonic() >= deadline:
+                raise TimeoutError(f"Timed out waiting for cache lockfile {lock_file}")
+            time.sleep(0.02)
+    try:
+        yield
+    finally:
+        try:
+            lock_file.unlink()
+        except OSError:
+            pass
 
 
 def load_pick_cache(cache_path: Path | str | None = None) -> dict[str, Any]:
@@ -303,11 +333,30 @@ def read_pick(
     return entry
 
 
-def build_palindromic_schedule(labels: Sequence[str], rounds: int) -> list[list[str]]:
-    """Build warm palindromic ABBA schedule per round: [V0..Vk-1, Vk-1..V0]."""
+def build_palindromic_schedule(
+    labels: Sequence[str],
+    rounds: int,
+    *,
+    rotate: bool = False,
+) -> list[list[str]]:
+    """Build warm palindromic ABBA schedule per round: [V0..Vk-1, Vk-1..V0].
+
+    When `rotate=True`, shifts the starting variant cyclically each round (`r % len(labels)`)
+    before forming the palindrome, balancing first-slot ordering effects across rounds while
+    preserving palindromic drift cancellation within every round.
+    """
     fwd = list(labels)
-    rev = list(reversed(fwd))
-    return [fwd + rev for _ in range(max(1, int(rounds)))]
+    n_rounds = max(1, int(rounds))
+    if not rotate or len(fwd) < 2:
+        rev = list(reversed(fwd))
+        return [fwd + rev for _ in range(n_rounds)]
+    sched: list[list[str]] = []
+    k = len(fwd)
+    for r_idx in range(n_rounds):
+        shift = r_idx % k
+        rot = fwd[shift:] + fwd[:shift]
+        sched.append(rot + list(reversed(rot)))
+    return sched
 
 
 def _subprocess_bench_exec(
@@ -325,7 +374,7 @@ def _subprocess_bench_exec(
     cmd_tmpl = variant.get("bench_cmd") or variant.get("cmd")
     if not cmd_tmpl:
         return {"ok": False, "error": f"variant {variant.get('label')!r} missing 'bench_cmd'"}
-    tokens = cmd_tmpl.split() if isinstance(cmd_tmpl, str) else [str(t) for t in cmd_tmpl]
+    tokens = shlex.split(cmd_tmpl) if isinstance(cmd_tmpl, str) else [str(t) for t in cmd_tmpl]
     l2_flush_bytes = int(l2_flush_mib) * 1024 * 1024
     subs = {
         "variant": str(variant.get("label", "")),
@@ -356,7 +405,7 @@ def _subprocess_bench_exec(
     except (ValueError, FileNotFoundError) as exc:
         return {"ok": False, "error": str(exc)}
 
-    child_env = os.environ.copy()
+    child_env = ensure_pci_bus_id_env(os.environ.copy())
     child_env["CUDA_XRAY_SLOT"] = slot_name
     if run_nonce:
         child_env["CUDA_XRAY_RUN_NONCE"] = run_nonce
@@ -518,7 +567,7 @@ def validate_slot_telemetry(
     invocation_end_s: float,
     require_raw_telemetry: bool = False,
 ) -> tuple[list[str], bool, dict[str, float] | None]:
-    """Shared strict CUDA UUID-matched, in-window raw telemetry reconciliation (used by `pick` and `synthetic-loop`).
+    """Shared strict CUDA UUID-matched, in-window raw telemetry reconciliation for `pick` slots.
 
     Validates:
       - `telemetry_device_uuid` matches `expected_device_uuid`
@@ -1047,10 +1096,25 @@ def run_pick(
     cache_path: Path | str | None = None,
     write_cache: bool = True,
     require_raw_telemetry: bool = False,
+    auto_telemetry: bool = False,
+    telemetry_collector: TelemetryCollector | None = None,
+    rotate_schedule: bool = False,
+    check_gpu_preflight: bool = False,
+    gpu_preflight_fn: Callable[[], dict[str, Any]] | None = None,
+    gpu_lock_path: Path | str | None = None,
     bench_fn: BenchExecFn | None = None,
     telemetry_fn: TelemetryFn | None = None,
 ) -> dict[str, Any]:
-    """Verify diff receipt, run warm palindromic ABBA with cold-L2 & drift guard, and persist per-SM winner."""
+    """Verify diff receipt, run warm palindromic ABBA with cold-L2 & drift guard, and persist per-SM winner.
+
+    Multi-candidate tie policy:
+      - `NO_WINNER` protects against ties or inconclusive margins *against baseline* (never defaults to
+        baseline and never writes cache).
+      - When two or more distinct candidates BOTH beat baseline with Bonferroni-adjusted CI exclusion
+        and Holm-Bonferroni step-down significance and tie in exact geometric speedup, the first
+        significant candidate in spec order is selected deterministically and all tied candidates are
+        recorded in `tied_candidates`.
+    """
     variants = list(spec.get("variants") or [])
     if len(variants) < 2:
         raise ValueError("pick spec requires at least 2 variants")
@@ -1070,8 +1134,18 @@ def run_pick(
     prov_variant_hashes: dict[str, str] | None = None
     prov_obs_dev: tuple[str, int, str] | None = None
     prov_run_nonce: str | None = None
+    owned_collector: TelemetryCollector | None = None
+
+    def _stop_owned_collector() -> None:
+        nonlocal owned_collector
+        if owned_collector is not None:
+            try:
+                owned_collector.stop()
+            finally:
+                owned_collector = None
 
     def _finalize(payload: dict[str, Any]) -> dict[str, Any]:
+        _stop_owned_collector()
         c_after_exists, c_after_sha = _snapshot_file_sha256(eff_cache_path)
         out = dict(payload)
         if prov_manifest_sha256 is not None:
@@ -1398,6 +1472,50 @@ def run_pick(
 
     observed_cross_slot_hashes: dict[str, str] = {}
 
+    # 3b. Optional GPU contention & lockfile preflight before warmup
+    gpu_preflight_res: dict[str, Any] | None = None
+    if check_gpu_preflight or gpu_preflight_fn is not None:
+        if gpu_preflight_fn is not None:
+            gpu_preflight_res = dict(gpu_preflight_fn())
+        else:
+            gpu_preflight_res = check_gpu_status(
+                device_index=r_didx,
+                device_uuid=r_duuid,
+                lock_path=gpu_lock_path,
+            )
+        if not gpu_preflight_res.get("safe_to_benchmark", False):
+            return _finalize({
+                "schema": PICK_SCHEMA,
+                "ok": False,
+                "status": "REFUSED_GPU_BUSY",
+                "spec_id": spec_id,
+                "sm_arch": norm_sm,
+                "gpu_preflight": gpu_preflight_res,
+                "errors": list(gpu_preflight_res.get("reasons") or ["GPU busy or locked before benchmark"]),
+            })
+
+    # 3c. Optional built-in continuous telemetry collector (NVML ctypes / streaming nvidia-smi)
+    eff_collector: TelemetryCollector | None = telemetry_collector
+    use_auto_telem = bool(auto_telemetry or eff_collector is not None)
+    if eff_collector is None and auto_telemetry:
+        owned_collector = TelemetryCollector(
+            device_uuid=r_duuid,
+            device_index=r_didx,
+            poll_interval_ms=5,
+            backend="auto",
+        )
+        owned_collector.start()
+        eff_collector = owned_collector
+
+    def _maybe_attach_binary_sha256(lbl_name: str, slot_res: dict[str, Any]) -> None:
+        if not use_auto_telem or slot_res.get("binary_sha256") is not None:
+            return
+        v_bin = by_label[lbl_name].get("binary") or by_label[lbl_name].get("cubin") or by_label[lbl_name].get("source")
+        if v_bin:
+            resolved_sha, sha_err = resolve_binary_sha256(v_bin)
+            if sha_err is None and resolved_sha is not None:
+                slot_res["binary_sha256"] = resolved_sha
+
     # 4. Warmup phase (every warmup slot gets its own fresh per-slot nonce, verified diff expectations,
     #    and strict identity/binary/device/tensor-hash validation BEFORE advancing to timed rounds!)
     req_warmup = max(1, int(warmup))
@@ -1413,6 +1531,8 @@ def run_pick(
                 exp_subs=w_subs, exp_env=w_env,
             )
             w_end_s = time.time()
+            if isinstance(res, dict) and res.get("ok") is True:
+                _maybe_attach_binary_sha256(lbl, res)
             w_rec: dict[str, Any] = {
                 "slot": w_slot,
                 "run_nonce": w_nonce,
@@ -1500,7 +1620,7 @@ def run_pick(
     # 5. Timed warm palindromic ABBA rounds with per-slot nonce, full device UUID/ordinal identity,
     #    positive non-overlapping measurement intervals contained within controller invocation,
     #    complete in-window UUID telemetry acquisition, raw-sample-only medians, and actual L2 verification
-    schedule = build_palindromic_schedule(labels, rounds)
+    schedule = build_palindromic_schedule(labels, rounds, rotate=rotate_schedule)
     execution_order: list[str] = []
     raw_samples: list[dict[str, Any]] = []
     per_round_variant_us: dict[str, list[float]] = {lbl: [] for lbl in labels}
@@ -1525,16 +1645,35 @@ def run_pick(
                 exp_subs=s_subs, exp_env=s_env,
             )
             inv_end_s = time.time()
+            if isinstance(res, dict) and res.get("ok") is True:
+                _maybe_attach_binary_sha256(lbl, res)
             if telemetry_fn is not None:
                 telem = telemetry_fn(slot) or {}
                 for tk in (
                     "clock_sm_mhz", "clock_mem_mhz", "power_w", "temp_c",
                     "telemetry_device_uuid", "telemetry_sample_intervals_s",
                     "telemetry_timestamps_s", "telemetry_timestamp_s",
-                    "telemetry_samples", "telemetry",
+                    "telemetry_samples", "telemetry_sample_count", "telemetry",
                 ):
                     if res.get(tk) is None and telem.get(tk) is not None:
                         res[tk] = telem[tk]
+            if eff_collector is not None and isinstance(res, dict) and res.get("ok") is True:
+                has_existing_raw = (
+                    isinstance(res.get("telemetry_samples"), list)
+                    and len(res["telemetry_samples"]) > 0
+                )
+                if not has_existing_raw:
+                    m_s = _finite_pos(res.get("measurement_start_s"))
+                    m_e = _finite_pos(res.get("measurement_end_s"))
+                    auto_payload = eff_collector.build_slot_payload(
+                        measurement_start_s=m_s,
+                        measurement_end_s=m_e,
+                        device_uuid=str(res.get("device_uuid") or r_duuid),
+                    )
+                    if auto_payload is not None:
+                        for tk, tv in auto_payload.items():
+                            if res.get(tk) is None and tv is not None:
+                                res[tk] = tv
 
             (
                 slot_errs,
@@ -1819,12 +1958,14 @@ def run_pick(
             "errors": list(drift["violations"]),
         })
 
-    # 7. Exact log-space paired Student-t CIs + Holm-Bonferroni multiplicity correction across candidates
+    # 7. Exact log-space paired Student-t CIs + Holm-Bonferroni step-down multiplicity correction across candidates.
+    #    All internal p-value and speedup-margin comparisons use full-precision unrounded floats (`*_exact`);
+    #    simultaneous CIs use conservative Bonferroni alpha (`alpha / m`), while FWER p-value testing uses
+    #    step-down Holm-Bonferroni at family-wise `alpha`.
     base_rounds = per_round_variant_us[base_label]
     comparisons: dict[str, dict[str, Any]] = {}
     cand_pvals: dict[str, float] = {}
     m_cands = len(labels) - 1
-    # Adjust CI alpha by Bonferroni (alpha / m) so CI exclusion is conservative for multiple arms
     eff_alpha = float(alpha) / max(1, m_cands)
 
     for lbl in labels[1:]:
@@ -1837,23 +1978,31 @@ def run_pick(
             min_pairs=2,
         )
         comparisons[lbl] = st
-        cand_pvals[lbl] = float(st["p_value"])
+        cand_pvals[lbl] = float(st["p_value_exact"] if st.get("p_value_exact") is not None else st["p_value"])
 
     holm = holm_bonferroni_adjust(cand_pvals, alpha=alpha)
     winner_label: str | None = None
     winner_stats: dict[str, Any] | None = None
     best_speedup = 0.0
+    tied_candidates: list[str] = []
+    _tie_eps = 1e-9
 
     for lbl in labels[1:]:
         st = comparisons[lbl]
         st["holm"] = holm[lbl]
         is_sig = bool(st["ok"] and st["statistically_significant"] and holm[lbl]["holm_significant"])
         st["multiplicity_adjusted_significant"] = is_sig
-        sp = float(st["geom_speedup_pct"] or 0.0)
-        if is_sig and sp > max(best_speedup, float(min_speedup_pct)):
+        sp_raw = st.get("geom_speedup_pct_exact")
+        sp = float(sp_raw if sp_raw is not None else (st.get("geom_speedup_pct") or 0.0))
+        if not is_sig or sp <= float(min_speedup_pct):
+            continue
+        if winner_label is None or sp > best_speedup + _tie_eps:
             best_speedup = sp
             winner_label = lbl
             winner_stats = st
+            tied_candidates = [lbl]
+        elif abs(sp - best_speedup) <= _tie_eps:
+            tied_candidates.append(lbl)
 
     # 8. Re-verify receipt & on-disk artifacts RIGHT BEFORE finalizing decision or saving cache (TOCTOU guard!)
     re_ok, re_errs = verify_diff_receipt(receipt_obj, spec=spec, device=device, require_pick_eligible=True)
@@ -1983,11 +2132,14 @@ def run_pick(
         "warmup_count": len(warmup_runs),
         "warmup_runs": warmup_runs,
         "rounds": len(schedule),
+        "rotate_schedule": bool(rotate_schedule),
         "execution_order": execution_order,
         "raw_samples": raw_samples,
         "drift": drift,
         "per_round_variant_us": {k: [round(x, 4) for x in v] for k, v in per_round_variant_us.items()},
         "comparisons": comparisons,
+        "tie_policy": "first_in_spec_order_among_significant_winners",
+        "tied_candidates": list(tied_candidates) if len(tied_candidates) > 1 else [],
         "winner_label": winner_label,
         "winner_binary_sha256": winner_sha,
         "winner_stats": winner_stats,
