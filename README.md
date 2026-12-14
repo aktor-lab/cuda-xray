@@ -1,3 +1,5 @@
+![cuda-xray — GPU Architecture & Memory-Hierarchy Micro-Benchmarker for NVIDIA Ampere, Ada & Blackwell](docs/assets/cuda-xray-banner.png)
+
 # CUDA X-Ray (`cuda-xray`)
 
 **Make NVIDIA CUDA kernels faster with zero-dependency offline compiler forensics, Nsight profiling, dual-canary differential verification, and warm palindromic ABBA variant selection.**
