@@ -35,8 +35,9 @@ from .toolchain import discover_ncu, discover_nsys
 
 SCHEMA = "cuda-xray-profile/1"
 APP_WALL_RECEIPT_SCHEMA = "cuda-xray-app-wall-receipt/1"
-APP_WALL_EPOCH_MONOTONIC_TOLERANCE_MS = 25.0
-APP_WALL_ACTIVITY_WINDOW_TOLERANCE_S = 0.025
+APP_WALL_EPOCH_MONOTONIC_TOLERANCE_MS = 5.0
+APP_WALL_ACTIVITY_WINDOW_TOLERANCE_S = 0.001
+APP_WALL_LAUNCH_TOLERANCE_S = 0.0001
 SubprocFn = Callable[[list[str]], "tuple[int, str, str]"]
 
 
@@ -1375,9 +1376,19 @@ def parse_nsys_sqlite(
                 "total_us": 0.0,
                 "exclusive_us": 0.0,
                 "overlap_us": 0.0,
+                "first_start_ns": st_ns,
+                "last_end_ns": en_ns,
+                "calls_in_window": None,
+                "calls_outside_window": None,
+                "calls_disjoint_window": None,
+                "all_launches_in_child_window": None,
             })
             grec["calls"] += 1
             grec["total_us"] += dur_us
+            if st_ns < int(grec["first_start_ns"]):
+                grec["first_start_ns"] = st_ns
+            if en_ns > int(grec["last_end_ns"]):
+                grec["last_end_ns"] = en_ns
 
         # Include CUDA memcpy / memset activity tables so GPU span matches cuda_gpu_trace CSV!
         for mem_tbl, label in (("CUPTI_ACTIVITY_KIND_MEMCPY", "[CUDA memcpy]"), ("CUPTI_ACTIVITY_KIND_MEMSET", "[CUDA memset]")):
@@ -1531,9 +1542,14 @@ def parse_nsys_sqlite(
                 f"observed_device_uuids={observed_device_uuids})."
             )
 
-        # Verify ALL observed child activity (kernels, memcpy/memset, runtime API) is genuinely contained
-        # within the child receipt window: NEVER accept disjoint intervals, and enforce small justified
-        # local-host clock-quantization/CUPTI flush tolerance (APP_WALL_ACTIVITY_WINDOW_TOLERANCE_S = 25 ms)!
+        # Verify EVERY credited child kernel launch (per geometry!) AND all child CUDA activity
+        # is genuinely contained within the child receipt window [rec_t0, rec_t1]:
+        #   - ZERO tolerance for disjoint intervals or disjoint launches (an overlapping companion
+        #     can NEVER rescue a disjoint or partially out-of-window target geometry!).
+        #   - Every credited child kernel launch must lie within [rec_t0 - APP_WALL_LAUNCH_TOLERANCE_S,
+        #     rec_t1 + APP_WALL_LAUNCH_TOLERANCE_S] (+/-0.1 ms local-host clock-serialization precision).
+        #   - Combined child CUDA activity (runtime API / memcpy / memset / kernels) must lie within
+        #     [rec_t0 - APP_WALL_ACTIVITY_WINDOW_TOLERANCE_S, rec_t1 + APP_WALL_ACTIVITY_WINDOW_TOLERANCE_S] (+/-1.0 ms).
         rec_t0 = float(verified_receipt["external_launch_epoch_s"])
         rec_t1 = float(verified_receipt["external_exit_epoch_s"])
         child_kern_min_ns = min(int(e["start_ns"]) for e in child_kernel_events)
@@ -1566,7 +1582,63 @@ def parse_nsys_sqlite(
                 f"does not overlap app_wall_receipt window [{rec_t0:.6f}, {rec_t1:.6f}]."
             )
 
-        # 2. Enforce strict containment within small documented clock tolerance (+/- 25 ms)!
+        # 2. Validate EVERY individual credited child kernel launch per geometry against [rec_t0, rec_t1]!
+        geom_window_violations: list[str] = []
+        for gmap in geom_by_key.values():
+            for grec in gmap.values():
+                if grec.get("pid") == rec_pid and _norm_cuda_uuid_key(grec.get("device_uuid")) == rec_uuid_norm:
+                    grec["calls_in_window"] = 0
+                    grec["calls_outside_window"] = 0
+                    grec["calls_disjoint_window"] = 0
+                    grec["all_launches_in_child_window"] = False
+
+        for ev in child_kernel_events:
+            ev_s0 = session_start_epoch_s + (int(ev["start_ns"]) / 1e9)
+            ev_s1 = session_start_epoch_s + (int(ev["end_ns"]) / 1e9)
+            is_disjoint_ev = (ev_s1 <= rec_t0) or (ev_s0 >= rec_t1)
+            is_outside_ev = (
+                is_disjoint_ev
+                or (ev_s0 < rec_t0 - APP_WALL_LAUNCH_TOLERANCE_S)
+                or (ev_s1 > rec_t1 + APP_WALL_LAUNCH_TOLERANCE_S)
+            )
+            gk_pair = ev.get("geom_key")
+            if gk_pair is not None:
+                gk_k, gk_g = gk_pair
+                grec = geom_by_key[gk_k][gk_g]
+                if is_disjoint_ev:
+                    grec["calls_disjoint_window"] = int(grec["calls_disjoint_window"] or 0) + 1
+                if is_outside_ev:
+                    grec["calls_outside_window"] = int(grec["calls_outside_window"] or 0) + 1
+                else:
+                    grec["calls_in_window"] = int(grec["calls_in_window"] or 0) + 1
+
+        for kkey_chk, gmap in geom_by_key.items():
+            for grec in gmap.values():
+                if grec.get("pid") == rec_pid and _norm_cuda_uuid_key(grec.get("device_uuid")) == rec_uuid_norm:
+                    g_s0 = session_start_epoch_s + (int(grec["first_start_ns"]) / 1e9)
+                    g_s1 = session_start_epoch_s + (int(grec["last_end_ns"]) / 1e9)
+                    c_in = int(grec["calls_in_window"] or 0)
+                    c_out = int(grec["calls_outside_window"] or 0)
+                    c_disj = int(grec["calls_disjoint_window"] or 0)
+                    c_tot = int(grec["calls"])
+                    grec["all_launches_in_child_window"] = (
+                        c_out == 0 and c_disj == 0 and c_in == c_tot and c_tot > 0
+                        and g_s1 > rec_t0 and g_s0 < rec_t1
+                    )
+                    if not grec["all_launches_in_child_window"]:
+                        geom_window_violations.append(
+                            f"{kkey_chk} grid={grec['grid']} block={grec['block']} "
+                            f"calls={c_tot} (in_window={c_in}, outside={c_out}, disjoint={c_disj}) "
+                            f"span=[{g_s0:.6f}, {g_s1:.6f}] vs receipt=[{rec_t0:.6f}, {rec_t1:.6f}]"
+                        )
+        if geom_window_violations:
+            raise ValueError(
+                "Conflicting provenance: credited child kernel launches fall outside or are disjoint from "
+                f"app_wall_receipt window (+/- {APP_WALL_LAUNCH_TOLERANCE_S * 1000.0:.2f} ms launch tolerance): "
+                + "; ".join(geom_window_violations[:4])
+            )
+
+        # 3. Enforce strict combined child activity containment within small documented clock tolerance (+/- 1.0 ms)!
         if (
             child_abs_start_s < rec_t0 - APP_WALL_ACTIVITY_WINDOW_TOLERANCE_S
             or child_abs_end_s > rec_t1 + APP_WALL_ACTIVITY_WINDOW_TOLERANCE_S
@@ -1642,6 +1714,7 @@ def parse_nsys_sqlite(
             tl["attributed_child_pid"] = rec_pid
             tl["attributed_device_uuid"] = rec_uuid_norm
             tl["provenance_window_tolerance_s"] = APP_WALL_ACTIVITY_WINDOW_TOLERANCE_S
+            tl["provenance_launch_tolerance_s"] = APP_WALL_LAUNCH_TOLERANCE_S
             tl["app_wall_receipt_summary"] = {
                 "run_id": verified_receipt.get("run_id"),
                 "child_workload": verified_receipt.get("child_workload"),
@@ -1751,6 +1824,16 @@ def parse_nsys_sqlite(
             gtot = float(g["total_us"])
             gexcl = float(g["exclusive_us"])
             gov = float(g["overlap_us"])
+            g_first_epoch = (
+                (session_start_epoch_s + (int(g["first_start_ns"]) / 1e9))
+                if (session_start_epoch_s is not None and g.get("first_start_ns") is not None)
+                else None
+            )
+            g_last_epoch = (
+                (session_start_epoch_s + (int(g["last_end_ns"]) / 1e9))
+                if (session_start_epoch_s is not None and g.get("last_end_ns") is not None)
+                else None
+            )
             geoms.append({
                 "grid": g["grid"],
                 "block": g["block"],
@@ -1761,6 +1844,12 @@ def parse_nsys_sqlite(
                 "dynamic_shared_mem_bytes": g["dynamic_shared_mem_bytes"],
                 "shared_mem_bytes": g["shared_mem_bytes"],
                 "calls": g["calls"],
+                "calls_in_window": g.get("calls_in_window"),
+                "calls_outside_window": g.get("calls_outside_window"),
+                "calls_disjoint_window": g.get("calls_disjoint_window"),
+                "all_launches_in_child_window": g.get("all_launches_in_child_window"),
+                "first_start_epoch_s": g_first_epoch,
+                "last_end_epoch_s": g_last_epoch,
                 "total_us": round(gtot, 3),
                 "exclusive_us": round(gexcl, 3),
                 "overlap_us": round(gov, 3),
@@ -2017,69 +2106,147 @@ def classify_ncu_probe_output(
     stderr_text: str,
     expected_kernel: str | None = None,
 ) -> dict[str, Any]:
-    """Strictly classify an Nsight Compute probe outcome without ever discarding metrics or vetoes.
+    """Strictly classify an Nsight Compute probe outcome across BOTH stdout and stderr streams.
+
+    Never discards metrics/SOL vetoes (whether emitted on stdout OR stderr) and never treats
+    competing errors (e.g., invalid CLI option rc=29 + historical warning) as counter denial.
 
     Returns `{classification, ok_to_proceed, use_ncu_csv, reason, kernel_count}` where classification is one of:
-      - `USABLE`: rc==0, valid parsed metric rows, exact expected_kernel matched, zero ERR_NVGPUCTRPERM contradiction.
-      - `PERM_DENIED`: genuine counter permission denial diagnostic (`==ERROR== ... ERR_NVGPUCTRPERM` or nonzero rc
-        with `ERR_NVGPUCTRPERM` in stderr) AND zero metric rows / headers emitted.
-      - `FAIL_CONTRADICTORY_OUTPUT`: mentions `ERR_NVGPUCTRPERM` alongside metric rows/headers (never discards veto!).
-      - `FAIL_PARTIAL_ERROR`: nonzero rc alongside metric rows/headers.
-      - `FAIL_ERROR`: non-permission error (e.g., unrecognized CLI option rc=29).
+      - `USABLE`: rc==0, valid parsed stdout metric rows matching `expected_kernel`, zero stderr metrics,
+        zero ERR_NVGPUCTRPERM mention, and zero competing errors.
+      - `PERM_DENIED`: genuine specific `==ERROR== ... ERR_NVGPUCTRPERM` diagnostic (NEVER warning-only!),
+        ZERO metric rows/headers/tokens on BOTH stdout and stderr, and ZERO competing errors on EITHER stream.
+      - `FAIL_CONTRADICTORY_OUTPUT`: metrics/headers on either stream alongside ERR_NVGPUCTRPERM, metrics on
+        stderr, or ERR_NVGPUCTRPERM combined with competing non-permission errors.
+      - `FAIL_PARTIAL_ERROR`: nonzero rc alongside metric rows/headers on either stream.
+      - `FAIL_ERROR`: non-permission error or warning-only ERR_NVGPUCTRPERM without specific `==ERROR==` denial.
       - `FAIL_EMPTY`: rc==0 with no kernels profiled / zero metric rows.
-      - `FAIL_UNMATCHED`: valid CSV rows emitted, but none matched `expected_kernel`.
+      - `FAIL_UNMATCHED`: valid stdout CSV rows emitted, but none matched `expected_kernel`.
     """
     rc = int(returncode)
     csv_s = csv_text or ""
     err_s = stderr_text or ""
     comb = csv_s + "\n" + err_s
 
-    parsed = parse_ncu_csv(csv_s) if csv_s.strip() else {"ok": False, "kernels": []}
-    parsed_kernels = list(parsed.get("kernels") or [])
-    has_metric_rows = len(parsed_kernels) > 0
-    has_csv_header = "Metric Name" in csv_s
-    mentions_perm = "ERR_NVGPUCTRPERM" in comb
-    has_actual_denial_diag = bool(
-        re.search(r"==ERROR==[^\n]*ERR_NVGPUCTRPERM", comb)
-        or (rc != 0 and "ERR_NVGPUCTRPERM" in err_s)
-    )
+    parsed_out = parse_ncu_csv(csv_s) if csv_s.strip() else {"ok": False, "kernels": []}
+    parsed_err = parse_ncu_csv(err_s) if err_s.strip() else {"ok": False, "kernels": []}
+    stdout_kernels = list(parsed_out.get("kernels") or [])
+    stderr_kernels = list(parsed_err.get("kernels") or [])
+    has_stdout_metrics = len(stdout_kernels) > 0
+    has_stderr_metrics = len(stderr_kernels) > 0
+    has_any_metrics = has_stdout_metrics or has_stderr_metrics
 
-    if (has_metric_rows or has_csv_header) and mentions_perm:
+    metric_token_re = re.compile(
+        r'(?i)(?:"Metric Name"|Metric Name\s*,|"Metric Value"|Metric Value\s*,|'
+        r'gpu__compute_memory_throughput|dram__throughput|sm__throughput|gpu__time_duration|'
+        r'sm__warps_active|lts__t_sector_hit_rate|l1tex__t_sector_hit_rate)'
+    )
+    has_stdout_metric_tokens = bool(metric_token_re.search(csv_s))
+    has_stderr_metric_tokens = bool(metric_token_re.search(err_s))
+    has_any_metric_tokens = has_stdout_metric_tokens or has_stderr_metric_tokens
+
+    mentions_perm = bool(re.search(r"\bERR_NVGPUCTRPERM\b", comb))
+
+    competing_token_re = re.compile(
+        r"(?i)(?:unknown option|unrecognized option|invalid option|invalid argument|"
+        r"usage:\s*ncu|command not found|no such file or directory|failed to launch|"
+        r"segmentation fault|aborted|error parsing|unknown metric|invalid metric|"
+        r"cuda error|err_nvgpuctr(?!perm)\w*)"
+    )
+    benign_perm_trailer_re = re.compile(
+        r"(?i)^\s*==ERROR==\s*(?:"
+        r"failed to profile|"
+        r"the user does not have permission to access nvidia gpu performance counters|"
+        r"returned:|"
+        r"the application returned an error code"
+        r")"
+    )
+    specific_perm_error_re = re.compile(r"^\s*==ERROR==[^\n]*\bERR_NVGPUCTRPERM\b")
+
+    error_lines: list[str] = []
+    specific_perm_error_lines: list[str] = []
+    competing_errors: list[str] = []
+    for raw_ln in comb.splitlines():
+        ln = raw_ln.strip()
+        if not ln:
+            continue
+        if "==ERROR==" in ln:
+            error_lines.append(ln)
+            if specific_perm_error_re.match(ln) and not competing_token_re.search(ln):
+                specific_perm_error_lines.append(ln)
+            elif benign_perm_trailer_re.match(ln) and not competing_token_re.search(ln):
+                pass
+            else:
+                competing_errors.append(ln)
+        elif competing_token_re.search(ln):
+            competing_errors.append(ln)
+
+    has_specific_perm_error = len(specific_perm_error_lines) > 0
+    if not has_specific_perm_error:
+        for ln in error_lines:
+            if ln not in competing_errors:
+                competing_errors.append(ln)
+
+    if (has_any_metrics or has_any_metric_tokens) and mentions_perm:
         return {
             "classification": "FAIL_CONTRADICTORY_OUTPUT",
             "ok_to_proceed": False,
             "use_ncu_csv": False,
-            "kernel_count": len(parsed_kernels),
+            "kernel_count": len(stdout_kernels) + len(stderr_kernels),
             "reason": (
-                "Contradictory NCU output: ERR_NVGPUCTRPERM mentioned alongside CSV metric output; "
+                "Contradictory NCU output: ERR_NVGPUCTRPERM mentioned alongside CSV/metric evidence "
+                f"(stdout_kernels={len(stdout_kernels)}, stderr_kernels={len(stderr_kernels)}); "
                 "refusing to discard metrics/SOL veto or treat as counter permission denial."
             ),
         }
-    if rc != 0 and (has_metric_rows or has_csv_header):
+    if has_stderr_metrics or has_stderr_metric_tokens:
+        return {
+            "classification": "FAIL_CONTRADICTORY_OUTPUT",
+            "ok_to_proceed": False,
+            "use_ncu_csv": False,
+            "kernel_count": len(stdout_kernels) + len(stderr_kernels),
+            "reason": (
+                "Contradictory NCU output: metric rows/headers appeared on stderr "
+                f"(stderr_kernels={len(stderr_kernels)}); refusing to ignore stderr metric diagnostics."
+            ),
+        }
+    if rc != 0 and (has_stdout_metrics or has_stdout_metric_tokens):
         return {
             "classification": "FAIL_PARTIAL_ERROR",
             "ok_to_proceed": False,
             "use_ncu_csv": False,
-            "kernel_count": len(parsed_kernels),
+            "kernel_count": len(stdout_kernels),
             "reason": f"NCU exited rc={rc} while emitting partial CSV rows; refusing partial counters.",
         }
-    if has_actual_denial_diag and not has_metric_rows and not has_csv_header:
+    if mentions_perm and competing_errors:
+        return {
+            "classification": "FAIL_CONTRADICTORY_OUTPUT",
+            "ok_to_proceed": False,
+            "use_ncu_csv": False,
+            "kernel_count": 0,
+            "reason": (
+                f"Contradictory NCU diagnostics (rc={rc}): ERR_NVGPUCTRPERM mentioned alongside competing "
+                f"error(s): {competing_errors[0][:200]}; refusing to treat as pure counter denial."
+            ),
+        }
+    if has_specific_perm_error and not competing_errors and not has_any_metrics and not has_any_metric_tokens:
         return {
             "classification": "PERM_DENIED",
             "ok_to_proceed": True,
             "use_ncu_csv": False,
             "kernel_count": 0,
-            "reason": "Genuine ERR_NVGPUCTRPERM counter permission denial with zero metrics emitted.",
+            "reason": "Genuine specific ==ERROR== ERR_NVGPUCTRPERM counter permission denial with zero metrics and zero competing errors.",
         }
-    if rc != 0:
+    if rc != 0 or competing_errors or error_lines:
+        detail = (competing_errors[0] if competing_errors else (error_lines[0] if error_lines else err_s.strip()))[:240]
         return {
             "classification": "FAIL_ERROR",
             "ok_to_proceed": False,
             "use_ncu_csv": False,
             "kernel_count": 0,
-            "reason": f"NCU failed with non-permission error rc={rc}: {err_s.strip()[:240]}",
+            "reason": f"NCU failed without clean specific permission denial (rc={rc}): {detail}",
         }
-    if not has_metric_rows or "No kernels were profiled" in comb:
+    if not has_stdout_metrics or "No kernels were profiled" in comb:
         return {
             "classification": "FAIL_EMPTY",
             "ok_to_proceed": False,
@@ -2087,20 +2254,28 @@ def classify_ncu_probe_output(
             "kernel_count": 0,
             "reason": "NCU exited rc=0 but profiled no kernels / emitted no metric CSV rows.",
         }
+    if mentions_perm:
+        return {
+            "classification": "FAIL_CONTRADICTORY_OUTPUT",
+            "ok_to_proceed": False,
+            "use_ncu_csv": False,
+            "kernel_count": len(stdout_kernels),
+            "reason": "Contradictory NCU output: ERR_NVGPUCTRPERM mentioned alongside rc=0 metric rows.",
+        }
     if expected_kernel:
-        matched_names = [str(k.get("kernel") or "") for k in parsed_kernels]
+        matched_names = [str(k.get("kernel") or "") for k in stdout_kernels]
         if expected_kernel not in matched_names:
             return {
                 "classification": "FAIL_UNMATCHED",
                 "ok_to_proceed": False,
                 "use_ncu_csv": False,
-                "kernel_count": len(parsed_kernels),
+                "kernel_count": len(stdout_kernels),
                 "reason": f"NCU CSV did not contain pinned kernel {expected_kernel!r}; observed {matched_names[:4]!r}.",
             }
     return {
         "classification": "USABLE",
         "ok_to_proceed": True,
         "use_ncu_csv": True,
-        "kernel_count": len(parsed_kernels),
-        "reason": f"NCU collected {len(parsed_kernels)} matched kernel metric row(s).",
+        "kernel_count": len(stdout_kernels),
+        "reason": f"NCU collected {len(stdout_kernels)} matched kernel metric row(s).",
     }

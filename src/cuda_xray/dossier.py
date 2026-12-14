@@ -2129,6 +2129,61 @@ def build_dossier(
                 if g_excl is None or isinstance(g_excl, bool) or not isinstance(g_excl, (int, float)) or float(g_excl) < 0.0:
                     e2e_evidence_errors.append(f"Required geometry ({role}) lacks exclusive_us attribution; refusing summed total_us.")
                     continue
+                if prov_bound:
+                    rec_sum = tl.get("app_wall_receipt_summary") if isinstance(tl.get("app_wall_receipt_summary"), dict) else {}
+                    r_t0 = rec_sum.get("external_launch_epoch_s")
+                    r_t1 = rec_sum.get("external_exit_epoch_s")
+                    launch_tol_s = float(tl.get("provenance_launch_tolerance_s") or 0.0001)
+                    if (
+                        isinstance(r_t0, bool) or not isinstance(r_t0, (int, float))
+                        or isinstance(r_t1, bool) or not isinstance(r_t1, (int, float))
+                        or float(r_t1) <= float(r_t0)
+                    ):
+                        e2e_evidence_errors.append(
+                            f"Required geometry ({role}) cannot verify per-launch containment: missing valid app_wall_receipt_summary window."
+                        )
+                        continue
+                    g_s0 = mg.get("first_start_epoch_s")
+                    g_s1 = mg.get("last_end_epoch_s")
+                    c_tot = int(mg.get("calls") or 0)
+                    c_in = mg.get("calls_in_window")
+                    c_out = mg.get("calls_outside_window")
+                    c_disj = mg.get("calls_disjoint_window")
+                    all_in = mg.get("all_launches_in_child_window")
+                    if (
+                        all_in is not True
+                        or isinstance(c_in, bool) or c_in != c_tot or c_tot <= 0
+                        or isinstance(c_out, bool) or c_out != 0
+                        or isinstance(c_disj, bool) or c_disj != 0
+                        or isinstance(g_s0, bool) or not isinstance(g_s0, (int, float))
+                        or isinstance(g_s1, bool) or not isinstance(g_s1, (int, float))
+                        or float(g_s1) <= float(g_s0)
+                    ):
+                        e2e_evidence_errors.append(
+                            f"Required geometry ({role}, grid={mg.get('grid')}) failed per-launch child-window verification "
+                            f"(all_in={all_in!r}, calls={c_tot}, in_window={c_in!r}, outside={c_out!r}, disjoint={c_disj!r})."
+                        )
+                        continue
+                    r_t0_f, r_t1_f = float(r_t0), float(r_t1)
+                    g_s0_f, g_s1_f = float(g_s0), float(g_s1)
+                    if g_s1_f <= r_t0_f or g_s0_f >= r_t1_f:
+                        e2e_evidence_errors.append(
+                            f"Required geometry ({role}, grid={mg.get('grid')}) is disjoint from child receipt window "
+                            f"[{r_t0_f:.6f}, {r_t1_f:.6f}] (geometry span [{g_s0_f:.6f}, {g_s1_f:.6f}])."
+                        )
+                        continue
+                    if g_s0_f < r_t0_f - launch_tol_s or g_s1_f > r_t1_f + launch_tol_s:
+                        e2e_evidence_errors.append(
+                            f"Required geometry ({role}, grid={mg.get('grid')}) span [{g_s0_f:.6f}, {g_s1_f:.6f}] "
+                            f"extends outside child receipt window [{r_t0_f:.6f}, {r_t1_f:.6f}] (+/- {launch_tol_s * 1000.0:.2f} ms)."
+                        )
+                        continue
+                    if float(g_excl) > (r_t1_f - r_t0_f) * 1e6 + 100.0 or float(g_excl) > (g_s1_f - g_s0_f) * 1e6 + 100.0:
+                        e2e_evidence_errors.append(
+                            f"Required geometry ({role}, grid={mg.get('grid')}) exclusive_us={float(g_excl):.3f} "
+                            f"exceeds verified launch/receipt window span."
+                        )
+                        continue
                 geom_share = 100.0 * float(g_excl) / aw_f
                 g_entry = {
                     "role": role,
@@ -2139,6 +2194,12 @@ def build_dossier(
                     "pid": mg.get("pid"),
                     "dynamic_shared_mem_bytes": mg.get("dynamic_shared_mem_bytes"),
                     "calls": mg.get("calls"),
+                    "calls_in_window": mg.get("calls_in_window"),
+                    "calls_outside_window": mg.get("calls_outside_window"),
+                    "calls_disjoint_window": mg.get("calls_disjoint_window"),
+                    "all_launches_in_child_window": mg.get("all_launches_in_child_window"),
+                    "first_start_epoch_s": mg.get("first_start_epoch_s"),
+                    "last_end_epoch_s": mg.get("last_end_epoch_s"),
                     "exclusive_us": float(g_excl),
                     "total_us": float(mg.get("total_us") or 0.0),
                     "overlap_detected": bool(mg.get("overlap_detected", False)),

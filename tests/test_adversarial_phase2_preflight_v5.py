@@ -165,7 +165,8 @@ class TestPreflightV5_P0_1_ContainmentAndOrderIndependentMappings(unittest.TestC
             tl_ok = parse_nsys_sqlite(db_ok, app_wall_receipt=rec_85)
             self.assertTrue(tl_ok["provenance_bound"])
             self.assertTrue(tl_ok["app_wall_receipt_verified"])
-            self.assertAlmostEqual(tl_ok["provenance_window_tolerance_s"], 0.025, places=6)
+            self.assertAlmostEqual(tl_ok["provenance_window_tolerance_s"], 0.001, places=6)
+            self.assertAlmostEqual(tl_ok["provenance_launch_tolerance_s"], 0.0001, places=6)
 
     def test_order_independent_conflicting_gpu_and_cuda_device_mappings(self) -> None:
         sess_s = 1797225000.0
