@@ -588,29 +588,38 @@ def reconcile_world_model_target(
     wm: dict[str, Any],
     target_id: str,
     *,
+    requested_query: str | None = None,
     source_aliases: Sequence[str] | set[str] = (),
     source_entries: Sequence[dict[str, Any]] = (),
     source_groups: Sequence[tuple[str, Sequence[dict[str, Any]]]] = (),
+    check_history_attribution: bool = True,
 ) -> tuple[str, set[str], bool, bool, str]:
     """Single consistent kernel identity reconciliation model across dossier, record, profile rows, and history.
 
-    Uses ONE shared node resolver (`resolve_node`) for every query, profile row, and history record:
-      1. Combines direct head overloads AND transitive explicit alias destinations simultaneously;
-         requires a SINGLE non-cyclic destination for any shorthand or alias query.
-      2. Keeps concrete full overload signatures distinct and independent; excludes ambiguous/cyclic
-         aliases or heads when no historical attempt was recorded under them, and fails closed
-         conservatively whenever historical attempts exist under an ambiguous/cyclic head or alias.
-      3. When `source_groups` is supplied, resolves EVERY row in each source through the exact same
-         `resolve_node` and blocks conflicting/duplicate equivalent rows before metrics are used.
+    Uses ONE shared node resolver (`resolve_node`) for every requested query, matched row, profile row, and history record:
+      1. Keeps the original `requested_query` independent from any row-matched `target_id`: if `requested_query`
+         is shorthand/alias that differs from `target_id`, resolves `requested_query` across ALL current source
+         rows AND persisted history, blocking cycles, multiple viable destinations in current evidence, or
+         conflicting explicit alias destinations while preserving unique local shorthand and exact signatures.
+      2. Combines direct head overloads AND transitive explicit alias destinations simultaneously; requires a
+         SINGLE non-cyclic destination for any unresolved shorthand or alias target.
+      3. Keeps concrete full overload signatures distinct and independent; when `check_history_attribution=True`,
+         excludes ambiguous/cyclic aliases or heads when no historical attempt was recorded under them and fails
+         closed conservatively whenever historical attempts exist under an ambiguous/cyclic head or alias.
+      4. When `source_groups` is supplied, resolves EVERY row in each source through the exact same
+         `resolve_node` and blocks conflicting/duplicate equivalent rows before metrics or writes proceed.
     Returns `(resolved_target, group_aliases, include_head_match, is_ambiguous, conflict_note)`.
     """
     eff_target = canonical_kernel_id(target_id)
+    req_id = canonical_kernel_id(requested_query) if requested_query else eff_target
     if not eff_target:
         return "", set(), False, False, ""
 
     attempt_targets, wm_all_targets = _world_model_known_targets(wm)
     source_targets = {_entry_canonical_id(e) for e in source_entries if _entry_canonical_id(e)}
     all_targets = wm_all_targets | source_targets | {eff_target}
+    if req_id:
+        all_targets.add(req_id)
     all_targets.discard("")
 
     raw_by_alias, resolved_by_alias, cyclic_aliases, resolve_node = _build_effective_alias_graph(
@@ -621,7 +630,40 @@ def reconcile_world_model_target(
         extra_aliases=source_aliases,
     )
 
-    # Step 1: Resolve queried target `eff_target` combining BOTH direct head overloads AND alias graph!
+    # Step 1a: If the caller supplied a shorthand/alias `requested_query` that differs from the row-matched
+    #          concrete `eff_target`, validate `requested_query` FIRST through `resolve_node` so matching a
+    #          single literal/bare row NEVER discards persisted alias collisions or cycles!
+    if req_id and req_id != eff_target:
+        rq_terms, rq_cyc = resolve_node(req_id)
+        if rq_cyc:
+            return (
+                req_id,
+                set(),
+                False,
+                True,
+                f"Cyclic or unresolved shorthand/alias chain for requested query {requested_query!r} "
+                f"(destinations={sorted(rq_terms)})",
+            )
+        viable = rq_terms & source_targets if source_targets else set()
+        if len(viable) > 1:
+            return (
+                req_id,
+                set(),
+                False,
+                True,
+                f"Ambiguous shorthand/alias query {requested_query!r}: multiple viable destinations in current "
+                f"evidence {sorted(viable)}",
+            )
+        if req_id in raw_by_alias and len(rq_terms) != 1:
+            return (
+                req_id,
+                set(),
+                False,
+                True,
+                f"Ambiguous explicit alias query {requested_query!r} maps to multiple destinations {sorted(rq_terms)}",
+            )
+
+    # Step 1b: Resolve `eff_target` combining BOTH direct head overloads AND alias graph!
     q_terms, q_cyc = resolve_node(eff_target)
     if q_cyc:
         return (
@@ -648,7 +690,7 @@ def reconcile_world_model_target(
         head_terms, head_cyc = resolve_node(resolved_head)
         if not head_cyc and head_terms == {eff_target}:
             include_head_match = True
-        else:
+        elif check_history_attribution:
             # Check if any historical attempt was recorded under `resolved_head` or any alias reaching it
             aliases_reaching_head: set[str] = set()
             frontier = {resolved_head}
@@ -677,7 +719,7 @@ def reconcile_world_model_target(
         if eff_target not in res_ts:
             continue
         if ak in cyclic_aliases or len(res_ts) != 1:
-            if ak in attempt_targets:
+            if check_history_attribution and ak in attempt_targets:
                 return (
                     eff_target,
                     set(),
@@ -688,7 +730,7 @@ def reconcile_world_model_target(
             continue
         group_aliases.add(ak)
 
-    # Step 4: Reconcile ALL rows in EVERY current source through the EXACT SAME `resolve_node` BEFORE metrics are used!
+    # Step 4: Reconcile ALL rows in EVERY current source through the EXACT SAME `resolve_node` BEFORE metrics or writes!
     for src_lbl, rows in source_groups:
         equiv_rows: list[dict[str, Any]] = []
         for row in rows:
@@ -749,18 +791,28 @@ def _resolve_target_from_sources(
     analysis: dict[str, Any] | None = None,
     profile: dict[str, Any] | None = None,
     dossier: dict[str, Any] | None = None,
-) -> tuple[str, set[str]]:
+) -> tuple[str, set[str], list[dict[str, Any]], list[tuple[str, Sequence[dict[str, Any]]]]]:
     """Resolve `target` to one lossless full canonical identity using optional dossier/profile/analysis sources.
 
-    Raises `ValueError` on intra-source ambiguity or cross-source identity conflicts.
+    Returns `(resolved_id, explicit_aliases, all_source_entries, source_groups)`.
+    Raises `ValueError` on ambiguous/invalid dossiers, intra-source ambiguity, or cross-source identity conflicts.
     """
     raw_t = str(target or "").strip()
     if not raw_t:
         raise ValueError("target kernel name must be non-empty")
     found_ids: dict[str, str] = {}
     aliases: set[str] = set()
+    all_source_entries: list[dict[str, Any]] = []
+    source_groups: list[tuple[str, Sequence[dict[str, Any]]]] = []
 
     if isinstance(dossier, dict):
+        d_gate = dossier.get("gate") if isinstance(dossier.get("gate"), dict) else {}
+        d_status = str(d_gate.get("status") or "")
+        if d_status in ("BLOCK_AMBIGUOUS_KERNEL", "BLOCK_INVALID_WORLD_MODEL"):
+            raise ValueError(
+                f"Refusing to bind attempt to unresolved/invalid dossier (gate.status={d_status!r}): "
+                f"{d_gate.get('reason') or 'ambiguous kernel'}"
+            )
         dk = str(dossier.get("canonical_kernel") or dossier.get("kernel") or "").strip()
         if dk:
             dcid = canonical_kernel_id(dk)
@@ -782,10 +834,16 @@ def _resolve_target_from_sources(
             ):
                 found_ids["dossier"] = dcid
                 aliases.update(d_aliases)
+                dos_entry: dict[str, Any] = {"kernel": dcid}
+                if d_aliases:
+                    dos_entry["proven_aliases"] = sorted(d_aliases)
+                all_source_entries.append(dos_entry)
             else:
                 raise ValueError(f"Requested target {raw_t!r} does not match dossier canonical_kernel {dcid!r}")
 
     if isinstance(analysis, dict) and analysis.get("ok") is not False and isinstance(analysis.get("kernels"), list):
+        all_source_entries.extend(analysis["kernels"])
+        source_groups.append(("analysis", analysis["kernels"]))
         ka, st = _match_kernel_entry(analysis["kernels"], raw_t)
         if st == "ambiguous":
             raise ValueError(f"Ambiguous kernel target {raw_t!r} in analysis")
@@ -801,6 +859,8 @@ def _resolve_target_from_sources(
         if isinstance(km, dict) and km.get("ok") is not False:
             klist = km.get("kernels") if isinstance(km.get("kernels"), list) else ([km] if km.get("kernel") else [])
             if klist:
+                all_source_entries.extend(klist)
+                source_groups.append(("ncu", klist))
                 mk, st = _match_kernel_entry(klist, raw_t)
                 if st == "ambiguous":
                     raise ValueError(f"Ambiguous kernel target {raw_t!r} in Nsight Compute profile")
@@ -812,6 +872,8 @@ def _resolve_target_from_sources(
                             aliases.add(canonical_kernel_id(str(al)))
         tl = profile.get("timeline")
         if isinstance(tl, dict) and tl.get("ok") is not False and isinstance(tl.get("top_kernels"), list):
+            all_source_entries.extend(tl["top_kernels"])
+            source_groups.append(("timeline", tl["top_kernels"]))
             mt, st = _match_kernel_entry(tl["top_kernels"], raw_t)
             if st == "ambiguous":
                 raise ValueError(f"Ambiguous kernel target {raw_t!r} in Nsight Systems timeline")
@@ -830,7 +892,7 @@ def _resolve_target_from_sources(
             f"Requested target {raw_t!r} did not match any kernel in the supplied analysis/profile/dossier source(s)."
         )
     resolved = distinct[0] if len(distinct) == 1 else canonical_kernel_id(raw_t)
-    return resolved, aliases
+    return resolved, aliases, all_source_entries, source_groups
 
 
 def record_attempt(
@@ -849,7 +911,11 @@ def record_attempt(
     dossier: dict[str, Any] | None = None,
     proven_aliases: Sequence[str] | None = None,
 ) -> dict[str, Any]:
-    """Atomically and lock-safely append one unique optimization attempt bound to the resolved canonical kernel identity."""
+    """Atomically and lock-safely append one unique optimization attempt bound to the resolved canonical kernel identity.
+
+    Validates target resolution against locked history AND all current source rows BEFORE any state mutation
+    (including `proven_alias_map`, file contents, and mtime) for both plain and explicit-source adds.
+    """
     if kind not in ("structural", "param"):
         raise ValueError(f"Invalid attempt kind {kind!r}; expected 'structural' or 'param'")
     norm_status = status.strip().upper()
@@ -858,59 +924,68 @@ def record_attempt(
     aid = str(attempt_id or "").strip()
     if not aid:
         raise ValueError("attempt_id must be a non-empty string")
-    resolved_id, src_aliases = _resolve_target_from_sources(
+    resolved_id, src_aliases, all_src_entries, src_groups = _resolve_target_from_sources(
         target, analysis=analysis, profile=profile, dossier=dossier
     )
     if not resolved_id:
         raise ValueError("target kernel name must be non-empty")
 
     has_explicit_source = any(x is not None for x in (analysis, profile, dossier))
+    req_canon = canonical_kernel_id(target)
+    combined_input_aliases = list(src_aliases) + list(proven_aliases or [])
     p = Path(path)
     with _locked_world_model(p):
         existed = p.exists()
         wm = load_world_model(p, target=resolved_id, arch=arch, allow_create=True)
 
-        eff_id = resolved_id
-        persisted_related: set[str] = set()
-        if not has_explicit_source and existed:
+        # 1. Plain parameterless target uncertainty guard (before any alias resolution or mutation)
+        if not has_explicit_source and existed and _split_trailing_param_list(resolved_id)[1] is None:
             _, all_targets = _world_model_known_targets(wm)
-            # Only parameterless targets need overload-uncertainty checks or alias resolution;
-            # exact full overload signatures (`foo(float*)`, `one::foo(float*)`) are already exact!
-            if _split_trailing_param_list(eff_id)[1] is None:
-                overloads = sorted({
-                    wt for wt in all_targets
-                    if wt != eff_id and _strip_param_list(wt) == eff_id
-                })
-                if overloads:
-                    raise ValueError(
-                        f"Uncertain parameterless target {target!r}: world-model already tracks overload-qualified kernel(s) {overloads}. "
-                        "Pass the exact full overload signature (e.g. --target 'foo(float*)') or supply "
-                        "--profile-json / --dossier-json / --analysis-json to bind this attempt to the current resolved kernel."
-                    )
-                rec_id, rec_al, _, rec_amb, rec_note = reconcile_world_model_target(wm, eff_id)
-                if rec_amb:
-                    raise ValueError(
-                        f"{rec_note}; pass the exact full overload signature or supply --profile-json / --dossier-json."
-                    )
-                if rec_id != eff_id:
-                    eff_id = rec_id
-                    persisted_related.update(rec_al)
+            overloads = sorted({
+                wt for wt in all_targets
+                if wt != resolved_id and _strip_param_list(wt) == resolved_id
+            })
+            if overloads:
+                raise ValueError(
+                    f"Uncertain parameterless target {target!r}: world-model already tracks overload-qualified kernel(s) {overloads}. "
+                    "Pass the exact full overload signature (e.g. --target 'foo(float*)') or supply "
+                    "--profile-json / --dossier-json / --analysis-json to bind this attempt to the current resolved kernel."
+                )
+
+        # 2. Run the EXACT SAME unified resolution & source-row conflict validation against locked history
+        #    for EVERY source (plain, profile, analysis, and dossier) BEFORE mutating wm or disk!
+        eff_id, rec_al, _, rec_amb, rec_note = reconcile_world_model_target(
+            wm,
+            resolved_id,
+            requested_query=req_canon,
+            source_aliases=combined_input_aliases,
+            source_entries=all_src_entries,
+            source_groups=src_groups,
+            check_history_attribution=False,
+        )
+        if rec_amb:
+            raise ValueError(
+                f"Refusing to record unresolved/ambiguous attempt for {target!r}: {rec_note}. "
+                "Pass the exact full overload signature or an unambiguous profile/dossier."
+            )
+
+        # 3. Validate duplicate attempt ID BEFORE mutating alias map or disk!
+        for existing in wm["attempts"]:
+            ex_t = canonical_kernel_id(str(existing.get("canonical_target") or existing.get("target") or wm.get("target") or ""))
+            if str(existing.get("id")) == aid and ex_t == eff_id:
+                raise ValueError(f"Duplicate attempt_id {aid!r} for target {eff_id!r}")
 
         eff_head = _strip_param_list(eff_id)
         eff_aliases = sorted(
             {
                 canonical_kernel_id(str(al))
-                for al in (list(src_aliases) + list(persisted_related) + list(proven_aliases or []))
+                for al in (combined_input_aliases + list(rec_al))
                 if _is_valid_proven_alias(eff_id, str(al))
                 and canonical_kernel_id(str(al)) not in ("", eff_id, eff_head)
             }
         )
         _merge_proven_alias_map(wm, eff_id, eff_aliases)
 
-        for existing in wm["attempts"]:
-            ex_t = canonical_kernel_id(str(existing.get("canonical_target") or existing.get("target") or wm.get("target") or ""))
-            if str(existing.get("id")) == aid and ex_t == eff_id:
-                raise ValueError(f"Duplicate attempt_id {aid!r} for target {eff_id!r}")
         rec_entry: dict[str, Any] = {
             "id": aid,
             "target": eff_id,
@@ -1469,13 +1544,6 @@ def build_dossier(
             wm = load_world_model(wm_path, target=resolved_canonical_kernel, arch=norm_arch, allow_create=True)
             dirty = not existed
 
-            if not cross_source_conflict and not any_source_ambiguous and valid_source_aliases:
-                if _merge_proven_alias_map(wm, resolved_canonical_kernel, valid_source_aliases):
-                    dirty = True
-
-            if dirty:
-                _atomic_write_world_model(wm_path, wm)
-
             if not cross_source_conflict and not any_source_ambiguous:
                 all_source_entries: list[dict[str, Any]] = []
                 source_groups: list[tuple[str, Sequence[dict[str, Any]]]] = []
@@ -1493,6 +1561,7 @@ def build_dossier(
                     all_source_entries.extend(tl["top_kernels"])
                     source_groups.append(("timeline", tl["top_kernels"]))
 
+                matched_id_before = resolved_canonical_kernel
                 (
                     resolved_canonical_kernel,
                     reconciled_aliases,
@@ -1501,12 +1570,21 @@ def build_dossier(
                     wm_conflict_note,
                 ) = reconcile_world_model_target(
                     wm,
-                    resolved_canonical_kernel,
+                    matched_id_before,
+                    requested_query=canonical_kernel_id(kernel_name),
                     source_aliases=valid_source_aliases,
                     source_entries=all_source_entries,
                     source_groups=source_groups,
                 )
                 all_valid_aliases = set(reconciled_aliases)
+
+                # Persist newly proven explicit aliases ONLY when resolution succeeded cleanly (never mutate on ambiguity!)
+                if not wm_ambiguous and valid_source_aliases:
+                    if _merge_proven_alias_map(wm, matched_id_before, valid_source_aliases):
+                        dirty = True
+
+            if dirty:
+                _atomic_write_world_model(wm_path, wm)
 
             failed_attempts = count_failed_structural_attempts(
                 wm,
