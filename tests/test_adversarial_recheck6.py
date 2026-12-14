@@ -285,15 +285,15 @@ class TestRecheck6_P0_WorldModelConcurrencyAndIdentity(unittest.TestCase):
             wm_path = Path(td) / "world_model.json"
             prof = _make_profile("foo(int*)", proven_aliases=["foo_alias"])
 
-            # Deterministic race: pause `build_dossier` right after source matching (before it acquires the single lock),
+            # Deterministic race: pause `build_dossier` right after source collection (before it acquires the single lock),
             # run TWO concurrent `record_attempt` appends on the fresh path, then release `build_dossier`!
-            orig_match = dossier_mod._match_kernel_entry
+            orig_collect = dossier_mod._collect_source_groups
             entered_once = threading.Event()
             release_dossier = threading.Event()
             call_count = {"n": 0}
 
-            def hooked_match(*args, **kwargs):
-                res = orig_match(*args, **kwargs)
+            def hooked_collect(*args, **kwargs):
+                res = orig_collect(*args, **kwargs)
                 call_count["n"] += 1
                 if call_count["n"] == 1:
                     entered_once.set()
@@ -303,7 +303,7 @@ class TestRecheck6_P0_WorldModelConcurrencyAndIdentity(unittest.TestCase):
             dossier_out: dict = {}
 
             def run_init_dossier():
-                with mock.patch.object(dossier_mod, "_match_kernel_entry", side_effect=hooked_match):
+                with mock.patch.object(dossier_mod, "_collect_source_groups", side_effect=hooked_collect):
                     dossier_out["res"] = build_dossier(
                         kernel_name="foo",
                         arch="sm_120a",
