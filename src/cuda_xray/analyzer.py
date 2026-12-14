@@ -352,8 +352,8 @@ def _sass_width_bucket(opcode: str) -> str:
 
 
 _RE_SASS_FN = re.compile(r"^\s*Function\s*:\s*(\S+)")
-_RE_SASS_ARCH = re.compile(r"code\s+for\s+(sm_\d+a?)", re.IGNORECASE)
-_RE_SASS_TARGET = re.compile(r"^\s*\.target\s+(sm_\d+a?)", re.IGNORECASE)
+_RE_SASS_ARCH = re.compile(r"code\s+for\s+(sm_\d+[a-z]?)", re.IGNORECASE)
+_RE_SASS_TARGET = re.compile(r"^\s*\.target\s+(sm_\d+[a-z]?)", re.IGNORECASE)
 _RE_SASS_LINE = re.compile(r"^\s*/\*[0-9a-fA-F]+\*/\s+(?:@!?U?P\d+\s+)?([A-Z][A-Z0-9_.]+)(.*)")
 
 
@@ -509,7 +509,7 @@ def _ptx_width_bucket(op: str) -> str:
     return "other"
 
 
-_RE_PTX_TARGET = re.compile(r"^\s*\.target\s+(sm_\d+a?)", re.IGNORECASE)
+_RE_PTX_TARGET = re.compile(r"^\s*\.target\s+(sm_\d+[a-z]?)", re.IGNORECASE)
 _RE_PTX_ENTRY = re.compile(r"^\s*(?:\.visible\s+)?\.entry\s+([A-Za-z0-9_$]+)")
 # Include `:` and uppercase letters in PTX opcodes so modifiers like
 # `kind::mxf4nvf4`, `scale_vec::4X`, `shared::cta` parse completely.
@@ -651,8 +651,10 @@ def build_labeled_heuristics(
 
     spill_st = kernel_rec.get("spill_stores")
     spill_ld = kernel_rec.get("spill_loads")
-    stack_b = int(kernel_rec.get("stack_bytes") or 0)
-    lmem_b = int(kernel_rec.get("local_mem_bytes") or 0)
+    stack_raw = kernel_rec.get("stack_bytes")
+    lmem_raw = kernel_rec.get("local_mem_bytes")
+    stack_b = int(stack_raw) if stack_raw is not None else 0
+    lmem_b = int(lmem_raw) if lmem_raw is not None else 0
     has_insts = inst.get("source") not in (None, "none")
     ldl_stl = (int(inst.get("local_loads", 0)) + int(inst.get("local_stores", 0))) if has_insts else None
 
@@ -668,8 +670,8 @@ def build_labeled_heuristics(
             "evidence": {
                 "spill_stores_bytes": spill_st,
                 "spill_loads_bytes": spill_ld,
-                "stack_bytes": stack_b,
-                "local_mem_bytes": lmem_b,
+                "stack_bytes": stack_raw,
+                "local_mem_bytes": lmem_raw,
                 "local_load_insts": inst.get("local_loads") if has_insts else None,
                 "local_store_insts": inst.get("local_stores") if has_insts else None,
             },
@@ -679,7 +681,7 @@ def build_labeled_heuristics(
                 "or check __launch_bounds__ / maxrregcount pressure."
             ),
         })
-    elif not spills_known and not has_insts:
+    elif not spills_known and (not has_insts or (stack_raw is None and lmem_raw is None)):
         heuristics.append({
             "name": "local_memory_spill_heuristic",
             "kind": "heuristic",
@@ -688,12 +690,12 @@ def build_labeled_heuristics(
             "evidence": {
                 "spill_stores_bytes": None,
                 "spill_loads_bytes": None,
-                "stack_bytes": stack_b,
-                "local_mem_bytes": lmem_b,
+                "stack_bytes": stack_raw,
+                "local_mem_bytes": lmem_raw,
             },
             "message": (
-                "Heuristic (local/spill): Spill load/store counts unavailable from bare cubin without ptxas -v or SASS; "
-                "supply .cu/.ptx, --ptxas-log, or nvdisasm-enabled SASS."
+                "Heuristic (local/spill): Register spill and stack/local-memory counts unavailable without ptxas -v "
+                "or SASS/resource-usage output; supply ptxas, cuobjdump, --ptxas-log, or nvdisasm-enabled SASS."
             ),
         })
     else:
@@ -705,7 +707,7 @@ def build_labeled_heuristics(
             "evidence": {
                 "spill_stores_bytes": spill_st,
                 "spill_loads_bytes": spill_ld,
-                "stack_bytes": stack_b,
+                "stack_bytes": stack_raw,
                 "local_load_insts": inst.get("local_loads") if has_insts else None,
                 "local_store_insts": inst.get("local_stores") if has_insts else None,
             },
@@ -755,7 +757,9 @@ def build_labeled_heuristics(
     sl = inst.get("shared_loads") or {}
     ss = inst.get("shared_stores") or {}
     tot_s = int(sl.get("total", 0)) + int(ss.get("total", 0))
-    smem_b = int(kernel_rec.get("smem_bytes") or 0)
+    smem_raw = kernel_rec.get("smem_bytes")
+    smem_b = int(smem_raw) if smem_raw is not None else 0
+    smem_desc = f"{smem_b}B" if smem_raw is not None else "unavailable"
     pow2_stride_hint = False
     if source_text:
         if re.search(r"__shared__[^\n;]*\[\s*\d+\s*\]\[\s*(?:32|64|128|256)\s*\]", source_text):
@@ -769,8 +773,8 @@ def build_labeled_heuristics(
             "Heuristic (smem bank conflict): "
             + ("Detected power-of-2 inner dimension on __shared__ 2D array (high 32-way bank-conflict risk on column access; pad inner dim by +1 word or XOR-swizzle). "
                if pow2_stride_hint else "")
-            + (f"Shared ops={tot_s} ({int(smem_density * 100)}% of {total_insts} insts, static SMEM={smem_b}B). "
-               if smem_density is not None else f"Static SMEM={smem_b}B (SASS/PTX unavailable). ")
+            + (f"Shared ops={tot_s} ({int(smem_density * 100)}% of {total_insts} insts, static SMEM={smem_desc}). "
+               if smem_density is not None else f"Static SMEM={smem_desc} (SASS/PTX unavailable). ")
             + "Static analysis cannot prove conflict-free indexing; confirm wavefronts/bank-conflicts in Nsight Compute."
         )
         heuristics.append({
@@ -782,7 +786,7 @@ def build_labeled_heuristics(
                 "shared_loads": sl,
                 "shared_stores": ss,
                 "smem_op_density": smem_density,
-                "static_smem_bytes": smem_b,
+                "static_smem_bytes": smem_raw,
                 "power_of_two_2d_shared_decl": pow2_stride_hint,
             },
             "message": msg,
@@ -842,6 +846,72 @@ def build_fp8_nvfp4_isa_notes(arch: str, inst: dict[str, Any]) -> list[dict[str,
 
 # --------------------------------------------------------------------------- Main Offline Analyzer
 
+def _has_elf_magic(path: Path) -> bool:
+    """Return True iff the file begins with the 4-byte ELF magic header (\\x7fELF)."""
+    try:
+        with path.open("rb") as fh:
+            return fh.read(4) == b"\x7fELF"
+    except OSError:
+        return False
+
+
+def _unavailable_occupancy(
+    arch: str,
+    *,
+    block_threads: int,
+    dynamic_smem_bytes: int,
+    registers: int | None,
+    smem_bytes: int | None,
+    barriers: int | None,
+    reason: str,
+) -> dict[str, Any]:
+    """Return schema-complete occupancy dict with None for unmeasured metrics (never fabricated 0/100%)."""
+    norm = normalize_arch(arch)
+    spec = get_arch_spec(norm)
+    threads = int(block_threads)
+    warps_per_block = (threads + spec.warp_size - 1) // spec.warp_size if threads > 0 else None
+    return {
+        "arch": norm,
+        "base_arch": spec.arch,
+        "valid_launch": None,
+        "invalid_reasons": [],
+        "block_threads": threads,
+        "warps_per_block": warps_per_block,
+        "registers_per_thread": registers,
+        "effective_registers_per_thread": None,
+        "regs_per_warp_allocated": None,
+        "reg_alloc_unit_per_warp": spec.reg_alloc_unit_per_warp,
+        "sm_subpartitions": spec.sm_subpartitions,
+        "static_smem_bytes": smem_bytes,
+        "dynamic_smem_bytes": int(dynamic_smem_bytes),
+        "total_smem_bytes": None,
+        "reserved_smem_per_block_bytes": spec.reserved_smem_per_block_bytes,
+        "allocated_smem_per_block_bytes": None,
+        "aligned_smem_bytes": None,
+        "smem_alloc_unit_bytes": spec.smem_alloc_unit_bytes,
+        "smem_requires_opt_in": None,
+        "static_smem_exceeds_default": None,
+        "smem_exceeds_limit": None,
+        "barriers": barriers,
+        "barriers_limit_occupancy": spec.barriers_limit_occupancy,
+        "blocks_by_warps": None,
+        "blocks_by_regs": None,
+        "blocks_by_smem": None,
+        "blocks_by_barriers": None,
+        "max_blocks_per_sm": spec.max_blocks_per_sm,
+        "active_blocks_per_sm": None,
+        "active_warps_per_sm": None,
+        "max_warps_per_sm": spec.max_warps_per_sm,
+        "theoretical_occupancy_pct": None,
+        "limiting_factors": [],
+        "next_register_cliff": None,
+        "register_drop_cliff": None,
+        "next_smem_cliff": None,
+        "smem_drop_cliff": None,
+        "unavailable_reason": reason,
+    }
+
+
 def analyze_file(
     input_path: Path | str,
     *,
@@ -876,6 +946,7 @@ def analyze_file(
     cuobjdump = discover_cuda_tool("cuobjdump", explicit=cuobjdump_path)
 
     limitations: list[str] = []
+    missing_tools: list[str] = []
     commands_run: list[list[str]] = []
     ptxas_text = ""
     sass_text = ""
@@ -895,6 +966,10 @@ def analyze_file(
         ptx_text = Path(ptx_file).read_text(encoding="utf-8", errors="replace")
         ptx_available = bool(ptx_text.strip())
 
+    def _note_missing_tool(tool_name: str) -> None:
+        if tool_name not in missing_tools:
+            missing_tools.append(tool_name)
+
     def _fail(msg: str) -> dict[str, Any]:
         return {
             "schema": SCHEMA,
@@ -904,6 +979,7 @@ def analyze_file(
             "arch": norm_arch,
             "error": msg,
             "commands": commands_run,
+            "missing_tools": missing_tools,
             "limitations": limitations,
             "kernel_count": 0,
             "kernels": [],
@@ -916,6 +992,7 @@ def analyze_file(
         if ext == ".cu":
             source_text = path.read_text(encoding="utf-8", errors="replace")
             if not nvcc:
+                _note_missing_tool("nvcc")
                 return _fail("nvcc not found in PATH or /usr/local/cuda/bin; cannot compile .cu offline.")
             cubin_path = tmp / f"{path.stem}_{norm_arch}.cubin"
             common_flags: list[str] = [f"-arch={norm_arch}"]
@@ -947,6 +1024,15 @@ def analyze_file(
         elif ext == ".ptx":
             ptx_text = ptx_text or path.read_text(encoding="utf-8", errors="replace")
             ptx_available = bool(ptx_text.strip())
+            # Fail closed on unsupported .target sm_* BEFORE invoking ptxas or emitting metrics!
+            ptx_arch_pre, _ = parse_ptx(ptx_text) if ptx_available else (None, {})
+            if ptx_arch_pre is not None:
+                try:
+                    normalize_arch(ptx_arch_pre)
+                except ValueError as exc:
+                    raise ValueError(
+                        f"Unsupported PTX .target architecture {ptx_arch_pre!r} in {path}: {exc}"
+                    ) from exc
             if ptxas:
                 cubin_path = tmp / f"{path.stem}_{norm_arch}.cubin"
                 cmd_ptxas = [ptxas, "-v", f"-arch={norm_arch}", str(path), "-o", str(cubin_path)]
@@ -957,9 +1043,17 @@ def analyze_file(
                 if not ptxas_text:
                     ptxas_text = (err or "") + "\n" + (out or "")
             else:
-                limitations.append("ptxas not found; register/SMEM/spill counts unavailable for .ptx input.")
+                _note_missing_tool("ptxas")
+                limitations.append(
+                    "ptxas not found; register, SMEM, spill, and theoretical occupancy metrics are unavailable for .ptx input."
+                )
+                if not cuobjdump:
+                    _note_missing_tool("cuobjdump")
+                    limitations.append("cuobjdump not found; cubin ELF/SASS/resource-usage extraction unavailable.")
 
         elif ext == ".cubin":
+            if not _has_elf_magic(path):
+                return _fail(f"Invalid or corrupt cubin ELF (missing \\x7fELF magic header): {path}")
             cubin_path = path
 
         if cubin_path is not None and cubin_path.is_file():
@@ -1007,6 +1101,7 @@ def analyze_file(
                         ptx_text = out_dp
                         ptx_available = True
             else:
+                _note_missing_tool("cuobjdump")
                 limitations.append("cuobjdump not found; cubin SASS/ELF/resource-usage extraction skipped.")
 
     ptxas_entries = parse_ptxas_verbose(ptxas_text)
@@ -1014,15 +1109,18 @@ def analyze_file(
     sass_arch, sass_map = parse_sass(sass_text) if sass_available else (None, {})
     ptx_arch, ptx_map = parse_ptx(ptx_text) if ptx_available else (None, {})
 
-    # Enforce ELF AND sidecar target, symbol, and resource agreement!
-    detected_cubin_arch = elf_info.get("elf_arch") or sass_arch
+    # NEVER assign elf_arch from text SASS sidecar heuristics! Only verified cuobjdump --dump-elf counts.
+    verified_elf_arch: str | None = elf_info.get("elf_arch")
     if ext == ".cubin":
-        if not detected_cubin_arch:
-            return _fail(f"Unable to verify cubin ELF target architecture for {path}.")
+        if not verified_elf_arch:
+            return _fail(
+                f"Unable to verify cubin ELF target architecture for {path} "
+                f"(cuobjdump --dump-elf did not inspect and validate the ELF binary)."
+            )
         try:
-            norm_det = normalize_arch(detected_cubin_arch)
+            norm_det = normalize_arch(verified_elf_arch)
         except ValueError:
-            norm_det = detected_cubin_arch
+            norm_det = verified_elf_arch
         if norm_det != norm_arch:
             return _fail(
                 f"Cubin ELF target mismatch: cubin targets `{norm_det}` but `--arch {norm_arch}` was requested."
@@ -1041,6 +1139,13 @@ def analyze_file(
                 norm_ptx = ptx_arch
             if norm_ptx != norm_arch:
                 return _fail(f"Sidecar PTX target mismatch: PTX targets `{norm_ptx}` vs `{norm_arch}`.")
+    elif ptx_arch is not None:
+        try:
+            normalize_arch(ptx_arch)
+        except ValueError as exc:
+            raise ValueError(
+                f"Unsupported PTX .target architecture {ptx_arch!r} in {path}: {exc}"
+            ) from exc
 
     # Verify sidecar ptxas_log, SASS, and PTX target, symbols, registers, normalized SMEM, and ELF barriers agree with cubin!
     cubin_known_symbols = (
@@ -1118,6 +1223,7 @@ def analyze_file(
 
     ptxas_by_name = {e["kernel"]: e for e in ptxas_entries}
     rx = re.compile(kernel_filter, re.IGNORECASE) if kernel_filter else None
+    missing_tools_desc = ", ".join(missing_tools) if missing_tools else "ptxas/cuobjdump"
 
     kernels_out: list[dict[str, Any]] = []
     for kname in ordered_names:
@@ -1127,21 +1233,28 @@ def analyze_file(
         pe = ptxas_by_name.get(kname, {})
         re_ru = ru_map.get(kname, {})
         has_ptxas = bool(pe)
+        has_ru = bool(re_ru)
+        elf_regcount = (elf_info.get("regcount_by_fn") or {}).get(kname)
 
-        k_arch_raw = pe.get("arch") or detected_cubin_arch or ptx_arch or norm_arch
-        try:
-            k_arch = normalize_arch(k_arch_raw)
-        except ValueError:
-            k_arch = norm_arch
+        k_arch_raw = pe.get("arch") or verified_elf_arch or ptx_arch or norm_arch
+        k_arch = normalize_arch(k_arch_raw)
         arch_spec = get_arch_spec(k_arch)
 
-        regs = int(pe.get("registers", re_ru.get("registers", 0)))
+        if has_ptxas:
+            regs: int | None = int(pe["registers"])
+        elif has_ru:
+            regs = int(re_ru["registers"])
+        elif elf_regcount is not None:
+            regs = int(elf_regcount)
+        else:
+            regs = None
+
         cubin_shared = re_ru.get("cubin_shared_bytes")
 
         # Normalize SMEM: count the 1024 B runtime reservation EXACTLY ONCE!
         # On sm_120*/sm_121*, cuobjdump SHARED includes the 1024 B runtime reservation, whereas ptxas smem is user SMEM.
         if has_ptxas:
-            smem_bytes = int(pe["smem_bytes"])
+            smem_bytes: int | None = int(pe["smem_bytes"])
         elif cubin_shared is not None:
             includes_res = arch_spec.cubin_shared_includes_reserved or bool(elf_info.get("has_reserved_smem_alias"))
             if includes_res and int(cubin_shared) >= arch_spec.reserved_smem_per_block_bytes:
@@ -1149,13 +1262,18 @@ def analyze_file(
             else:
                 smem_bytes = int(cubin_shared)
         else:
-            smem_bytes = 0
+            smem_bytes = None
 
-        stack_bytes = max(int(pe.get("stack_bytes", 0)), int(re_ru.get("stack_bytes", 0)))
-        local_mem_bytes = max(int(pe.get("local_mem_bytes", 0)), int(re_ru.get("local_mem_bytes", 0)))
-        cmem_bytes = max(int(pe.get("cmem_bytes", 0)), int(re_ru.get("cmem_bytes", 0)))
+        if has_ptxas or has_ru:
+            stack_bytes: int | None = max(int(pe.get("stack_bytes", 0)), int(re_ru.get("stack_bytes", 0)))
+            local_mem_bytes: int | None = max(int(pe.get("local_mem_bytes", 0)), int(re_ru.get("local_mem_bytes", 0)))
+            cmem_bytes: int | None = max(int(pe.get("cmem_bytes", 0)), int(re_ru.get("cmem_bytes", 0)))
+        else:
+            stack_bytes = None
+            local_mem_bytes = None
+            cmem_bytes = None
 
-        # Explicit unknown (None) when ptxas -v is absent on bare cubin!
+        # Explicit unknown (None) when ptxas -v is absent!
         spill_stores: int | None = int(pe["spill_stores"]) if has_ptxas else None
         spill_loads: int | None = int(pe["spill_loads"]) if has_ptxas else None
         barriers_ptxas: int | None = int(pe["barriers_ptxas"]) if has_ptxas else None
@@ -1189,32 +1307,69 @@ def analyze_file(
         # 3. Else fall back to max_barrier_id + 1 from SASS/PTX.
         barriers_elf: int | None = (elf_info.get("barriers_by_fn") or {}).get(kname)
         if barriers_ptxas is not None:
-            eff_barriers = barriers_ptxas
+            eff_barriers: int | None = barriers_ptxas
         elif barriers_elf is not None:
             eff_barriers = int(barriers_elf)
         elif has_insts:
             eff_barriers = int(inst.get("allocated_barriers_est", inst["distinct_barriers_used"]))
-        else:
+        elif verified_elf_arch is not None:
             eff_barriers = 0
+        else:
+            eff_barriers = None
 
         unavailable_fields: list[str] = []
-        if spill_stores is None:
-            unavailable_fields.append("spill_stores")
-        if spill_loads is None:
-            unavailable_fields.append("spill_loads")
-        if barriers_ptxas is None:
-            unavailable_fields.append("barriers_ptxas")
-        if bar_sync_count is None:
-            unavailable_fields.append("bar_sync_count")
+        unavailable_reasons: dict[str, str] = {}
 
-        occ = compute_occupancy(
-            k_arch,
-            registers=regs,
-            smem_bytes=smem_bytes,
-            block_threads=block_threads,
-            dynamic_smem_bytes=dynamic_smem_bytes,
-            barriers=eff_barriers,
-        )
+        def _mark_unavail(field: str, reason: str) -> None:
+            unavailable_fields.append(field)
+            unavailable_reasons[field] = reason
+
+        if regs is None:
+            _mark_unavail("registers", f"unmeasured: missing {missing_tools_desc} (no ptxas -v or cuobjdump resource/ELF output)")
+        if smem_bytes is None:
+            _mark_unavail("smem_bytes", f"unmeasured: missing {missing_tools_desc} (no ptxas -v or cuobjdump resource-usage output)")
+        if cmem_bytes is None:
+            _mark_unavail("cmem_bytes", f"unmeasured: missing {missing_tools_desc} (no ptxas -v or cuobjdump resource-usage output)")
+        if stack_bytes is None:
+            _mark_unavail("stack_bytes", f"unmeasured: missing {missing_tools_desc} (no ptxas -v or cuobjdump resource-usage output)")
+        if local_mem_bytes is None:
+            _mark_unavail("local_mem_bytes", f"unmeasured: missing {missing_tools_desc} (no ptxas -v or cuobjdump resource-usage output)")
+        if spill_stores is None:
+            _mark_unavail("spill_stores", "unmeasured: ptxas -v output unavailable")
+        if spill_loads is None:
+            _mark_unavail("spill_loads", "unmeasured: ptxas -v output unavailable")
+        if barriers_ptxas is None:
+            _mark_unavail("barriers_ptxas", "unmeasured: ptxas -v output unavailable")
+        if bar_sync_count is None:
+            _mark_unavail("bar_sync_count", "unmeasured: SASS and PTX instruction streams unavailable (nvdisasm/cuobjdump missing)")
+
+        if regs is not None and smem_bytes is not None:
+            occ = compute_occupancy(
+                k_arch,
+                registers=regs,
+                smem_bytes=smem_bytes,
+                block_threads=block_threads,
+                dynamic_smem_bytes=dynamic_smem_bytes,
+                barriers=int(eff_barriers or 0),
+            )
+        else:
+            occ_missing_inputs = [
+                name for name, val in (("registers", regs), ("smem_bytes", smem_bytes)) if val is None
+            ]
+            occ_reason = (
+                f"Theoretical occupancy unavailable because {', '.join(occ_missing_inputs)} could not be measured "
+                f"(missing tools: {missing_tools_desc})."
+            )
+            occ = _unavailable_occupancy(
+                k_arch,
+                block_threads=block_threads,
+                dynamic_smem_bytes=dynamic_smem_bytes,
+                registers=regs,
+                smem_bytes=smem_bytes,
+                barriers=eff_barriers,
+                reason=occ_reason,
+            )
+            _mark_unavail("theoretical_occupancy_pct", occ_reason)
 
         k_rec: dict[str, Any] = {
             "kernel": kname,
@@ -1235,6 +1390,7 @@ def analyze_file(
             "local_mem_bytes": local_mem_bytes,
             "compile_time_ms": pe.get("compile_time_ms"),
             "unavailable_fields": unavailable_fields,
+            "unavailable_reasons": unavailable_reasons,
             "occupancy": occ,
             "instructions": inst,
         }
@@ -1252,12 +1408,13 @@ def analyze_file(
         "input_kind": ext.lstrip("."),
         "arch": norm_arch,
         "base_arch": base_arch(norm_arch),
-        "elf_arch": detected_cubin_arch,
+        "elf_arch": verified_elf_arch,
         "block_threads": int(block_threads),
         "dynamic_smem_bytes": int(dynamic_smem_bytes),
         "sass_available": sass_available,
         "ptx_available": ptx_available,
         "tools_used": {"nvcc": nvcc, "ptxas": ptxas, "cuobjdump": cuobjdump},
+        "missing_tools": missing_tools,
         "commands": commands_run,
         "limitations": limitations,
         "kernel_count": len(kernels_out),
