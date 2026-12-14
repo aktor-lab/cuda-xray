@@ -536,11 +536,11 @@ class TestPreflightV4_ExternalV4WorkspaceOrchestrationAndControls(unittest.TestC
     """External v4 workspace integration: reproduces ALL Astra v3-audit controls with launch counters + valid full mock orchestration."""
 
     def test_v4_wrapper_manifest_ncu_parity_loop_and_visibility_controls(self) -> None:
-        script = V4_DIR / "run_qualified_phase2_gpu0_v4.sh"
+        orig_script = V4_DIR / "run_qualified_phase2_gpu0_v4.sh"
         wrapper = V4_DIR / "scripts" / "run_profiled_workload_v4.py"
         loop_script = V4_DIR / "scripts" / "run_synthetic_loop_v4.py"
         verifier = V4_DIR / "scripts" / "verify_phase2_evidence_v4.py"
-        if not (script.is_file() and wrapper.is_file() and loop_script.is_file() and verifier.is_file()):
+        if not (orig_script.is_file() and wrapper.is_file() and loop_script.is_file() and verifier.is_file()):
             self.skipTest(f"External v4 workspace unavailable: {V4_DIR}")
 
         # Verify P1-4 frozen CTA analysis & addendum wording in v4 workspace
@@ -555,6 +555,13 @@ class TestPreflightV4_ExternalV4WorkspaceOrchestrationAndControls(unittest.TestC
 
         with tempfile.TemporaryDirectory() as td:
             tdp = Path(td)
+            # Isolated temp copy adapting legacy ambiguous --chip key without touching archived v4 bundle
+            orig_text = orig_script.read_text(encoding="utf-8")
+            adapted_text = orig_text.replace("--chip rtx_pro_6000_blackwell", "--chip rtx_pro_6000_blackwell_workstation")
+            self.assertNotEqual(adapted_text, orig_text)
+            script = tdp / orig_script.name
+            script.write_text(adapted_text, encoding="utf-8")
+            script.chmod(0o755)
             counts_p = tdp / "launch_counts.json"
 
             def _reset_counts() -> None:

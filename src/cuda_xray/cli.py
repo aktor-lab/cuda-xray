@@ -361,7 +361,11 @@ def build_parser() -> argparse.ArgumentParser:
 
     # chip-info
     p_ci = sub.add_parser("chip-info", help="Show curated reference GPU specs and optional separate live query")
-    p_ci.add_argument("--chip", default=None, help="Exact curated SKU ID or alias (e.g. rtx_5090, gb10, rtx_3090)")
+    p_ci.add_argument(
+        "--chip",
+        default=None,
+        help="Exact curated SKU key or unambiguous display name (e.g. rtx_5090, rtx_pro_5000_blackwell_72gb, gb10, a100_80gb_sxm4)",
+    )
     p_ci.add_argument("--arch", default=None, choices=TARGET_ARCHS, help="Target SM architecture")
     p_ci.add_argument("--list", action="store_true", dest="list_all", help="List all curated architectures and chips")
     p_ci.add_argument("--live", action="store_true", help="Also run separate live nvidia-smi / CUDA device query")

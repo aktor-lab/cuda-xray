@@ -45,6 +45,7 @@ import unittest
 from cuda_xray.dossier import build_dossier
 from cuda_xray.profiler import classify_ncu_probe_output, parse_nsys_sqlite
 
+REPO_ROOT = Path(__file__).resolve().parents[1]
 V6_DIR = Path(
     os.environ.get(
         "CUDA_XRAY_TEST_V6_DIR",
@@ -264,7 +265,7 @@ class TestPreflightV6_P0_PerLaunchPerGeometryContainment(unittest.TestCase):
             dos_ok = build_dossier(
                 kernel_name=MANGLED_40,
                 arch="sm_120a",
-                chip="rtx_pro_6000_blackwell",
+                chip="rtx_pro_6000_blackwell_workstation",
                 analysis=analysis_min,
                 profile={"timeline": tl_ok, "kernel_metrics": None},
                 world_model_path=wm_path,
@@ -282,7 +283,7 @@ class TestPreflightV6_P0_PerLaunchPerGeometryContainment(unittest.TestCase):
             dos_bad1 = build_dossier(
                 kernel_name=MANGLED_40,
                 arch="sm_120a",
-                chip="rtx_pro_6000_blackwell",
+                chip="rtx_pro_6000_blackwell_workstation",
                 analysis=analysis_min,
                 profile={"timeline": tl_forged_disj, "kernel_metrics": None},
                 world_model_path=wm_path,
@@ -301,7 +302,7 @@ class TestPreflightV6_P0_PerLaunchPerGeometryContainment(unittest.TestCase):
             dos_bad2 = build_dossier(
                 kernel_name=MANGLED_40,
                 arch="sm_120a",
-                chip="rtx_pro_6000_blackwell",
+                chip="rtx_pro_6000_blackwell_workstation",
                 analysis=analysis_min,
                 profile={"timeline": tl_forged_part, "kernel_metrics": None},
                 world_model_path=wm_path,
@@ -705,6 +706,14 @@ class TestPreflightV6_ExternalV6WorkspaceAllControls(unittest.TestCase):
             mock_spec_p = tdp / "mock_spec_v6.json"
             mock_spec_p.write_text(json.dumps(mock_spec, indent=2), encoding="utf-8")
 
+            orig_v6_script = V6_DIR / "run_qualified_phase2_gpu0_v6.sh"
+            orig_v6_text = orig_v6_script.read_text(encoding="utf-8")
+            adapted_v6_text = orig_v6_text.replace("--chip rtx_pro_6000_blackwell", "--chip rtx_pro_6000_blackwell_workstation")
+            self.assertNotEqual(adapted_v6_text, orig_v6_text)
+            v6_script_copy = tdp / orig_v6_script.name
+            v6_script_copy.write_text(adapted_v6_text, encoding="utf-8")
+            v6_script_copy.chmod(0o755)
+
             def _run_v6(run_name: str, state: dict, *, pick_rounds: int = 3, loop_rounds: int = 2) -> tuple[subprocess.CompletedProcess, Path, dict]:
                 _reset_counters()
                 state_file.write_text(json.dumps(state), encoding="utf-8")
@@ -715,6 +724,8 @@ class TestPreflightV6_ExternalV6WorkspaceAllControls(unittest.TestCase):
                 env.update({
                     "PATH": f"{mock_bin}:{env.get('PATH', '')}",
                     "MOCK_MODE": "1",
+                    "REPO_DIR": str(REPO_ROOT),
+                    "XRAY_BIN": str(REPO_ROOT / "skills" / "cuda-xray" / "scripts" / "cuda-xray"),
                     "SKIP_GIT_CHECK": "1",
                     "SKIP_MANIFEST_CHECK": "1",
                     "NVIDIA_SMI_BIN": str(mock_smi),
@@ -730,7 +741,7 @@ class TestPreflightV6_ExternalV6WorkspaceAllControls(unittest.TestCase):
                     "RUN_DIR": str(rdir),
                 })
                 cp = subprocess.run(
-                    ["bash", str(V6_DIR / "run_qualified_phase2_gpu0_v6.sh")],
+                    ["bash", str(v6_script_copy)],
                     env=env,
                     capture_output=True,
                     text=True,

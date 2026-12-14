@@ -300,14 +300,21 @@ class TestPreflightV5_ExternalV5WorkspaceAllControls(unittest.TestCase):
     """External v5 workspace integration: reproduces ALL named v4-audit controls + automated parity matrix + honest tie + full mock."""
 
     def test_v5_all_named_controls_ties_and_positive_mock_orchestration(self) -> None:
-        script = V5_DIR / "run_qualified_phase2_gpu0_v5.sh"
+        orig_script = V5_DIR / "run_qualified_phase2_gpu0_v5.sh"
         loop_script = V5_DIR / "scripts" / "run_synthetic_loop_v5.py"
         verifier = V5_DIR / "scripts" / "verify_phase2_evidence_v5.py"
-        if not (script.is_file() and loop_script.is_file() and verifier.is_file()):
+        if not (orig_script.is_file() and loop_script.is_file() and verifier.is_file()):
             self.skipTest(f"External v5 workspace unavailable: {V5_DIR}")
 
         with tempfile.TemporaryDirectory() as td:
             tdp = Path(td)
+            # Isolated temp copy adapting legacy ambiguous --chip key without touching archived v5 bundle
+            orig_text = orig_script.read_text(encoding="utf-8")
+            adapted_text = orig_text.replace("--chip rtx_pro_6000_blackwell", "--chip rtx_pro_6000_blackwell_workstation")
+            self.assertNotEqual(adapted_text, orig_text)
+            script = tdp / orig_script.name
+            script.write_text(adapted_text, encoding="utf-8")
+            script.chmod(0o755)
             counts_p = tdp / "launch_counts.json"
 
             def _reset_counts() -> None:

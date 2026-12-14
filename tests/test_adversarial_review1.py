@@ -611,7 +611,7 @@ class TestP1_NumericalOccupancyAnalyzerNsightCaptureCacheCurated(unittest.TestCa
             self.assertEqual(tc_empty["status"], "unknown")
 
             # P1-8: Ambiguous/unknown chip aliases & bare sm_120 rejected by resolve_chip_profile; ok=false helper rejected
-            for bad_name in ("RTX", "sm_120", "NVIDIA GeForce RTX 3090 Ti"):
+            for bad_name in ("RTX", "sm_120", "NVIDIA GeForce RTX 3090 Super", "RTX PRO 5000 Blackwell", "RTX 5060 Ti"):
                 with self.assertRaises(ValueError):
                     resolve_chip_profile(bad_name)
             live_bad = build_chip_info(

@@ -31,13 +31,17 @@ Concept and MIT license adapted from and crediting [Metal X-Ray (`jasontitus/met
 ### 1. Ground Target Hardware & Toolchain (Offline Safe)
 
 ```bash
-./scripts/cuda-xray chip-info --arch sm_120a
-./scripts/cuda-xray chip-info --chip rtx_5090
-./scripts/cuda-xray toolchain --arch sm_120a
+CUDA_VISIBLE_DEVICES="" ./scripts/cuda-xray chip-info --list
+CUDA_VISIBLE_DEVICES="" ./scripts/cuda-xray chip-info --arch sm_120a
+CUDA_VISIBLE_DEVICES="" ./scripts/cuda-xray chip-info --chip rtx_pro_5000_blackwell_72gb
+CUDA_VISIBLE_DEVICES="" ./scripts/cuda-xray chip-info --chip rtx_pro_6000_blackwell_workstation
+CUDA_VISIBLE_DEVICES="" ./scripts/cuda-xray chip-info --chip gb10
+CUDA_VISIBLE_DEVICES="" ./scripts/cuda-xray toolchain --arch sm_120a
 ```
 
-- Use `--arch` for `cuda_occupancy.h`-aligned architecture limits (`sm_86`, `sm_89`, `sm_120`, `sm_120a`, `sm_121`, `sm_121a`) and `--chip` only for exact curated SKUs (ambiguous names and bare `sm_XX` strings are rejected by `--chip`; SKU datasheet fields are tagged as `datasheet_estimate_fields` and unverified until live measurement).
-- Curated specs (`curated_reference`) and validated live hardware queries (`live_query`, via `--live`) are strictly separated; empty or malformed live device records are rejected (`available: false`).
+- Use `--arch` for `cuda_occupancy.h`-aligned architecture limits (`sm_86`, `sm_89`, `sm_120`, `sm_120a`, `sm_121`, `sm_121a`) and `--chip` with exact explicit curated SKU keys (111 supported across Ampere/Ada/Blackwell + 15 read-only reference-only datacenter SKUs on `sm_80`/`sm_90`/`sm_100`/`sm_103`, strictly NVIDIA-primary only — never equating vGPU framebuffers or non-NVIDIA cloud specs to curated hardware facts). Ambiguous multi-variant names (e.g., `rtx_pro_5000_blackwell`, `rtx_pro_6000_blackwell`, `rtx_5060_ti`, `rtx_4070`, `rtx_3080`, `rtx_3080_laptop_gpu`, `rtx_3060_ti`) and bare `sm_XX` strings are rejected by `--chip`.
+- **Reference-only boundary:** `sm_80` (A100/A30), `sm_90` (H100/H200), `sm_100` (B200/GB200 — distinct from `sm_120`), and `sm_103` (B300/GB300) are read-only via `chip-info --chip <sku>` (`architecture: null`, `analysis_supported: false`) and are strictly rejected by `analyze`, `dossier`, `profile --chip`, and `pick` so unsupported architecture defaults are never projected.
+- **No guesses & conservative live resolution:** Unpublished datasheet fields remain `null` in `unknown_fields` (per-GPU vs. board totals are separated on `a16`, `b200_hgx`, `b300_hgx`). Curated specs (`curated_reference`) and `--live` NVML/CUDA queries (`live_query`) are strictly separated; live matching uses name, VRAM (allowing realistic ECC/OS reservations), compute capability, bus width, memory type, SM count, and L2 where available, never forcing ambiguous, conflicting, laptop, OEM, suffix, or unlisted devices onto a nearest profile, and preserving raw live device properties without inventing values.
 - Compare A/B build toolchains (`cuda-xray toolchain --compare-parent parent_tc.json --compare-candidate cand_tc.json`); `pick` requires known, matching, target-compatible toolchains on every variant (empty, missing, or cross-SM toolchains are refused).
 
 ### 2. Rank Real Hotspots & Capture Shapes (`profile`, `capture`, `replay`)
@@ -78,6 +82,7 @@ Concept and MIT license adapted from and crediting [Metal X-Ray (`jasontitus/met
   --profile-json profile.json \
   --world-model world_model.json \
   --hypothesis "double-buffer weight tile into shared memory" \
+  --json-out dossier.json \
   --out dossier.md
 ```
 

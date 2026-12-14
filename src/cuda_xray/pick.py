@@ -1234,7 +1234,10 @@ def run_pick(
 
     # 3. Enforce cold-L2 flush strictly > 128 MiB AND strictly > device L2 size
     chip_prof: ChipProfile | None = resolve_chip_profile(device["chip"]) if device.get("chip") else None
-    spec_l2_mib = float(device.get("l2_cache_mib") or (chip_prof.l2_cache_mib if chip_prof else 128.0))
+    raw_l2 = device.get("l2_cache_mib")
+    if raw_l2 is None and chip_prof is not None and chip_prof.l2_cache_mib is not None:
+        raw_l2 = chip_prof.l2_cache_mib
+    spec_l2_mib = float(raw_l2) if raw_l2 is not None else 128.0
     eff_flush_mib = required_l2_flush_mib(chip=chip_prof, device_l2_mib=spec_l2_mib, requested_mib=l2_flush_mib)
     if eff_flush_mib <= 128 or eff_flush_mib <= spec_l2_mib:
         return _finalize({

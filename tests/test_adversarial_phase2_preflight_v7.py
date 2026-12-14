@@ -49,6 +49,7 @@ import unittest
 from cuda_xray.pick import _compute_cache_entry_sha256
 from cuda_xray.profiler import classify_ncu_probe_output
 
+REPO_ROOT = Path(__file__).resolve().parents[1]
 V7_DIR = Path(
     os.environ.get(
         "CUDA_XRAY_TEST_V7_DIR",
@@ -475,6 +476,14 @@ class TestPreflightV7_ExternalV7WorkspaceContractsAndControls(unittest.TestCase)
             mock_spec_p = tdp / "mock_spec_v7.json"
             mock_spec_p.write_text(json.dumps(mock_spec, indent=2), encoding="utf-8")
 
+            orig_v7_script = V7_DIR / "run_qualified_phase2_gpu0_v7.sh"
+            orig_v7_text = orig_v7_script.read_text(encoding="utf-8")
+            adapted_v7_text = orig_v7_text.replace("--chip rtx_pro_6000_blackwell", "--chip rtx_pro_6000_blackwell_workstation")
+            self.assertNotEqual(adapted_v7_text, orig_v7_text)
+            v7_script_copy = tdp / orig_v7_script.name
+            v7_script_copy.write_text(adapted_v7_text, encoding="utf-8")
+            v7_script_copy.chmod(0o755)
+
             def _run_v7(run_name: str, state: dict, *, pick_rounds: int = 3, loop_rounds: int = 2) -> tuple[subprocess.CompletedProcess, Path, dict]:
                 _reset_counters()
                 state_file.write_text(json.dumps(state), encoding="utf-8")
@@ -485,6 +494,8 @@ class TestPreflightV7_ExternalV7WorkspaceContractsAndControls(unittest.TestCase)
                 env.update({
                     "PATH": f"{mock_bin}:{env.get('PATH', '')}",
                     "MOCK_MODE": "1",
+                    "REPO_DIR": str(REPO_ROOT),
+                    "XRAY_BIN": str(REPO_ROOT / "skills" / "cuda-xray" / "scripts" / "cuda-xray"),
                     "SKIP_GIT_CHECK": "1",
                     "SKIP_MANIFEST_CHECK": "1",
                     "NVIDIA_SMI_BIN": str(mock_smi),
@@ -499,7 +510,7 @@ class TestPreflightV7_ExternalV7WorkspaceContractsAndControls(unittest.TestCase)
                     "LOOP_ROUNDS": str(loop_rounds),
                     "RUN_DIR": str(rdir),
                 })
-                cp = subprocess.run(["bash", str(V7_DIR / "run_qualified_phase2_gpu0_v7.sh")], env=env, capture_output=True, text=True)
+                cp = subprocess.run(["bash", str(v7_script_copy)], env=env, capture_output=True, text=True)
                 return cp, rdir, _read_counters()
 
             # --- 3. P0 Negative spelling control: wrong workload spelling fails at stage 1 with ZERO NCU/diff/parity/bench/loop calls! ---

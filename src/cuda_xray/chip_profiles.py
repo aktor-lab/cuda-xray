@@ -4,12 +4,17 @@ Curated reference specs are strictly separated from live `nvidia-smi` and CUDA r
 queries so offline analysis and tests never invoke a GPU or mix unverified live telemetry into
 curated hardware ceilings.
 
-Supported target SMs:
-  - sm_86  (Ampere consumer/workstation: RTX 3090, RTX 3080)
-  - sm_89  (Ada Lovelace: RTX 4090, RTX 4080, RTX 6000 Ada)
-  - sm_120 / sm_120a (Blackwell consumer/workstation: RTX 5090, RTX PRO 6000 Blackwell,
-                      RTX PRO 4500 Blackwell, RTX 5060 Ti)
-  - sm_121 / sm_121a (Blackwell GB10 unified memory ~273 GB/s)
+Supported analysis target SMs:
+  - sm_86  (Ampere consumer/workstation/datacenter GA10x)
+  - sm_89  (Ada Lovelace consumer/workstation/datacenter/laptop AD10x)
+  - sm_120 / sm_120a (Blackwell consumer/workstation/server/laptop GB20x)
+  - sm_121 / sm_121a (Blackwell GB10 unified memory)
+
+Reference-only datacenter architectures (strictly excluded from SM analysis defaults):
+  - sm_80  (Ampere A100/A30)
+  - sm_90  (Hopper H100/H200)
+  - sm_100 (Blackwell Datacenter B200/GB200)
+  - sm_103 (Blackwell Ultra Datacenter B300/GB300)
 """
 from __future__ import annotations
 
@@ -19,7 +24,18 @@ import math
 import re
 import shutil
 import subprocess
-from typing import Any, Callable, Sequence
+from typing import Any, Callable, Mapping, Sequence
+
+from .sku_catalog import (
+    ALL_CHIP_PROFILES,
+    CATALOG_GAPS_AND_EXCLUSIONS,
+    CHIP_PROFILES,
+    REFERENCE_ONLY_ARCHS,
+    REFERENCE_ONLY_ARCH_METADATA,
+    REFERENCE_ONLY_CHIP_PROFILES,
+    ChipProfile,
+    catalog_summary,
+)
 
 TARGET_ARCHS: tuple[str, ...] = ("sm_86", "sm_89", "sm_120", "sm_120a", "sm_121", "sm_121a")
 BASE_ARCHS: tuple[str, ...] = ("sm_86", "sm_89", "sm_120", "sm_121")
@@ -69,45 +85,6 @@ class ArchSpec:
     def to_dict(self) -> dict[str, Any]:
         d = asdict(self)
         d["isa_notes"] = list(self.isa_notes)
-        return d
-
-
-@dataclass(frozen=True)
-class ChipProfile:
-    chip_id: str
-    display_name: str
-    arch: str                       # sm_86, sm_89, sm_120, sm_121
-    recommended_compile_arch: str   # sm_86, sm_89, sm_120a, sm_121a
-    sku_edition: str                # Exact board edition/memory tier for disambiguation
-    sm_count: int
-    memory_gb: float
-    memory_type: str
-    unified_memory: bool
-    peak_dram_bw_gbs: float
-    l2_cache_mib: float
-    default_l2_flush_mib: int       # Strictly > 128 MiB AND strictly > l2_cache_mib
-    fp16_tensor_tflops_dense: float | None
-    fp8_tensor_tflops_dense: float | None
-    nvfp4_tensor_tflops_dense: float | None
-    tdp_watts: int | None
-    source: str = "curated_reference"
-    spec_provenance: str = ""
-    provenance_date: str = "2026-04"
-    datasheet_estimate_fields: tuple[str, ...] = (
-        "sm_count",
-        "memory_gb",
-        "peak_dram_bw_gbs",
-        "l2_cache_mib",
-        "fp16_tensor_tflops_dense",
-        "fp8_tensor_tflops_dense",
-        "nvfp4_tensor_tflops_dense",
-        "tdp_watts",
-    )
-    notes: str = ""
-
-    def to_dict(self) -> dict[str, Any]:
-        d = asdict(self)
-        d["datasheet_estimate_fields"] = list(self.datasheet_estimate_fields)
         return d
 
 
@@ -283,271 +260,183 @@ ARCH_SPECS: dict[str, ArchSpec] = {
 }
 
 
-CHIP_PROFILES: dict[str, ChipProfile] = {
-    "rtx_3090": ChipProfile(
-        chip_id="rtx_3090",
-        display_name="NVIDIA GeForce RTX 3090",
-        arch="sm_86",
-        recommended_compile_arch="sm_86",
-        sku_edition="Founders / Reference 24 GB GDDR6X (GA102-300)",
-        sm_count=82,
-        memory_gb=24.0,
-        memory_type="GDDR6X",
-        unified_memory=False,
-        peak_dram_bw_gbs=936.2,
-        l2_cache_mib=6.0,
-        default_l2_flush_mib=160,
-        fp16_tensor_tflops_dense=142.0,
-        fp8_tensor_tflops_dense=None,
-        nvfp4_tensor_tflops_dense=None,
-        tdp_watts=350,
-        spec_provenance="NVIDIA Ampere GA102 Architecture Whitepaper v2.1 (boost clock dense FP16-accum-FP16 TFLOP/s; confirm live SM/L2 via --live)",
-        notes="GA102 24 GB; 6 MiB L2, no native FP8/NVFP4.",
-    ),
-    "rtx_3080": ChipProfile(
-        chip_id="rtx_3080",
-        display_name="NVIDIA GeForce RTX 3080 (10 GB)",
-        arch="sm_86",
-        recommended_compile_arch="sm_86",
-        sku_edition="Reference 10 GB GDDR6X (GA102-200)",
-        sm_count=68,
-        memory_gb=10.0,
-        memory_type="GDDR6X",
-        unified_memory=False,
-        peak_dram_bw_gbs=760.3,
-        l2_cache_mib=5.0,
-        default_l2_flush_mib=160,
-        fp16_tensor_tflops_dense=119.0,
-        fp8_tensor_tflops_dense=None,
-        nvfp4_tensor_tflops_dense=None,
-        tdp_watts=320,
-        spec_provenance="NVIDIA Ampere GA102 Architecture Whitepaper v2.1 (10 GB edition; confirm live SM/L2 via --live)",
-        notes="GA102 10 GB; 5 MiB L2, no native FP8/NVFP4.",
-    ),
-    "rtx_4090": ChipProfile(
-        chip_id="rtx_4090",
-        display_name="NVIDIA GeForce RTX 4090",
-        arch="sm_89",
-        recommended_compile_arch="sm_89",
-        sku_edition="Reference 24 GB GDDR6X (AD102-300)",
-        sm_count=128,
-        memory_gb=24.0,
-        memory_type="GDDR6X",
-        unified_memory=False,
-        peak_dram_bw_gbs=1008.0,
-        l2_cache_mib=72.0,
-        default_l2_flush_mib=160,
-        fp16_tensor_tflops_dense=330.3,
-        fp8_tensor_tflops_dense=660.6,
-        nvfp4_tensor_tflops_dense=None,
-        tdp_watts=450,
-        spec_provenance="NVIDIA Ada GPU Architecture Whitepaper v2.02 (boost clock dense FP16/FP8 TFLOP/s; confirm live SM/L2 via --live)",
-        notes="AD102 24 GB; 72 MiB L2, native FP8 mma.sync k32.",
-    ),
-    "rtx_4080": ChipProfile(
-        chip_id="rtx_4080",
-        display_name="NVIDIA GeForce RTX 4080",
-        arch="sm_89",
-        recommended_compile_arch="sm_89",
-        sku_edition="Reference 16 GB GDDR6X (AD103-300)",
-        sm_count=76,
-        memory_gb=16.0,
-        memory_type="GDDR6X",
-        unified_memory=False,
-        peak_dram_bw_gbs=716.8,
-        l2_cache_mib=64.0,
-        default_l2_flush_mib=160,
-        fp16_tensor_tflops_dense=194.9,
-        fp8_tensor_tflops_dense=389.9,
-        nvfp4_tensor_tflops_dense=None,
-        tdp_watts=320,
-        spec_provenance="NVIDIA Ada GPU Architecture Whitepaper v2.02 (16 GB non-SUPER; confirm live SM/L2 via --live)",
-        notes="AD103 16 GB; 64 MiB L2, native FP8 mma.sync k32.",
-    ),
-    "rtx_6000_ada": ChipProfile(
-        chip_id="rtx_6000_ada",
-        display_name="NVIDIA RTX 6000 Ada Generation",
-        arch="sm_89",
-        recommended_compile_arch="sm_89",
-        sku_edition="Workstation 48 GB GDDR6 ECC (AD102)",
-        sm_count=142,
-        memory_gb=48.0,
-        memory_type="GDDR6 ECC",
-        unified_memory=False,
-        peak_dram_bw_gbs=960.0,
-        l2_cache_mib=96.0,
-        default_l2_flush_mib=192,
-        fp16_tensor_tflops_dense=364.2,
-        fp8_tensor_tflops_dense=728.5,
-        nvfp4_tensor_tflops_dense=None,
-        tdp_watts=300,
-        spec_provenance="NVIDIA RTX 6000 Ada Generation Datasheet (dense FP16/FP8 at boost clock; confirm live SM/L2 via --live)",
-        notes="AD102 workstation; 96 MiB L2, 48 GB ECC, native FP8 mma.sync k32.",
-    ),
-    "rtx_5090": ChipProfile(
-        chip_id="rtx_5090",
-        display_name="NVIDIA GeForce RTX 5090",
-        arch="sm_120",
-        recommended_compile_arch="sm_120a",
-        sku_edition="Reference 32 GB GDDR7 (GB202-300)",
-        sm_count=170,
-        memory_gb=32.0,
-        memory_type="GDDR7",
-        unified_memory=False,
-        peak_dram_bw_gbs=1792.0,
-        l2_cache_mib=96.0,
-        default_l2_flush_mib=192,
-        fp16_tensor_tflops_dense=419.0,
-        fp8_tensor_tflops_dense=838.0,
-        nvfp4_tensor_tflops_dense=1676.0,
-        tdp_watts=575,
-        spec_provenance="NVIDIA RTX Blackwell GPU Architecture Whitepaper v1.01 (dense boost-clock estimates; confirm live SM/L2 via --live)",
-        notes="GB202 consumer flagship; 170 SMs, 96 MiB L2, native FP8 k32 + NVFP4 k64 (sm_120a).",
-    ),
-    "rtx_pro_6000_blackwell": ChipProfile(
-        chip_id="rtx_pro_6000_blackwell",
-        display_name="NVIDIA RTX PRO 6000 Blackwell",
-        arch="sm_120",
-        recommended_compile_arch="sm_120a",
-        sku_edition="Workstation Edition 96 GB GDDR7 ECC (GB202)",
-        sm_count=188,
-        memory_gb=96.0,
-        memory_type="GDDR7 ECC",
-        unified_memory=False,
-        peak_dram_bw_gbs=1792.0,
-        l2_cache_mib=128.0,
-        default_l2_flush_mib=256,
-        fp16_tensor_tflops_dense=None,
-        fp8_tensor_tflops_dense=None,
-        nvfp4_tensor_tflops_dense=None,
-        tdp_watts=600,
-        spec_provenance="NVIDIA RTX PRO 6000 Blackwell Workstation Datasheet (board TFLOP/s left null pending live clock/spec verification; confirm SM/L2 via --live)",
-        notes="GB202 workstation; 188 SMs, 128 MiB L2 (flush MUST exceed 128 MiB -> 256 MiB default), 96 GB ECC.",
-    ),
-    "rtx_pro_4500_blackwell": ChipProfile(
-        chip_id="rtx_pro_4500_blackwell",
-        display_name="NVIDIA RTX PRO 4500 Blackwell",
-        arch="sm_120",
-        recommended_compile_arch="sm_120a",
-        sku_edition="Workstation Edition 32 GB GDDR7 ECC (GB203)",
-        sm_count=82,
-        memory_gb=32.0,
-        memory_type="GDDR7 ECC",
-        unified_memory=False,
-        peak_dram_bw_gbs=896.0,
-        l2_cache_mib=64.0,
-        default_l2_flush_mib=160,
-        fp16_tensor_tflops_dense=None,
-        fp8_tensor_tflops_dense=None,
-        nvfp4_tensor_tflops_dense=None,
-        tdp_watts=200,
-        spec_provenance="NVIDIA RTX PRO 4500 Blackwell Workstation Datasheet (board TFLOP/s left null pending live clock verification; confirm SM/L2 via --live)",
-        notes="GB203 workstation; 82 SMs, 64 MiB L2, 32 GB ECC, native FP8 + NVFP4 (sm_120a).",
-    ),
-    "rtx_5060_ti": ChipProfile(
-        chip_id="rtx_5060_ti",
-        display_name="NVIDIA GeForce RTX 5060 Ti (16 GB)",
-        arch="sm_120",
-        recommended_compile_arch="sm_120a",
-        sku_edition="Reference 16 GB GDDR7 (GB206)",
-        sm_count=36,
-        memory_gb=16.0,
-        memory_type="GDDR7",
-        unified_memory=False,
-        peak_dram_bw_gbs=448.0,
-        l2_cache_mib=32.0,
-        default_l2_flush_mib=160,
-        fp16_tensor_tflops_dense=None,
-        fp8_tensor_tflops_dense=None,
-        nvfp4_tensor_tflops_dense=None,
-        tdp_watts=180,
-        spec_provenance="NVIDIA GeForce RTX 5060 Ti 16 GB Datasheet (board TFLOP/s left null pending live clock verification; confirm SM/L2 via --live)",
-        notes="GB206 16 GB; 36 SMs, 32 MiB L2, native FP8 + NVFP4 (sm_120a).",
-    ),
-    "gb10": ChipProfile(
-        chip_id="gb10",
-        display_name="NVIDIA GB10 (Blackwell Unified Memory)",
-        arch="sm_121",
-        recommended_compile_arch="sm_121a",
-        sku_edition="GB10 SoC 128 GB Unified LPDDR5X",
-        sm_count=48,
-        memory_gb=128.0,
-        memory_type="Unified LPDDR5X",
-        unified_memory=True,
-        peak_dram_bw_gbs=273.0,
-        l2_cache_mib=24.0,
-        default_l2_flush_mib=160,
-        fp16_tensor_tflops_dense=None,
-        fp8_tensor_tflops_dense=None,
-        nvfp4_tensor_tflops_dense=None,
-        tdp_watts=None,
-        spec_provenance="NVIDIA DGX Spark / GB10 Product Brief (~273 GB/s unified LPDDR5X; dense TFLOP/s & exact L2 require --live confirmation)",
-        notes="GB10 SoC (sm_121/sm_121a); 48 SMs, 128 GB unified LPDDR5X (~273 GB/s shared with CPU). Byte-volume & cache reuse dominate.",
-    ),
-}
+# ---------------------------------------------------------------------------
+# Strict SKU Normalization, Explicit Resolution, and Live Device Matching
+# ---------------------------------------------------------------------------
 
-# Exact, unambiguous aliases only (NO substring fallback, NO silent sm_XX -> specific SKU mapping!)
-_CHIP_ALIASES: dict[str, str] = {
-    "3090": "rtx_3090",
-    "rtx3090": "rtx_3090",
-    "rtx 3090": "rtx_3090",
-    "geforce rtx 3090": "rtx_3090",
-    "nvidia geforce rtx 3090": "rtx_3090",
-    "3080": "rtx_3080",
-    "rtx3080": "rtx_3080",
-    "rtx 3080": "rtx_3080",
-    "geforce rtx 3080": "rtx_3080",
-    "nvidia geforce rtx 3080": "rtx_3080",
-    "nvidia geforce rtx 3080 (10 gb)": "rtx_3080",
-    "4090": "rtx_4090",
-    "rtx4090": "rtx_4090",
-    "rtx 4090": "rtx_4090",
-    "geforce rtx 4090": "rtx_4090",
-    "nvidia geforce rtx 4090": "rtx_4090",
-    "4080": "rtx_4080",
-    "rtx4080": "rtx_4080",
-    "rtx 4080": "rtx_4080",
-    "geforce rtx 4080": "rtx_4080",
-    "nvidia geforce rtx 4080": "rtx_4080",
-    "6000 ada": "rtx_6000_ada",
-    "rtx 6000 ada": "rtx_6000_ada",
-    "rtx 6000 ada generation": "rtx_6000_ada",
-    "nvidia rtx 6000 ada generation": "rtx_6000_ada",
-    "5090": "rtx_5090",
-    "rtx5090": "rtx_5090",
-    "rtx 5090": "rtx_5090",
-    "geforce rtx 5090": "rtx_5090",
-    "nvidia geforce rtx 5090": "rtx_5090",
-    "pro 6000": "rtx_pro_6000_blackwell",
-    "rtx pro 6000": "rtx_pro_6000_blackwell",
-    "rtx pro 6000 blackwell": "rtx_pro_6000_blackwell",
-    "nvidia rtx pro 6000 blackwell": "rtx_pro_6000_blackwell",
-    "pro 4500": "rtx_pro_4500_blackwell",
-    "rtx pro 4500": "rtx_pro_4500_blackwell",
-    "rtx pro 4500 blackwell": "rtx_pro_4500_blackwell",
-    "nvidia rtx pro 4500 blackwell": "rtx_pro_4500_blackwell",
-    "5060 ti": "rtx_5060_ti",
-    "5060ti": "rtx_5060_ti",
-    "rtx5060ti": "rtx_5060_ti",
-    "rtx 5060 ti": "rtx_5060_ti",
-    "geforce rtx 5060 ti": "rtx_5060_ti",
-    "nvidia geforce rtx 5060 ti": "rtx_5060_ti",
-    "nvidia geforce rtx 5060 ti (16 gb)": "rtx_5060_ti",
-    "dgx spark": "gb10",
-    "nvidia gb10": "gb10",
-    "nvidia gb10 (blackwell unified memory)": "gb10",
+def _norm_profile_name(raw: str) -> str:
+    """Normalize a GPU product name for exact comparison without stripping model suffixes."""
+    s = str(raw or "").strip().lower()
+    s = s.replace("\u2122", "").replace("\u00ae", "")
+    s = re.sub(r"[\(\)\[\],]", " ", s)
+    s = re.sub(r"[/_\-]+", " ", s)
+    s = re.sub(r"\s+", " ", s).strip()
+    return s
+
+
+def _strip_vendor_prefix(norm_name: str) -> list[str]:
+    """Return conservative vendor-prefix variants without altering model/suffix tokens."""
+    out = [norm_name]
+    for prefix in ("nvidia geforce ", "nvidia ", "geforce "):
+        if norm_name.startswith(prefix):
+            rest = norm_name[len(prefix):].strip()
+            if rest and rest not in out:
+                out.append(rest)
+    return out
+
+
+def _build_name_indexes() -> tuple[dict[str, list[str]], dict[str, list[str]]]:
+    """Build exact normalized name -> candidate chip_ids indexes for CLI & live matching."""
+    cli_index: dict[str, list[str]] = {}
+    live_index: dict[str, list[str]] = {}
+
+    def _add(idx: dict[str, list[str]], key: str, cid: str) -> None:
+        if not key:
+            return
+        bucket = idx.setdefault(key, [])
+        if cid not in bucket:
+            bucket.append(cid)
+
+    for cid, prof in ALL_CHIP_PROFILES.items():
+        # CLI lookup accepts canonical display_name and live_match_names (with optional vendor prefix)
+        cli_names = list(prof.live_match_names) + [prof.display_name]
+        for raw_name in cli_names:
+            norm = _norm_profile_name(raw_name)
+            for variant in _strip_vendor_prefix(norm):
+                _add(cli_index, variant, cid)
+
+        # Live lookup strictly matches declared live_match_names (exact normalized, optional NVIDIA prefix)
+        for raw_name in prof.live_match_names:
+            norm = _norm_profile_name(raw_name)
+            _add(live_index, norm, cid)
+            if norm.startswith("nvidia "):
+                _add(live_index, norm[len("nvidia "):].strip(), cid)
+
+    # Extra unambiguous convenience aliases (single-variant SKUs only!)
+    unambiguous_aliases: dict[str, str] = {
+        "dgx spark": "gb10",
+        "nvidia dgx spark": "gb10",
+        "3090": "rtx_3090",
+        "rtx3090": "rtx_3090",
+        "3090 ti": "rtx_3090_ti",
+        "4090": "rtx_4090",
+        "rtx4090": "rtx_4090",
+        "4080": "rtx_4080",
+        "rtx4080": "rtx_4080",
+        "4080 super": "rtx_4080_super",
+        "6000 ada": "rtx_6000_ada",
+        "rtx 6000 ada": "rtx_6000_ada",
+        "5090": "rtx_5090",
+        "rtx5090": "rtx_5090",
+        "5080": "rtx_5080",
+        "rtx5080": "rtx_5080",
+        "b200": "b200_hgx",
+        "hgx b200": "b200_hgx",
+        "b300": "b300_hgx",
+        "hgx b300": "b300_hgx",
+    }
+    for alias, cid in unambiguous_aliases.items():
+        if cid in ALL_CHIP_PROFILES:
+            _add(cli_index, _norm_profile_name(alias), cid)
+
+    return cli_index, live_index
+
+
+_CLI_NAME_INDEX, _LIVE_NAME_INDEX = _build_name_indexes()
+
+# Explicitly ambiguous bare product families that must never coerce to a single SKU
+_AMBIGUOUS_FAMILY_CANDIDATES: dict[str, tuple[str, ...]] = {
+    "rtx pro 6000": (
+        "rtx_pro_6000_blackwell_workstation",
+        "rtx_pro_6000_blackwell_max_q",
+        "rtx_pro_6000_blackwell_server",
+    ),
+    "rtx pro 6000 blackwell": (
+        "rtx_pro_6000_blackwell_workstation",
+        "rtx_pro_6000_blackwell_max_q",
+        "rtx_pro_6000_blackwell_server",
+    ),
+    "nvidia rtx pro 6000 blackwell": (
+        "rtx_pro_6000_blackwell_workstation",
+        "rtx_pro_6000_blackwell_max_q",
+        "rtx_pro_6000_blackwell_server",
+    ),
+    "rtx pro 5000": (
+        "rtx_pro_5000_blackwell_72gb",
+        "rtx_pro_5000_blackwell_48gb",
+        "rtx_pro_5000_blackwell_laptop",
+    ),
+    "rtx pro 5000 blackwell": (
+        "rtx_pro_5000_blackwell_72gb",
+        "rtx_pro_5000_blackwell_48gb",
+    ),
+    "nvidia rtx pro 5000 blackwell": (
+        "rtx_pro_5000_blackwell_72gb",
+        "rtx_pro_5000_blackwell_48gb",
+    ),
+    "rtx pro 4500": (
+        "rtx_pro_4500_blackwell_workstation",
+        "rtx_pro_4500_blackwell_server",
+    ),
+    "rtx pro 4500 blackwell": (
+        "rtx_pro_4500_blackwell_workstation",
+        "rtx_pro_4500_blackwell_server",
+    ),
+    "nvidia rtx pro 4500 blackwell": (
+        "rtx_pro_4500_blackwell_workstation",
+        "rtx_pro_4500_blackwell_server",
+    ),
+    "rtx 5060 ti": ("rtx_5060_ti_16gb", "rtx_5060_ti_8gb"),
+    "5060 ti": ("rtx_5060_ti_16gb", "rtx_5060_ti_8gb"),
+    "rtx 4070": ("rtx_4070_gddr6x", "rtx_4070_gddr6"),
+    "rtx 4060 ti": ("rtx_4060_ti_16gb", "rtx_4060_ti_8gb"),
+    "rtx 3080": ("rtx_3080_12gb", "rtx_3080_10gb"),
+    "3080": ("rtx_3080_12gb", "rtx_3080_10gb"),
+    "rtx 3060 ti": ("rtx_3060_ti_gddr6", "rtx_3060_ti_gddr6x"),
+    "rtx 3060": ("rtx_3060_12gb", "rtx_3060_8gb"),
+    "rtx 3050": ("rtx_3050_8gb", "rtx_3050_6gb"),
+    "rtx a2000": ("rtx_a2000_12gb", "rtx_a2000_6gb"),
+    "rtx 3080 laptop gpu": ("rtx_3080_laptop_16gb", "rtx_3080_laptop_8gb"),
+    "rtx 3050 laptop gpu": ("rtx_3050_laptop_4gb", "rtx_3050_laptop_6gb"),
+    "rtx 5070 laptop gpu": ("rtx_5070_laptop_12gb", "rtx_5070_laptop_8gb"),
+    "a100": ("a100_80gb_sxm4", "a100_80gb_pcie", "a100_40gb_sxm4", "a100_40gb_pcie"),
+    "nvidia a100": ("a100_80gb_sxm4", "a100_80gb_pcie", "a100_40gb_sxm4", "a100_40gb_pcie"),
+    "h100": ("h100_sxm5_80gb", "h100_pcie_80gb", "h100_nvl_94gb"),
+    "nvidia h100": ("h100_sxm5_80gb", "h100_pcie_80gb", "h100_nvl_94gb"),
+    "h200": ("h200_sxm_141gb", "h200_nvl_141gb"),
+    "nvidia h200": ("h200_sxm_141gb", "h200_nvl_141gb"),
+    "nvidia gb300": ("gb300", "gb300_dgx_station"),
 }
 
 
-def normalize_arch(raw: str) -> str:
-    """Normalize an SM target string (e.g. '120a', 'SM_120A', 'compute_89') to canonical sm_XX[a]."""
+def _normalize_any_sm_arch(raw: str) -> str:
+    """Normalize any syntactically valid SM target string (including reference-only/other CCs)."""
     s = str(raw or "").strip().lower().replace("-", "_")
     s = re.sub(r"^(?:compute|lto)_", "sm_", s)
     if re.fullmatch(r"\d{2,3}a?", s):
         s = f"sm_{s}"
     elif re.fullmatch(r"sm\d{2,3}a?", s):
         s = "sm_" + s[2:]
+    if not re.fullmatch(r"sm_\d{2,3}a?", s):
+        raise ValueError(f"Invalid SM architecture string {raw!r}")
+    return s
+
+
+def normalize_arch(raw: str) -> str:
+    """Normalize a supported SM target string (e.g. '120a', 'SM_120A', 'compute_89') to canonical sm_XX[a]."""
+    try:
+        s = _normalize_any_sm_arch(raw)
+    except ValueError as exc:
+        raise ValueError(
+            f"Unsupported SM target {raw!r}; expected one of {', '.join(TARGET_ARCHS)}"
+        ) from exc
     if s not in TARGET_ARCHS:
+        base = s[:-1] if s.endswith("a") else s
+        if base in REFERENCE_ONLY_ARCHS:
+            raise ValueError(
+                f"Unsupported SM target {raw!r}: {base} is cataloged as reference-only and is not "
+                f"supported for SM occupancy/SASS/dossier/pick analysis; supported targets: {', '.join(TARGET_ARCHS)}"
+            )
         raise ValueError(f"Unsupported SM target {raw!r}; expected one of {', '.join(TARGET_ARCHS)}")
     return s
 
@@ -563,27 +452,62 @@ def get_arch_spec(arch: str) -> ArchSpec:
     return ARCH_SPECS[base_arch(arch)]
 
 
-def resolve_chip_profile(name: str) -> ChipProfile:
-    """Resolve an exact curated GPU SKU or exact alias (rejects ambiguous strings and bare sm_XX targets)."""
+def resolve_chip_profile(name: str, *, allow_reference_only: bool = False) -> ChipProfile:
+    """Resolve an exact curated GPU SKU key or unambiguous display name.
+
+    Rejects bare ``sm_XX`` targets, ambiguous multi-variant names (e.g. ``RTX PRO 5000 Blackwell``
+    or ``RTX 5060 Ti`` without capacity), unlisted/OEM names, and reference-only SKUs unless
+    ``allow_reference_only=True`` (used only by read-only ``chip-info``).
+    """
     raw = str(name or "").strip().lower()
     if not raw:
         raise ValueError("Empty chip profile name")
     # Reject bare architecture strings explicitly so callers use --arch instead of guessing a SKU
-    if re.fullmatch(r"(?:sm_?|compute_?)\d{2,3}a?", raw):
+    if re.fullmatch(r"(?:sm_?|compute_?|lto_?)\d{2,3}a?", raw):
         raise ValueError(
             f"{name!r} is an SM architecture, not a specific GPU SKU; pass --arch {raw} instead of --chip."
         )
-    if raw in CHIP_PROFILES:
-        return CHIP_PROFILES[raw]
+
+    def _return_checked(prof: ChipProfile) -> ChipProfile:
+        if not prof.analysis_supported and not allow_reference_only:
+            raise ValueError(
+                f"Chip profile {prof.chip_id!r} ({prof.arch}, {prof.family}) is cataloged as "
+                f"reference-only and cannot be used for SM analysis/dossier/pick; supported "
+                f"architectures are {', '.join(TARGET_ARCHS)}. Inspect read-only via "
+                f"`cuda-xray chip-info --chip {prof.chip_id}`."
+            )
+        return prof
+
+    # 1. Exact canonical SKU key match
+    if raw in ALL_CHIP_PROFILES:
+        return _return_checked(ALL_CHIP_PROFILES[raw])
     norm_key = re.sub(r"[\s\-]+", "_", raw)
-    if norm_key in CHIP_PROFILES:
-        return CHIP_PROFILES[norm_key]
-    clean_space = re.sub(r"[\s_\-]+", " ", raw)
-    for key in (raw, clean_space, norm_key):
-        if key in _CHIP_ALIASES:
-            return CHIP_PROFILES[_CHIP_ALIASES[key]]
+    if norm_key in ALL_CHIP_PROFILES:
+        return _return_checked(ALL_CHIP_PROFILES[norm_key])
+
+    # 2. Explicit ambiguity check on bare multi-variant product names
+    norm_name = _norm_profile_name(raw)
+    if norm_name in _AMBIGUOUS_FAMILY_CANDIDATES:
+        cands = ", ".join(_AMBIGUOUS_FAMILY_CANDIDATES[norm_name])
+        raise ValueError(
+            f"Ambiguous chip profile {name!r}: multiple variants exist. "
+            f"Specify an explicit SKU key: {cands}"
+        )
+
+    # 3. Exact normalized name lookup (only when unambiguous!)
+    matches = _CLI_NAME_INDEX.get(norm_name)
+    if matches:
+        if len(matches) == 1:
+            return _return_checked(ALL_CHIP_PROFILES[matches[0]])
+        cands = ", ".join(matches)
+        raise ValueError(
+            f"Ambiguous chip profile {name!r}: matches multiple curated SKUs ({cands}). "
+            f"Specify an explicit SKU key."
+        )
+
     raise ValueError(
-        f"Unknown or ambiguous chip profile {name!r}; exact curated SKUs: {', '.join(sorted(CHIP_PROFILES))}"
+        f"Unknown or ambiguous chip profile {name!r}; run `cuda-xray chip-info --list` "
+        f"to see all {len(CHIP_PROFILES)} supported and {len(REFERENCE_ONLY_CHIP_PROFILES)} reference-only SKU keys."
     )
 
 
@@ -594,13 +518,514 @@ def required_l2_flush_mib(
     requested_mib: int | None = None,
 ) -> int:
     """Compute minimum cold-L2 flush size strictly > 128 MiB AND strictly > device L2 cache."""
-    l2_mib = device_l2_mib if device_l2_mib is not None else (chip.l2_cache_mib if chip else 128.0)
+    if device_l2_mib is not None:
+        l2_mib = float(device_l2_mib)
+    elif chip is not None and chip.l2_cache_mib is not None:
+        l2_mib = float(chip.l2_cache_mib)
+    else:
+        l2_mib = 128.0
     floor_mib = max(129, int(math.ceil(l2_mib)) + 1, int(math.ceil(l2_mib * 1.25)))
     if requested_mib is not None:
         return int(requested_mib)
     if chip is not None and chip.default_l2_flush_mib >= floor_mib:
         return chip.default_l2_flush_mib
     return max(160, floor_mib)
+
+
+# ---------------------------------------------------------------------------
+# Conservative Live NVML / CUDA Device -> Curated SKU Resolution
+# ---------------------------------------------------------------------------
+
+_UNLISTED_LIVE_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(r"\boem\b"),
+    re.compile(r"\bengineering\s+sample\b"),
+    re.compile(r"\bes\d*\b"),
+    re.compile(r"\bn1x\b"),
+    re.compile(r"\brtx\s+spark\b"),
+    re.compile(r"\bgrid\b"),
+    re.compile(r"\bvgpu\b"),
+    re.compile(r"\bvirtual\b"),
+    re.compile(r"\bllvmpipe\b"),
+    re.compile(r"\bmicrosoft\s+basic\b"),
+    re.compile(r"\bgeneric\b"),
+    re.compile(r"\bunknown\b"),
+    re.compile(r"\bcustom\b"),
+)
+
+
+def _norm_mem_type(raw: Any) -> str | None:
+    if not isinstance(raw, str) or not raw.strip():
+        return None
+    s = raw.strip().upper()
+    s = re.sub(r"\b(?:UNIFIED|WITH|ECC|MEMORY|VRAM)\b", " ", s)
+    s = re.sub(r"[\s\-_/()]+", "", s)
+    return s or None
+
+
+def _is_valid_pos_num(v: Any) -> bool:
+    return isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(float(v)) and float(v) > 0
+
+
+def _extract_live_vram_mib(device: Mapping[str, Any]) -> tuple[float | None, str | None]:
+    """Reconcile all supplied live VRAM aliases before matching."""
+    key_scales: tuple[tuple[str, float], ...] = (
+        ("memory_total_mib", 1.0),
+        ("vram_mib", 1.0),
+        ("total_mem_mib", 1.0),
+        ("total_global_mem_bytes", 1.0 / (1024.0 * 1024.0)),
+        ("memory_gb", 1024.0),
+    )
+    vals: list[tuple[str, float]] = []
+    for key, scale in key_scales:
+        v = device.get(key)
+        if v is None:
+            continue
+        if not _is_valid_pos_num(v):
+            return None, f"invalid live VRAM field {key}={v!r}"
+        vals.append((key, float(v) * scale))
+    if not vals:
+        return None, None
+    lo = min(x for _, x in vals)
+    hi = max(x for _, x in vals)
+    tol = max(4.0, 0.005 * hi)
+    if (hi - lo) > tol:
+        detail = ", ".join(f"{k}={x:.1f} MiB" for k, x in vals)
+        return None, f"contradictory live VRAM fields: {detail}"
+    return vals[0][1], None
+
+
+def _extract_live_l2_mib(device: Mapping[str, Any]) -> tuple[float | None, str | None]:
+    """Reconcile all supplied live L2 cache aliases before matching."""
+    key_scales: tuple[tuple[str, float], ...] = (
+        ("l2_cache_mib", 1.0),
+        ("l2_cache_bytes", 1.0 / (1024.0 * 1024.0)),
+    )
+    vals: list[tuple[str, float]] = []
+    for key, scale in key_scales:
+        v = device.get(key)
+        if v is None:
+            continue
+        if not _is_valid_pos_num(v):
+            return None, f"invalid live L2 cache field {key}={v!r}"
+        vals.append((key, float(v) * scale))
+    if not vals:
+        return None, None
+    lo = min(x for _, x in vals)
+    hi = max(x for _, x in vals)
+    tol = max(0.25, 0.01 * hi)
+    if (hi - lo) > tol:
+        detail = ", ".join(f"{k}={x:.2f} MiB" for k, x in vals)
+        return None, f"contradictory live L2 cache fields: {detail}"
+    return vals[0][1], None
+
+
+def _extract_live_pos_int_aliases(
+    device: Mapping[str, Any],
+    keys: Sequence[str],
+    label: str,
+) -> tuple[int | None, str | None]:
+    """Reconcile all supplied positive integer aliases before matching."""
+    vals: list[tuple[str, int]] = []
+    for key in keys:
+        v = device.get(key)
+        if v is None:
+            continue
+        if not isinstance(v, int) or isinstance(v, bool) or v <= 0:
+            return None, f"invalid live {label} field {key}={v!r}"
+        vals.append((key, int(v)))
+    if not vals:
+        return None, None
+    if len({x for _, x in vals}) > 1:
+        detail = ", ".join(f"{k}={x}" for k, x in vals)
+        return None, f"contradictory live {label} fields: {detail}"
+    return vals[0][1], None
+
+
+def _parse_cc_to_sm(raw_cc: Any) -> tuple[str | None, str | None]:
+    """Parse string or numeric compute_capability (e.g. '8.9', 8.9, 12.0) to base sm_XX."""
+    if raw_cc is None:
+        return None, None
+    if isinstance(raw_cc, bool):
+        return None, f"unparseable live compute_capability {raw_cc!r}"
+    if isinstance(raw_cc, float):
+        if not math.isfinite(raw_cc) or raw_cc <= 0:
+            return None, f"unparseable live compute_capability {raw_cc!r}"
+        s = repr(raw_cc)
+        m = re.fullmatch(r"(\d+)\.(\d)", s)
+        if m:
+            return f"sm_{m.group(1)}{m.group(2)}", None
+        return None, f"unparseable live compute_capability {raw_cc!r}"
+    if isinstance(raw_cc, str):
+        s = raw_cc.strip()
+        if not s:
+            return None, None
+        m = re.fullmatch(r"(\d+)\.(\d+)", s)
+        if m:
+            return f"sm_{m.group(1)}{m.group(2)}", None
+        return None, f"unparseable live compute_capability {raw_cc!r}"
+    return None, f"unparseable live compute_capability {raw_cc!r}"
+
+
+def _extract_live_base_arch(device: Mapping[str, Any]) -> tuple[str | None, str | None]:
+    """Return (base_sm_arch, conflict_reason) from live sm_arch and/or compute_capability."""
+    sm_from_arch: str | None = None
+    raw_sm = device.get("sm_arch")
+    if raw_sm is not None and not (isinstance(raw_sm, str) and not raw_sm.strip()):
+        if not isinstance(raw_sm, str):
+            return None, f"unparseable live sm_arch {raw_sm!r}"
+        try:
+            norm = _normalize_any_sm_arch(raw_sm)
+            sm_from_arch = norm[:-1] if norm.endswith("a") else norm
+        except ValueError:
+            return None, f"unparseable live sm_arch {raw_sm!r}"
+
+    sm_from_cc, cc_err = _parse_cc_to_sm(device.get("compute_capability"))
+    if cc_err:
+        return None, cc_err
+
+    if sm_from_arch and sm_from_cc and sm_from_arch != sm_from_cc:
+        return None, (
+            f"live sm_arch={sm_from_arch} conflicts with "
+            f"compute_capability={device.get('compute_capability')!r} ({sm_from_cc})"
+        )
+    return sm_from_arch or sm_from_cc, None
+
+
+def _is_live_laptop_name(norm_name: str) -> bool:
+    if "laptop" in norm_name or "mobile" in norm_name:
+        return True
+    # Note: "RTX PRO 6000 Blackwell Max-Q Workstation Edition" is a desktop workstation card!
+    if "max q" in norm_name and "workstation" not in norm_name:
+        return True
+    return False
+
+
+def _vram_bounds_mib(prof: ChipProfile) -> tuple[float, float]:
+    nominal_mib = float(prof.memory_gb) * 1024.0
+    if prof.unified_memory:
+        return nominal_mib * 0.85, nominal_mib * 1.02
+    if prof.memory_ecc is True:
+        # ECC + firmware/driver reservations typically leave ~91-99.6% usable
+        return nominal_mib * 0.90, nominal_mib * 1.02
+    # Non-ECC discrete GPUs leave ~93-100% usable (also covers decimal-GB reporting)
+    return nominal_mib * 0.93, nominal_mib * 1.02
+
+
+def resolve_live_device_profile(device: Mapping[str, Any]) -> dict[str, Any]:
+    """Conservatively resolve a live NVML/CUDA device record to a curated SKU profile.
+
+    Uses exact normalized name plus live VRAM (allowing realistic ECC/OS reservations),
+    compute capability / SM arch, memory bus width, memory type, SM count, and L2 cache
+    where available. NEVER forces ambiguous, conflicting, laptop, OEM, suffix, or unlisted
+    devices onto a nearest profile, and NEVER mutates or invents device properties.
+    """
+    raw_name = device.get("name")
+    if not isinstance(raw_name, str) or not raw_name.strip():
+        return {
+            "status": "unlisted",
+            "matched": False,
+            "analysis_supported": False,
+            "chip_id": None,
+            "display_name": None,
+            "support_tier": None,
+            "candidate_chip_ids": [],
+            "evidence_used": [],
+            "conflicts": ["missing live device name"],
+            "reason": "Live device record has no GPU name; preserving raw live properties only.",
+        }
+
+    norm_name = _norm_profile_name(raw_name)
+    for pat in _UNLISTED_LIVE_PATTERNS:
+        if pat.search(norm_name):
+            return {
+                "status": "unlisted",
+                "matched": False,
+                "analysis_supported": False,
+                "chip_id": None,
+                "display_name": None,
+                "support_tier": None,
+                "candidate_chip_ids": [],
+                "evidence_used": ["name"],
+                "conflicts": [],
+                "reason": f"Live device {raw_name!r} matches OEM/ES/virtualized/unlisted marker; not mapped to any curated SKU.",
+            }
+
+    live_is_laptop = _is_live_laptop_name(norm_name)
+
+    # Exact normalized name lookup (strict: never strip model suffixes or fuzzy-match!)
+    name_candidates = list(_LIVE_NAME_INDEX.get(norm_name, ()))
+    if not name_candidates and norm_name in _AMBIGUOUS_FAMILY_CANDIDATES:
+        # Bare ambiguous family name reported (e.g. "NVIDIA RTX PRO 6000 Blackwell" without edition)
+        amb_cands = list(_AMBIGUOUS_FAMILY_CANDIDATES[norm_name])
+        return {
+            "status": "ambiguous",
+            "matched": False,
+            "analysis_supported": False,
+            "chip_id": None,
+            "display_name": None,
+            "support_tier": None,
+            "candidate_chip_ids": amb_cands,
+            "evidence_used": ["name"],
+            "conflicts": [],
+            "reason": (
+                f"Live device name {raw_name!r} is an ambiguous multi-edition family name "
+                f"({', '.join(amb_cands)}); preserving raw live properties without guessing."
+            ),
+        }
+
+    # Filter strictly by laptop vs desktop/server segment
+    if name_candidates:
+        seg_filtered: list[str] = []
+        for cid in name_candidates:
+            p = ALL_CHIP_PROFILES[cid]
+            cand_is_laptop = p.segment in ("laptop_geforce", "laptop_workstation")
+            if live_is_laptop == cand_is_laptop:
+                seg_filtered.append(cid)
+        name_candidates = seg_filtered
+
+    if not name_candidates:
+        return {
+            "status": "unlisted",
+            "matched": False,
+            "analysis_supported": False,
+            "chip_id": None,
+            "display_name": None,
+            "support_tier": None,
+            "candidate_chip_ids": [],
+            "evidence_used": ["name"],
+            "conflicts": [],
+            "reason": (
+                f"Live device {raw_name!r} does not match any curated SKU name; "
+                f"preserving generic live properties without forcing a nearest profile."
+            ),
+        }
+
+    # Gather and reconcile ALL available live hardware evidence before candidate matching
+    evidence_used: list[str] = ["name"]
+    internal_conflicts: list[str] = []
+
+    live_base_arch, arch_err = _extract_live_base_arch(device)
+    if arch_err:
+        evidence_used.append("compute_capability")
+        internal_conflicts.append(arch_err)
+    elif live_base_arch:
+        evidence_used.append("compute_capability")
+
+    live_vram_mib, vram_err = _extract_live_vram_mib(device)
+    if vram_err:
+        evidence_used.append("vram_mib")
+        internal_conflicts.append(vram_err)
+    elif live_vram_mib is not None:
+        evidence_used.append("vram_mib")
+
+    live_bus_bits, bus_err = _extract_live_pos_int_aliases(
+        device, ("memory_bus_bits", "memory_bus_width_bits"), "memory bus width"
+    )
+    if bus_err:
+        evidence_used.append("memory_bus_bits")
+        internal_conflicts.append(bus_err)
+    elif live_bus_bits is not None:
+        evidence_used.append("memory_bus_bits")
+
+    live_mem_type = _norm_mem_type(device.get("memory_type"))
+    if live_mem_type is not None:
+        evidence_used.append("memory_type")
+
+    live_sm_count, sm_err = _extract_live_pos_int_aliases(
+        device, ("sm_count", "multi_processor_count"), "SM count"
+    )
+    if sm_err:
+        evidence_used.append("sm_count")
+        internal_conflicts.append(sm_err)
+    elif live_sm_count is not None:
+        evidence_used.append("sm_count")
+
+    live_l2_mib, l2_err = _extract_live_l2_mib(device)
+    if l2_err:
+        evidence_used.append("l2_cache_mib")
+        internal_conflicts.append(l2_err)
+    elif live_l2_mib is not None:
+        evidence_used.append("l2_cache_mib")
+
+    if internal_conflicts:
+        return {
+            "status": "conflict",
+            "matched": False,
+            "analysis_supported": False,
+            "chip_id": None,
+            "display_name": None,
+            "support_tier": None,
+            "candidate_chip_ids": name_candidates,
+            "evidence_used": evidence_used,
+            "conflicts": internal_conflicts,
+            "reason": (
+                f"Live device {raw_name!r} has contradictory or invalid live metadata: "
+                f"{'; '.join(internal_conflicts)}; preserving raw live properties only."
+            ),
+        }
+
+    # Filter candidates strictly against every present live property
+    surviving: list[ChipProfile] = []
+    conflicts: list[str] = []
+
+    for cid in name_candidates:
+        prof = ALL_CHIP_PROFILES[cid]
+        cand_conflicts: list[str] = []
+
+        if live_base_arch is not None and live_base_arch != prof.arch:
+            cand_conflicts.append(f"{cid}: live arch {live_base_arch} != curated {prof.arch}")
+
+        if live_vram_mib is not None and prof.memory_gb is not None:
+            lo_mib, hi_mib = _vram_bounds_mib(prof)
+            if not (lo_mib <= live_vram_mib <= hi_mib):
+                cand_conflicts.append(
+                    f"{cid}: live VRAM {live_vram_mib:.1f} MiB outside expected "
+                    f"[{lo_mib:.1f}, {hi_mib:.1f}] MiB for {prof.memory_gb:g} GB"
+                )
+
+        if live_bus_bits is not None and prof.memory_bus_bits is not None and live_bus_bits != prof.memory_bus_bits:
+            cand_conflicts.append(f"{cid}: live bus {live_bus_bits}-bit != curated {prof.memory_bus_bits}-bit")
+
+        if live_mem_type is not None:
+            prof_mt = _norm_mem_type(prof.memory_type)
+            if prof_mt is not None and live_mem_type != prof_mt:
+                cand_conflicts.append(f"{cid}: live memory_type {live_mem_type} != curated {prof_mt}")
+
+        if live_sm_count is not None and prof.sm_count is not None and live_sm_count != prof.sm_count:
+            cand_conflicts.append(f"{cid}: live sm_count {live_sm_count} != curated {prof.sm_count}")
+
+        if live_l2_mib is not None and prof.l2_cache_mib is not None:
+            tol = max(0.25, 0.02 * float(prof.l2_cache_mib))
+            if abs(live_l2_mib - float(prof.l2_cache_mib)) > tol:
+                cand_conflicts.append(
+                    f"{cid}: live L2 {live_l2_mib:.2f} MiB != curated {prof.l2_cache_mib:g} MiB"
+                )
+
+        if cand_conflicts:
+            conflicts.extend(cand_conflicts)
+        else:
+            surviving.append(prof)
+
+    if not surviving:
+        return {
+            "status": "conflict",
+            "matched": False,
+            "analysis_supported": False,
+            "chip_id": None,
+            "display_name": None,
+            "support_tier": None,
+            "candidate_chip_ids": name_candidates,
+            "evidence_used": evidence_used,
+            "conflicts": conflicts,
+            "reason": (
+                f"Live device {raw_name!r} matched candidate SKU(s) {', '.join(name_candidates)} by name "
+                f"but conflicted with live hardware properties; preserving raw live properties only."
+            ),
+        }
+
+    if len(surviving) > 1:
+        surv_ids = [p.chip_id for p in surviving]
+        return {
+            "status": "ambiguous",
+            "matched": False,
+            "analysis_supported": False,
+            "chip_id": None,
+            "display_name": None,
+            "support_tier": None,
+            "candidate_chip_ids": surv_ids,
+            "evidence_used": evidence_used,
+            "conflicts": conflicts,
+            "reason": (
+                f"Live device {raw_name!r} remains ambiguous across {', '.join(surv_ids)} "
+                f"given available live properties ({', '.join(evidence_used)}); preserving raw live properties only."
+            ),
+        }
+
+    # Single surviving candidate — enforce conservative disambiguation policies!
+    chosen = surviving[0]
+    if len(name_candidates) > 1 and chosen.live_match_policy == "requires_edition":
+        return {
+            "status": "ambiguous",
+            "matched": False,
+            "analysis_supported": False,
+            "chip_id": None,
+            "display_name": None,
+            "support_tier": None,
+            "candidate_chip_ids": name_candidates,
+            "evidence_used": evidence_used,
+            "conflicts": conflicts,
+            "reason": (
+                f"Live device name {raw_name!r} is shared across multiple curated editions "
+                f"({', '.join(name_candidates)}) and requires explicit edition evidence "
+                f"(VRAM alone cannot disambiguate); preserving raw live properties only."
+            ),
+        }
+    has_explicit_cap_token = bool(re.search(r"\b\d+\s*gb\b", norm_name))
+    if chosen.live_match_policy == "requires_vram" and live_vram_mib is None and not has_explicit_cap_token:
+        return {
+            "status": "ambiguous",
+            "matched": False,
+            "analysis_supported": False,
+            "chip_id": None,
+            "display_name": None,
+            "support_tier": None,
+            "candidate_chip_ids": [chosen.chip_id],
+            "evidence_used": evidence_used,
+            "conflicts": [],
+            "reason": (
+                f"SKU {chosen.chip_id} requires live VRAM verification to disambiguate capacity variants, "
+                f"but no live VRAM was reported."
+            ),
+        }
+    if chosen.live_match_policy == "requires_memory_type" and live_mem_type is None:
+        return {
+            "status": "ambiguous",
+            "matched": False,
+            "analysis_supported": False,
+            "chip_id": None,
+            "display_name": None,
+            "support_tier": None,
+            "candidate_chip_ids": [chosen.chip_id],
+            "evidence_used": evidence_used,
+            "conflicts": [],
+            "reason": (
+                f"SKU {chosen.chip_id} requires live memory_type verification to disambiguate memory-type variants, "
+                f"but no live memory_type was reported."
+            ),
+        }
+    if chosen.live_match_policy == "requires_sm_and_vram" and (live_vram_mib is None and live_sm_count is None):
+        return {
+            "status": "ambiguous",
+            "matched": False,
+            "analysis_supported": False,
+            "chip_id": None,
+            "display_name": None,
+            "support_tier": None,
+            "candidate_chip_ids": [chosen.chip_id],
+            "evidence_used": evidence_used,
+            "conflicts": [],
+            "reason": (
+                f"SKU {chosen.chip_id} requires live VRAM or SM-count confirmation to distinguish DGX Spark "
+                f"from OEM/partner variants; preserving raw live properties only."
+            ),
+        }
+
+    status = "matched" if chosen.analysis_supported else "reference_only_matched"
+    return {
+        "status": status,
+        "matched": True,
+        "analysis_supported": chosen.analysis_supported,
+        "chip_id": chosen.chip_id,
+        "display_name": chosen.display_name,
+        "support_tier": chosen.support_tier,
+        "candidate_chip_ids": [chosen.chip_id],
+        "evidence_used": evidence_used,
+        "conflicts": [],
+        "reason": (
+            f"Conservatively matched live device {raw_name!r} to curated SKU {chosen.chip_id} "
+            f"({chosen.support_tier}) using {', '.join(evidence_used)}."
+        ),
+    }
 
 
 # --------------------------------------------------------------------------- Exact `cuda_occupancy.h` Math
@@ -1008,8 +1433,13 @@ def query_live_devices(
         if rc == 0:
             devs = parse_nvidia_smi_csv(stdout)
             if devs:
+                enriched_smi: list[dict[str, Any]] = []
+                for dev in devs:
+                    row = dict(dev)
+                    row["profile_resolution"] = resolve_live_device_profile(row)
+                    enriched_smi.append(row)
                 smi_block["available"] = True
-                smi_block["devices"] = devs
+                smi_block["devices"] = enriched_smi
             else:
                 smi_block["error"] = "nvidia-smi returned no parseable GPU rows"
         else:
@@ -1047,7 +1477,7 @@ def query_live_devices(
                                 bad_reasons.append(f"devices[{d_idx}] missing 'sm_arch'")
                                 continue
                             try:
-                                norm_d_sm = normalize_arch(d_sm)
+                                norm_d_sm = _normalize_any_sm_arch(d_sm)
                             except ValueError as exc:
                                 bad_reasons.append(f"devices[{d_idx}] invalid sm_arch: {exc}")
                                 continue
@@ -1059,6 +1489,11 @@ def query_live_devices(
                                 continue
                             norm_dev = dict(d)
                             norm_dev["sm_arch"] = norm_d_sm
+                            live_base, arch_err = _extract_live_base_arch(norm_dev)
+                            norm_dev["analysis_supported"] = (
+                                arch_err is None and live_base in BASE_ARCHS
+                            )
+                            norm_dev["profile_resolution"] = resolve_live_device_profile(norm_dev)
                             valid_devs.append(norm_dev)
                     if valid_devs and not bad_reasons:
                         cuda_block["available"] = True
@@ -1101,21 +1536,40 @@ def build_chip_info(
         cuda_query_cmd=cuda_query_cmd,
         runner=runner,
     )
+    resolved_prof: ChipProfile | None = None
     if list_all or (chip is None and arch is None):
         curated: dict[str, Any] = {
             "source": "curated_reference",
             "supported_compile_targets": list(TARGET_ARCHS),
+            "reference_only_archs": list(REFERENCE_ONLY_ARCHS),
+            "catalog_summary": catalog_summary(),
             "architectures": {k: v.to_dict() for k, v in ARCH_SPECS.items()},
+            "reference_only_architectures": dict(REFERENCE_ONLY_ARCH_METADATA),
             "chips": {k: v.to_dict() for k, v in CHIP_PROFILES.items()},
+            "reference_only_chips": {k: v.to_dict() for k, v in REFERENCE_ONLY_CHIP_PROFILES.items()},
+            "documented_gaps": list(CATALOG_GAPS_AND_EXCLUSIONS),
         }
     elif chip is not None:
-        prof = resolve_chip_profile(chip)
-        spec = ARCH_SPECS[prof.arch]
-        curated = {
-            "source": "curated_reference",
-            "chip": prof.to_dict(),
-            "architecture": spec.to_dict(),
-        }
+        resolved_prof = resolve_chip_profile(chip, allow_reference_only=True)
+        if resolved_prof.analysis_supported:
+            spec = ARCH_SPECS[resolved_prof.arch]
+            curated = {
+                "source": "curated_reference",
+                "chip": resolved_prof.to_dict(),
+                "architecture": spec.to_dict(),
+            }
+        else:
+            curated = {
+                "source": "curated_reference",
+                "chip": resolved_prof.to_dict(),
+                "architecture": None,
+                "reference_only_architecture": dict(REFERENCE_ONLY_ARCH_METADATA[resolved_prof.arch]),
+                "warning": (
+                    f"{resolved_prof.chip_id} ({resolved_prof.arch}, {resolved_prof.family}) is cataloged as "
+                    f"reference-only; SM occupancy, SASS/PTX analysis, dossier gating, and ABBA picking "
+                    f"are supported only on {', '.join(TARGET_ARCHS)}."
+                ),
+            }
     else:
         assert arch is not None
         norm = normalize_arch(arch)
@@ -1129,8 +1583,10 @@ def build_chip_info(
         }
 
     expected_base: str | None = None
-    if chip is not None:
-        expected_base = resolve_chip_profile(chip).arch
+    if resolved_prof is not None:
+        expected_base = resolved_prof.arch
+    elif chip is not None:
+        expected_base = resolve_chip_profile(chip, allow_reference_only=True).arch
     elif arch is not None:
         expected_base = base_arch(arch)
     if live and expected_base is not None:
@@ -1140,14 +1596,26 @@ def build_chip_info(
             blk = live_info.get(src_key) or {}
             if blk.get("available"):
                 for d in blk.get("devices") or []:
-                    d_sm = d.get("sm_arch")
-                    if d_sm:
+                    live_base, arch_err = _extract_live_base_arch(d)
+                    if arch_err is not None:
                         observed_count += 1
-                        try:
-                            if base_arch(str(d_sm)) != expected_base:
-                                mismatched.append({"source": src_key, "device": d.get("name"), "sm_arch": d_sm})
-                        except ValueError:
-                            mismatched.append({"source": src_key, "device": d.get("name"), "sm_arch": d_sm})
+                        mismatched.append({
+                            "source": src_key,
+                            "device": d.get("name"),
+                            "sm_arch": d.get("sm_arch"),
+                            "compute_capability": d.get("compute_capability"),
+                            "reason": arch_err,
+                        })
+                    elif live_base is not None:
+                        observed_count += 1
+                        if live_base != expected_base:
+                            mismatched.append({
+                                "source": src_key,
+                                "device": d.get("name"),
+                                "sm_arch": d.get("sm_arch"),
+                                "compute_capability": d.get("compute_capability"),
+                                "resolved_base_arch": live_base,
+                            })
         live_info["target_consistency"] = {
             "checked": observed_count > 0,
             "expected_base_arch": expected_base,

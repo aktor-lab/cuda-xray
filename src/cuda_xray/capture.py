@@ -28,7 +28,7 @@ from pathlib import Path
 import re
 import subprocess
 import tempfile
-from typing import Any, Callable, Sequence
+from typing import Any, Callable, Optional, Sequence
 
 from .analyzer import demangle_short_name
 from .dossier import canonical_kernel_id
@@ -39,7 +39,7 @@ REPLAY_SCHEMA = "cuda-xray-replay/1"
 NATIVE_DIR = Path(__file__).resolve().parent / "native"
 
 _RE_PLACEHOLDER = re.compile(r"\{([A-Za-z_][A-Za-z0-9_]*)\}")
-RunnerFn = Callable[[list[str], dict[str, str] | None], "tuple[int, str, str]"]
+RunnerFn = Callable[[list[str], Optional[dict[str, str]]], "tuple[int, str, str]"]
 
 
 def _default_run(cmd: list[str], env: dict[str, str] | None = None, timeout: int = 300) -> tuple[int, str, str]:

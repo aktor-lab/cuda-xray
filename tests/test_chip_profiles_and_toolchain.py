@@ -25,14 +25,18 @@ class TestChipProfilesAndOccupancy(unittest.TestCase):
         self.assertEqual(TARGET_ARCHS, ("sm_86", "sm_89", "sm_120", "sm_120a", "sm_121", "sm_121a"))
         expected_skus = (
             "rtx_3090",
-            "rtx_3080",
+            "rtx_3080_10gb",
+            "rtx_3080_12gb",
             "rtx_4090",
             "rtx_4080",
             "rtx_6000_ada",
             "rtx_5090",
-            "rtx_pro_6000_blackwell",
-            "rtx_pro_4500_blackwell",
-            "rtx_5060_ti",
+            "rtx_pro_6000_blackwell_workstation",
+            "rtx_pro_5000_blackwell_72gb",
+            "rtx_pro_5000_blackwell_48gb",
+            "rtx_pro_4500_blackwell_workstation",
+            "rtx_5060_ti_16gb",
+            "rtx_5060_ti_8gb",
             "gb10",
         )
         for sku in expected_skus:
@@ -44,10 +48,15 @@ class TestChipProfilesAndOccupancy(unittest.TestCase):
         self.assertTrue(gb10.unified_memory)
         self.assertAlmostEqual(gb10.peak_dram_bw_gbs, 273.0, delta=5.0)
 
-        pro6000 = resolve_chip_profile("RTX PRO 6000 Blackwell")
+        pro6000 = resolve_chip_profile("NVIDIA RTX PRO 6000 Blackwell Workstation Edition")
+        self.assertEqual(pro6000.chip_id, "rtx_pro_6000_blackwell_workstation")
         self.assertEqual(pro6000.arch, "sm_120")
+        # Workstation datasheet does not publish L2 cache -> left None, conservative 256 MiB flush
+        self.assertIsNone(pro6000.l2_cache_mib)
         self.assertGreater(required_l2_flush_mib(chip=pro6000), 128)
-        self.assertGreater(required_l2_flush_mib(chip=pro6000), pro6000.l2_cache_mib)
+        rtx5090 = resolve_chip_profile("rtx_5090")
+        self.assertEqual(rtx5090.l2_cache_mib, 96.0)
+        self.assertGreater(required_l2_flush_mib(chip=rtx5090), rtx5090.l2_cache_mib)
 
     def test_exact_register_granularity_and_next_cliff(self) -> None:
         # On sm_120 (64K regs, 4 SMSPs, 256-reg/warp gran, 48 warps/SM):

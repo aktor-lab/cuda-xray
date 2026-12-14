@@ -648,11 +648,18 @@ class TestPreflightV3_FullOfflineMockOrchestrationAndWrapperControls(unittest.Te
             self.assertGreaterEqual(rec["external_wall_ms"], rec["child_internal_wall_ms"])
 
     def test_full_offline_mock_orchestration_positive_and_ncu_sol_veto_archival(self) -> None:
-        script = V3_DIR / "run_qualified_phase2_gpu0_v3.sh"
-        if not script.is_file():
-            self.skipTest(f"External v3 orchestration script unavailable: {script}")
+        orig_script = V3_DIR / "run_qualified_phase2_gpu0_v3.sh"
+        if not orig_script.is_file():
+            self.skipTest(f"External v3 orchestration script unavailable: {orig_script}")
         with tempfile.TemporaryDirectory() as td:
             tdp = Path(td)
+            # Isolated temp copy adapting legacy ambiguous --chip key without touching archived v3 bundle
+            orig_text = orig_script.read_text(encoding="utf-8")
+            adapted_text = orig_text.replace("--chip rtx_pro_6000_blackwell", "--chip rtx_pro_6000_blackwell_workstation")
+            self.assertNotEqual(adapted_text, orig_text)
+            script = tdp / orig_script.name
+            script.write_text(adapted_text, encoding="utf-8")
+            script.chmod(0o755)
             # Build offline mock nvidia-smi, nsys, ncu (ERR_NVGPUCTRPERM & 90% SOL veto), workload, runner, and adapter!
             mock_smi = tdp / "mock_nvidia_smi.py"
             mock_smi.write_text(
