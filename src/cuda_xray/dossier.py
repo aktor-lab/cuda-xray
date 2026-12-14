@@ -14,7 +14,10 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 from datetime import datetime, timezone
-import fcntl
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - Windows fallback
+    fcntl = None  # type: ignore[assignment]
 import functools
 import hashlib
 import json
@@ -23,6 +26,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import statistics
 import subprocess
 from typing import Any, Iterator, Sequence
 
@@ -399,14 +403,28 @@ def _locked_world_model(path: Path) -> Iterator[None]:
     path.parent.mkdir(parents=True, exist_ok=True)
     lock_file = path.with_suffix(path.suffix + ".lock")
     with lock_file.open("a+", encoding="utf-8") as fh:
-        fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
-        try:
-            yield
-        finally:
-            fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+        if fcntl is not None:
+            fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+            try:
+                yield
+            finally:
+                fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+        else:  # pragma: no cover - Windows fallback
+            try:
+                import msvcrt
+            except ImportError:
+                yield
+            else:
+                fh.seek(0)
+                msvcrt.locking(fh.fileno(), msvcrt.LK_LOCK, 1)
+                try:
+                    yield
+                finally:
+                    fh.seek(0)
+                    msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
 
 
-VALID_ATTEMPT_KINDS: frozenset[str] = frozenset({"structural", "param"})
+VALID_ATTEMPT_KINDS: frozenset[str] = frozenset({"structural", "param", "byte_volume", "algorithmic", "fusion"})
 VALID_ATTEMPT_STATUSES: frozenset[str] = frozenset({"KEEP", "REJECT", "FAIL", "FAILED", "REVERT", "CONDITIONAL", "PENDING"})
 
 
@@ -800,6 +818,107 @@ def _collect_source_groups(
     return source_groups, meta
 
 
+def _aggregate_ncu_launches(rows: Sequence[dict[str, Any]]) -> dict[str, Any]:
+    """Conservatively aggregate repeated NCU launches of the exact same (Device, Process ID, CC, Kernel Name).
+
+    Uses max SOL across launches so a saturation veto on any launch is NEVER hidden, records both
+    worst-case and median SOL headroom, takes median occupancy/cache/duration/DRAM metrics, merges
+    top stalls conservatively by max share, and records `ncu_launch_count` + `ncu_launch_ids`.
+    """
+    first = dict(rows[0])
+
+    def _vals(key: str) -> list[float]:
+        out_v: list[float] = []
+        for r in rows:
+            v = r.get(key)
+            if v is not None and not isinstance(v, bool) and isinstance(v, (int, float)) and math.isfinite(float(v)):
+                out_v.append(float(v))
+        return out_v
+
+    sol_bw_vals = _vals("sol_bw_pct")
+    sol_mem_vals = _vals("sol_memory_pct")
+    sol_sm_vals = _vals("sol_compute_pct")
+    occ_vals = _vals("achieved_occupancy_pct")
+    l1_vals = _vals("l1_hit_pct")
+    l2_vals = _vals("l2_hit_pct")
+    dur_vals = _vals("duration_us")
+    dram_vals = _vals("dram_bytes")
+    dram_r_vals = _vals("dram_read_bytes")
+    dram_w_vals = _vals("dram_write_bytes")
+
+    launch_headrooms: list[float] = []
+    for r in rows:
+        l_sols = [
+            float(r[k])
+            for k in ("sol_bw_pct", "sol_memory_pct", "sol_compute_pct")
+            if r.get(k) is not None and not isinstance(r.get(k), bool) and isinstance(r.get(k), (int, float)) and math.isfinite(float(r[k]))
+        ]
+        if l_sols:
+            launch_headrooms.append(100.0 - max(l_sols))
+
+    # Merge stalls conservatively by max value per (stall, unit)
+    stall_map: dict[tuple[str, str], dict[str, Any]] = {}
+    for r in rows:
+        for st in (r.get("top_stalls") or []):
+            if not isinstance(st, dict):
+                continue
+            s_key = (str(st.get("stall") or ""), str(st.get("unit") or "%"))
+            s_val = st.get("value")
+            if s_val is None or isinstance(s_val, bool) or not isinstance(s_val, (int, float)):
+                continue
+            prev = stall_map.get(s_key)
+            if prev is None or float(s_val) > float(prev["value"]):
+                stall_map[s_key] = dict(st)
+    merged_stalls = sorted(stall_map.values(), key=lambda x: float(x.get("value") or 0.0), reverse=True)[:5]
+
+    union_missing: list[str] = []
+    for r in rows:
+        for mk in (r.get("missing_metrics") or []):
+            if mk not in union_missing:
+                union_missing.append(mk)
+
+    launch_ids = [str(r.get("id")) for r in rows if str(r.get("id") or "").strip()]
+    agg = dict(first)
+    agg["id"] = launch_ids[0] if launch_ids else first.get("id")
+    agg["ncu_launch_count"] = len(rows)
+    agg["ncu_launch_ids"] = launch_ids
+    agg["ncu_aggregation"] = "conservative_max_sol"
+    agg["sol_bw_pct"] = max(sol_bw_vals) if sol_bw_vals else None
+    agg["sol_memory_pct"] = max(sol_mem_vals) if sol_mem_vals else None
+    agg["sol_compute_pct"] = max(sol_sm_vals) if sol_sm_vals else None
+    agg["worst_case_sol_headroom_pct"] = round(min(launch_headrooms), 4) if launch_headrooms else None
+    agg["median_sol_headroom_pct"] = round(float(statistics.median(launch_headrooms)), 4) if launch_headrooms else None
+    agg["achieved_occupancy_pct"] = float(statistics.median(occ_vals)) if occ_vals else None
+    agg["l1_hit_pct"] = float(statistics.median(l1_vals)) if l1_vals else None
+    agg["l2_hit_pct"] = float(statistics.median(l2_vals)) if l2_vals else None
+    agg["duration_us"] = round(float(statistics.median(dur_vals)), 3) if dur_vals else None
+    agg["dram_bytes"] = round(float(statistics.median(dram_vals)), 1) if dram_vals else None
+    agg["dram_read_bytes"] = round(float(statistics.median(dram_r_vals)), 1) if dram_r_vals else None
+    agg["dram_write_bytes"] = round(float(statistics.median(dram_w_vals)), 1) if dram_w_vals else None
+    agg["top_stalls"] = merged_stalls
+    agg["missing_metrics"] = union_missing
+    return agg
+
+
+def _can_aggregate_repeated_ncu_launches(equiv_rows: Sequence[tuple[dict[str, Any], str]]) -> bool:
+    """Return True ONLY when all rows are repeated launches of the exact same (Device, Process ID, CC, Kernel Name) with distinct launch IDs."""
+    if len(equiv_rows) <= 1:
+        return False
+    identities: set[tuple[str, str, str, str]] = set()
+    launch_ids: list[str] = []
+    for row, _ in equiv_rows:
+        raw_k = str(row.get("kernel") or "").strip()
+        rid = str(row.get("id") or "").strip()
+        if not raw_k or not rid:
+            return False
+        dev = str(row.get("device") or "").strip()
+        pid = str(row.get("process_id") or "").strip()
+        cc = str(row.get("cc") or "").strip()
+        identities.add((dev, pid, cc, raw_k))
+        launch_ids.append(rid)
+    return len(identities) == 1 and len(set(launch_ids)) == len(launch_ids)
+
+
 def _resolve_query_against_sources(
     wm: dict[str, Any],
     requested_query: str,
@@ -807,6 +926,7 @@ def _resolve_query_against_sources(
     source_groups: Sequence[tuple[str, Sequence[dict[str, Any]]]] = (),
     extra_aliases: Sequence[str] | set[str] = (),
     check_history_attribution: bool = True,
+    ncu_launch_id: str | int | None = None,
 ) -> dict[str, Any]:
     """Single source-row-first kernel identity resolver shared by dossier authorization AND locked history writes.
 
@@ -1014,6 +1134,12 @@ def _resolve_query_against_sources(
         for row, rcid, r_terms, r_cyc in entries_info:
             if not r_cyc and r_terms == {eff_target}:
                 equiv_rows.append((row, rcid))
+        if src_lbl == "ncu" and ncu_launch_id is not None and equiv_rows:
+            want_lid = str(ncu_launch_id).strip()
+            equiv_rows = [(r, rc) for r, rc in equiv_rows if str(r.get("id") or "").strip() == want_lid]
+        if src_lbl == "ncu" and len(equiv_rows) > 1 and ncu_launch_id is None and _can_aggregate_repeated_ncu_launches(equiv_rows):
+            agg_row = _aggregate_ncu_launches([r for r, _ in equiv_rows])
+            equiv_rows = [(agg_row, equiv_rows[0][1])]
         if len(equiv_rows) > 1:
             row_names = [str(r.get("kernel") or r.get("short_name") or "") for r, _ in equiv_rows]
             status_by_source[src_lbl] = "ambiguous"
@@ -1269,8 +1395,8 @@ def record_attempt(
     BEFORE any state mutation (including `proven_alias_map`, file contents, and mtime) across plain, profile,
     analysis, and dossier sources.
     """
-    if kind not in ("structural", "param"):
-        raise ValueError(f"Invalid attempt kind {kind!r}; expected 'structural' or 'param'")
+    if kind not in VALID_ATTEMPT_KINDS:
+        raise ValueError(f"Invalid attempt kind {kind!r}; expected one of {sorted(VALID_ATTEMPT_KINDS)}")
     norm_status = status.strip().upper()
     if norm_status not in ("KEEP", "REJECT", "FAIL", "FAILED", "REVERT", "CONDITIONAL", "PENDING"):
         raise ValueError(f"Invalid attempt status {status!r}")
@@ -1519,8 +1645,9 @@ def evaluate_pre_gate(
     if raw_gpu_span is not None and raw_app_e2e is None:
         warnings.append(
             "GPU-only trace span share is diagnostic only and does NOT authorize optimization; "
-            "supply verified same-run whole-application E2E share (--app-wall-ms / --e2e-share) "
-            "or measured Nsight Compute SOL headroom."
+            "supply verified same-run whole-application E2E share (via `profile --app-wall-ms` / "
+            "`--app-wall-receipt`) or measured Nsight Compute SOL headroom "
+            "(or `dossier --e2e-share-pct --diagnostic-manual-override` for non-authorizing diagnostics)."
         )
 
     base_out = {
@@ -1576,7 +1703,9 @@ def evaluate_pre_gate(
             "reason": (
                 "Pre-gate blocked: neither measured SOL% nor verified whole-application E2E share% evidence was supplied for this kernel."
                 + diag_note
-                + " Attach matching Nsight Compute SOL counters or same-run whole-application wall timing (--app-wall-ms / --e2e-share) before authorizing optimization."
+                + " Attach matching Nsight Compute SOL counters or verified same-run whole-application wall timing "
+                "(`profile --app-wall-ms` / `--app-wall-receipt`) before authorizing optimization "
+                "(use `dossier --e2e-share-pct --diagnostic-manual-override` for non-authorizing diagnostic output only)."
             ),
         }
 
@@ -1725,30 +1854,194 @@ def _match_kernel_entry(entries: Sequence[dict[str, Any]], kernel_name: str) -> 
     return None, "missing"
 
 
+def _fallback_itanium_base_name(sym: str) -> str | None:
+    """Lightweight pure-Python fallback to extract the unqualified base identifier from an Itanium `_Z...` symbol."""
+    s = str(sym or "").strip()
+    if not s.startswith("_Z"):
+        return None
+    pos = 2
+    if pos < len(s) and s[pos] == "N":
+        pos += 1
+        # Skip optional CV/ref qualifiers
+        while pos < len(s) and s[pos] in "rVK":
+            pos += 1
+        parts: list[str] = []
+        while pos < len(s) and s[pos] not in ("E", "I"):
+            if s[pos].isdigit():
+                end_d = pos
+                while end_d < len(s) and s[end_d].isdigit():
+                    end_d += 1
+                length = int(s[pos:end_d])
+                name = s[end_d : end_d + length]
+                if len(name) != length:
+                    break
+                parts.append(name)
+                pos = end_d + length
+            else:
+                break
+        if parts:
+            cand = parts[-1]
+            if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", cand):
+                return cand
+        return None
+    if pos < len(s) and s[pos].isdigit():
+        end_d = pos
+        while end_d < len(s) and s[end_d].isdigit():
+            end_d += 1
+        length = int(s[pos:end_d])
+        cand = s[end_d : end_d + length]
+        if len(cand) == length and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", cand):
+            return cand
+    return None
+
+
+def _strip_trailing_angle_group(text: str) -> str:
+    """Strip a balanced trailing `<...>` template argument group from a symbol head."""
+    s = text.rstrip()
+    if not s.endswith(">"):
+        return s
+    depth = 0
+    for idx in range(len(s) - 1, -1, -1):
+        ch = s[idx]
+        if ch == ">":
+            depth += 1
+        elif ch == "<":
+            depth -= 1
+            if depth == 0:
+                return s[:idx].rstrip()
+    return s
+
+
+def extract_unqualified_kernel_base(kernel_name: str) -> str:
+    """Derive the unqualified C/CUDA base identifier from raw, mangled, namespaced, templated, or overloaded symbols."""
+    raw = str(kernel_name or "").strip()
+    if not raw:
+        return ""
+    s = raw
+    if s.startswith("_Z"):
+        dem = _demangle_full(s)
+        if dem and dem != s:
+            s = dem
+        else:
+            fb = _fallback_itanium_base_name(s)
+            if fb:
+                return fb
+    # Strip trailing qualifiers (const/noexcept) and parameter list `(...)`
+    s = re.sub(r"\s+(?:const|volatile|noexcept(?:\([^)]*\))?)\s*$", "", s).strip()
+    head, _ = _split_trailing_param_list(s)
+    s = head.strip()
+    # Strip trailing template arguments `<...>` (handles nested templates)
+    while s.endswith(">"):
+        stripped = _strip_trailing_angle_group(s)
+        if stripped == s:
+            break
+        s = stripped
+    # Remove namespace qualification (`ns::`, `(anonymous namespace)::`, `<unnamed>::`)
+    if "::" in s:
+        s = s.rsplit("::", 1)[-1].strip()
+    # Strip any remaining return-type / qualifier prefixes (e.g. `void `, `__global__ void `)
+    if " " in s or "\t" in s:
+        s = s.split()[-1].strip()
+    # Final strip of any residual `<...>` or leading `*`/`&`
+    s = _strip_trailing_angle_group(s).lstrip("*&").strip()
+    if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", s):
+        return s
+    short = demangle_short_name(raw)
+    if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", short):
+        return short
+    return raw
+
+
+def _is_function_definition_at(lines: Sequence[str], def_idx: int, match_end_col: int) -> bool:
+    """Return True iff the `(` at `(def_idx, match_end_col - 1)` closes with `)` followed by `{` before any `;`."""
+    depth = 0
+    in_params = True
+    seen_open = False
+    max_scan = min(len(lines), def_idx + 18)
+    for k in range(def_idx, max_scan):
+        seg = lines[k][match_end_col - 1 :] if k == def_idx else lines[k]
+        # Strip single-line `//` comment
+        clean = seg.split("//", 1)[0]
+        for ch in clean:
+            if in_params:
+                if ch == "(":
+                    depth += 1
+                    seen_open = True
+                elif ch == ")":
+                    depth -= 1
+                    if seen_open and depth <= 0:
+                        in_params = False
+            else:
+                if ch == ";":
+                    return False
+                if ch == "{":
+                    return True
+    return False
+
+
 def extract_kernel_source(source_path: Path | str, kernel_name: str, *, max_lines: int = 160) -> dict[str, Any]:
-    """Extract only the target kernel definition via brace matching."""
+    """Extract only the target kernel definition via brace matching, demangling/stripping symbols and preferring `__global__`."""
     p = Path(source_path)
     if not p.is_file():
         return {"found": False, "path": str(p), "start_line": 0, "end_line": 0, "code": ""}
     lines = p.read_text(encoding="utf-8", errors="replace").splitlines()
-    rx = re.compile(rf"\b{re.escape(kernel_name)}\s*\(")
-    def_idx: int | None = None
-    for idx, ln in enumerate(lines):
-        if ln.lstrip().startswith("//") or not rx.search(ln) or "<<<" in ln:
-            continue
-        window = "\n".join(lines[idx : min(len(lines), idx + 12)])
-        if "{" in window:
-            def_idx = idx
-            break
-    if def_idx is None:
+    base_name = extract_unqualified_kernel_base(kernel_name)
+    if not base_name:
         return {"found": False, "path": str(p), "start_line": 0, "end_line": 0, "code": ""}
+    rx = re.compile(rf"\b{re.escape(base_name)}\s*(?:<[^>]*>\s*)?\(")
+
+    # Collect valid function definitions (rejecting call sites and forward declarations where `;` precedes `{`),
+    # strongly preferring `__global__` kernel definitions over non-`__global__` host/device functions.
+    candidates: list[tuple[int, int]] = []  # (priority, line_idx)
+    in_block_comment = False
+    for idx, ln in enumerate(lines):
+        stripped = ln.strip()
+        if in_block_comment:
+            if "*/" in stripped:
+                in_block_comment = False
+            continue
+        if stripped.startswith("/*"):
+            if "*/" not in stripped:
+                in_block_comment = True
+            continue
+        if stripped.startswith("//") or "<<<" in ln:
+            continue
+        code_part = ln.split("//", 1)[0]
+        for m in rx.finditer(code_part):
+            if not _is_function_definition_at(lines, idx, m.end()):
+                continue
+            # Inspect signature header lines (stopping at prior `;` or `}`) for `__global__` / `__device__`
+            sig_lines: list[str] = [code_part[: m.start()]]
+            for j in range(idx - 1, max(-1, idx - 8), -1):
+                prev_s = lines[j].split("//", 1)[0].strip()
+                if not prev_s:
+                    continue
+                if prev_s.endswith(("}", ";")):
+                    break
+                sig_lines.append(prev_s)
+            sig_ctx = " ".join(reversed(sig_lines))
+            if "__global__" in sig_ctx:
+                prio = 3
+            elif "__device__" in sig_ctx:
+                prio = 2
+            else:
+                prio = 1
+            candidates.append((prio, idx))
+            break
+
+    if not candidates:
+        return {"found": False, "path": str(p), "start_line": 0, "end_line": 0, "code": ""}
+
+    # Pick highest priority, breaking ties by earliest occurrence in file
+    candidates.sort(key=lambda pair: (-pair[0], pair[1]))
+    best_prio, def_idx = candidates[0]
 
     start = def_idx
     for j in range(def_idx - 1, max(-1, def_idx - 8), -1):
         s = lines[j].strip()
         if not s or s.endswith(("}", ";")):
             break
-        if any(tok in s for tok in ("template", "__global__", "__device__", "__launch_bounds__", "extern")):
+        if any(tok in s for tok in ("template", "__global__", "__device__", "__launch_bounds__", "extern", "void", "static", "inline")):
             start = j
         else:
             break
@@ -1780,6 +2073,8 @@ def extract_kernel_source(source_path: Path | str, kernel_name: str, *, max_line
     return {
         "found": True,
         "path": str(p),
+        "base_name": base_name,
+        "is_global_kernel": best_prio == 3,
         "start_line": start + 1,
         "end_line": end + 1,
         "truncated": truncated,
@@ -1806,7 +2101,7 @@ def _trim_utf8_bytes(text: str, max_bytes: int) -> str:
 def build_dossier(
     *,
     kernel_name: str,
-    arch: str = "sm_120a",
+    arch: str | None = None,
     chip: str | None = None,
     analysis: dict[str, Any] | None = None,
     profile: dict[str, Any] | None = None,
@@ -1823,6 +2118,8 @@ def build_dossier(
     hypothesis_class: str = "structural",
     sol_headroom_strict: bool = False,
     require_same_run_e2e: bool = False,
+    ncu_launch_id: str | int | None = None,
+    diagnostic_manual_override: bool = False,
     target_grid: Sequence[int] | None = None,
     target_block: Sequence[int] | None = None,
     target_smem: int | None = None,
@@ -1831,9 +2128,17 @@ def build_dossier(
     max_bytes: int = STRICT_MAX_DOSSIER_BYTES,
 ) -> dict[str, Any]:
     """Combine matched SASS/PTX analysis, matched profiler stalls/SOL, arch menu, and hard pre-gate into a <15 KB dossier."""
-    norm_arch = normalize_arch(arch)
-    arch_spec = get_arch_spec(norm_arch)
     chip_prof = resolve_chip_profile(chip) if chip else None
+    if arch is None:
+        norm_arch = normalize_arch(chip_prof.arch) if chip_prof is not None else normalize_arch("sm_120a")
+    else:
+        norm_arch = normalize_arch(arch)
+        if chip_prof is not None and base_arch(norm_arch) != base_arch(chip_prof.arch):
+            raise ValueError(
+                f"Conflicting chip and arch: chip {chip_prof.chip_id!r} ({chip_prof.display_name}) "
+                f"has architecture {chip_prof.arch!r}, which disagrees with explicit arch {norm_arch!r}."
+            )
+    arch_spec = get_arch_spec(norm_arch)
     eff_max_bytes = min(max(1024, int(max_bytes)), STRICT_MAX_DOSSIER_BYTES)
 
     # 1. Persistent world-model requirement & strict validation
@@ -1905,6 +2210,7 @@ def build_dossier(
                 kernel_name,
                 source_groups=source_groups,
                 check_history_attribution=True,
+                ncu_launch_id=ncu_launch_id,
             )
             resolved_canonical_kernel = res["resolved_target"]
             all_valid_aliases = set(res["group_aliases"])
@@ -1983,11 +2289,23 @@ def build_dossier(
             "markdown": f"# CUDA X-Ray Kernel Dossier: `{kernel_name}`\n\n- **Status:** `BLOCK_INVALID_WORLD_MODEL` — {gate['reason']}\n",
         }
 
-    eff_sol_bw = sol_bw_pct if sol_bw_pct is not None else (matched_km.get("sol_bw_pct") if matched_km else None)
-    eff_sol_mem = sol_memory_pct if sol_memory_pct is not None else (matched_km.get("sol_memory_pct") if matched_km else None)
-    eff_sol_sm = sol_compute_pct if sol_compute_pct is not None else (matched_km.get("sol_compute_pct") if matched_km else None)
+    meas_sol_bw = matched_km.get("sol_bw_pct") if matched_km else None
+    meas_sol_mem = matched_km.get("sol_memory_pct") if matched_km else None
+    meas_sol_sm = matched_km.get("sol_compute_pct") if matched_km else None
+    manual_override_warnings: list[str] = []
+    for _lbl, _manual_v, _meas_v in (
+        ("sol_bw_pct", sol_bw_pct, meas_sol_bw),
+        ("sol_memory_pct", sol_memory_pct, meas_sol_mem),
+        ("sol_compute_pct", sol_compute_pct, meas_sol_sm),
+    ):
+        if _manual_v is not None and _meas_v is not None:
+            manual_override_warnings.append(
+                f"Manual --{_lbl.replace('_', '-')} override ({_manual_v}%) ignored: "
+                f"measured Nsight Compute {_lbl} ({_meas_v}%) cannot be overwritten."
+            )
+
     eff_overlap = overlap_ratio
-    eff_app_e2e_share: float | None = None if require_same_run_e2e else e2e_share_pct
+    meas_app_e2e_share: float | None = None
     eff_gpu_span_share: float | None = None
     e2e_evidence_errors: list[str] = []
     target_geometry_gate: dict[str, Any] | None = None
@@ -1995,6 +2313,10 @@ def build_dossier(
     if require_same_run_e2e and e2e_share_pct is not None:
         e2e_evidence_errors.append(
             "Manual --e2e-share-pct override is prohibited under --require-same-run-e2e; supply verified same-run SQLite profile evidence."
+        )
+    if require_same_run_e2e and any(v is not None for v in (sol_bw_pct, sol_memory_pct, sol_compute_pct)):
+        e2e_evidence_errors.append(
+            "Manual --sol-* overrides are prohibited under --require-same-run-e2e; supply measured Nsight Compute CSV evidence."
         )
 
     if require_same_run_e2e:
@@ -2021,7 +2343,7 @@ def build_dossier(
         elif tl_gpu_span_established and matched_tl.get("exclusive_share_pct") is not None:
             eff_gpu_span_share = matched_tl["exclusive_share_pct"]
 
-        if eff_app_e2e_share is None and tl_whole_app_e2e_established and isinstance(tl, dict):
+        if tl_whole_app_e2e_established and isinstance(tl, dict):
             # Recompute verified app_e2e_share_pct directly from matched exclusive_us / app_wall_us;
             # NEVER fall back to GPU-only exclusive_share_pct, and reject invalid/shorter app_wall_us!
             raw_app_wall_us = tl.get("app_wall_us")
@@ -2054,8 +2376,16 @@ def build_dossier(
                             f"recomputed exclusive_us/app_wall_us ({recomputed_sym_share:.4f}%)."
                         )
                     elif not e2e_evidence_errors:
-                        eff_app_e2e_share = recomputed_sym_share
+                        meas_app_e2e_share = recomputed_sym_share
                         eff_overlap = None
+
+    if meas_app_e2e_share is not None and e2e_share_pct is not None and not require_same_run_e2e:
+        manual_override_warnings.append(
+            f"Manual --e2e-share-pct override ({e2e_share_pct}%) ignored: "
+            f"verified SQLite app E2E share ({meas_app_e2e_share:.3f}%) cannot be overwritten."
+        )
+
+    eff_app_e2e_share: float | None = meas_app_e2e_share
 
     eff_req_geoms: list[dict[str, Any]] = []
     if required_geometries:
@@ -2235,6 +2565,43 @@ def build_dossier(
 
     eff_host_gap = host_gap_pct if host_gap_pct is not None else (tl.get("host_gap_pct") if (isinstance(tl, dict) and tl.get("ok") is not False) else None)
 
+    # Determine effective SOL / E2E values for pre-gate:
+    # - Measured NCU SOL and verified SQLite app E2E ALWAYS take precedence (manual flags NEVER overwrite measured values or erase a saturation veto!).
+    # - Unmeasured manual SOL / E2E flags require explicit `diagnostic_manual_override=True` and ALWAYS mark the dossier non-authorizing (`authorized=False`).
+    manual_sol_unmeasured = (
+        (meas_sol_bw is None and sol_bw_pct is not None)
+        or (meas_sol_mem is None and sol_memory_pct is not None)
+        or (meas_sol_sm is None and sol_compute_pct is not None)
+    )
+    manual_e2e_unmeasured = (
+        eff_app_e2e_share is None
+        and e2e_share_pct is not None
+        and not require_same_run_e2e
+    )
+    manual_unmeasured_requested = manual_sol_unmeasured or manual_e2e_unmeasured
+    manual_override_used = False
+
+    if diagnostic_manual_override:
+        eff_sol_bw = meas_sol_bw if meas_sol_bw is not None else sol_bw_pct
+        eff_sol_mem = meas_sol_mem if meas_sol_mem is not None else sol_memory_pct
+        eff_sol_sm = meas_sol_sm if meas_sol_sm is not None else sol_compute_pct
+        if eff_app_e2e_share is None and not require_same_run_e2e:
+            eff_app_e2e_share = e2e_share_pct
+        manual_override_used = manual_unmeasured_requested
+        if manual_override_used:
+            manual_override_warnings.append(
+                "Diagnostic manual override active: unmeasured manual SOL/E2E estimates are non-authorizing (authorized=False)."
+            )
+    else:
+        eff_sol_bw = meas_sol_bw
+        eff_sol_mem = meas_sol_mem
+        eff_sol_sm = meas_sol_sm
+        if manual_unmeasured_requested:
+            manual_override_warnings.append(
+                "Manual --sol-* / --e2e-share-pct estimates ignored for authorization without measured profile evidence; "
+                "pass diagnostic_manual_override=True (--diagnostic-manual-override) for a non-authorizing diagnostic dossier."
+            )
+
     if (
         ncu_match_status == "ambiguous"
         or tl_match_status == "ambiguous"
@@ -2262,7 +2629,7 @@ def build_dossier(
             "e2e_share_pct": None,
             "failed_structural_attempts": failed_attempts,
             "max_failed_attempts": HARD_MAX_FAILED_STRUCTURAL_ATTEMPTS,
-            "warnings": [],
+            "warnings": list(manual_override_warnings),
         }
     elif e2e_evidence_errors:
         gate = {
@@ -2278,7 +2645,7 @@ def build_dossier(
             "e2e_share_pct": None,
             "failed_structural_attempts": failed_attempts,
             "max_failed_attempts": HARD_MAX_FAILED_STRUCTURAL_ATTEMPTS,
-            "warnings": list(e2e_evidence_errors),
+            "warnings": list(e2e_evidence_errors) + list(manual_override_warnings),
         }
     else:
         gate = evaluate_pre_gate(
@@ -2292,8 +2659,45 @@ def build_dossier(
             sol_headroom_strict=sol_headroom_strict,
             hypothesis_class=hypothesis_class,
         )
+        if manual_override_warnings:
+            gate["warnings"] = list(gate.get("warnings") or []) + list(manual_override_warnings)
+        if manual_unmeasured_requested and not diagnostic_manual_override and gate["status"] == "BLOCK_MISSING_EVIDENCE":
+            gate["reason"] = (
+                str(gate["reason"]).rstrip()
+                + " Manual --sol-* / --e2e-share-pct estimates require measured profile evidence for authorization "
+                "(pass --diagnostic-manual-override for non-authorizing diagnostic output)."
+            )
+        if manual_override_used:
+            gate["manual_override_used"] = True
+            gate["diagnostic_only"] = True
+            if gate["passed"]:
+                gate["diagnostic_passed"] = True
+                gate["passed"] = False
+                gate["status"] = "DIAGNOSTIC_ONLY"
+                gate["reason"] = (
+                    "Diagnostic-only dossier (authorized=False): evaluated using manual --sol-* / --e2e-share-pct "
+                    "estimates without measured profile evidence. "
+                    + str(gate["reason"])
+                )
+            else:
+                gate["diagnostic_passed"] = False
     if target_geometry_gate is not None:
         gate["target_geometry_gate"] = target_geometry_gate
+    gate.setdefault("manual_override_used", bool(manual_override_used))
+    gate.setdefault("diagnostic_only", bool(manual_override_used))
+
+    ncu_launch_count = (
+        int(matched_km.get("ncu_launch_count") or 1) if matched_km is not None else 0
+    )
+    if matched_km is not None:
+        if isinstance(matched_km.get("ncu_launch_ids"), list) and matched_km["ncu_launch_ids"]:
+            ncu_launch_ids = [str(x) for x in matched_km["ncu_launch_ids"]]
+        elif str(matched_km.get("id") or "").strip():
+            ncu_launch_ids = [str(matched_km["id"]).strip()]
+        else:
+            ncu_launch_ids = []
+    else:
+        ncu_launch_ids = []
 
     stalls = (matched_km.get("top_stalls") if matched_km else None) or []
     sm_count = chip_prof.sm_count if chip_prof else None
@@ -2374,10 +2778,16 @@ def build_dossier(
         if matched_km:
             roof = matched_km.get("roofline") or {}
             md_lines.append(
-                f"- **SOL:** DRAM_BW=`{eff_sol_bw}`% | Mem=`{matched_km.get('sol_memory_pct')}`% | Compute=`{eff_sol_sm}`% | "
+                f"- **SOL:** DRAM_BW=`{eff_sol_bw}`% | Mem=`{eff_sol_mem}`% | Compute=`{eff_sol_sm}`% | "
                 f"Occ=`{matched_km.get('achieved_occupancy_pct')}`% | L1=`{matched_km.get('l1_hit_pct')}`% | "
                 f"L2=`{matched_km.get('l2_hit_pct')}`% | Dur=`{matched_km.get('duration_us')}` us"
             )
+            if not compact and ncu_launch_count > 1:
+                md_lines.append(
+                    f"- **NCU Launches:** count=`{ncu_launch_count}` (conservative max SOL across IDs `{','.join(ncu_launch_ids[:8])}`"
+                    + (f" | worst_headroom=`{matched_km.get('worst_case_sol_headroom_pct')}`% | median_headroom=`{matched_km.get('median_sol_headroom_pct')}`%" if matched_km.get("median_sol_headroom_pct") is not None else "")
+                    + ")"
+                )
             if not compact and roof.get("roofline_floor_us") is not None:
                 md_lines.append(
                     f"- **DRAM Roofline:** measured=`{roof.get('dram_bytes_measured')}` B | floor=`{roof.get('roofline_floor_us')}` us | "
@@ -2459,10 +2869,15 @@ def build_dossier(
         ).encode("utf-8")
     ).hexdigest()
 
+    authorized = bool(gate["passed"]) and not manual_override_used
     return {
         "schema": SCHEMA,
-        "ok": bool(gate["passed"]),
-        "authorized": bool(gate["passed"]),
+        "ok": authorized,
+        "authorized": authorized,
+        "manual_override_used": bool(manual_override_used),
+        "diagnostic_only": bool(manual_override_used),
+        "ncu_launch_count": ncu_launch_count,
+        "ncu_launch_ids": ncu_launch_ids,
         "dossier_digest": dossier_digest,
         "kernel": kernel_name,
         "canonical_kernel": resolved_canonical_kernel,

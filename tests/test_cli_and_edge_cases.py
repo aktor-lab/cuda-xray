@@ -193,6 +193,7 @@ class TestAdditionalNegativePaths(unittest.TestCase):
                 "cat <<'EOF'\n"
                 '"ID","Kernel Name","Metric Name","Metric Unit","Metric Value"\n'
                 '"0","demo_k","dram__throughput.avg.pct_of_peak_sustained_elapsed","%","55.0"\n'
+                '"0","demo_k","gpu__compute_memory_throughput.avg.pct_of_peak_sustained_elapsed","%","58.0"\n'
                 '"0","demo_k","sm__throughput.avg.pct_of_peak_sustained_elapsed","%","28.0"\n'
                 '"0","demo_k","sm__warps_active.avg.pct_of_peak_sustained_active","%","60.0"\n'
                 '"0","demo_k","l1tex__t_sector_hit_rate.pct","%","45.0"\n'

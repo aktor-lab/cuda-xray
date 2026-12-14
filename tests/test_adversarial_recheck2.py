@@ -425,8 +425,10 @@ class TestRecheck2_P0_4_LosslessCppKernelAttribution(unittest.TestCase):
             wm_sep = Path(td) / "wm_sep.json"
             record_attempt(wm_sep, target="one::reduce<float>", attempt_id="a1", kind="structural", hypothesis="h1", status="FAIL")
             record_attempt(wm_sep, target="one::reduce<float>", attempt_id="a2", kind="structural", hypothesis="h2", status="FAIL")
-            self.assertFalse(build_dossier(kernel_name="one::reduce<float>", sol_bw_pct=30.0, world_model_path=wm_sep)["ok"])
-            self.assertTrue(build_dossier(kernel_name="two::reduce<int>", sol_bw_pct=30.0, world_model_path=wm_sep)["ok"])
+            prof_one = {"ok": True, "kernel_metrics": {"ok": True, "kernels": [{"kernel": "one::reduce<float>", "sol_bw_pct": 30.0}]}}
+            prof_two = {"ok": True, "kernel_metrics": {"ok": True, "kernels": [{"kernel": "two::reduce<int>", "sol_bw_pct": 30.0}]}}
+            self.assertFalse(build_dossier(kernel_name="one::reduce<float>", profile=prof_one, world_model_path=wm_sep)["ok"])
+            self.assertTrue(build_dossier(kernel_name="two::reduce<int>", profile=prof_two, world_model_path=wm_sep)["ok"])
 
 
 class TestRecheck2_P1_3_P1_5_P1_6_P1_7_PartialClosures(unittest.TestCase):

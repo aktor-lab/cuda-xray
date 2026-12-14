@@ -384,7 +384,8 @@ class TestRecheck1_P0_4_DossierHistoryUnroundedAndValidEvidence(unittest.TestCas
             tmp = Path(td)
             # Fresh world-model path MUST persist to disk!
             fresh_wm = tmp / "fresh_wm.json"
-            d_fresh = build_dossier(kernel_name="B", sol_bw_pct=40.0, world_model_path=fresh_wm)
+            prof_b40 = {"ok": True, "kernel_metrics": {"ok": True, "kernels": [{"kernel": "B", "sol_bw_pct": 40.0}]}}
+            d_fresh = build_dossier(kernel_name="B", profile=prof_b40, world_model_path=fresh_wm)
             self.assertTrue(d_fresh["ok"])
             self.assertTrue(fresh_wm.is_file())
 

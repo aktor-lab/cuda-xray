@@ -17,6 +17,7 @@ from cuda_xray.profiler import EXPECTED_NCU_METRICS, parse_ncu_csv, parse_nsys_t
 
 FAKE_NCU_CSV = '''"ID","Kernel Name","Metric Name","Metric Unit","Metric Value"
 "0","gemm_nvfp4_k64","dram__throughput.avg.pct_of_peak_sustained_elapsed","%","62.5"
+"0","gemm_nvfp4_k64","gpu__compute_memory_throughput.avg.pct_of_peak_sustained_elapsed","%","66.0"
 "0","gemm_nvfp4_k64","sm__throughput.avg.pct_of_peak_sustained_elapsed","%","34.0"
 "0","gemm_nvfp4_k64","sm__warps_active.avg.pct_of_peak_sustained_active","%","54.2"
 "0","gemm_nvfp4_k64","l1tex__t_sector_hit_rate.pct","%","41.5"

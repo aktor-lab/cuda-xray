@@ -226,20 +226,30 @@ class TestPhase2Review_P0_1_EligibilityAndCampaignPolicy(unittest.TestCase):
         g_strict_ok = evaluate_pre_gate(sol_bw_pct=84.99, sol_headroom_strict=True)
         self.assertTrue(g_strict_ok["passed"])
 
-        # CLI verification of --strict-sol-headroom
+        # CLI verification of --strict-sol-headroom (using measured NCU profile evidence per C09)
         with tempfile.TemporaryDirectory() as td:
             wm = Path(td) / "wm.json"
-            r_gen = _cli(["dossier", "--kernel", "k_edge", "--arch", "sm_120a", "--sol-bw-pct", "85.0", "--world-model", str(wm), "--json"])
+            prof_85 = Path(td) / "prof_85.json"
+            prof_85.write_text(
+                json.dumps({"ok": True, "kernel_metrics": {"ok": True, "kernels": [{"kernel": "k_edge", "sol_bw_pct": 85.0}]}}),
+                encoding="utf-8",
+            )
+            prof_849 = Path(td) / "prof_849.json"
+            prof_849.write_text(
+                json.dumps({"ok": True, "kernel_metrics": {"ok": True, "kernels": [{"kernel": "k_edge", "sol_bw_pct": 84.9}]}}),
+                encoding="utf-8",
+            )
+            r_gen = _cli(["dossier", "--kernel", "k_edge", "--arch", "sm_120a", "--profile-json", str(prof_85), "--world-model", str(wm), "--json"])
             self.assertEqual(r_gen.returncode, 0, r_gen.stdout)
             r_strict = _cli([
                 "dossier", "--kernel", "k_edge", "--arch", "sm_120a",
-                "--sol-bw-pct", "85.0", "--strict-sol-headroom", "--world-model", str(wm), "--json",
+                "--profile-json", str(prof_85), "--strict-sol-headroom", "--world-model", str(wm), "--json",
             ])
             self.assertEqual(r_strict.returncode, 3, r_strict.stdout)
             self.assertEqual(json.loads(r_strict.stdout)["gate"]["status"], "BLOCK_INSUFFICIENT_ROI")
             r_strict_ok = _cli([
                 "dossier", "--kernel", "k_edge", "--arch", "sm_120a",
-                "--sol-bw-pct", "84.9", "--strict-sol-headroom", "--world-model", str(wm), "--json",
+                "--profile-json", str(prof_849), "--strict-sol-headroom", "--world-model", str(wm), "--json",
             ])
             self.assertEqual(r_strict_ok.returncode, 0, r_strict_ok.stdout)
 

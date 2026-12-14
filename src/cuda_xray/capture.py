@@ -26,6 +26,7 @@ import math
 import os
 from pathlib import Path
 import re
+import sqlite3
 import subprocess
 import tempfile
 from typing import Any, Callable, Optional, Sequence
@@ -620,6 +621,194 @@ def capture_from_nsys_csv(
         manifest["error"] = parse_err
     elif not records:
         manifest["error"] = "No matching compute kernel launches found in Nsight Systems CSV."
+    if out_path is not None:
+        op = Path(out_path)
+        op.parent.mkdir(parents=True, exist_ok=True)
+        op.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+    return manifest
+
+
+def parse_nsys_capture_sqlite(
+    sqlite_path: Path | str,
+    *,
+    kernel_filter: str | None = None,
+) -> list[dict[str, Any]]:
+    """Read-only Nsight Systems SQLite capture parser joining `CUPTI_ACTIVITY_KIND_KERNEL` with `StringIds`.
+
+    Works on CUDA 13.1+ shared-runtime (`__cudaLaunchKernel@libcudart.so.13`) and statically linked
+    `cudart_static` binaries where `LD_PRELOAD` cannot intercept launch symbols. Strictly requires explicit
+    3-axis grid/block geometry and `dynamicSharedMemory` (never invents missing dimensions).
+    """
+    p = Path(sqlite_path).resolve()
+    if not p.is_file():
+        raise ValueError(f"Nsight Systems SQLite file not found: {p}")
+
+    uri = f"file:{p}?mode=ro"
+    con = sqlite3.connect(uri, uri=True)
+    try:
+        cur = con.cursor()
+        tables = {r[0] for r in cur.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
+        if "CUPTI_ACTIVITY_KIND_KERNEL" not in tables or "StringIds" not in tables:
+            raise ValueError(
+                f"Nsight Systems SQLite file {p} lacks required CUPTI_ACTIVITY_KIND_KERNEL or StringIds tables."
+            )
+
+        k_cols = {r[1] for r in cur.execute("PRAGMA table_info(CUPTI_ACTIVITY_KIND_KERNEL)").fetchall()}
+        req_cols = ("gridX", "gridY", "gridZ", "blockX", "blockY", "blockZ", "dynamicSharedMemory")
+        missing_cols = [c for c in req_cols if c not in k_cols]
+        if missing_cols:
+            raise ValueError(
+                f"Nsight Systems SQLite CUPTI_ACTIVITY_KIND_KERNEL missing required columns: {', '.join(missing_cols)}"
+            )
+
+        has_mangled = "mangledName" in k_cols
+        has_demangled = "demangledName" in k_cols
+        has_short = "shortName" in k_cols
+        if not (has_mangled or has_demangled or has_short):
+            raise ValueError(
+                "Nsight Systems SQLite CUPTI_ACTIVITY_KIND_KERNEL lacks mangledName/demangledName/shortName columns."
+            )
+
+        sel_m = "s_m.value" if has_mangled else "NULL"
+        sel_d = "s_d.value" if has_demangled else "NULL"
+        sel_s = "s_s.value" if has_short else "NULL"
+        sel_start = "k.start" if "start" in k_cols else "NULL"
+        sel_end = 'k."end"' if "end" in k_cols else "NULL"
+        sel_stc = "k.staticSharedMemory" if "staticSharedMemory" in k_cols else "NULL"
+        sel_strm = "k.streamId" if "streamId" in k_cols else "NULL"
+        sel_dev = "k.deviceId" if "deviceId" in k_cols else "NULL"
+        has_graph = "graphId" in k_cols
+        has_gnode = "graphNodeId" in k_cols
+        sel_gid = "k.graphId" if has_graph else "NULL"
+        sel_gnode = "k.graphNodeId" if has_gnode else "NULL"
+
+        join_m = "LEFT JOIN StringIds s_m ON k.mangledName = s_m.id" if has_mangled else ""
+        join_d = "LEFT JOIN StringIds s_d ON k.demangledName = s_d.id" if has_demangled else ""
+        join_s = "LEFT JOIN StringIds s_s ON k.shortName = s_s.id" if has_short else ""
+        order_by = "ORDER BY k.start ASC" if "start" in k_cols else ""
+
+        rows = cur.execute(
+            f"""
+            SELECT {sel_m}, {sel_d}, {sel_s},
+                   k.gridX, k.gridY, k.gridZ, k.blockX, k.blockY, k.blockZ,
+                   k.dynamicSharedMemory, {sel_stc},
+                   {sel_start}, {sel_end}, {sel_strm}, {sel_dev},
+                   {sel_gid}, {sel_gnode}
+            FROM CUPTI_ACTIVITY_KIND_KERNEL k
+            {join_m}
+            {join_d}
+            {join_s}
+            {order_by}
+            """
+        ).fetchall()
+    finally:
+        con.close()
+
+    rx = re.compile(kernel_filter, re.IGNORECASE) if kernel_filter else None
+    records: list[dict[str, Any]] = []
+    for row_no, r in enumerate(rows, start=1):
+        mangled = str(r[0] or "").strip()
+        demangled = str(r[1] or "").strip()
+        short_n = str(r[2] or "").strip()
+        kname = mangled or demangled or short_n
+        if not kname:
+            raise ValueError(f"Nsight Systems SQLite row {row_no}: unresolved empty kernel symbol name.")
+
+        gx, gy, gz = r[3], r[4], r[5]
+        bx, by, bz = r[6], r[7], r[8]
+        dyn_smem = r[9]
+        stc_smem = r[10]
+        st_ns, en_ns = r[11], r[12]
+        strm = r[13]
+        dev = r[14]
+        gid, gnode = r[15], r[16]
+
+        dur_us: float | None = None
+        if st_ns is not None and en_ns is not None and int(en_ns) > int(st_ns):
+            dur_us = round((int(en_ns) - int(st_ns)) / 1000.0, 3)
+
+        in_graph: bool | None = None
+        if has_graph or has_gnode:
+            in_graph = bool((gid is not None and int(gid) > 0) or (gnode is not None and int(gnode) > 0))
+
+        rec = normalize_launch_record({
+            "kernel": kname,
+            "grid": [gx, gy, gz],
+            "block": [bx, by, bz],
+            "shared_mem_bytes": dyn_smem,
+            "dynamic_shared_mem_bytes": dyn_smem,
+            "static_shared_mem_bytes": int(stc_smem) if stc_smem is not None else None,
+            "stream": str(strm) if strm is not None else None,
+            "device": str(dev) if dev is not None else None,
+            "in_cuda_graph": in_graph,
+            "duration_us": dur_us,
+            "symbol_resolved": True,
+            "semantic_shapes_available": False,
+        })
+        if mangled:
+            rec["mangled_name"] = mangled
+        if demangled:
+            rec["demangled_name"] = demangled
+
+        if rx and not (
+            rx.search(rec["kernel"])
+            or rx.search(rec["short_name"])
+            or (demangled and rx.search(demangled))
+        ):
+            continue
+        records.append(rec)
+    return records
+
+
+def capture_from_nsys_sqlite(
+    sqlite_path: Path | str,
+    *,
+    engine: str = "arbitrary",
+    kernel_filter: str | None = None,
+    out_path: Path | str | None = None,
+) -> dict[str, Any]:
+    """Ingest an Nsight Systems exported `.sqlite` database into a portable `cuda-xray-capture/1` manifest.
+
+    Preferred over `LD_PRELOAD` for CUDA 13.1+ shared runtime and static `cudart_static` binaries.
+    Explicitly marks `capture_scope="shape_only"` and `buffer_digests_captured=False`.
+    """
+    p = Path(sqlite_path)
+    parse_err: str | None = None
+    try:
+        records = parse_nsys_capture_sqlite(p, kernel_filter=kernel_filter)
+    except (ValueError, sqlite3.Error) as exc:
+        records = []
+        parse_err = str(exc)
+
+    manifest = aggregate_captures(records, engine=engine, source=f"nsys_sqlite:{p}")
+    manifest["ok"] = parse_err is None and len(records) > 0
+    manifest["capture_scope"] = "shape_only"
+    manifest["buffer_digests_captured"] = False
+    manifest["scope_note"] = (
+        "Shape-only launch geometry capture from Nsight Systems SQLite (grid, block, shared_mem_bytes, "
+        "and lossless mangled kernel identity; works on CUDA 13.1+ and static cudart without LD_PRELOAD). "
+        "Does NOT snapshot GPU device buffers or compute tensor buffer digests."
+    )
+    # Preserve optional mangled/demangled metadata on deduplicated entries without affecting shapes_digest
+    if records:
+        meta_by_sid: dict[str, tuple[str | None, str | None]] = {}
+        for rec in records:
+            sid = rec["shape_id"]
+            if sid not in meta_by_sid:
+                meta_by_sid[sid] = (rec.get("mangled_name"), rec.get("demangled_name"))
+        for ent in manifest["entries"]:
+            mn, dn = meta_by_sid.get(ent["shape_id"], (None, None))
+            if mn:
+                ent["mangled_name"] = mn
+            if dn:
+                ent["demangled_name"] = dn
+
+    if parse_err is not None:
+        manifest["shapes_digest"] = None
+        manifest["error"] = parse_err
+    elif not records:
+        manifest["error"] = "No matching compute kernel launches found in Nsight Systems SQLite."
+
     if out_path is not None:
         op = Path(out_path)
         op.parent.mkdir(parents=True, exist_ok=True)

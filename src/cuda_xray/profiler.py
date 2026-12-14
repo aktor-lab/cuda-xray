@@ -22,10 +22,14 @@ import hashlib
 import io
 import json
 import math
+import os
 import re
+import shutil
 import sqlite3
 import subprocess
 import tempfile
+import time
+import uuid
 from pathlib import Path
 from typing import Any, Callable, Sequence
 
@@ -141,6 +145,86 @@ def verify_app_wall_receipt(receipt: dict[str, Any] | Path | str) -> dict[str, A
             )
     return obj
 
+
+def _compute_file_sha256(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(65536), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def emit_app_wall_receipt(
+    out_path: Path | str | None = None,
+    *,
+    child_argv: Sequence[str],
+    child_pid: int,
+    child_device_uuid: str,
+    external_wall_ms: float,
+    external_launch_epoch_s: float,
+    external_exit_epoch_s: float,
+    child_returncode: int = 0,
+    child_workload: str | None = None,
+    child_iters: int = 1,
+    child_binary_sha256: str | None = None,
+    child_internal_wall_ms: float | None = None,
+    run_id: str | None = None,
+) -> dict[str, Any]:
+    """Build, strictly verify, and optionally atomically write a `cuda-xray-app-wall-receipt/1` JSON receipt."""
+    argv_list = [str(a) for a in child_argv]
+    if not argv_list or any(a == "" for a in argv_list):
+        raise ValueError(f"emit_app_wall_receipt requires non-empty child_argv, got {argv_list!r}")
+
+    bsha = str(child_binary_sha256 or "").strip().lower()
+    if not bsha:
+        cand = Path(argv_list[0])
+        if not cand.is_file():
+            resolved = shutil.which(argv_list[0])
+            if resolved:
+                cand = Path(resolved)
+        if not cand.is_file():
+            raise ValueError(
+                f"Cannot compute child_binary_sha256: executable {argv_list[0]!r} not found; "
+                "pass child_binary_sha256 explicitly."
+            )
+        bsha = _compute_file_sha256(cand)
+
+    norm_uuid = _norm_cuda_uuid_key(child_device_uuid)
+    if norm_uuid is None:
+        raise ValueError(f"emit_app_wall_receipt requires valid CUDA child_device_uuid, got {child_device_uuid!r}")
+
+    workload = str(child_workload or "").strip() or Path(argv_list[0]).name or "workload"
+    rid = str(run_id or "").strip() or f"xray-{uuid.uuid4().hex[:16]}"
+    receipt: dict[str, Any] = {
+        "schema": APP_WALL_RECEIPT_SCHEMA,
+        "ok": int(child_returncode) == 0,
+        "run_id": rid,
+        "child_returncode": int(child_returncode),
+        "child_argv": argv_list,
+        "child_workload": workload,
+        "child_iters": int(child_iters),
+        "child_device_uuid": norm_uuid,
+        "child_pid": int(child_pid),
+        "child_binary_sha256": bsha,
+        "external_wall_ms": float(external_wall_ms),
+        "external_launch_epoch_s": float(external_launch_epoch_s),
+        "external_exit_epoch_s": float(external_exit_epoch_s),
+    }
+    if child_internal_wall_ms is not None:
+        receipt["child_internal_wall_ms"] = float(child_internal_wall_ms)
+    receipt["receipt_sha256"] = compute_app_wall_receipt_sha256(receipt)
+
+    # Self-verify against the exact same strict verifier used by parse_nsys_sqlite!
+    verified = verify_app_wall_receipt(receipt)
+    if out_path is not None:
+        p = Path(out_path)
+        p.parent.mkdir(parents=True, exist_ok=True)
+        tmp = p.with_name(f".{p.name}.tmp.{os.getpid()}")
+        tmp.write_text(json.dumps(verified, indent=2) + "\n", encoding="utf-8")
+        os.replace(tmp, p)
+    return verified
+
+
 # Chip-safe core Nsight Compute metrics (dram__bytes.sum works across sm_86, sm_89, sm_120/gb202, sm_121)
 NCU_CORE_METRICS: tuple[str, ...] = (
     "gpu__compute_memory_throughput.avg.pct_of_peak_sustained_elapsed",
@@ -166,6 +250,7 @@ NCU_CORE_METRICS: tuple[str, ...] = (
 
 EXPECTED_NCU_METRICS: tuple[str, ...] = (
     "sol_bw_pct",
+    "sol_memory_pct",
     "sol_compute_pct",
     "top_stalls",
     "achieved_occupancy_pct",
@@ -402,7 +487,8 @@ def parse_ncu_csv(
     fieldnames = set(reader.fieldnames or [])
     is_long = "Metric Name" in fieldnames and "Metric Value" in fieldnames
     # Store list of (value, unit) per metric name so distinct-unit labels (e.g. "Memory Throughput" in "%" vs "Gbyte/s") never collide!
-    by_inv: dict[tuple[str, str], dict[str, list[tuple[float, str]]]] = {}
+    # Group by (ID, Device, Process ID, CC, Kernel Name) so colliding ID=0 rows across devices/PIDs/CCs NEVER merge!
+    by_inv: dict[tuple[str, str, str, str, str], dict[str, list[tuple[float, str]]]] = {}
     raw_units: dict[str, str] = {}
 
     meta_cols = {
@@ -418,9 +504,12 @@ def parse_ncu_csv(
             continue
         kname = (row.get("Kernel Name") or row.get("Kernel") or "").strip()
         rid = str(row.get("ID") or "").strip()
+        dev = str(row.get("Device") or "").strip()
+        pid = str(row.get("Process ID") or "").strip()
+        cc = str(row.get("CC") or "").strip()
         if not kname:
             continue
-        bucket = by_inv.setdefault((rid or str(idx), kname), {})
+        bucket = by_inv.setdefault((rid or str(idx), dev, pid, cc, kname), {})
         if is_long:
             mname = (row.get("Metric Name") or "").strip()
             munit = (row.get("Metric Unit") or "").strip()
@@ -438,7 +527,7 @@ def parse_ncu_csv(
 
     rx = re.compile(kernel_filter, re.IGNORECASE) if kernel_filter else None
     parsed_kernels: list[dict[str, Any]] = []
-    for (rid, kname), metrics in by_inv.items():
+    for (rid, dev, pid, cc, kname), metrics in by_inv.items():
         short = demangle_short_name(kname)
         if rx and not (rx.search(kname) or rx.search(short)):
             continue
@@ -526,6 +615,9 @@ def parse_ncu_csv(
         )
         rec = {
             "id": rid,
+            "device": dev or None,
+            "process_id": pid or None,
+            "cc": cc or None,
             "kernel": kname,
             "short_name": short,
             "sol_bw_pct": float(sol_dram) if sol_dram is not None else None,
@@ -1897,6 +1989,41 @@ def _parse_fallback_timing_stdout(stdout: str) -> dict[str, Any]:
 
 # --------------------------------------------------------------------------- Top-level Profile Orchestrator
 
+def _empty_failed_ncu_data(
+    *,
+    permission_error: str | None,
+    probe_classification: str | None = None,
+    probe_reason: str | None = None,
+    ideal_bytes: float | None = None,
+    peak_bw_gbs: float | None = None,
+    warnings: Sequence[str] = (),
+) -> dict[str, Any]:
+    out: dict[str, Any] = {
+        "ok": False,
+        "permission_error": permission_error,
+        "kernels": [],
+        "sol_bw_pct": None,
+        "sol_memory_pct": None,
+        "sol_compute_pct": None,
+        "achieved_occupancy_pct": None,
+        "l1_hit_pct": None,
+        "l2_hit_pct": None,
+        "dram_bytes": None,
+        "duration_us": None,
+        "top_stalls": [],
+        "roofline": compute_roofline_floor(
+            dram_bytes=None, ideal_bytes=ideal_bytes, duration_us=None, peak_bw_gbs=peak_bw_gbs
+        ),
+        "missing_metrics": list(EXPECTED_NCU_METRICS),
+        "warnings": list(warnings),
+    }
+    if probe_classification is not None:
+        out["probe_classification"] = probe_classification
+    if probe_reason is not None:
+        out["probe_reason"] = probe_reason
+    return out
+
+
 def run_profile(
     *,
     ncu_csv_path: Path | str | None = None,
@@ -1904,9 +2031,17 @@ def run_profile(
     nsys_sqlite_path: Path | str | None = None,
     app_wall_ms: float | None = None,
     app_wall_receipt_path: Path | str | None = None,
+    emit_wall_receipt_path: Path | str | None = None,
+    keep_sqlite_path: Path | str | None = None,
+    child_device_uuid: str | None = None,
+    child_workload: str | None = None,
+    child_iters: int = 1,
+    child_binary_sha256: str | None = None,
     cmd: Sequence[str] | None = None,
     fallback_cmd: Sequence[str] | None = None,
     kernel_filter: str | None = None,
+    launch_skip: int = 0,
+    launch_count: int = 10,
     chip: str | None = None,
     ideal_bytes: float | None = None,
     top_n: int = 10,
@@ -1916,6 +2051,16 @@ def run_profile(
     runner: SubprocFn | None = None,
 ) -> dict[str, Any]:
     """Run or ingest Nsight Systems / Nsight Compute profiles with validated ERR_NVGPUCTRPERM fallback."""
+    if nsys_sqlite_path is None and nsys_csv_path is not None and (app_wall_ms is not None or app_wall_receipt_path is not None):
+        raise ValueError(
+            "--app-wall-ms and --app-wall-receipt require --nsys-sqlite (not --nsys-csv); "
+            "Nsight Systems CSV lacks PID/UUID/timestamp provenance for verified whole-application E2E share."
+        )
+    if isinstance(launch_skip, bool) or not isinstance(launch_skip, int) or launch_skip < 0:
+        raise ValueError(f"launch_skip must be a non-negative integer, got {launch_skip!r}")
+    if isinstance(launch_count, bool) or not isinstance(launch_count, int) or launch_count < 0:
+        raise ValueError(f"launch_count must be a non-negative integer (0 = unbounded), got {launch_count!r}")
+
     run_fn = runner or _default_run
     chip_prof: ChipProfile | None = resolve_chip_profile(chip) if chip else None
     peak_bw_gbs = chip_prof.peak_dram_bw_gbs if chip_prof else None
@@ -1926,12 +2071,18 @@ def run_profile(
 
     timeline: dict[str, Any] | None = None
     ncu_data: dict[str, Any] | None = None
+    external_wall_ms: float | None = None
+    preserved_sqlite_path: str | None = str(Path(nsys_sqlite_path)) if nsys_sqlite_path is not None else None
+    emitted_receipt: dict[str, Any] | None = None
+    effective_receipt_path: str | None = str(Path(app_wall_receipt_path)) if app_wall_receipt_path is not None else None
     fallback_info: dict[str, Any] = {
         "triggered": False,
         "ok": False,
         "reason": None,
         "mode": None,
         "duration_us": None,
+        "fallback_argv": None,
+        "argv": None,
         "error": None,
     }
     missing_metrics: list[str] = []
@@ -1951,25 +2102,87 @@ def run_profile(
         with tempfile.TemporaryDirectory(prefix="cuda_xray_nsys_") as tmpdir:
             rep_base = Path(tmpdir) / "trace"
             nsys_cmd = [discovered_nsys, "profile", "--trace=cuda", "--sample=none", "--cpuctxsw=none", "-o", str(rep_base), "--stats=false", *list(cmd)]
+            t0_epoch = time.time()
+            t0_mono = time.monotonic()
             rc, out, err = run_fn(nsys_cmd)
+            t1_mono = time.monotonic()
+            t1_epoch = time.time()
+            measured_wall_ms = max((t1_mono - t0_mono) * 1000.0, 1e-3)
+            if t1_epoch <= t0_epoch:
+                t1_epoch = t0_epoch + (measured_wall_ms / 1000.0)
+            external_wall_ms = round(measured_wall_ms, 3)
+
             rep_file = rep_base.with_suffix(".nsys-rep")
             if rc == 0 and rep_file.is_file():
                 stats_cmd = [discovered_nsys, "stats", "--quiet", "--force-export=true", "--report", "cuda_gpu_trace", "--format", "csv", str(rep_file)]
                 rc_s, out_s, err_s = run_fn(stats_cmd)
                 sqlite_file = rep_base.with_suffix(".sqlite")
                 if sqlite_file.is_file():
-                    timeline = parse_nsys_sqlite(sqlite_file, top_n=top_n, app_wall_us=app_wall_us)
+                    eff_sqlite_file = sqlite_file
+                    if keep_sqlite_path is not None:
+                        dest_sqlite = Path(keep_sqlite_path)
+                        dest_sqlite.parent.mkdir(parents=True, exist_ok=True)
+                        shutil.copy2(sqlite_file, dest_sqlite)
+                        eff_sqlite_file = dest_sqlite
+                        preserved_sqlite_path = str(dest_sqlite)
+
+                    receipt_arg: dict[str, Any] | Path | str | None = app_wall_receipt_path
+                    if emit_wall_receipt_path is not None and app_wall_receipt_path is None:
+                        pre_tl = parse_nsys_sqlite(eff_sqlite_file, top_n=top_n)
+                        obs_pids = list(pre_tl.get("observed_pids") or [])
+                        obs_uuids = list(pre_tl.get("observed_device_uuids") or [])
+                        rec_pid = int(obs_pids[0]) if len(obs_pids) == 1 else None
+                        rec_uuid = child_device_uuid or (obs_uuids[0] if len(obs_uuids) == 1 else None)
+                        if rec_pid is None:
+                            raise ValueError(
+                                f"Cannot emit app_wall_receipt: expected exactly 1 observed child PID in SQLite trace, "
+                                f"found {obs_pids!r}."
+                            )
+                        if rec_uuid is None:
+                            raise ValueError(
+                                f"Cannot emit app_wall_receipt: expected 1 observed GPU UUID (or explicit child_device_uuid), "
+                                f"found {obs_uuids!r}."
+                            )
+                        emitted_receipt = emit_app_wall_receipt(
+                            emit_wall_receipt_path,
+                            child_argv=list(cmd),
+                            child_pid=rec_pid,
+                            child_device_uuid=rec_uuid,
+                            external_wall_ms=measured_wall_ms,
+                            external_launch_epoch_s=t0_epoch,
+                            external_exit_epoch_s=t1_epoch,
+                            child_returncode=0,
+                            child_workload=child_workload,
+                            child_iters=child_iters,
+                            child_binary_sha256=child_binary_sha256,
+                        )
+                        receipt_arg = emitted_receipt
+                        effective_receipt_path = str(Path(emit_wall_receipt_path))
+
+                    timeline = parse_nsys_sqlite(
+                        eff_sqlite_file,
+                        top_n=top_n,
+                        app_wall_us=app_wall_us,
+                        app_wall_receipt=receipt_arg,
+                    )
+                    timeline["external_wall_ms"] = external_wall_ms
                 elif rc_s == 0 and out_s.strip():
                     timeline = parse_nsys_timeline(out_s, top_n=top_n)
+                    timeline["external_wall_ms"] = external_wall_ms
+                    if emit_wall_receipt_path is not None:
+                        warnings.append(
+                            "emit_wall_receipt_path requested, but nsys did not produce a .sqlite export; receipt not written."
+                        )
                 else:
                     warnings.append(f"nsys stats export failed (rc={rc_s}): {(err_s or out_s).strip()[:200]}")
             elif rc == 0 and ((out or "").strip()):
                 # Supports mocked nsys scripts emitting CSV directly in offline tests
                 timeline = parse_nsys_timeline(out, top_n=top_n)
+                timeline["external_wall_ms"] = external_wall_ms
             else:
                 warnings.append(f"nsys invocation failed (rc={rc}): {(err or out).strip()[:200]}")
 
-    # 2. Nsight Compute deep counters (explicit metric names and base units)
+    # 2. Nsight Compute deep counters (explicit mangled names, bounded launches, separate stdout/stderr classification)
     if ncu_csv_path is not None:
         ncu_data = parse_ncu_csv(
             read_text_maybe_gz(ncu_csv_path),
@@ -1984,76 +2197,83 @@ def run_profile(
                 "--csv",
                 "--print-metric-name", "name",
                 "--print-units", "base",
-                "--metrics", ",".join(NCU_CORE_METRICS),
+                "--kernel-name-base", "mangled",
+                "--print-kernel-base", "mangled",
+                "--rename-kernels", "0",
+                "--launch-skip", str(launch_skip),
             ]
+            if launch_count > 0:
+                ncu_cmd.extend(["--launch-count", str(launch_count)])
+            ncu_cmd.extend(["--metrics", ",".join(NCU_CORE_METRICS)])
             if kernel_filter:
                 ncu_cmd.extend(["-k", kernel_filter])
             ncu_cmd.extend(list(cmd))
             rc, out, err = run_fn(ncu_cmd)
-            combined = (out or "") + "\n" + (err or "")
-            ncu_data = parse_ncu_csv(
-                combined,
-                kernel_filter=kernel_filter,
-                peak_bw_gbs=peak_bw_gbs,
-                ideal_bytes=ideal_bytes,
+            probe = classify_ncu_probe_output(
+                returncode=rc,
+                csv_text=out or "",
+                stderr_text=err or "",
             )
-            if rc != 0:
-                perm_err = "ERR_NVGPUCTRPERM" if "ERR_NVGPUCTRPERM" in combined else None
-                if perm_err is None:
-                    warnings.append(f"ncu exited with rc={rc}: {(err or out).strip()[:200]}")
-                # Discard any partial CSV metrics emitted by a failed ncu invocation so stale/partial counters NEVER authorize gating!
-                ncu_data = {
-                    "ok": False,
-                    "permission_error": perm_err,
-                    "kernels": [],
-                    "sol_bw_pct": None,
-                    "sol_memory_pct": None,
-                    "sol_compute_pct": None,
-                    "achieved_occupancy_pct": None,
-                    "l1_hit_pct": None,
-                    "l2_hit_pct": None,
-                    "dram_bytes": None,
-                    "duration_us": None,
-                    "top_stalls": [],
-                    "roofline": compute_roofline_floor(
-                        dram_bytes=None, ideal_bytes=ideal_bytes, duration_us=None, peak_bw_gbs=peak_bw_gbs
-                    ),
-                    "missing_metrics": list(EXPECTED_NCU_METRICS),
-                    "warnings": list(ncu_data.get("warnings") or []),
-                }
+            p_cls = probe["classification"]
+            if p_cls == "USABLE":
+                # Strictly parse stdout ONLY (stderr metrics were already rejected by classify_ncu_probe_output)
+                ncu_data = parse_ncu_csv(
+                    out or "",
+                    kernel_filter=kernel_filter,
+                    peak_bw_gbs=peak_bw_gbs,
+                    ideal_bytes=ideal_bytes,
+                )
+                ncu_data["probe_classification"] = p_cls
+                ncu_data["probe_reason"] = probe["reason"]
+            elif p_cls == "PERM_DENIED":
+                ncu_data = _empty_failed_ncu_data(
+                    permission_error="ERR_NVGPUCTRPERM",
+                    probe_classification=p_cls,
+                    probe_reason=probe["reason"],
+                    ideal_bytes=ideal_bytes,
+                    peak_bw_gbs=peak_bw_gbs,
+                    warnings=["NCU ERR_NVGPUCTRPERM: GPU performance counters disabled for non-privileged user."],
+                )
+            else:
+                # Contradictory output (e.g. stderr-only metrics or ERR_NVGPUCTRPERM + competing error),
+                # partial error, empty, or non-permission error: NEVER accept metrics or mask as PERM_DENIED!
+                warnings.append(probe["reason"])
+                ncu_data = _empty_failed_ncu_data(
+                    permission_error=None,
+                    probe_classification=p_cls,
+                    probe_reason=probe["reason"],
+                    ideal_bytes=ideal_bytes,
+                    peak_bw_gbs=peak_bw_gbs,
+                    warnings=[probe["reason"]],
+                )
         else:
             warnings.append("ncu not found in PATH or /opt/nvidia/nsight-compute/*/ncu.")
-            ncu_data = {
-                "ok": False,
-                "permission_error": "NCU_NOT_FOUND",
-                "kernels": [],
-                "sol_bw_pct": None,
-                "sol_memory_pct": None,
-                "sol_compute_pct": None,
-                "achieved_occupancy_pct": None,
-                "l1_hit_pct": None,
-                "l2_hit_pct": None,
-                "dram_bytes": None,
-                "duration_us": None,
-                "top_stalls": [],
-                "roofline": compute_roofline_floor(
-                    dram_bytes=None, ideal_bytes=ideal_bytes, duration_us=None, peak_bw_gbs=peak_bw_gbs
-                ),
-                "missing_metrics": list(EXPECTED_NCU_METRICS),
-                "warnings": ["ncu binary not found"],
-            }
+            ncu_data = _empty_failed_ncu_data(
+                permission_error="NCU_NOT_FOUND",
+                probe_classification="NCU_NOT_FOUND",
+                probe_reason="ncu binary not found",
+                ideal_bytes=ideal_bytes,
+                peak_bw_gbs=peak_bw_gbs,
+                warnings=["ncu binary not found"],
+            )
 
-    # 3. ERR_NVGPUCTRPERM fallback ONLY via explicit validated --fallback-cmd (NEVER re-runs original cmd!)
+    # 3. ERR_NVGPUCTRPERM / NCU_NOT_FOUND fallback ONLY via explicit validated --fallback-cmd
+    #    (NEVER re-runs original cmd, NEVER masks FAIL_CONTRADICTORY_OUTPUT / FAIL_PARTIAL_ERROR / FAIL_ERROR!)
     if ncu_data is not None:
         warnings.extend(ncu_data.get("warnings") or [])
         missing_metrics = list(ncu_data.get("missing_metrics") or [])
-        if ncu_data.get("permission_error") == "ERR_NVGPUCTRPERM" or (not ncu_data.get("ok") and fallback_cmd):
-            reason = ncu_data.get("permission_error") or "NCU_UNAVAILABLE"
+        perm_err = ncu_data.get("permission_error")
+        can_fallback = perm_err == "ERR_NVGPUCTRPERM" or (perm_err == "NCU_NOT_FOUND" and bool(fallback_cmd))
+        if can_fallback:
+            reason = perm_err or "NCU_UNAVAILABLE"
             fallback_info["triggered"] = True
             fallback_info["reason"] = reason
             fallback_info["mode"] = "cuda_events_runner"
             if fallback_cmd:
-                rc_fb, out_fb, err_fb = run_fn(list(fallback_cmd))
+                fb_argv = list(fallback_cmd)
+                fallback_info["fallback_argv"] = fb_argv
+                fallback_info["argv"] = fb_argv
+                rc_fb, out_fb, err_fb = run_fn(fb_argv)
                 parsed_fb = _parse_fallback_timing_stdout(out_fb)
                 if rc_fb == 0 and parsed_fb["ok"]:
                     fb_dur = parsed_fb["duration_us"]
@@ -2077,13 +2297,25 @@ def run_profile(
                 )
             missing_metrics = list(EXPECTED_NCU_METRICS)
 
+    ncu_clean_perm_or_missing = bool(
+        ncu_data is not None and ncu_data.get("permission_error") in ("ERR_NVGPUCTRPERM", "NCU_NOT_FOUND")
+    )
     overall_ok = bool(
         (ncu_data and ncu_data.get("ok"))
-        or (timeline and timeline.get("ok") and (ncu_data is None or ncu_data.get("ok") or fallback_info.get("ok")))
+        or (
+            timeline
+            and timeline.get("ok")
+            and (
+                ncu_data is None
+                or ncu_data.get("ok")
+                or fallback_info.get("ok")
+                or (ncu_clean_perm_or_missing and bool(timeline.get("whole_application_e2e_established")))
+            )
+        )
         or (fallback_info.get("triggered") and fallback_info.get("ok"))
     )
 
-    return {
+    out_profile: dict[str, Any] = {
         "schema": SCHEMA,
         "ok": overall_ok,
         "tools": {
@@ -2097,6 +2329,15 @@ def run_profile(
         "missing_metrics": missing_metrics,
         "warnings": list(dict.fromkeys(warnings)),
     }
+    if external_wall_ms is not None:
+        out_profile["external_wall_ms"] = external_wall_ms
+    if preserved_sqlite_path is not None:
+        out_profile["sqlite_path"] = preserved_sqlite_path
+    if effective_receipt_path is not None:
+        out_profile["app_wall_receipt_path"] = effective_receipt_path
+    if emitted_receipt is not None:
+        out_profile["app_wall_receipt"] = emitted_receipt
+    return out_profile
 
 
 def classify_ncu_probe_output(
