@@ -563,7 +563,7 @@ class TestPreflightV6_ExternalV6WorkspaceAllControls(unittest.TestCase):
                 "#!/usr/bin/env python3\n"
                 "import hashlib, json, os, struct, sys, time\n"
                 f"CNT = '{counters_file}'; ST = '{state_file}'\n"
-                f"TB = {json.dumps(tb_orig)}; XQ = '{xq_sha}'\n"
+                f"TB = json.loads({json.dumps(json.dumps(tb_orig))}); XQ = '{xq_sha}'\n"
                 "st = json.loads(open(ST).read()) if os.path.exists(ST) else {}\n"
                 "cnt = json.loads(open(CNT).read())\n"
                 "args = sys.argv[1:]\n"
@@ -573,8 +573,9 @@ class TestPreflightV6_ExternalV6WorkspaceAllControls(unittest.TestCase):
                 "in_sha = hashlib.sha256((TB['weights_sha256'] + ':' + TB['prequant_x_sha256'] + ':' + XQ).encode()).hexdigest()\n"
                 "def dp(v, nc):\n"
                 "    if v == 'base': return 'basalt_iq_mmvq_base'\n"
-                "    if v == 'cand1_reg64': return 'cand1_reg64_nc8' if nc == 8 else 'cand1_reg64_fallback_base'\n"
-                "    return 'cand2_smem_act_nc8' if nc == 8 else 'cand2_smem_act_fallback_base'\n"
+                "    if nc < 8: return 'tail_fallback_only'\n"
+                "    if v == 'cand1_reg64': return 'exact8_reg64+tail_fallback' if (nc % 8) else 'exact8_reg64'\n"
+                "    return 'exact8_smem_act+tail_fallback' if (nc % 8) else 'exact8_smem_act'\n"
                 "if mode == 'diff':\n"
                 "    cnt['diff'] += 1; open(CNT, 'w').write(json.dumps(cnt))\n"
                 "    n = int(g('--n')); nc = int(g('--ncols', '8')); cb = int(g('--canary-bytes', '256'))\n"
@@ -585,24 +586,27 @@ class TestPreflightV6_ExternalV6WorkspaceAllControls(unittest.TestCase):
                 "    open(outf, 'wb').write(buf)\n"
                 "    print(json.dumps({'ok': True, 'mode': 'diff', 'variant': var, 'dispatch_path': dp(var, nc),\n"
                 f"      'device': 'NVIDIA RTX PRO 6000 Blackwell Workstation Edition', 'device_index': 0, 'device_uuid': '{GPU0_UUID}',\n"
-                "      'sm_arch': 'sm_120', 'binary_sha256': bsha, 'dtype': 'fp32', 'output_elements': n * nc, 'n': n, 'n_in': 5120, 'ncols': nc,\n"
+                "      'sm_arch': 'sm_120a', 'binary_sha256': bsha, 'dtype': 'f32', 'output_elements': n * nc, 'n': n * nc, 'n_in': 5120, 'ncols': nc,\n"
                 "      'inputs_immutable': True, 'raw_input_a_sha256': TB['raw_input_a_sha256'], 'raw_input_b_sha256': TB['raw_input_b_sha256'],\n"
                 "      'weights_sha256': TB['weights_sha256'], 'prequant_x_sha256': TB['prequant_x_sha256'], 'quantized_xq_sha256': XQ, 'input_digest_sha256': in_sha}))\n"
                 "elif mode == 'guarded-tail-parity':\n"
                 "    cnt['parity'] += 1; open(CNT, 'w').write(json.dumps(cnt))\n"
                 "    cases = []\n"
-                "    for nc in (8, 1, 2, 3, 4, 5, 6, 7):\n"
-                "        for no in (17408, 17409, 17410, 17411):\n"
-                "            cases.append({'n_out': no, 'n_in': 5120, 'ncols': nc, 'out_elems': no * nc,\n"
+                "    for no in (37, 38, 39, 17408):\n"
+                "        for nc in (1, 3, 5, 7, 8, 9, 11, 16):\n"
+                "            p = dp(var, nc)\n"
+                "            cases.append({'ok': True, 'n_out': no, 'n_in': 5120, 'ncols': nc, 'out_elems': no * nc,\n"
                 "              'is_deployment_shape': (no == 17408 and nc == 8), 'base_path': 'basalt_iq_mmvq_base',\n"
-                "              'cand_path': dp(var, nc), 'lead_canary_ok': True, 'trail_canary_ok': True,\n"
-                "              'poison_remaining': 0, 'inputs_immutable': True, 'bitwise_equal': True, 'max_abs_err': 0.0})\n"
+                "              'cand_path': p, 'expected_cand_path': p, 'dual_poison_and_canaries_ok': True,\n"
+                "              'lead_canary_ok': True, 'trail_canary_ok': True, 'poison_remaining': 0,\n"
+                "              'inputs_immutable': True, 'bit_diffs': 0, 'max_abs_err': 0.0})\n"
+                "    dth = {'raw_input_a_sha256': TB['raw_input_a_sha256'], 'raw_input_b_sha256': TB['raw_input_b_sha256'],\n"
+                "           'weights_sha256': TB['weights_sha256'], 'prequant_x_sha256': TB['prequant_x_sha256'],\n"
+                "           'quantized_xq_sha256': XQ, 'input_digest_sha256': in_sha}\n"
                 "    print(json.dumps({'ok': True, 'mode': 'guarded-tail-parity', 'variant': var, 'binary_sha256': bsha,\n"
                 f"      'device': 'NVIDIA RTX PRO 6000 Blackwell Workstation Edition', 'device_index': 0, 'device_uuid': '{GPU0_UUID}',\n"
-                "      'sm_arch': 'sm_120', 'canary_bytes': 256, 'seed': 1337, 'all_bitwise_equal': True, 'all_guards_ok': True,\n"
-                "      'raw_input_a_sha256': TB['raw_input_a_sha256'], 'raw_input_b_sha256': TB['raw_input_b_sha256'],\n"
-                "      'weights_sha256': TB['weights_sha256'], 'prequant_x_sha256': TB['prequant_x_sha256'], 'quantized_xq_sha256': XQ,\n"
-                "      'input_digest_sha256': in_sha, 'cases': cases}))\n"
+                "      'sm_arch': 'sm_120', 'n_in': 5120, 'canary_bytes': 256, 'seed': 1337, 'cases_total': 32, 'cases_passed': 32,\n"
+                "      'total_bit_diffs': 0, 'total_guard_failures': 0, 'deployment_tensor_hashes': dth, 'cases': cases}))\n"
                 "elif mode == 'bench':\n"
                 "    cnt['bench'] += 1; open(CNT, 'w').write(json.dumps(cnt))\n"
                 "    it = int(g('--iters', '300')); wm = int(g('--warmup', '2')); fm = int(g('--l2-flush-mib', '256'))\n"
@@ -611,16 +615,17 @@ class TestPreflightV6_ExternalV6WorkspaceAllControls(unittest.TestCase):
                 "    if pmode == 'tie': base_us = 85.0\n"
                 "    else: base_us = {'base': 85.0, 'cand1_reg64': 82.0, 'cand2_smem_act': 74.0}[var]\n"
                 "    samps = [round(base_us + (i % 3) * 0.01, 4) for i in range(it)]\n"
+                "    med_u = sorted(samps)[len(samps)//2] if (len(samps) % 2) else round(0.5 * (sorted(samps)[len(samps)//2 - 1] + sorted(samps)[len(samps)//2]), 6)\n"
                 "    print(json.dumps({'ok': True, 'mode': 'bench', 'variant': var, 'slot': g('--slot'), 'run_nonce': g('--run-nonce'),\n"
                 "      'dispatch_path': dp(var, 8), 'binary_sha256': bsha,\n"
                 f"      'device': 'NVIDIA RTX PRO 6000 Blackwell Workstation Edition', 'device_index': 0, 'device_uuid': '{GPU0_UUID}',\n"
-                "      'sm_arch': 'sm_120', 'dtype': 'fp32', 'output_elements': 139264, 'n': 17408, 'n_in': 5120, 'ncols': 8,\n"
+                "      'sm_arch': 'sm_120a', 'dtype': 'f32', 'output_elements': 139264, 'n': 17408, 'n_in': 5120, 'ncols': 8,\n"
                 "      'warmup': wm, 'warmup_executed': wm, 'prewarm_iters_executed': 80, 'iters': it,\n"
                 "      'l2_cache_bytes': 134217728, 'l2_flushed_bytes': fm * 1024 * 1024,\n"
                 "      'raw_input_a_sha256': TB['raw_input_a_sha256'], 'raw_input_b_sha256': TB['raw_input_b_sha256'],\n"
                 "      'weights_sha256': TB['weights_sha256'], 'prequant_x_sha256': TB['prequant_x_sha256'], 'quantized_xq_sha256': XQ,\n"
                 "      'input_digest_sha256': in_sha, 'measurement_start_s': t0, 'measurement_end_s': t1,\n"
-                "      'median_us': samps[len(samps)//2], 'raw_samples_us': samps}))\n"
+                "      'median_us': med_u, 'raw_samples_us': samps}))\n"
                 "elif mode == 'synthetic-loop':\n"
                 "    cnt['loop'] += 1; open(CNT, 'w').write(json.dumps(cnt))\n"
                 "    lmode = st.get('loop_mode', 'valid')\n"
@@ -643,7 +648,7 @@ class TestPreflightV6_ExternalV6WorkspaceAllControls(unittest.TestCase):
                 "      'weights_sha256': TB['weights_sha256'], 'prequant_x_sha256': TB['prequant_x_sha256'], 'quantized_xq_sha256': XQ,\n"
                 "      'input_digest_sha256': in_sha, 'seed': 1337,\n"
                 f"      'device': 'NVIDIA RTX PRO 6000 Blackwell Workstation Edition', 'device_index': 0, 'device_uuid': '{GPU0_UUID}',\n"
-                "      'sm_arch': 'sm_120', 'n_out': 17408, 'n_in': 5120, 'ncols': 8, 'n_layers': 4, 'e2e_steps': 64,\n"
+                "      'sm_arch': 'sm_120a', 'n_out': 17408, 'n_in': 5120, 'ncols': 8, 'n_layers': 4, 'e2e_steps': 64,\n"
                 "      'total_projections': 256, 'total_weight_bytes': 200540160,\n"
                 "      'measurement_start_s': round(t0, 9), 'measurement_end_s': round(t1, 9),\n"
                 "      'total_wall_ms': round(wall_ms, 6), 'per_projection_us': round(ppu, 6)}))\n",
@@ -655,10 +660,19 @@ class TestPreflightV6_ExternalV6WorkspaceAllControls(unittest.TestCase):
             mock_adapter.write_text(
                 "#!/usr/bin/env python3\n"
                 "import json, os, subprocess, sys\n"
-                "idx = sys.argv.index('--')\n"
-                "p = subprocess.run(sys.argv[idx + 1:], capture_output=True, text=True)\n"
-                "if p.returncode != 0: sys.stderr.write(p.stderr); sys.exit(p.returncode)\n"
-                "obj = json.loads(p.stdout.strip().splitlines()[-1])\n"
+                f"DEFAULT_R = '{mock_runner}'\n"
+                "raw = sys.argv[1:]; rbin = DEFAULT_R; rmode = 'bench'; p = []; i = 0\n"
+                "while i < len(raw):\n"
+                "    if raw[i] == '--runner-bin': rbin = raw[i+1]; i += 2\n"
+                "    elif raw[i] == '--runner-mode': rmode = raw[i+1]; i += 2\n"
+                "    else: p.append(raw[i]); i += 1\n"
+                "if '--expected-quantized-xq-sha256' not in p and os.environ.get('CUDA_XRAY_EXPECTED_QUANTIZED_XQ_SHA256'):\n"
+                "    p.extend(['--expected-quantized-xq-sha256', os.environ['CUDA_XRAY_EXPECTED_QUANTIZED_XQ_SHA256']])\n"
+                "if '--expected-uuid' not in p and os.environ.get('CUDA_XRAY_EXPECTED_DEVICE_UUID'):\n"
+                "    p.extend(['--expected-uuid', os.environ['CUDA_XRAY_EXPECTED_DEVICE_UUID']])\n"
+                "proc = subprocess.run([rbin, '--mode', rmode, *p], capture_output=True, text=True)\n"
+                "if proc.returncode != 0: sys.stderr.write(proc.stderr or proc.stdout); sys.exit(proc.returncode)\n"
+                "obj = json.loads(proc.stdout.strip().splitlines()[-1])\n"
                 "m0 = float(obj['measurement_start_s']); m1 = float(obj['measurement_end_s'])\n"
                 "t_a = m0 + (m1 - m0) * 0.25; t_b = m0 + (m1 - m0) * 0.75\n"
                 "obj['telemetry_device_uuid'] = obj['device_uuid']\n"
@@ -677,7 +691,7 @@ class TestPreflightV6_ExternalV6WorkspaceAllControls(unittest.TestCase):
 
             mock_spec = copy.deepcopy(spec_orig)
             for v in mock_spec["variants"]:
-                v["binary_path"] = str(mock_runner)
+                v["binary"] = str(mock_runner)
                 v["diff_cmd"] = [
                     str(mock_runner) if x.endswith("basalt_nvfp4_opt_runner_v6") else x
                     for x in v["diff_cmd"]
@@ -725,7 +739,13 @@ class TestPreflightV6_ExternalV6WorkspaceAllControls(unittest.TestCase):
 
             # --- 1. Full positive PICKED campaign A (`pos`) ---
             cp_pos, dir_pos, cnt_pos = _run_v6("pos", {"nsys_mode": "valid", "ncu_mode": "deny", "pick_mode": "cand2_wins", "loop_mode": "valid"})
-            self.assertEqual(cp_pos.returncode, 0, cp_pos.stderr + cp_pos.stdout)
+            diag_pos = cp_pos.stderr + cp_pos.stdout
+            if cp_pos.returncode != 0:
+                if (dir_pos / "diff_receipt_v6.json").is_file():
+                    diag_pos += "\n--- diff_receipt ---\n" + (dir_pos / "diff_receipt_v6.json").read_text(encoding="utf-8")[:2000]
+                for lg in sorted(dir_pos.glob("*.log")):
+                    diag_pos += f"\n--- {lg.name} ---\n" + lg.read_text(encoding="utf-8", errors="replace")[:400]
+            self.assertEqual(cp_pos.returncode, 0, diag_pos)
             self.assertEqual(cnt_pos["parity"], 2)
             self.assertGreater(cnt_pos["bench"], 0)
             self.assertEqual(cnt_pos["loop"], 12)
