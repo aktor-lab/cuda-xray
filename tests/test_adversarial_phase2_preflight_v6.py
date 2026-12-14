@@ -1,4 +1,4 @@
-"""Adversarial offline tests for Phase 2 v6 audit findings (strictly CPU-only, zero GPU calls).
+"""Adversarial offline tests for preflight v6 audit findings (strictly CPU-only, zero GPU calls).
 
 Covers all four findings from /tmp/xray-phase2-v5-audit-KeKemUqr/review.md with positive counterparts:
   - P0: Per-launch per-geometry child-window validation in profiler.py & dossier.py:

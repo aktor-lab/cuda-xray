@@ -210,12 +210,10 @@ Use `nsys` SQLite export (recommended) or CSV/JSONL to record exact launch geome
 nsys stats --report cuda_gpu_trace --format csv artifacts/trace_run.nsys-rep > trace.csv
 ./scripts/cuda-xray capture --from-nsys trace.csv --engine llama_cpp --out artifacts/capture.json
 
-# Replay every captured shape through a verification harness
+# Replay every captured shape through a verification harness (optional --shape-id / --smem filters)
 ./scripts/cuda-xray replay artifacts/capture.json \
   --out artifacts/replay.json \
-  --kernel rmsnorm_f16 \
-  --shape-id 0 \
-  --smem 0 -- \
+  --kernel rmsnorm_f16 -- \
   ./my_replay_harness --kernel {kernel} --shape-id {shape_id} --grid {grid} --block {block} --smem {shared_mem_bytes}
 ```
 

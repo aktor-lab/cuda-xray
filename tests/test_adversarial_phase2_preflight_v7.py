@@ -1,4 +1,4 @@
-"""Adversarial offline tests for Phase 2 v7 audit findings (strictly CPU-only, zero GPU calls).
+"""Adversarial offline tests for preflight v7 audit findings (strictly CPU-only, zero GPU calls).
 
 Covers all four findings from /tmp/xray-phase2-v6-audit-NTDJ3yMV/review.md with positive counterparts:
   - P0 (Exact application workload contract & compiled binary verification):

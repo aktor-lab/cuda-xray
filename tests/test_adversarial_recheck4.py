@@ -433,70 +433,35 @@ class TestRecheck4_P0_3_SlotFreshnessAndTelemetryAndP2Counts(unittest.TestCase):
                 self.assertEqual(pop_cache.read_bytes(), before_bytes, f"{tag} modified populated cache!")
 
     def test_readme_bench_adapter_rejects_prestarted_query_finishing_inside_window(self) -> None:
-        """Reproduce the exact P1-3 counterexample against README.md's bench_adapter.py:
+        """Reproduce the exact P1-3 counterexample against built-in telemetry collection:
         a telemetry query that started BEFORE measurement_start_s and returned INSIDE [t0, t1] MUST be rejected!
         """
-        readme_text = (REPO_ROOT / "README.md").read_text(encoding="utf-8")
-        m_py = re.search(r"```python\s*(# bench_adapter\.py.*?)```", readme_text, re.DOTALL)
-        self.assertIsNotNone(m_py)
-        adapter_src = m_py.group(1)
+        from cuda_xray.telemetry_collector import build_slot_telemetry_payload
 
-        with tempfile.TemporaryDirectory() as td:
-            tmp = Path(td)
-            # Runner waits 40ms before starting its 30ms measurement window [t0, t1]
-            # Meanwhile a slow nvidia-smi stub takes 55ms per call:
-            # - Poll #1 starts at T=0 (40ms BEFORE t0!) and returns at T=55ms (15ms INSIDE [t0, t1]!)
-            # - Poll #2 starts at T=65ms (inside [t0, t1]) and returns at T=120ms (50ms AFTER t1!)
-            # Neither query is wholly inside [t0, t1] -> adapter MUST REJECT!
-            sim_runner = tmp / "cuda_xray_runner"
-            sim_runner.write_text(
-                f"""#!{sys.executable}
-import json, time
-time.sleep(0.04)
-t0 = time.time()
-time.sleep(0.05)
-t1 = time.time()
-print(json.dumps({{
-    "ok": True, "mode": "bench", "device_index": 0, "device_uuid": {UUID_0!r},
-    "measurement_start_s": t0, "measurement_end_s": t1, "timestamp": t1,
-}}))
-""",
-                encoding="utf-8",
-            )
-            sim_runner.chmod(sim_runner.stat().st_mode | stat.S_IXUSR)
-            adapter_p = tmp / "bench_adapter.py"
-            adapter_p.write_text(adapter_src.replace("./cuda_xray_runner", str(sim_runner)), encoding="utf-8")
+        t0 = 2000.040
+        t1 = 2000.090
+        # Poll #1 starts at T=0 (40ms BEFORE t0!) and returns at T=55ms (15ms INSIDE [t0, t1]!)
+        # Poll #2 starts at T=65ms (inside [t0, t1]) and returns at T=120ms (50ms AFTER t1!)
+        # Neither query is wholly inside [t0, t1] -> MUST REJECT!
+        straddling_samples = [
+            {"t_req_s": 2000.000, "t_ack_s": 2000.055, "uuid": UUID_0, "clock_sm_mhz": 2520.0, "power_w": 310.0, "temp_c": 62.0},
+            {"t_req_s": 2000.065, "t_ack_s": 2000.120, "uuid": UUID_0, "clock_sm_mhz": 2520.0, "power_w": 310.0, "temp_c": 62.0},
+        ]
+        self.assertIsNone(
+            build_slot_telemetry_payload(straddling_samples, device_uuid=UUID_0, measurement_start_s=t0, measurement_end_s=t1),
+            "Query starting before measurement_start_s MUST be rejected!",
+        )
 
-            fake_bin = tmp / "fakebin"
-            fake_bin.mkdir()
-            fake_smi = fake_bin / "nvidia-smi"
-            fake_smi.write_text(
-                f"""#!/bin/sh
-if [ -n "${{SIM_SMI_SLEEP_S:-}}" ] && [ "$SIM_SMI_SLEEP_S" != "0" ]; then
-  sleep "$SIM_SMI_SLEEP_S"
-fi
-printf '{UUID_0}, 2520, 310.0, 62\\n'
-""",
-                encoding="utf-8",
-            )
-            fake_smi.chmod(fake_smi.stat().st_mode | stat.S_IXUSR)
-
-            env_slow = os.environ.copy()
-            env_slow["PATH"] = f"{fake_bin}:{env_slow.get('PATH', '')}"
-            env_slow["CUDA_VISIBLE_DEVICES"] = ""
-            env_slow["SIM_SMI_SLEEP_S"] = "0.075"
-            p_pre = subprocess.run([sys.executable, str(adapter_p), "--device", "0"], capture_output=True, text=True, check=False, env=env_slow)
-            self.assertNotEqual(p_pre.returncode, 0, "Query starting before measurement_start_s MUST be rejected!")
-
-            # Positive control: fast query (<2 ms) completes wholly inside [t0, t1] -> PASSES with telemetry_sample_intervals_s!
-            env_fast = dict(env_slow, SIM_SMI_SLEEP_S="0")
-            p_ok = subprocess.run([sys.executable, str(adapter_p), "--device", "0"], capture_output=True, text=True, check=False, env=env_fast)
-            self.assertEqual(p_ok.returncode, 0, p_ok.stdout + p_ok.stderr)
-            out_ok = json.loads(p_ok.stdout)
-            self.assertTrue(len(out_ok["telemetry_sample_intervals_s"]) >= 1)
-            for s0, s1 in out_ok["telemetry_sample_intervals_s"]:
-                self.assertGreaterEqual(s0, out_ok["measurement_start_s"])
-                self.assertLessEqual(s1, out_ok["measurement_end_s"])
+        # Positive control: fast query (<2 ms) completes wholly inside [t0, t1] -> PASSES with telemetry_sample_intervals_s!
+        in_window_samples = [
+            {"t_req_s": 2000.050, "t_ack_s": 2000.052, "uuid": UUID_0, "clock_sm_mhz": 2520.0, "power_w": 310.0, "temp_c": 62.0},
+        ]
+        out_ok = build_slot_telemetry_payload(in_window_samples, device_uuid=UUID_0, measurement_start_s=t0, measurement_end_s=t1)
+        self.assertIsNotNone(out_ok)
+        self.assertTrue(len(out_ok["telemetry_sample_intervals_s"]) >= 1)
+        for s0, s1 in out_ok["telemetry_sample_intervals_s"]:
+            self.assertGreaterEqual(s0, t0)
+            self.assertLessEqual(s1, t1)
 
 
 class TestRecheck4_P1_2_ReplayFullIdentityExplicitGeomTensors(unittest.TestCase):

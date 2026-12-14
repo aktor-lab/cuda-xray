@@ -14,7 +14,7 @@ description: >-
 
 Use [`./scripts/cuda-xray`](./scripts/cuda-xray) for every command below (resolves symlinks physically, prefers repo `.venv`, works on a clean `PATH`).
 
-Supported: **Ampere (`sm_86`)**, **Ada (`sm_89`)**, **Blackwell (`sm_120`/`120a`)**, and **Blackwell GB10 (`sm_121`/`121a`)** across **111 primary-source NVIDIA SKUs**. Datacenter `sm_80`/`sm_90`/`sm_100`/`sm_103` and Turing `sm_75` fail closed.
+Supported: **Ampere (`sm_86`)**, **Ada (`sm_89`)**, **Blackwell (`sm_120`/`120a`, live-verified on RTX PRO 6000 Blackwell)**, and **Blackwell GB10 (`sm_121`/`121a`)** across **111 primary-source NVIDIA SKUs**. Datacenter `sm_80`/`sm_90`/`sm_100`/`sm_103` and Turing `sm_75` fail closed.
 
 > **Read references on demand:**
 > - [`references/WORKFLOWS.md`](./references/WORKFLOWS.md) -- End-to-end loops (`llama.cpp`, `vLLM`, `SGLang`, PyTorch/Triton, custom CUDA).
@@ -90,7 +90,7 @@ ncu --csv --kernel-name-base mangled --print-kernel-base mangled --rename-kernel
 - **Shape capture & replay:** Prefer `--from-nsys-sqlite` over legacy `LD_PRELOAD` (incompatible with static `cudart` and CUDA 13.1+ shared `<<<...>>>`). For compile-time logging, include `src/cuda_xray/native/cuda_xray_hook.h`:
   ```bash
   ./scripts/cuda-xray capture --from-nsys-sqlite trace.sqlite --engine llama_cpp --out capture.json
-  ./scripts/cuda-xray replay capture.json --out replay.json --kernel my_kernel --shape-id 0 --smem 0 -- \
+  ./scripts/cuda-xray replay capture.json --out replay.json --kernel my_kernel -- \
     ./my_replay_harness --kernel {kernel} --shape-id {shape_id} --grid {grid} --block {block} --smem {shared_mem_bytes}
   ```
 

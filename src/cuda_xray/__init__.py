@@ -1,4 +1,4 @@
-"""CUDA X-Ray: offline compiler forensics, Nsight profiling, diff-testing, and ABBA variant selection.
+"""CUDA X-Ray: offline compiler forensics, Nsight profiling, hotspot tracing, diff-testing, ABBA picking, and E2E engine benchmarking.
 
 Adapted from the methodology and CLI architecture of Metal X-Ray
 (https://github.com/jasontitus/metal-xray, Copyright (c) 2026 Jason Titus).

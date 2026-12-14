@@ -92,7 +92,7 @@ CUDA_VISIBLE_DEVICES="" cuda-xray analyze src/cuda_xray/native/cuda_xray_runner.
 | `sm_120` / `sm_120a` | Blackwell (RTX PRO, GeForce RTX 50, Laptops) | **34** | 48 / 24 / 24 (caps occ) | 99 KiB + 1 KiB (100 KiB/SM) | **Offline + live end-to-end verified on `sm_120` (RTX PRO 6000 Blackwell)** |
 | `sm_121` / `sm_121a` | Blackwell GB10 SoC (DGX Spark 128 GB unified) | **1** | 48 / 24 / 24 (caps occ) | 99 KiB + 1 KiB (100 KiB/SM) | Offline compiler/SASS/PTX/occupancy verified |
 
-Full 111-SKU tables, field provenance, live NVML resolution rules, and documented gaps live in [`docs/SKU_CATALOG.md`](docs/SKU_CATALOG.md).
+Full 111-SKU tables, field provenance, live NVML resolution rules, and documented gaps live in [`docs/SKU_CATALOG.md`](docs/SKU_CATALOG.md). Toolkit minimum for Blackwell targets: **CUDA 12.8+** for `sm_120`/`sm_120a` and **CUDA 12.9+** for `sm_121`/`sm_121a`.
 
 ---
 
@@ -145,8 +145,8 @@ cuda-xray capture --from-nsys-sqlite trace.sqlite --engine llama_cpp --out captu
 cuda-xray capture --from-nsys trace.csv --engine llama_cpp --out capture.json
 cuda-xray capture --from-jsonl launches.jsonl --engine custom_engine --out capture.json
 
-# Replay captured launch geometries through a verification harness
-cuda-xray replay capture.json --out replay.json --kernel my_kernel --shape-id 0 --smem 0 -- \
+# Replay captured launch geometries through a verification harness (optional --shape-id / --smem filters)
+cuda-xray replay capture.json --out replay.json --kernel my_kernel -- \
   ./my_replay_harness --kernel {kernel} --shape-id {shape_id} --grid {grid} --block {block} --smem {shared_mem_bytes}
 ```
 

@@ -1,4 +1,4 @@
-"""Permanent offline CPU-only adversarial regressions for Phase 2 v4 readiness.
+"""Permanent offline CPU-only adversarial regressions for preflight v4 readiness.
 
 Reproduces EVERY P0 and P1 finding from /tmp/xray-phase2-v3-audit-SGJIzWOb/review.md
 with paired valid controls, launch counters, portable synthetic fixtures (always run),

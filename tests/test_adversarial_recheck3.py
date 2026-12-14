@@ -470,91 +470,46 @@ class TestRecheck3_P0_3_DeviceUuidOrdinalAndPerSlotProvenance(unittest.TestCase)
             self.assertEqual(out_ok["observed_device_index"], 0)
 
     def test_readme_bench_adapter_visibility_mapping_and_delayed_stub_rejection(self) -> None:
-        readme_text = (REPO_ROOT / "README.md").read_text(encoding="utf-8")
-        m_py = re.search(r"```python\s*(# bench_adapter\.py.*?)```", readme_text, re.DOTALL)
-        self.assertIsNotNone(m_py)
-        adapter_src = m_py.group(1)
+        """Built-in telemetry collector (replacing README bench_adapter.py) enforces PCI_BUS_ID, UUID matching, and in-window bounds."""
+        from cuda_xray.telemetry_collector import build_slot_telemetry_payload, ensure_pci_bus_id_env
 
-        with tempfile.TemporaryDirectory() as td:
-            tmp = Path(td)
-            sim_runner = tmp / "cuda_xray_runner"
-            sim_runner.write_text(
-                f"""#!{sys.executable}
-import json, sys, time
-t0 = time.time()
-time.sleep(0.06)
-t1 = time.time()
-print(json.dumps({{
-    "ok": True, "mode": "bench", "device_index": 0, "device_uuid": {UUID_1!r},
-    "measurement_start_s": t0, "measurement_end_s": t1, "timestamp": t1,
-}}))
-""",
-                encoding="utf-8",
-            )
-            sim_runner.chmod(sim_runner.stat().st_mode | stat.S_IXUSR)
-            adapter_p = tmp / "bench_adapter.py"
-            adapter_p.write_text(adapter_src.replace("./cuda_xray_runner", str(sim_runner)), encoding="utf-8")
+        contract_text = (REPO_ROOT / "skills" / "cuda-xray" / "references" / "RUNNER_CONTRACT.md").read_text(encoding="utf-8")
+        self.assertIn("CUDA_DEVICE_ORDER=PCI_BUS_ID", contract_text)
+        self.assertIn("--auto-telemetry", contract_text)
 
-            # Fake nvidia-smi that maps physical GPU "1" -> UUID_1 and physical GPU "0" -> UUID_0,
-            # and supports SIM_SMI_DELAY_S to reproduce the 259 ms delayed-stub bug!
-            fake_bin = tmp / "fakebin"
-            fake_bin.mkdir()
-            fake_smi = fake_bin / "nvidia-smi"
-            fake_smi.write_text(
-                f"""#!/bin/sh
-target="0"
-while [ $# -gt 0 ]; do
-  if [ "$1" = "-i" ]; then
-    shift
-    target="$1"
-  fi
-  shift
-done
-if [ -n "${{SIM_SMI_DELAY_S:-}}" ]; then
-  sleep "$SIM_SMI_DELAY_S"
-fi
-case "$target" in
-  0) uid="{UUID_0}" ;;
-  1) uid="{UUID_1}" ;;
-  *) uid="$target" ;;
-esac
-printf '%s, 2520, 310.0, 62\\n' "$uid"
-""",
-                encoding="utf-8",
-            )
-            fake_smi.chmod(fake_smi.stat().st_mode | stat.S_IXUSR)
+        # PCI_BUS_ID env injection is enforced cleanly without clobbering existing vars
+        env_pci = ensure_pci_bus_id_env({"CUDA_VISIBLE_DEVICES": "1,0"})
+        self.assertEqual(env_pci["CUDA_DEVICE_ORDER"], "PCI_BUS_ID")
+        self.assertEqual(env_pci["CUDA_VISIBLE_DEVICES"], "1,0")
 
-            base_env = os.environ.copy()
-            base_env["PATH"] = f"{fake_bin}:{base_env.get('PATH', '')}"
-            # Visibility remapping: CUDA ordinal 0 maps to physical GPU 1 (UUID_1)!
-            base_env["CUDA_VISIBLE_DEVICES"] = "1,0"
+        t0 = 1000.000
+        t1 = 1000.060
+        # Positive: in-window reading on UUID_1 succeeds
+        good_samples = [
+            {"t_req_s": 1000.010, "t_ack_s": 1000.015, "uuid": UUID_1, "clock_sm_mhz": 2520.0, "power_w": 310.0, "temp_c": 62.0}
+        ]
+        payload_good = build_slot_telemetry_payload(good_samples, device_uuid=UUID_1, measurement_start_s=t0, measurement_end_s=t1)
+        self.assertIsNotNone(payload_good)
+        self.assertEqual(payload_good["telemetry_device_uuid"], UUID_1)
+        self.assertTrue(any(t0 <= ts <= t1 for ts in payload_good["telemetry_timestamps_s"]))
 
-            # Positive: in-window reading on mapped physical GPU 1 matches UUID_1 -> succeeds!
-            p_good = subprocess.run(
-                [sys.executable, str(adapter_p), "--device", "0"],
-                capture_output=True, text=True, check=False, env=base_env,
-            )
-            self.assertEqual(p_good.returncode, 0, p_good.stdout + p_good.stderr)
-            out_g = json.loads(p_good.stdout)
-            self.assertEqual(out_g["telemetry_device_uuid"], UUID_1)
-            self.assertTrue(any(out_g["measurement_start_s"] <= ts <= out_g["measurement_end_s"] for ts in out_g["telemetry_timestamps_s"]))
+        # Negative 1: delayed reading finishing 259 ms after measurement_end_s -> REJECTED!
+        delayed_samples = [
+            {"t_req_s": 1000.010, "t_ack_s": 1000.319, "uuid": UUID_1, "clock_sm_mhz": 2520.0, "power_w": 310.0, "temp_c": 62.0}
+        ]
+        self.assertIsNone(
+            build_slot_telemetry_payload(delayed_samples, device_uuid=UUID_1, measurement_start_s=t0, measurement_end_s=t1),
+            "Delayed stub (259ms post-interval) telemetry MUST fail!",
+        )
 
-            # Negative 1: delayed nvidia-smi stub (sleeps 259 ms so reading arrives after measurement_end_s) -> REJECTED!
-            env_delayed = dict(base_env, SIM_SMI_DELAY_S="0.259")
-            p_delayed = subprocess.run(
-                [sys.executable, str(adapter_p), "--device", "0"],
-                capture_output=True, text=True, check=False, env=env_delayed,
-            )
-            self.assertNotEqual(p_delayed.returncode, 0, "Delayed stub (259ms post-interval) telemetry MUST fail!")
-            self.assertIn("inside measured interval", p_delayed.stderr)
-
-            # Negative 2: visibility mapping points to wrong GPU (CUDA_VISIBLE_DEVICES=0 -> UUID_0 != runner UUID_1) -> REJECTED!
-            env_wrong = dict(base_env, CUDA_VISIBLE_DEVICES="0")
-            p_wrong_uuid = subprocess.run(
-                [sys.executable, str(adapter_p), "--device", "0"],
-                capture_output=True, text=True, check=False, env=env_wrong,
-            )
-            self.assertNotEqual(p_wrong_uuid.returncode, 0, "Mismatched GPU UUID across visibility remapping MUST fail!")
+        # Negative 2: mismatched GPU UUID (UUID_0 != runner UUID_1) -> REJECTED!
+        wrong_uuid_samples = [
+            {"t_req_s": 1000.010, "t_ack_s": 1000.015, "uuid": UUID_0, "clock_sm_mhz": 2520.0, "power_w": 310.0, "temp_c": 62.0}
+        ]
+        self.assertIsNone(
+            build_slot_telemetry_payload(wrong_uuid_samples, device_uuid=UUID_1, measurement_start_s=t0, measurement_end_s=t1),
+            "Mismatched GPU UUID across visibility remapping MUST fail!",
+        )
 
 
 class TestRecheck3_P1_1_StrictIntegralCounts(unittest.TestCase):

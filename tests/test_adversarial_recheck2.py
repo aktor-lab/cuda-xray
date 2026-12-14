@@ -604,31 +604,30 @@ class TestRecheck2_P1_3_P1_5_P1_6_P1_7_PartialClosures(unittest.TestCase):
 
 
 class TestRecheck2_P2_SimulatedReadmeWorkflow(unittest.TestCase):
-    """P2: Positive end-to-end simulated CLI workflow parsed directly from README.md spec + in-interval telemetry adapter."""
+    """P2: Positive end-to-end simulated CLI workflow parsed directly from documented RUNNER_CONTRACT.md spec."""
 
     def test_simulated_readme_spec_workflow_end_to_end_cpu_only(self) -> None:
         readme_text = (REPO_ROOT / "README.md").read_text(encoding="utf-8")
-        # Extract the README JSON spec block directly!
-        m_json = re.search(r"```json\s*(\{.*?\})\s*```", readme_text, re.DOTALL)
-        self.assertIsNotNone(m_json, "README.md must contain a complete Quick Start spec.json block")
+        contract_text = (REPO_ROOT / "skills" / "cuda-xray" / "references" / "RUNNER_CONTRACT.md").read_text(encoding="utf-8")
+        # Extract the documented JSON spec block from RUNNER_CONTRACT.md (referenced by README.md)!
+        m_json = re.search(r"```json\s*(\{.*?\})\s*```", contract_text, re.DOTALL)
+        self.assertIsNotNone(m_json, "RUNNER_CONTRACT.md must contain a complete spec.json block")
         readme_spec = json.loads(m_json.group(1))
         self.assertIn("toolchain", readme_spec)
         self.assertEqual(len(readme_spec["inputs"]), 2)
         self.assertIn("--n", readme_spec["variants"][0]["diff_cmd"])
         self.assertIn("--device", readme_spec["variants"][0]["bench_cmd"])
         self.assertIn("CUDA_VISIBLE_DEVICES", readme_text)
-        m_py = re.search(r"```python\s*(# bench_adapter\.py.*?)```", readme_text, re.DOTALL)
-        self.assertIsNotNone(m_py, "README.md must contain the bench_adapter.py code block")
-        readme_adapter_code = m_py.group(1)
+        self.assertIn("CUDA_DEVICE_ORDER=PCI_BUS_ID", contract_text)
 
         with tempfile.TemporaryDirectory() as td:
             tmp = Path(td)
             sim_uuid = "GPU-5090aaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
-            # Host-simulated CPU runner implementing the exact README CLI flags & AXPY math (fast N=4096)
-            sim_runner = tmp / "cuda_xray_runner"
+            # Host-simulated CPU runner implementing the exact RUNNER_CONTRACT.md CLI flags & telemetry contract (fast N=4096)
+            sim_runner = tmp / "cuda_generic_runner"
             sim_runner.write_text(
                 f"""#!{sys.executable}
-import json, os, statistics, struct, sys, time
+import hashlib, json, os, statistics, struct, sys, time
 from pathlib import Path
 
 args = sys.argv[1:]
@@ -640,6 +639,7 @@ var = _get("--variant")
 dev_id = int(_get("--device", "0"))
 n = int(_get("--n"))
 dev_uuid = {sim_uuid!r}
+bin_sha = hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
 
 if mode == "diff":
     in_a = Path(_get("--input-a"))
@@ -659,6 +659,7 @@ if mode == "diff":
         "device_index": dev_id, "device_uuid": dev_uuid,
         "sm_arch": "sm_120", "dtype": "f32", "n": n, "elements": n, "output_elements": n,
         "output_bytes": n * 4, "canary_bytes": cbytes, "inputs_immutable": True,
+        "binary_sha256": bin_sha,
     }}))
 elif mode == "bench":
     warm = int(_get("--warmup", "2"))
@@ -666,7 +667,11 @@ elif mode == "bench":
     slot = _get("--slot", "")
     nonce = _get("--run-nonce", "") or os.environ.get("CUDA_XRAY_RUN_NONCE", "")
     t0 = time.time()
-    time.sleep(0.06)  # active measured interval so in-window telemetry sampler captures complete queries
+    time.sleep(0.004)
+    ta = time.time()
+    time.sleep(0.002)
+    tb = time.time()
+    time.sleep(0.002)
     t1 = time.time()
     samples = [100.0, 100.2, 99.8] if var == "base" else [72.0, 72.1, 71.9]
     print(json.dumps({{
@@ -674,40 +679,26 @@ elif mode == "bench":
         "device_index": dev_id, "device_uuid": dev_uuid, "sm_arch": "sm_120", "dtype": "f32",
         "n": n, "output_elements": n, "warmup": warm, "iters": len(samples),
         "median_us": statistics.median(samples), "raw_samples_us": samples,
-        "slot": slot, "run_nonce": nonce,
+        "slot": slot, "run_nonce": nonce, "binary_sha256": bin_sha,
         "measurement_start_s": t0, "measurement_end_s": t1, "timestamp": t1,
         "l2_cache_bytes": 96 << 20, "l2_flushed_bytes": mib << 20,
+        "telemetry_device_uuid": dev_uuid,
+        "telemetry_sample_intervals_s": [[ta, tb]],
+        "telemetry_timestamps_s": [tb],
+        "telemetry_samples": [{{"t_req_s": ta, "t_ack_s": tb, "uuid": dev_uuid, "clock_sm_mhz": 2520.0, "power_w": 310.0, "temp_c": 62.0}}],
+        "clock_sm_mhz": 2520.0, "power_w": 310.0, "temp_c": 62.0,
     }}))
 """,
                 encoding="utf-8",
             )
             sim_runner.chmod(sim_runner.stat().st_mode | stat.S_IXUSR)
 
-            # Use the EXACT README.md bench_adapter.py code against a CPU-only fake nvidia-smi on PATH!
-            fake_bin = tmp / "fakebin"
-            fake_bin.mkdir()
-            fake_smi = fake_bin / "nvidia-smi"
-            fake_smi.write_text(
-                f"#!/bin/sh\nprintf '{sim_uuid}, 2520, 310.0, 62\\n'\n",
-                encoding="utf-8",
-            )
-            fake_smi.chmod(fake_smi.stat().st_mode | stat.S_IXUSR)
-
-            sim_adapter = tmp / "bench_adapter.py"
-            sim_adapter.write_text(
-                readme_adapter_code.replace("./cuda_xray_runner", str(sim_runner)),
-                encoding="utf-8",
-            )
-
             spec = copy.deepcopy(readme_spec)
             spec["base_shape"] = {"N": 4096}
             for v in spec["variants"]:
                 v["binary"] = str(sim_runner)
-                v["diff_cmd"] = [str(sim_runner) if t == "./cuda_xray_runner" else t for t in v["diff_cmd"]]
-                v["bench_cmd"] = [
-                    sys.executable if t == "python3" else (str(sim_adapter) if t == "./bench_adapter.py" else t)
-                    for t in v["bench_cmd"]
-                ]
+                v["diff_cmd"] = [str(sim_runner) if t == "./cuda_generic_runner" else t for t in v["diff_cmd"]]
+                v["bench_cmd"] = [str(sim_runner) if t == "./cuda_generic_runner" else t for t in v["bench_cmd"]]
 
             spec_p = tmp / "spec.json"
             rec_p = tmp / "diff_receipt.json"
@@ -715,7 +706,6 @@ elif mode == "bench":
             spec_p.write_text(json.dumps(spec), encoding="utf-8")
 
             env_sim = os.environ.copy()
-            env_sim["PATH"] = f"{fake_bin}:{env_sim.get('PATH', '')}"
             env_sim["CUDA_VISIBLE_DEVICES"] = ""
 
             # 1. CLI diff-test
@@ -723,9 +713,9 @@ elif mode == "bench":
             self.assertEqual(p1.returncode, 0, p1.stdout + p1.stderr)
             self.assertTrue(json.loads(p1.stdout)["eligible_for_pick"])
 
-            # 2. CLI pick (3 ABBA rounds)
+            # 2. CLI pick (3 ABBA rounds with --require-raw-telemetry)
             p2 = subprocess.run(
-                [str(WRAPPER), "pick", "--spec", str(spec_p), "--diff-receipt", str(rec_p), "--rounds", "3", "--warmup", "2", "--l2-flush-mib", "192", "--cache", str(cache_p)],
+                [str(WRAPPER), "pick", "--spec", str(spec_p), "--diff-receipt", str(rec_p), "--rounds", "3", "--warmup", "2", "--l2-flush-mib", "192", "--require-raw-telemetry", "--cache", str(cache_p)],
                 capture_output=True, text=True, check=False, env=env_sim,
             )
             self.assertEqual(p2.returncode, 0, p2.stdout + p2.stderr)

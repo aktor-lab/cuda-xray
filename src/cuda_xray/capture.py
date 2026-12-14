@@ -876,6 +876,8 @@ def replay_capture(
     *,
     replay_cmd_template: Sequence[str],
     kernel_filter: str | None = None,
+    shape_id_filter: str | None = None,
+    smem_filter: int | None = None,
     max_shapes: int | None = None,
     require_json_verification: bool = True,
     runner: RunnerFn | None = None,
@@ -910,6 +912,11 @@ def replay_capture(
     if kernel_filter:
         rx = re.compile(kernel_filter, re.IGNORECASE)
         entries = [e for e in entries if rx.search(str(e.get("kernel", ""))) or rx.search(str(e.get("short_name", "")))]
+    if shape_id_filter is not None:
+        sid_target = str(shape_id_filter).strip()
+        entries = [e for e in entries if str(e.get("shape_id") or "") == sid_target]
+    if smem_filter is not None:
+        entries = [e for e in entries if int(e.get("shared_mem_bytes") or 0) == int(smem_filter)]
     if max_shapes is not None:
         entries = entries[: max(0, int(max_shapes))]
 

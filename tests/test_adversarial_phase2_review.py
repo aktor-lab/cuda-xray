@@ -1,4 +1,4 @@
-"""Permanent offline CPU-only adversarial regressions for Astra Phase 2 Review blockers.
+"""Permanent offline CPU-only adversarial regressions for preflight review blockers.
 
 Covers every P0 and P1 finding without touching any GPU:
   - P0-1: GPU-only trace span is DIAGNOSTIC ONLY and never authorizes optimization; require
