@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import copy
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -72,6 +73,8 @@ if mode == "diff":
         "variant": var,
         "sm_arch": "sm_86" if bad == "wrong_sm" else "sm_120",
         "device": "other-gpu" if bad == "wrong_dev" else "lab",
+        "device_index": 0,
+        "device_uuid": "GPU-1ab00000-0000-0000-0000-000000000000",
         "dtype": "i32" if bad == "wrong_dtype" else "f32",
         "output_elements": 1 if bad == "wrong_count" else n,
         "output_bytes": len(payload),
@@ -80,27 +83,40 @@ if mode == "diff":
     }}
     print(json.dumps(rec))
 elif mode == "bench":
+    import time
     n = int(sys.argv[3])
     mib = int(sys.argv[4])
     warm = int(sys.argv[5])
     slot = sys.argv[6]
     med = 100.0 if var == "A" else {cand_us}
+    t0 = time.time()
+    time.sleep(0.002)
+    t1 = time.time()
+    uid = "GPU-1ab00000-0000-0000-0000-000000000000"
     print(json.dumps({{
         "ok": True,
         "mode": "bench",
         "variant": var,
         "sm_arch": "sm_120",
         "device": "lab",
+        "device_index": 0,
+        "device_uuid": uid,
         "dtype": "f32",
         "n": n,
         "output_elements": n,
         "slot": slot,
         "warmup": warm,
         "iters": 3,
+        "run_nonce": os.environ.get("CUDA_XRAY_RUN_NONCE", ""),
+        "measurement_start_s": t0,
+        "measurement_end_s": t1,
+        "timestamp": t1,
         "median_us": med,
         "raw_samples_us": [med, med, med],
         "l2_cache_bytes": 96 << 20,
         "l2_flushed_bytes": mib << 20,
+        "telemetry_device_uuid": uid,
+        "telemetry_timestamps_s": [(t0 + t1) / 2.0],
         "clock_sm_mhz": 2100.0,
         "power_w": 300.0,
         "temp_c": 55.0,
@@ -137,24 +153,38 @@ def _make_recheck_spec(tmp: Path, runner_p: Path, *, bench_script_tok: str | Non
     }
 
 
+_RECHECK1_TS = [1000.0]
+
+
 def _good_bench_slot(v: dict, slot: str, warm: bool, mib: int, *, n: int = 4096) -> dict:
     med = 100.0 if v["label"] == "A" else 80.0
+    _RECHECK1_TS[0] += 1.0
+    t0, t1 = _RECHECK1_TS[0], _RECHECK1_TS[0] + 0.5
+    uid = "GPU-1ab00000-0000-0000-0000-000000000000"
     return {
         "ok": True,
         "mode": "bench",
         "variant": v["label"],
         "sm_arch": "sm_120",
         "device": "lab",
+        "device_index": 0,
+        "device_uuid": uid,
         "dtype": "f32",
         "n": n,
         "output_elements": n,
         "slot": slot,
         "warmup": 2,
         "iters": 3,
+        "run_nonce": os.environ.get("CUDA_XRAY_RUN_NONCE", ""),
+        "measurement_start_s": t0,
+        "measurement_end_s": t1,
+        "timestamp": t1,
         "median_us": med,
         "raw_samples_us": [med, med, med],
         "l2_cache_bytes": 96 << 20,
         "l2_flushed_bytes": mib << 20,
+        "telemetry_device_uuid": uid,
+        "telemetry_timestamps_s": [t0 + 0.25],
         "clock_sm_mhz": 2100.0,
         "power_w": 300.0,
         "temp_c": 55.0,

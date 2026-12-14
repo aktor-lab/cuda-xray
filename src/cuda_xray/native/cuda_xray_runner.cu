@@ -183,6 +183,23 @@ static void run_l2_flush(uint32_t* d_flush, size_t flush_bytes, uint32_t salt, c
     CUDA_CHECK(cudaGetLastError());
 }
 
+static std::string format_cuda_uuid(const cudaUUID_t& u) {
+    char buf[64];
+    const unsigned char* b = reinterpret_cast<const unsigned char*>(u.bytes);
+    std::snprintf(
+        buf, sizeof(buf),
+        "GPU-%02x%02x%02x%02x-%02x%02x-%02x%02x-%02x%02x-%02x%02x%02x%02x%02x%02x",
+        static_cast<unsigned>(b[0]), static_cast<unsigned>(b[1]),
+        static_cast<unsigned>(b[2]), static_cast<unsigned>(b[3]),
+        static_cast<unsigned>(b[4]), static_cast<unsigned>(b[5]),
+        static_cast<unsigned>(b[6]), static_cast<unsigned>(b[7]),
+        static_cast<unsigned>(b[8]), static_cast<unsigned>(b[9]),
+        static_cast<unsigned>(b[10]), static_cast<unsigned>(b[11]),
+        static_cast<unsigned>(b[12]), static_cast<unsigned>(b[13]),
+        static_cast<unsigned>(b[14]), static_cast<unsigned>(b[15]));
+    return std::string(buf);
+}
+
 static int cmd_device_info(int device_id) {
     int count = 0;
     CUDA_CHECK(cudaGetDeviceCount(&count));
@@ -196,15 +213,16 @@ static int cmd_device_info(int device_id) {
     CUDA_CHECK(cudaDriverGetVersion(&driver_ver));
     CUDA_CHECK(cudaRuntimeGetVersion(&runtime_ver));
     std::string dev_name = json_escape(prop.name);
+    std::string dev_uuid = format_cuda_uuid(prop.uuid);
     std::printf(
-        "{\"ok\":true,\"device_count\":%d,\"devices\":[{\"index\":%d,\"name\":\"%s\","
+        "{\"ok\":true,\"device_count\":%d,\"devices\":[{\"index\":%d,\"name\":\"%s\",\"uuid\":\"%s\","
         "\"sm_arch\":\"sm_%d%d\",\"compute_capability\":\"%d.%d\",\"sm_count\":%d,"
         "\"l2_cache_bytes\":%d,\"l2_cache_mib\":%.2f,\"total_global_mem_bytes\":%zu,"
         "\"regs_per_multiprocessor\":%d,\"max_threads_per_sm\":%d,"
         "\"shared_mem_per_block_bytes\":%zu,\"shared_mem_per_block_optin_bytes\":%zu,"
         "\"shared_mem_per_sm_bytes\":%zu,\"integrated_unified\":%s,"
         "\"driver_version\":%d,\"runtime_version\":%d}]}\n",
-        count, device_id, dev_name.c_str(),
+        count, device_id, dev_name.c_str(), dev_uuid.c_str(),
         prop.major, prop.minor, prop.major, prop.minor, prop.multiProcessorCount,
         prop.l2CacheSize, static_cast<double>(prop.l2CacheSize) / (1024.0 * 1024.0),
         prop.totalGlobalMem,
@@ -364,6 +382,17 @@ int main(int argc, char** argv) {
     cudaDeviceProp prop{};
     CUDA_CHECK(cudaGetDeviceProperties(&prop, device_id));
     std::string dev_name = json_escape(prop.name);
+    std::string dev_uuid = format_cuda_uuid(prop.uuid);
+    if (slot_id.empty()) {
+        if (const char* env_slot = std::getenv("CUDA_XRAY_SLOT")) {
+            slot_id = env_slot;
+        }
+    }
+    if (run_nonce.empty()) {
+        if (const char* env_nonce = std::getenv("CUDA_XRAY_RUN_NONCE")) {
+            run_nonce = env_nonce;
+        }
+    }
 
     if (mode == "diff") {
         if (canary_bytes_64 < 32ULL || (canary_bytes_64 % 16ULL) != 0ULL ||
@@ -444,12 +473,12 @@ int main(int argc, char** argv) {
         size_t poison_left = count_interior_poison_f32(h_guarded.data() + canary_bytes, out_bytes);
         bool ok = lead_ok && trail_ok && poison_left == 0 && inputs_immutable;
         std::printf(
-            "{\"ok\":%s,\"mode\":\"diff\",\"variant\":\"%s\",\"device\":\"%s\",\"sm_arch\":\"sm_%d%d\","
+            "{\"ok\":%s,\"mode\":\"diff\",\"variant\":\"%s\",\"device\":\"%s\",\"device_index\":%d,\"device_uuid\":\"%s\",\"sm_arch\":\"sm_%d%d\","
             "\"dtype\":\"f32\",\"n\":%zu,\"elements\":%zu,\"output_elements\":%zu,\"output_bytes\":%zu,"
             "\"canary_bytes\":%zu,\"leading_canary_ok\":%s,\"trailing_canary_ok\":%s,"
             "\"interior_poison_remaining\":%zu,\"inputs_immutable\":%s}\n",
             ok ? "true" : "false",
-            variant.c_str(), dev_name.c_str(), prop.major, prop.minor,
+            variant.c_str(), dev_name.c_str(), device_id, dev_uuid.c_str(), prop.major, prop.minor,
             eff_n_sz, eff_n_sz, eff_n_sz, out_bytes, canary_bytes,
             lead_ok ? "true" : "false", trail_ok ? "true" : "false",
             poison_left, inputs_immutable ? "true" : "false");
@@ -494,6 +523,9 @@ int main(int argc, char** argv) {
 
     std::vector<double> samples_us;
     samples_us.reserve(static_cast<size_t>(iters));
+    double measure_start_s = std::chrono::duration<double>(
+                                 std::chrono::system_clock::now().time_since_epoch())
+                                 .count();
     for (uint64_t it = 0; it < iters; ++it) {
         run_l2_flush(d_flush, flush_bytes, static_cast<uint32_t>(0x1000ULL + it), stream);
         CUDA_CHECK(cudaEventRecord(ev_start, stream));
@@ -504,6 +536,9 @@ int main(int argc, char** argv) {
         CUDA_CHECK(cudaEventElapsedTime(&ms, ev_start, ev_stop));
         samples_us.push_back(static_cast<double>(ms) * 1000.0);
     }
+    double measure_end_s = std::chrono::duration<double>(
+                               std::chrono::system_clock::now().time_since_epoch())
+                               .count();
 
     std::vector<double> sorted = samples_us;
     std::sort(sorted.begin(), sorted.end());
@@ -519,18 +554,15 @@ int main(int argc, char** argv) {
     CUDA_CHECK(cudaFree(d_b));
     CUDA_CHECK(cudaFree(d_a));
 
-    double ts_sec = std::chrono::duration<double>(
-                        std::chrono::system_clock::now().time_since_epoch())
-                        .count();
     std::printf(
         "{\"ok\":true,\"mode\":\"bench\",\"variant\":\"%s\",\"sm_arch\":\"sm_%d%d\","
-        "\"device\":\"%s\",\"device_index\":%d,\"dtype\":\"f32\",\"n\":%zu,\"output_elements\":%zu,"
-        "\"warmup\":%llu,\"iters\":%llu,\"median_us\":%.4f,\"timestamp\":%.6f,"
+        "\"device\":\"%s\",\"device_index\":%d,\"device_uuid\":\"%s\",\"dtype\":\"f32\",\"n\":%zu,\"output_elements\":%zu,"
+        "\"warmup\":%llu,\"iters\":%llu,\"median_us\":%.4f,\"measurement_start_s\":%.6f,\"measurement_end_s\":%.6f,\"timestamp\":%.6f,"
         "\"l2_cache_bytes\":%d,\"l2_flushed_bytes\":%zu",
-        variant.c_str(), prop.major, prop.minor, dev_name.c_str(), device_id,
+        variant.c_str(), prop.major, prop.minor, dev_name.c_str(), device_id, dev_uuid.c_str(),
         n_sz, n_sz,
         static_cast<unsigned long long>(warmup), static_cast<unsigned long long>(iters),
-        med_us, ts_sec, prop.l2CacheSize, flush_bytes);
+        med_us, measure_start_s, measure_end_s, measure_end_s, prop.l2CacheSize, flush_bytes);
     if (!slot_id.empty()) {
         std::string esc_slot = json_escape(slot_id);
         std::printf(",\"slot\":\"%s\"", esc_slot.c_str());

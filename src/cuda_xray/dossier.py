@@ -154,30 +154,106 @@ def _demangle_full(name: str) -> str:
     return s
 
 
-def canonical_kernel_id(name: str) -> str:
-    """Losslessly normalize a C++/CUDA kernel identity while PRESERVING namespaces, template arguments, and exact case.
+def _normalize_cpp_params(params: str) -> str:
+    """Normalize a C++ parameter list while preserving every type, pointer/ref, constness, and overload distinction."""
+    s = params.strip()
+    if not s or s == "void":
+        return ""
+    # Split top-level comma-separated parameters at angle-bracket & paren depth 0
+    parts: list[str] = []
+    cur: list[str] = []
+    angle = 0
+    paren = 0
+    for ch in s:
+        if ch == "<":
+            angle += 1
+            cur.append(ch)
+        elif ch == ">":
+            angle = max(0, angle - 1)
+            cur.append(ch)
+        elif ch == "(":
+            paren += 1
+            cur.append(ch)
+        elif ch == ")":
+            paren = max(0, paren - 1)
+            cur.append(ch)
+        elif ch == "," and angle == 0 and paren == 0:
+            parts.append("".join(cur).strip())
+            cur = []
+        else:
+            cur.append(ch)
+    if cur:
+        parts.append("".join(cur).strip())
 
-    Strips only return-type prefixes, trailing parameter lists `(...)`, and whitespace around `::`, `<`, `>`, `,`.
-    Distinguishes `one::reduce<float>` from `two::reduce<int>`, `foo<int>` from `foo<double>`, and `B` from `b`.
+    norm_parts: list[str] = []
+    for p in parts:
+        t = re.sub(r"\s+", " ", p).strip()
+        t = re.sub(r"\s*::\s*", "::", t)
+        t = re.sub(r"\s*<\s*", "<", t)
+        t = re.sub(r"\s*>\s*", ">", t)
+        t = re.sub(r"\s*,\s*", ",", t)
+        t = re.sub(r"\s*([*&]+)\s*", r"\1", t)
+        # Canonicalize `const T*` / `const T&` to `T const*` / `T const&` (matching Itanium c++filt output)
+        m_const = re.match(r"^const\s+([A-Za-z_][A-Za-z0-9_:<>\s]*?)([*&]+)$", t)
+        if m_const:
+            t = f"{m_const.group(1).strip()} const{m_const.group(2)}"
+        norm_parts.append(t)
+    return ",".join(norm_parts)
+
+
+def _strip_param_list(canon_id: str) -> str:
+    """Return the identifier head before top-level `(...)` (preserving namespaces, templates, and case)."""
+    out: list[str] = []
+    angle = 0
+    for ch in canon_id:
+        if ch == "<":
+            angle += 1
+            out.append(ch)
+        elif ch == ">":
+            angle = max(0, angle - 1)
+            out.append(ch)
+        elif ch == "(" and angle == 0:
+            break
+        else:
+            out.append(ch)
+    return "".join(out).strip()
+
+
+def _is_bare_unqualified_name(name: str) -> bool:
+    s = str(name or "").strip()
+    if not s or s.startswith("_Z"):
+        return False
+    return (not any(tok in s for tok in ("::", "<", ">", "(", ")"))) and (not any(ch.isspace() for ch in s))
+
+
+def canonical_kernel_id(name: str) -> str:
+    """Losslessly normalize a C++/CUDA kernel identity while PRESERVING namespaces, template arguments,
+    complete overload parameter signatures, and exact case.
+
+    Strips only return-type prefixes and superficial spacing (`const float*` == `float const*`, `int *` == `int*`).
+    Distinguishes `_Z3fooPi` (`foo(int*)`) from `_Z3fooPf` (`foo(float*)`), `void foo(float*)` from `foo(int*)`,
+    `one::reduce<float>(float*,int)` from `two::reduce<int>(int*,int)`, `foo<int>` from `foo<double>`, and `B` from `b`.
     """
     s = _demangle_full(str(name or "").strip())
     if not s:
         return ""
-    # Strip trailing parameter list `(...)` at angle-bracket depth 0
-    out: list[str] = []
+    # Split at the first `(` at angle-bracket depth 0, preserving the complete parameter list `(...)`!
+    head_chars: list[str] = []
+    param_start: int | None = None
     angle_depth = 0
-    for ch in s:
+    for idx, ch in enumerate(s):
         if ch == "<":
             angle_depth += 1
-            out.append(ch)
+            head_chars.append(ch)
         elif ch == ">":
             angle_depth = max(0, angle_depth - 1)
-            out.append(ch)
+            head_chars.append(ch)
         elif ch == "(" and angle_depth == 0:
+            param_start = idx
             break
         else:
-            out.append(ch)
-    head = "".join(out).strip()
+            head_chars.append(ch)
+    head = "".join(head_chars).strip()
     # Strip leading return type / storage specifiers at angle-bracket depth 0
     parts: list[str] = []
     cur: list[str] = []
@@ -202,7 +278,26 @@ def canonical_kernel_id(name: str) -> str:
     ident = re.sub(r"\s*,\s*", ",", ident)
     ident = re.sub(r"\s*<\s*", "<", ident)
     ident = re.sub(r"\s*>\s*", ">", ident)
-    return ident.strip()
+    ident = ident.strip()
+
+    if param_start is not None:
+        # Extract matching top-level `(...)` parameter list
+        depth = 0
+        end_idx = None
+        for idx in range(param_start, len(s)):
+            ch = s[idx]
+            if ch == "(":
+                depth += 1
+            elif ch == ")":
+                depth -= 1
+                if depth == 0:
+                    end_idx = idx
+                    break
+        if end_idx is not None:
+            inner = s[param_start + 1 : end_idx]
+            norm_params = _normalize_cpp_params(inner)
+            return f"{ident}({norm_params})"
+    return ident
 
 
 def get_arch_stall_menu(arch: str) -> dict[str, str]:
@@ -447,6 +542,7 @@ def evaluate_pre_gate(
     sol_bw_pct: float | None = None,
     sol_compute_pct: float | None = None,
     e2e_share_pct: float | None = None,
+    gpu_span_share_pct: float | None = None,
     overlap_ratio: float | None = None,
     failed_structural_attempts: int = 0,
     sol_headroom_min_pct: float = DEFAULT_SOL_HEADROOM_MIN_PCT,
@@ -455,16 +551,29 @@ def evaluate_pre_gate(
     max_failed_attempts: int = HARD_MAX_FAILED_STRUCTURAL_ATTEMPTS,
     hypothesis_class: str = "structural",
 ) -> dict[str, Any]:
-    """Enforce >=15% SOL headroom OR >=2% E2E share, 88% structural saturation veto, and persistent hard 2-attempt cap.
+    """Enforce >=15% SOL headroom OR >=2% verified share, 88% structural saturation veto, and persistent hard 2-attempt cap.
 
-    Blocks whenever BOTH SOL% and E2E share% are missing (`BLOCK_MISSING_EVIDENCE`).
+    Blocks whenever BOTH SOL% and share% are missing (`BLOCK_MISSING_EVIDENCE`).
+    Explicitly separates verified whole-application E2E share (`e2e_share_pct`) from
+    GPU-only trace span share (`gpu_span_share_pct`).
     Uses exact unrounded floating-point comparisons at threshold boundaries.
     """
     eff_max_attempts = min(max(1, int(max_failed_attempts)), HARD_MAX_FAILED_STRUCTURAL_ATTEMPTS)
 
     bw = _check_pct(sol_bw_pct, "sol_bw_pct")
     sm = _check_pct(sol_compute_pct, "sol_compute_pct")
-    raw_share = _check_pct(e2e_share_pct, "e2e_share_pct")
+    raw_app_e2e = _check_pct(e2e_share_pct, "e2e_share_pct")
+    raw_gpu_span = _check_pct(gpu_span_share_pct, "gpu_span_share_pct")
+
+    if raw_app_e2e is not None:
+        share_scope = "application_e2e"
+        raw_share = raw_app_e2e
+    elif raw_gpu_span is not None:
+        share_scope = "gpu_trace_span"
+        raw_share = raw_gpu_span
+    else:
+        share_scope = "unmeasured"
+        raw_share = None
 
     eff_share = raw_share
     if overlap_ratio is not None:
@@ -479,11 +588,26 @@ def evaluate_pre_gate(
     sol_headroom = (100.0 - max_sol) if max_sol is not None else None
     warnings: list[str] = []
 
+    share_label = (
+        "application E2E share"
+        if share_scope == "application_e2e"
+        else (
+            "GPU trace span share (GPU-only; whole-application E2E unverified)"
+            if share_scope == "gpu_trace_span"
+            else "GPU trace span / application E2E share"
+        )
+    )
+
     base_out = {
         "max_sol_pct": round(max_sol, 4) if max_sol is not None else None,
         "sol_headroom_pct": round(sol_headroom, 4) if sol_headroom is not None else None,
-        "e2e_share_pct": round(eff_share, 4) if eff_share is not None else None,
-        "raw_e2e_share_pct": raw_share,
+        "share_scope": share_scope,
+        "gpu_trace_span_established": share_scope == "gpu_trace_span",
+        "whole_application_e2e_established": share_scope == "application_e2e",
+        "gpu_span_share_pct": round(eff_share, 4) if (eff_share is not None and share_scope == "gpu_trace_span") else None,
+        "e2e_share_pct": round(eff_share, 4) if (eff_share is not None and share_scope == "application_e2e") else None,
+        "raw_gpu_span_share_pct": raw_gpu_span,
+        "raw_e2e_share_pct": raw_app_e2e,
         "overlap_ratio": overlap_ratio,
         "failed_structural_attempts": int(failed_structural_attempts),
         "max_failed_attempts": eff_max_attempts,
@@ -510,7 +634,7 @@ def evaluate_pre_gate(
             "passed": False,
             "status": "BLOCK_MISSING_EVIDENCE",
             "reason": (
-                "Pre-gate blocked: neither SOL% nor E2E share% evidence was supplied for this kernel. "
+                "Pre-gate blocked: neither SOL% nor GPU trace span / application E2E share% evidence was supplied for this kernel. "
                 "Attach matching Nsight Compute / Systems measurements before authorizing optimization."
             ),
         }
@@ -531,7 +655,7 @@ def evaluate_pre_gate(
             ),
         }
 
-    # 4. Core headroom OR E2E share gate (exact unrounded comparison)
+    # 4. Core headroom OR verified share gate (exact unrounded comparison)
     headroom_ok = sol_headroom is not None and sol_headroom >= sol_headroom_min_pct
     share_ok = eff_share is not None and eff_share >= e2e_share_min_pct
 
@@ -543,8 +667,8 @@ def evaluate_pre_gate(
             "passed": False,
             "status": "BLOCK_INSUFFICIENT_ROI",
             "reason": (
-                f"Pre-gate blocked: neither SOL headroom ({h_txt}) nor E2E share ({s_txt}) meets threshold "
-                f"(>= {sol_headroom_min_pct:.0f}% SOL headroom OR >= {e2e_share_min_pct:.0f}% E2E share)."
+                f"Pre-gate blocked: neither SOL headroom ({h_txt}) nor {share_label} ({s_txt}) meets threshold "
+                f"(>= {sol_headroom_min_pct:.0f}% SOL headroom OR >= {e2e_share_min_pct:.0f}% share)."
             ),
         }
 
@@ -556,7 +680,7 @@ def evaluate_pre_gate(
             "Pre-gate passed: "
             + ("SOL headroom >= 15%" if headroom_ok else "")
             + (" and " if headroom_ok and share_ok else "")
-            + ("E2E share >= 2%" if share_ok else "")
+            + (f"{share_label} >= 2%" if share_ok else "")
             + f" (attempts {failed_structural_attempts}/{eff_max_attempts})."
         ),
     }
@@ -565,9 +689,12 @@ def evaluate_pre_gate(
 # --------------------------------------------------------------------------- Exact Kernel Matching Helpers
 
 def _match_kernel_entry(entries: Sequence[dict[str, Any]], kernel_name: str) -> tuple[dict[str, Any] | None, str]:
-    """Match target kernel strictly using lossless qualified/mangled identity (preserving namespaces, templates, and case).
+    """Match target kernel strictly using lossless qualified/overloaded/mangled identity and proven aliases only.
 
-    Never falls back to `entries[0]`, never strips namespaces/templates, and never folds case (`b` != `B`).
+    - Preserves namespaces, template arguments, complete overload parameter signatures, and exact case.
+    - Qualified, templated, overloaded, or mangled targets ONLY match exact raw symbols, proven explicit aliases,
+      or lossless full canonical signature equivalence (via `c++filt`).
+    - Bare unqualified targets (no `::`, `<`, `(`, not `_Z...`) may match a single unambiguous bare global kernel.
     Returns `(matched_entry, status)` where status is `"matched"`, `"missing"`, or `"ambiguous"`.
     """
     if not entries:
@@ -577,15 +704,23 @@ def _match_kernel_entry(entries: Sequence[dict[str, Any]], kernel_name: str) -> 
         return None, "missing"
     ctarget = canonical_kernel_id(raw_target)
 
-    # Pass 1: exact raw symbol match (case-sensitive)
-    exact = [e for e in entries if str(e.get("kernel") or "").strip() == raw_target]
+    # Pass 1: exact raw symbol or explicit proven alias match (case-sensitive)
+    def _has_exact_or_alias(e: dict[str, Any]) -> bool:
+        if str(e.get("kernel") or "").strip() == raw_target:
+            return True
+        aliases = e.get("proven_aliases")
+        if isinstance(aliases, (list, tuple, set)):
+            return raw_target in {str(a).strip() for a in aliases if str(a).strip()}
+        return False
+
+    exact = [e for e in entries if _has_exact_or_alias(e)]
     if len(exact) == 1:
         return exact[0], "matched"
     if len(exact) > 1:
         return None, "ambiguous"
 
-    # Pass 2: lossless qualified C++ identity match (proven mangled<->demangled equivalence via c++filt,
-    # preserving namespaces, template args, and exact case). Only inspect `short_name` if `kernel` is absent.
+    # Pass 2: lossless complete C++ overload signature match (proven mangled<->demangled equivalence via c++filt,
+    # preserving namespaces, template args, parameter types, and exact case)
     def _entry_ident(e: dict[str, Any]) -> str:
         raw_k = str(e.get("kernel") or "").strip()
         if raw_k:
@@ -597,6 +732,20 @@ def _match_kernel_entry(entries: Sequence[dict[str, Any]], kernel_name: str) -> 
         return canon[0], "matched"
     if len(canon) > 1:
         return None, "ambiguous"
+
+    # Pass 3: ONLY when target is a bare unqualified identifier (no `::`, `<`, `(`, not `_Z...`),
+    # allow matching a SINGLE unambiguous global unqualified kernel with that exact case-sensitive name.
+    if _is_bare_unqualified_name(raw_target):
+        bare_matches: list[dict[str, Any]] = []
+        for e in entries:
+            e_head = _strip_param_list(_entry_ident(e))
+            if _is_bare_unqualified_name(e_head) and e_head == raw_target:
+                bare_matches.append(e)
+        if len(bare_matches) == 1:
+            return bare_matches[0], "matched"
+        if len(bare_matches) > 1:
+            return None, "ambiguous"
+
     return None, "missing"
 
 
@@ -794,35 +943,47 @@ def build_dossier(
             if matched_km is not None and isinstance(matched_km.get("missing_metrics"), list):
                 missing_metrics = sorted(set(missing_metrics) | set(matched_km["missing_metrics"]))
         elif any(km_root.get(k) is not None for k in ("sol_bw_pct", "sol_compute_pct")):
-            # Single summary dict without kernels list: REQUIRE explicit matching kernel name (never accept unnamed summaries!)
+            # Single summary dict without kernels list: REQUIRE explicit matching kernel identity (same strict rules!)
             km_k = km_root.get("kernel")
-            if isinstance(km_k, str) and km_k.strip() and canonical_kernel_id(km_k) == canonical_kernel_id(kernel_name):
-                matched_km = km_root
-                ncu_match_status = "matched"
+            if isinstance(km_k, str) and km_k.strip():
+                matched_km, ncu_match_status = _match_kernel_entry([km_root], kernel_name)
+                if matched_km is None and ncu_match_status == "missing":
+                    ncu_match_status = "unnamed_or_missing"
             else:
                 ncu_match_status = "unnamed_or_missing"
 
     matched_tl: dict[str, Any] | None = None
     tl_match_status = "failed_profile" if profile_failed else "none"
-    tl_e2e_established = False
+    tl_gpu_span_established = False
+    tl_whole_app_e2e_established = False
+    tl_scope_note: str | None = None
     if isinstance(tl, dict):
         if tl.get("ok") is False:
             tl_match_status = "failed_profile"
-        elif isinstance(tl.get("top_kernels"), list) and tl["top_kernels"]:
-            matched_tl, tl_match_status = _match_kernel_entry(tl["top_kernels"], kernel_name)
-            # Only trust timeline share when single-device GPU trace span exclusivity is established!
-            tl_e2e_established = bool(
-                tl.get("gpu_trace_span_established", tl.get("application_e2e_established", False))
-                and not tl.get("multi_device", False)
-            )
+        else:
+            if tl.get("e2e_scope_note"):
+                tl_scope_note = str(tl["e2e_scope_note"])
+            if isinstance(tl.get("top_kernels"), list) and tl["top_kernels"]:
+                matched_tl, tl_match_status = _match_kernel_entry(tl["top_kernels"], kernel_name)
+                # Distinguish single-device GPU trace span from whole-application E2E latency!
+                tl_whole_app_e2e_established = bool(
+                    tl.get("whole_application_e2e_established", False) and not tl.get("multi_device", False)
+                )
+                tl_gpu_span_established = bool(
+                    tl.get("gpu_trace_span_established", False) and not tl.get("multi_device", False)
+                )
 
     eff_sol_bw = sol_bw_pct if sol_bw_pct is not None else (matched_km.get("sol_bw_pct") if matched_km else None)
     eff_sol_sm = sol_compute_pct if sol_compute_pct is not None else (matched_km.get("sol_compute_pct") if matched_km else None)
     eff_overlap = overlap_ratio
-    eff_share = e2e_share_pct
-    if eff_share is None and matched_tl is not None and tl_e2e_established:
-        if matched_tl.get("exclusive_share_pct") is not None:
-            eff_share = matched_tl["exclusive_share_pct"]
+    eff_app_e2e_share = e2e_share_pct
+    eff_gpu_span_share: float | None = None
+    if eff_app_e2e_share is None and matched_tl is not None:
+        if tl_whole_app_e2e_established and matched_tl.get("exclusive_share_pct") is not None:
+            eff_app_e2e_share = matched_tl["exclusive_share_pct"]
+            eff_overlap = None
+        elif tl_gpu_span_established and matched_tl.get("exclusive_share_pct") is not None:
+            eff_gpu_span_share = matched_tl["exclusive_share_pct"]
             eff_overlap = None
     eff_host_gap = host_gap_pct if host_gap_pct is not None else (tl.get("host_gap_pct") if (isinstance(tl, dict) and tl.get("ok") is not False) else None)
 
@@ -833,10 +994,14 @@ def build_dossier(
             "reason": (
                 f"Ambiguous kernel match for {kernel_name!r} "
                 f"(analysis={analysis_match_status}, ncu={ncu_match_status}, timeline={tl_match_status}). "
-                "Specify the exact mangled or disambiguated kernel name."
+                "Specify the exact mangled or complete overloaded kernel signature."
             ),
             "max_sol_pct": None,
             "sol_headroom_pct": None,
+            "share_scope": "unmeasured",
+            "gpu_trace_span_established": False,
+            "whole_application_e2e_established": False,
+            "gpu_span_share_pct": None,
             "e2e_share_pct": None,
             "failed_structural_attempts": failed_attempts,
             "max_failed_attempts": HARD_MAX_FAILED_STRUCTURAL_ATTEMPTS,
@@ -846,7 +1011,8 @@ def build_dossier(
         gate = evaluate_pre_gate(
             sol_bw_pct=eff_sol_bw,
             sol_compute_pct=eff_sol_sm,
-            e2e_share_pct=eff_share,
+            e2e_share_pct=eff_app_e2e_share,
+            gpu_span_share_pct=eff_gpu_span_share,
             overlap_ratio=eff_overlap,
             failed_structural_attempts=failed_attempts,
             hypothesis_class=hypothesis_class,
@@ -878,14 +1044,22 @@ def build_dossier(
         max_heuristics_shown: int = 6,
         compact: bool = False,
     ) -> str:
+        if gate.get("share_scope") == "gpu_trace_span":
+            share_str = f"gpu_span_share=`{gate.get('gpu_span_share_pct')}`% (GPU-only trace span; app E2E unverified)"
+        elif gate.get("share_scope") == "application_e2e":
+            share_str = f"app_e2e_share=`{gate.get('e2e_share_pct')}`%"
+        else:
+            share_str = "gpu_span_share=`None` | app_e2e_share=`None`"
         md_lines: list[str] = [
             f"# CUDA X-Ray Kernel Dossier: `{_cap_field(kernel_name, 120)}` (`{norm_arch}` · {chip_prof.display_name if chip_prof else arch_spec.family})",
             "",
             "## 1. Pre-Gate & Hard Attempt Cap",
             f"- **Status:** `{gate['status']}` (`passed={gate['passed']}`) — {_cap_field(gate['reason'], 180 if compact else 320)}",
             f"- **Metrics:** max_SOL=`{gate['max_sol_pct']}`% | headroom=`{gate['sol_headroom_pct']}`% | "
-            f"e2e_share=`{gate['e2e_share_pct']}`% | failed_structural=`{gate['failed_structural_attempts']}/{gate['max_failed_attempts']}`",
+            f"{share_str} | failed_structural=`{gate['failed_structural_attempts']}/{gate['max_failed_attempts']}`",
         ]
+        if tl_scope_note and not compact:
+            md_lines.append(f"- **Trace Scope:** {_cap_field(tl_scope_note, 240)}")
         if hypothesis and hyp_bytes > 0:
             md_lines.append(f"- **Hypothesis ({hypothesis_class}):** {_cap_field(hypothesis, hyp_bytes)}")
 
@@ -1013,6 +1187,10 @@ def build_dossier(
         "arch": norm_arch,
         "chip": chip_prof.chip_id if chip_prof else None,
         "gate": gate,
+        "share_scope": gate.get("share_scope"),
+        "gpu_trace_span_established": bool(gate.get("gpu_trace_span_established", False)),
+        "whole_application_e2e_established": bool(gate.get("whole_application_e2e_established", False)),
+        "e2e_scope_note": tl_scope_note,
         "transform_hints": hints,
         "missing_metrics": missing_metrics,
         "world_model_path": str(wm_path),

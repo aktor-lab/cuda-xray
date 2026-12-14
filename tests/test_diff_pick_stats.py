@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import math
+import os
 from pathlib import Path
 import struct
 import tempfile
@@ -188,14 +189,21 @@ class TestPickABBAAndCache(unittest.TestCase):
             self.assertTrue(receipt["ok"])
             cache_file = tmp / "pick.json"
 
+            ts_c = [1000.0]
+
             def steady_bench(variant, slot, is_warmup, flush_mib):
                 base_us = 100.0 if variant["label"] == "base" else 82.0
+                ts_c[0] += 1.0
+                t0, t1 = ts_c[0], ts_c[0] + 0.5
+                uid = "GPU-50901111-2222-3333-4444-555555555555"
                 return {
                     "ok": True,
                     "mode": "bench",
                     "variant": variant["label"],
                     "sm_arch": "sm_120",
                     "device": "NVIDIA GeForce RTX 5090",
+                    "device_index": 0,
+                    "device_uuid": uid,
                     "dtype": "f32",
                     "M": 64,
                     "N": 64,
@@ -204,10 +212,16 @@ class TestPickABBAAndCache(unittest.TestCase):
                     "slot": slot,
                     "warmup": 2,
                     "iters": 3,
+                    "run_nonce": os.environ.get("CUDA_XRAY_RUN_NONCE", ""),
+                    "measurement_start_s": t0,
+                    "measurement_end_s": t1,
+                    "timestamp": t1,
                     "median_us": base_us,
                     "raw_samples_us": [base_us, base_us, base_us],
                     "l2_cache_bytes": 96 * 1024 * 1024,
                     "l2_flushed_bytes": flush_mib * 1024 * 1024,
+                    "telemetry_device_uuid": uid,
+                    "telemetry_timestamps_s": [t0 + 0.25],
                     "clock_sm_mhz": 2520.0,
                     "power_w": 310.0,
                     "temp_c": 62.0,

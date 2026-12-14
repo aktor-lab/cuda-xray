@@ -79,7 +79,8 @@ class TestDossierAndPreGate(unittest.TestCase):
                 },
                 "timeline": {
                     "ok": True,
-                    "application_e2e_established": True,
+                    "gpu_trace_span_established": True,
+                    "whole_application_e2e_established": False,
                     "multi_device": False,
                     "host_gap_pct": 14.0,
                     "overlap_ratio": 1.1,

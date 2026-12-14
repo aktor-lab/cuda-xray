@@ -17,6 +17,7 @@ from __future__ import annotations
 from contextlib import contextmanager
 from datetime import datetime, timezone
 import fcntl
+import inspect
 import json
 import math
 import os
@@ -30,6 +31,7 @@ from .chip_profiles import ChipProfile, base_arch, normalize_arch, required_l2_f
 from .diff_tester import (
     _canonical_digest,
     build_canonical_spec_manifest,
+    require_strict_int,
     resolve_argv0_executable,
     verify_diff_receipt,
 )
@@ -135,6 +137,15 @@ def _validate_cache_entry(entry: Any) -> bool:
     dev = entry.get("device")
     if not isinstance(dev, dict) or not str(dev.get("name") or "").strip() or not dev.get("sm_arch"):
         return False
+    obs_uuid = str(entry.get("observed_device_uuid") or dev.get("device_uuid") or "").strip()
+    if not obs_uuid:
+        return False
+    obs_idx_raw = entry.get("observed_device_index")
+    if obs_idx_raw is None:
+        obs_idx_raw = dev.get("device_index")
+    obs_idx, obs_idx_err = require_strict_int(obs_idx_raw, "observed_device_index", min_val=0)
+    if obs_idx_err is not None or obs_idx is None:
+        return False
     tc = entry.get("toolchain")
     if not isinstance(tc, dict) or not check_ab_toolchains(tc, tc, require_known=True)["ok"]:
         return False
@@ -223,6 +234,18 @@ def read_pick(
         return None
     if eff_device_name and (entry.get("device") or {}).get("name") != eff_device_name:
         return None
+    if spec is not None:
+        sdev = (spec.get("device") or {}) if isinstance(spec, dict) else {}
+        suuid = str(sdev.get("device_uuid") or sdev.get("uuid") or "").strip()
+        if suuid and str(entry.get("observed_device_uuid") or (entry.get("device") or {}).get("device_uuid") or "").strip() != suuid:
+            return None
+        sidx = sdev.get("device_index", sdev.get("index"))
+        if sidx is not None:
+            eidx = entry.get("observed_device_index")
+            if eidx is None:
+                eidx = (entry.get("device") or {}).get("device_index")
+            if eidx != sidx:
+                return None
     if eff_toolchain is not None:
         tc_chk = check_ab_toolchains(entry.get("toolchain"), eff_toolchain, require_known=True)
         if not tc_chk["ok"]:
@@ -279,8 +302,13 @@ def _subprocess_bench_exec(
     except (ValueError, FileNotFoundError) as exc:
         return {"ok": False, "error": str(exc)}
 
+    child_env = os.environ.copy()
+    child_env["CUDA_XRAY_SLOT"] = slot_name
+    if run_nonce:
+        child_env["CUDA_XRAY_RUN_NONCE"] = run_nonce
+
     try:
-        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=180, check=False)
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=180, check=False, env=child_env)
     except (OSError, subprocess.SubprocessError) as exc:
         return {"ok": False, "error": str(exc)}
     if proc.returncode != 0:
@@ -410,24 +438,27 @@ def _validate_slot_identity(
     expected_label: str,
     expected_fn: str,
     expected_sm: str,
-    expected_device_name: str,
-    observed_device_name: str | None,
+    expected_device: dict[str, Any],
+    observed_device_sig: tuple[str, int, str] | None,
     expected_base_shape: dict[str, Any],
     expected_dtype: str,
     expected_output_elements: int,
     expected_warmup: int,
     slot: str,
-    run_nonce: str,
+    slot_nonce: str,
+    prev_start_s: float | None = None,
+    prev_end_s: float | None = None,
     prev_timestamp: float | None = None,
-) -> tuple[list[str], float | None, float | None, list[float], str | None]:
-    """Strictly require full normalized identity, tested-vs-timed workload match, freshness, warmup,
+) -> tuple[list[str], float | None, float | None, float | None, float | None, list[float], tuple[str, int, str] | None, bool]:
+    """Strictly require full normalized identity, exact device (name, ordinal, UUID), tested-vs-timed workload match,
+    integral counts, per-slot run_nonce, advancing measurement interval, UUID-matched in-window telemetry,
     and valid positive `raw_samples_us`; ALWAYS returns recomputed median from `raw_samples_us` only!
     """
     errs: list[str] = []
     if res.get("ok") is not True:
         errs.append(f"{slot}: runner did not report ok=true ({res.get('error') or res.get('ok')!r})")
 
-    # Mode reconciliation: require affirmative 'bench' mode if present or reject wrong mode!
+    # Mode reconciliation: require affirmative 'bench' mode
     rep_mode = res.get("mode")
     if rep_mode is None or str(rep_mode).strip().lower() != "bench":
         errs.append(f"{slot}: runner missing or mismatched mode={rep_mode!r}, expected 'bench'")
@@ -454,18 +485,38 @@ def _validate_slot_identity(
         except ValueError:
             errs.append(f"{slot}: runner reported invalid sm_arch={rep_sm!r}")
 
-    # Mandatory device name match AND cross-arm/cross-stage same-device consistency (even when spec omits device.name!)
+    # Mandatory FULL device identity (name, exact CUDA ordinal device_index, and device_uuid)
     rep_dev_raw = res.get("device")
-    got_dev: str | None = str(rep_dev_raw).strip() if rep_dev_raw is not None else ""
+    got_dev: str = str(rep_dev_raw).strip() if rep_dev_raw is not None else ""
     if not got_dev:
         errs.append(f"{slot}: runner omitted required non-empty 'device' field")
-        got_dev = None
-    else:
-        if expected_device_name and expected_device_name != "unknown-device" and got_dev != expected_device_name.strip():
-            errs.append(f"{slot}: runner reported device={got_dev!r}, expected {expected_device_name!r}")
-        if observed_device_name and got_dev != observed_device_name:
+    got_dev_idx, idx_err = require_strict_int(res.get("device_index"), "device_index", min_val=0)
+    if idx_err is not None or got_dev_idx is None:
+        errs.append(f"{slot}: runner invalid/missing {idx_err}")
+    got_dev_uuid = str(res.get("device_uuid") or "").strip()
+    if not got_dev_uuid:
+        errs.append(f"{slot}: runner omitted required non-empty 'device_uuid' field")
+
+    got_dev_sig: tuple[str, int, str] | None = (
+        (got_dev, got_dev_idx, got_dev_uuid)
+        if (got_dev and got_dev_idx is not None and got_dev_uuid)
+        else None
+    )
+    if got_dev_sig is not None:
+        exp_dev_name = str(expected_device.get("name") or "").strip()
+        if exp_dev_name and exp_dev_name != "unknown-device" and got_dev != exp_dev_name:
+            errs.append(f"{slot}: runner reported device={got_dev!r}, expected {exp_dev_name!r}")
+        exp_dev_idx = expected_device.get("device_index", expected_device.get("index"))
+        if exp_dev_idx is not None:
+            exp_idx_i, exp_idx_err = require_strict_int(exp_dev_idx, "spec.device.device_index", min_val=0)
+            if exp_idx_err is not None or got_dev_idx != exp_idx_i:
+                errs.append(f"{slot}: runner reported device_index={got_dev_idx!r}, expected {exp_dev_idx!r}")
+        exp_dev_uuid = str(expected_device.get("device_uuid") or expected_device.get("uuid") or "").strip()
+        if exp_dev_uuid and got_dev_uuid != exp_dev_uuid:
+            errs.append(f"{slot}: runner reported device_uuid={got_dev_uuid!r}, expected {exp_dev_uuid!r}")
+        if observed_device_sig is not None and got_dev_sig != observed_device_sig:
             errs.append(
-                f"{slot}: runner reported device={got_dev!r}, inconsistent with earlier/diff device {observed_device_name!r}"
+                f"{slot}: runner reported device identity {got_dev_sig!r}, inconsistent with earlier/diff device {observed_device_sig!r}"
             )
 
     # Mandatory dtype reconciliation against diff-tested output_dtype!
@@ -475,7 +526,7 @@ def _validate_slot_identity(
     elif str(rep_dtype).strip().lower() != expected_dtype.lower():
         errs.append(f"{slot}: runner reported dtype={rep_dtype!r}, expected {expected_dtype!r}")
 
-    # Mandatory case-insensitive workload dimension matching (catches omitted dims AND uppercase N=123!)
+    # Mandatory strict-integer case-insensitive workload dimension matching (rejects 4096.9, True, strings!)
     res_lower_vals: dict[str, list[Any]] = {}
     for rk, rv in res.items():
         res_lower_vals.setdefault(str(rk).lower(), []).append(rv)
@@ -490,33 +541,33 @@ def _validate_slot_identity(
             errs.append(f"{slot}: runner omitted required workload dimension {dk!r} (expected {dv})")
             continue
         for got_v in vals:
-            if isinstance(got_v, bool):
-                errs.append(f"{slot}: runner reported boolean for dimension {dk!r}")
-                continue
-            try:
-                if int(got_v) != int(dv):
-                    errs.append(f"{slot}: runner reported {dk}={got_v!r} != spec base_shape {dk}={dv}")
-            except (TypeError, ValueError):
-                errs.append(f"{slot}: runner reported non-integer {dk}={got_v!r}")
+            got_i, d_err = require_strict_int(got_v, f"dimension {dk!r}", min_val=1)
+            if d_err is not None or got_i is None:
+                errs.append(f"{slot}: runner invalid {d_err}")
+            elif got_i != int(dv):
+                errs.append(f"{slot}: runner reported {dk}={got_i} != spec base_shape {dk}={dv}")
 
-    # Reconcile timed output element count against diff-tested `base_output_elements`!
-    raw_out_elems = res.get("output_elements")
-    if raw_out_elems is None:
-        raw_out_elems = res.get("elements")
-    if raw_out_elems is None or isinstance(raw_out_elems, bool):
+    # Reconcile timed output element count strictly as exact int against diff-tested `base_output_elements`!
+    present_out_counts = [
+        (ck, res[ck])
+        for ck in ("output_elements", "elements")
+        if ck in res and res[ck] is not None
+    ]
+    if not present_out_counts:
         errs.append(
             f"{slot}: runner omitted required 'output_elements' (expected diff-tested count {expected_output_elements})"
         )
     else:
-        try:
-            if int(raw_out_elems) != int(expected_output_elements):
+        for ck, cv in present_out_counts:
+            got_oc, oc_err = require_strict_int(cv, ck, min_val=1)
+            if oc_err is not None or got_oc is None:
+                errs.append(f"{slot}: runner invalid {oc_err}")
+            elif got_oc != int(expected_output_elements):
                 errs.append(
-                    f"{slot}: runner timed output_elements={int(raw_out_elems)} != diff-tested workload {expected_output_elements}"
+                    f"{slot}: runner timed {ck}={got_oc} != diff-tested workload {expected_output_elements}"
                 )
-        except (TypeError, ValueError):
-            errs.append(f"{slot}: runner reported non-integer output_elements={raw_out_elems!r}")
 
-    # Mandatory slot freshness & run_nonce binding + strictly increasing timestamps!
+    # Mandatory per-slot identity, MANDATORY per-slot run_nonce, and MANDATORY advancing measurement interval!
     rep_slot = res.get("slot")
     if rep_slot is None or str(rep_slot).strip() == "":
         errs.append(f"{slot}: runner omitted required 'slot' field (expected {slot!r})")
@@ -524,8 +575,29 @@ def _validate_slot_identity(
         errs.append(f"{slot}: stale or mismatched slot id {rep_slot!r} (expected {slot!r})")
 
     rep_nonce = res.get("run_nonce")
-    if rep_nonce is not None and str(rep_nonce) != run_nonce:
-        errs.append(f"{slot}: stale or mismatched run_nonce {rep_nonce!r} (expected {run_nonce!r})")
+    if rep_nonce is None or str(rep_nonce).strip() == "":
+        errs.append(f"{slot}: runner omitted required per-slot 'run_nonce' (expected {slot_nonce!r})")
+    elif str(rep_nonce) != slot_nonce:
+        errs.append(f"{slot}: stale or mismatched run_nonce {rep_nonce!r} (expected {slot_nonce!r})")
+
+    m_start = _finite_pos(res.get("measurement_start_s"))
+    m_end = _finite_pos(res.get("measurement_end_s"))
+    cur_start_s = prev_start_s
+    cur_end_s = prev_end_s
+    if m_start is None or m_end is None:
+        errs.append(
+            f"{slot}: runner omitted or reported invalid measurement interval "
+            f"(measurement_start_s={res.get('measurement_start_s')!r}, measurement_end_s={res.get('measurement_end_s')!r})"
+        )
+    else:
+        if m_end < m_start:
+            errs.append(f"{slot}: invalid measurement interval measurement_end_s={m_end} < measurement_start_s={m_start}")
+        if prev_end_s is not None and m_end <= prev_end_s:
+            errs.append(f"{slot}: non-advancing measurement_end_s {m_end} <= previous {prev_end_s}")
+        if prev_start_s is not None and m_start < prev_start_s:
+            errs.append(f"{slot}: regressive measurement_start_s {m_start} < previous {prev_start_s}")
+        cur_start_s = m_start
+        cur_end_s = m_end
 
     cur_ts: float | None = prev_timestamp
     if "timestamp" in res and res["timestamp"] is not None:
@@ -535,21 +607,19 @@ def _validate_slot_identity(
         else:
             if prev_timestamp is not None and ts_v <= prev_timestamp:
                 errs.append(f"{slot}: non-increasing/repeated timestamp {ts_v} <= previous {prev_timestamp}")
+            if m_start is not None and m_end is not None and (ts_v < m_start - 1e-6 or ts_v > m_end + 1.0):
+                errs.append(
+                    f"{slot}: timestamp={ts_v} inconsistent with measurement interval [{m_start}, {m_end}]"
+                )
             cur_ts = ts_v
 
-    # Warmup requirement
+    # Warmup requirement (strict integer)
     req_w = max(1, int(expected_warmup))
-    rep_w = res.get("warmup")
-    if rep_w is None or isinstance(rep_w, bool):
-        errs.append(f"{slot}: runner omitted required 'warmup' count (expected >= {req_w})")
-    else:
-        try:
-            if int(rep_w) < req_w:
-                errs.append(f"{slot}: runner reported warmup={rep_w} < required {req_w}")
-        except (TypeError, ValueError):
-            errs.append(f"{slot}: runner reported invalid warmup={rep_w!r}")
+    got_w, w_err = require_strict_int(res.get("warmup"), "warmup", min_val=req_w)
+    if w_err is not None or got_w is None:
+        errs.append(f"{slot}: runner invalid/missing {w_err}")
 
-    # MANDATORY valid positive raw_samples_us; check iteration count; recompute median ONLY from raw samples!
+    # MANDATORY valid positive raw_samples_us; MANDATORY integral iters == len(raw_samples_us); recompute median ONLY from raw samples!
     parsed_s: list[float] = []
     recomputed_med: float | None = None
     raw_s = res.get("raw_samples_us")
@@ -565,20 +635,12 @@ def _validate_slot_identity(
         if len(parsed_s) == len(raw_s):
             recomputed_med = float(statistics.median(parsed_s))
 
-    # Reconcile reported `iters` against actual `len(raw_samples_us)`!
-    if "iters" in res and res["iters"] is not None:
-        rep_iters = res["iters"]
-        if isinstance(rep_iters, bool):
-            errs.append(f"{slot}: invalid boolean iters={rep_iters!r}")
-        else:
-            try:
-                it_i = int(rep_iters)
-                if it_i < 1:
-                    errs.append(f"{slot}: iters={it_i} must be >= 1")
-                elif parsed_s and len(parsed_s) != it_i:
-                    errs.append(f"{slot}: iters={it_i} disagrees with len(raw_samples_us)={len(parsed_s)}")
-            except (TypeError, ValueError):
-                errs.append(f"{slot}: invalid non-integer iters={rep_iters!r}")
+    # MANDATORY exact integer `iters` matching `len(raw_samples_us)`!
+    got_iters, it_err = require_strict_int(res.get("iters"), "iters", min_val=1)
+    if it_err is not None or got_iters is None:
+        errs.append(f"{slot}: runner invalid/missing {it_err}")
+    elif parsed_s and len(parsed_s) != got_iters:
+        errs.append(f"{slot}: iters={got_iters} disagrees with len(raw_samples_us)={len(parsed_s)}")
 
     # Reconcile reported `median_us` (if present) tightly against recomputed raw-sample median!
     if "median_us" in res and res["median_us"] is not None:
@@ -592,7 +654,56 @@ def _validate_slot_identity(
                     f"{slot}: reported median_us={rep_dur} conflicts with recomputed median(raw_samples_us)={recomputed_med:.6f}"
                 )
 
-    return errs, cur_ts, recomputed_med, parsed_s, got_dev
+    # Validate UUID-matched & in-window telemetry when hardware telemetry fields are supplied!
+    telem_block = res.get("telemetry") if isinstance(res.get("telemetry"), dict) else {}
+    has_hw_telem = any(
+        _finite_pos(res.get(tk)) is not None for tk in ("clock_sm_mhz", "power_w", "temp_c")
+    )
+    telem_provenance_ok = False
+    if has_hw_telem:
+        telem_uuid = str(
+            res.get("telemetry_device_uuid") or telem_block.get("device_uuid") or ""
+        ).strip()
+        if not telem_uuid:
+            errs.append(f"{slot}: telemetry omitted required 'telemetry_device_uuid'")
+        elif got_dev_uuid and telem_uuid != got_dev_uuid:
+            errs.append(
+                f"{slot}: telemetry device_uuid={telem_uuid!r} does not match measured runner device_uuid={got_dev_uuid!r}"
+            )
+
+        raw_t_list = res.get("telemetry_timestamps_s")
+        if raw_t_list is None:
+            raw_t_list = telem_block.get("timestamps_s")
+        if raw_t_list is None:
+            single_t = res.get("telemetry_timestamp_s")
+            if single_t is None:
+                single_t = telem_block.get("timestamp_s")
+            if single_t is not None:
+                raw_t_list = [single_t]
+
+        if not isinstance(raw_t_list, list) or len(raw_t_list) == 0:
+            errs.append(f"{slot}: telemetry omitted required in-window 'telemetry_timestamps_s'")
+        else:
+            parsed_t: list[float] = []
+            bad_t = False
+            for tv in raw_t_list:
+                ft = _finite_pos(tv)
+                if ft is None:
+                    errs.append(f"{slot}: telemetry_timestamps_s contains invalid timestamp {tv!r}")
+                    bad_t = True
+                    break
+                parsed_t.append(ft)
+            if not bad_t and m_start is not None and m_end is not None:
+                in_win = [ft for ft in parsed_t if m_start <= ft <= m_end]
+                if not in_win:
+                    errs.append(
+                        f"{slot}: no telemetry sample timestamp in {parsed_t} fell within measured interval "
+                        f"[{m_start:.6f}, {m_end:.6f}]"
+                    )
+                elif telem_uuid and (not got_dev_uuid or telem_uuid == got_dev_uuid):
+                    telem_provenance_ok = True
+
+    return errs, cur_start_s, cur_end_s, cur_ts, recomputed_med, parsed_s, got_dev_sig, telem_provenance_ok
 
 
 def run_pick(
@@ -762,27 +873,54 @@ def run_pick(
     min_flush_bytes = max(128 * 1024 * 1024 + 1, eff_flush_mib * 1024 * 1024)
 
     run_nonce = secrets.token_hex(8)
+    _bench_accepts_nonce = False
+    if bench_fn is not None:
+        try:
+            sig = inspect.signature(bench_fn)
+            _bench_accepts_nonce = "run_nonce" in sig.parameters or any(
+                p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+            )
+        except (TypeError, ValueError):
+            _bench_accepts_nonce = False
 
-    def _default_bench(v: dict[str, Any], slot: str, is_w: bool, fm: int) -> dict[str, Any]:
-        return _subprocess_bench_exec(
-            v, slot, is_w, fm, warmup_iters=max(1, int(warmup)), base_shape=base_shape, run_nonce=run_nonce
-        )
+    def _invoke_bench(v: dict[str, Any], slot: str, is_w: bool, fm: int, s_nonce: str) -> dict[str, Any]:
+        if bench_fn is None:
+            return _subprocess_bench_exec(
+                v, slot, is_w, fm, warmup_iters=max(1, int(warmup)), base_shape=base_shape, run_nonce=s_nonce
+            )
+        prev_env_nonce = os.environ.get("CUDA_XRAY_RUN_NONCE")
+        prev_env_slot = os.environ.get("CUDA_XRAY_SLOT")
+        os.environ["CUDA_XRAY_RUN_NONCE"] = s_nonce
+        os.environ["CUDA_XRAY_SLOT"] = slot
+        try:
+            if _bench_accepts_nonce:
+                return bench_fn(v, slot, is_w, fm, run_nonce=s_nonce)  # type: ignore[call-arg]
+            return bench_fn(v, slot, is_w, fm)
+        finally:
+            if prev_env_nonce is None:
+                os.environ.pop("CUDA_XRAY_RUN_NONCE", None)
+            else:
+                os.environ["CUDA_XRAY_RUN_NONCE"] = prev_env_nonce
+            if prev_env_slot is None:
+                os.environ.pop("CUDA_XRAY_SLOT", None)
+            else:
+                os.environ["CUDA_XRAY_SLOT"] = prev_env_slot
 
-    exec_bench = bench_fn or _default_bench
     by_label = {str(v["label"]): v for v in variants}
     manifest_by_label = {v["label"]: v for v in manifest["variants"]}
     labels = [str(v["label"]) for v in variants]
     base_label = labels[0]
-    expected_dev_name = str(manifest["device"].get("name") or "unknown-device")
     expected_dtype = str(manifest["output_dtype"])
     expected_out_elems = int(manifest["base_output_elements"])
 
-    # 4. Warmup phase (note: external CUDA subprocesses also receive `{warmup}` and `{run_nonce}`)
+    # 4. Warmup phase (every warmup slot gets its own fresh per-slot nonce)
     warmup_runs: list[dict[str, Any]] = []
     for w_idx in range(max(1, int(warmup))):
         for lbl in labels:
-            res = exec_bench(by_label[lbl], f"warmup_{w_idx}_{lbl}", True, eff_flush_mib)
-            warmup_runs.append({"slot": f"warmup_{w_idx}_{lbl}", "variant": lbl, "ok": res.get("ok") is True})
+            w_slot = f"warmup_{w_idx}_{lbl}"
+            w_nonce = f"{run_nonce}:{w_slot}:{secrets.token_hex(4)}"
+            res = _invoke_bench(by_label[lbl], w_slot, True, eff_flush_mib, w_nonce)
+            warmup_runs.append({"slot": w_slot, "variant": lbl, "ok": res.get("ok") is True})
             if res.get("ok") is not True:
                 return {
                     "schema": PICK_SCHEMA,
@@ -793,7 +931,8 @@ def run_pick(
                     "errors": [f"Warmup failed for {lbl}: {res.get('error', 'unknown error')}"],
                 }
 
-    # 5. Timed warm palindromic ABBA rounds with strict per-slot identity, raw-sample-only medians, actual L2, and telemetry
+    # 5. Timed warm palindromic ABBA rounds with per-slot nonce, full device UUID/ordinal identity,
+    #    measurement interval + in-window UUID telemetry, raw-sample-only medians, and actual L2 verification
     schedule = build_palindromic_schedule(labels, rounds)
     execution_order: list[str] = []
     raw_samples: list[dict[str, Any]] = []
@@ -801,11 +940,23 @@ def run_pick(
     base_within_drifts: list[float] = []
     base_all_slots: list[float] = []
     observed_l2_bytes_list: list[int] = []
-    observed_bench_device: str | None = (
-        str(receipt_obj["observed_device_name"]).strip()
-        if receipt_obj.get("observed_device_name")
-        else None
-    )
+
+    observed_dev_sig: tuple[str, int, str] | None = None
+    if (
+        receipt_obj.get("observed_device_name")
+        and receipt_obj.get("observed_device_index") is not None
+        and receipt_obj.get("observed_device_uuid")
+    ):
+        r_idx_i, r_idx_err = require_strict_int(receipt_obj.get("observed_device_index"), "receipt.observed_device_index", min_val=0)
+        if r_idx_err is None and r_idx_i is not None:
+            observed_dev_sig = (
+                str(receipt_obj["observed_device_name"]).strip(),
+                r_idx_i,
+                str(receipt_obj["observed_device_uuid"]).strip(),
+            )
+
+    prev_start_s: float | None = None
+    prev_end_s: float | None = None
     prev_timestamp: float | None = None
     req_warmup = max(1, int(warmup))
 
@@ -813,30 +964,45 @@ def run_pick(
         round_vals: dict[str, list[float]] = {lbl: [] for lbl in labels}
         for s_idx, lbl in enumerate(seq):
             slot = f"r{r_idx}_s{s_idx}_{lbl}"
+            slot_nonce = f"{run_nonce}:{slot}:{secrets.token_hex(6)}"
             execution_order.append(lbl)
-            res = exec_bench(by_label[lbl], slot, False, eff_flush_mib)
+            res = _invoke_bench(by_label[lbl], slot, False, eff_flush_mib, slot_nonce)
             if telemetry_fn is not None:
                 telem = telemetry_fn(slot) or {}
-                for tk in ("clock_sm_mhz", "clock_mem_mhz", "power_w", "temp_c"):
+                for tk in (
+                    "clock_sm_mhz", "clock_mem_mhz", "power_w", "temp_c",
+                    "telemetry_device_uuid", "telemetry_timestamps_s", "telemetry_timestamp_s", "telemetry",
+                ):
                     if res.get(tk) is None and telem.get(tk) is not None:
                         res[tk] = telem[tk]
 
-            slot_errs, prev_timestamp, recomputed_med, parsed_raw_samples, got_dev = _validate_slot_identity(
+            (
+                slot_errs,
+                prev_start_s,
+                prev_end_s,
+                prev_timestamp,
+                recomputed_med,
+                parsed_raw_samples,
+                got_dev_sig,
+                telem_prov_ok,
+            ) = _validate_slot_identity(
                 res,
                 expected_label=lbl,
                 expected_fn=manifest_by_label[lbl]["function_name"],
                 expected_sm=norm_sm,
-                expected_device_name=expected_dev_name,
-                observed_device_name=observed_bench_device,
+                expected_device=manifest["device"],
+                observed_device_sig=observed_dev_sig,
                 expected_base_shape=base_shape,
                 expected_dtype=expected_dtype,
                 expected_output_elements=expected_out_elems,
                 expected_warmup=req_warmup,
                 slot=slot,
-                run_nonce=run_nonce,
+                slot_nonce=slot_nonce,
+                prev_start_s=prev_start_s,
+                prev_end_s=prev_end_s,
                 prev_timestamp=prev_timestamp,
             )
-            if slot_errs or recomputed_med is None:
+            if slot_errs or recomputed_med is None or got_dev_sig is None:
                 return {
                     "schema": PICK_SCHEMA,
                     "ok": False,
@@ -848,17 +1014,12 @@ def run_pick(
                     "raw_samples": raw_samples,
                     "errors": slot_errs or [f"{slot}: unable to recompute median from raw_samples_us"],
                 }
-            if observed_bench_device is None and got_dev:
-                observed_bench_device = got_dev
+            if observed_dev_sig is None:
+                observed_dev_sig = got_dev_sig
 
-            # STRICTLY REQUIRE actual runner-reported positive L2 cache size (NEVER fall back to spec L2!)
-            rep_l2_raw = res.get("l2_cache_bytes")
-            rep_l2_f = _finite_pos(rep_l2_raw)
-            if rep_l2_f is None and res.get("l2_cache_mib") is not None:
-                mib_f = _finite_pos(res.get("l2_cache_mib"))
-                if mib_f is not None:
-                    rep_l2_f = mib_f * 1024.0 * 1024.0
-            if rep_l2_f is None:
+            # STRICTLY REQUIRE exact integral runner-reported positive L2 cache size (NEVER fall back to spec L2!)
+            rep_l2_b, l2_err = require_strict_int(res.get("l2_cache_bytes"), "l2_cache_bytes", min_val=1)
+            if l2_err is not None or rep_l2_b is None:
                 return {
                     "schema": PICK_SCHEMA,
                     "ok": False,
@@ -869,10 +1030,9 @@ def run_pick(
                     "execution_order": execution_order,
                     "raw_samples": raw_samples,
                     "errors": [
-                        f"Timed run {slot} omitted required measured l2_cache_bytes; cannot verify cold-L2 eviction."
+                        f"Timed run {slot} invalid/omitted required measured {l2_err or 'l2_cache_bytes'}; cannot verify cold-L2 eviction."
                     ],
                 }
-            rep_l2_b = int(round(rep_l2_f))
             if observed_l2_bytes_list and rep_l2_b != observed_l2_bytes_list[0]:
                 return {
                     "schema": PICK_SCHEMA,
@@ -892,9 +1052,8 @@ def run_pick(
             max_observed_l2_bytes = max(observed_l2_bytes_list)
             required_bytes_now = max(min_flush_bytes, max_observed_l2_bytes + 1)
 
-            flushed_f = _finite_pos(res.get("l2_flushed_bytes"))
-            flushed = int(round(flushed_f)) if flushed_f is not None else 0
-            if flushed < required_bytes_now:
+            flushed, fl_err = require_strict_int(res.get("l2_flushed_bytes"), "l2_flushed_bytes", min_val=1)
+            if fl_err is not None or flushed is None or flushed < required_bytes_now:
                 return {
                     "schema": PICK_SCHEMA,
                     "ok": False,
@@ -905,8 +1064,8 @@ def run_pick(
                     "execution_order": execution_order,
                     "raw_samples": raw_samples,
                     "errors": [
-                        f"Timed run {slot} reported l2_flushed_bytes={flushed} < required {required_bytes_now} B "
-                        f"(must exceed both 128 MiB and actual device L2 {max_observed_l2_bytes} B)."
+                        f"Timed run {slot} reported l2_flushed_bytes={res.get('l2_flushed_bytes')!r} < required {required_bytes_now} B "
+                        f"(must be an exact integer exceeding both 128 MiB and actual device L2 {max_observed_l2_bytes} B)."
                     ],
                 }
 
@@ -918,14 +1077,21 @@ def run_pick(
             raw_samples.append({
                 "round": r_idx,
                 "slot": slot,
+                "run_nonce": slot_nonce,
                 "variant": lbl,
-                "device": got_dev,
+                "device": got_dev_sig[0],
+                "device_index": got_dev_sig[1],
+                "device_uuid": got_dev_sig[2],
+                "measurement_start_s": prev_start_s,
+                "measurement_end_s": prev_end_s,
+                "telemetry_provenance_ok": telem_prov_ok,
                 "median_us": dur,
                 "recomputed_median_us": dur,
                 "reported_median_us": _finite_pos(res.get("median_us")),
                 "l2_cache_bytes": rep_l2_b,
                 "l2_flushed_bytes": flushed,
                 "warmup": int(res["warmup"]),
+                "iters": int(res["iters"]),
                 "clock_sm_mhz": _finite_pos(res.get("clock_sm_mhz")),
                 "clock_mem_mhz": _finite_pos(res.get("clock_mem_mhz")),
                 "power_w": _finite_pos(res.get("power_w")),
@@ -995,18 +1161,8 @@ def run_pick(
         cand_pvals[lbl] = float(st["p_value"])
 
     holm = holm_bonferroni_adjust(cand_pvals, alpha=alpha)
-    winner_label = base_label
-    winner_stats: dict[str, Any] = {
-        "ok": True,
-        "speedup_ratio": 1.0,
-        "speedup_pct": 0.0,
-        "geom_speedup_pct": 0.0,
-        "ci_low_pct": 0.0,
-        "ci_high_pct": 0.0,
-        "p_value": 1.0,
-        "holm_adjusted_p_value": 1.0,
-        "statistically_significant": False,
-    }
+    winner_label: str | None = None
+    winner_stats: dict[str, Any] | None = None
     best_speedup = 0.0
 
     for lbl in labels[1:]:
@@ -1020,7 +1176,7 @@ def run_pick(
             winner_label = lbl
             winner_stats = st
 
-    # 8. Re-verify receipt & on-disk artifacts RIGHT BEFORE saving cache (TOCTOU guard!)
+    # 8. Re-verify receipt & on-disk artifacts RIGHT BEFORE finalizing decision or saving cache (TOCTOU guard!)
     re_ok, re_errs = verify_diff_receipt(receipt_obj, spec=spec, device=device, require_pick_eligible=True)
     if not re_ok:
         return {
@@ -1032,16 +1188,61 @@ def run_pick(
             "errors": ["Pre-save re-verification failed: " + "; ".join(re_errs)],
         }
 
+    # Explicit NO_WINNER on tied, near-tied, or inconclusive evidence: NEVER default to baseline and NEVER write/overwrite cache!
+    if winner_label is None or winner_stats is None:
+        return {
+            "schema": PICK_SCHEMA,
+            "ok": True,
+            "status": "NO_WINNER",
+            "winner_selected": False,
+            "cache_written": False,
+            "reason": (
+                "No candidate achieved a statistically significant speedup over baseline "
+                f"(min_speedup_pct={min_speedup_pct}, alpha={alpha}); no winner selected and cache preserved unchanged."
+            ),
+            "spec_id": spec_id,
+            "sm_arch": norm_sm,
+            "device": manifest["device"],
+            "observed_device_name": observed_dev_sig[0] if observed_dev_sig else None,
+            "observed_device_index": observed_dev_sig[1] if observed_dev_sig else None,
+            "observed_device_uuid": observed_dev_sig[2] if observed_dev_sig else None,
+            "base_shape": base_shape,
+            "workload_digest": workload_digest,
+            "shapes_digest": receipt_obj["shapes_digest"],
+            "manifest_sha256": manifest_sha256,
+            "diff_receipt_sha256": receipt_obj["receipt_sha256"],
+            "diff_receipt_digest": receipt_obj["receipt_sha256"],
+            "l2_flush_mib": eff_flush_mib,
+            "actual_l2_bytes_observed": max_observed_l2_bytes,
+            "cold_l2_verified": True,
+            "warmup_count": len(warmup_runs),
+            "rounds": len(schedule),
+            "execution_order": execution_order,
+            "raw_samples": raw_samples,
+            "drift": drift,
+            "per_round_variant_us": {k: [round(x, 4) for x in v] for k, v in per_round_variant_us.items()},
+            "comparisons": comparisons,
+            "winner_label": None,
+            "winner_binary_sha256": None,
+            "winner_stats": None,
+            "cache_path": None,
+        }
+
     winner_sha = manifest_by_label[winner_label]["binary_sha256"]
     eff_cached_dev = dict(manifest["device"])
-    if observed_bench_device and (not eff_cached_dev.get("name") or eff_cached_dev.get("name") == "unknown-device"):
-        eff_cached_dev["name"] = observed_bench_device
+    if observed_dev_sig is not None:
+        if not eff_cached_dev.get("name") or eff_cached_dev.get("name") == "unknown-device":
+            eff_cached_dev["name"] = observed_dev_sig[0]
+        eff_cached_dev.setdefault("device_index", observed_dev_sig[1])
+        eff_cached_dev.setdefault("device_uuid", observed_dev_sig[2])
     cache_entry = {
         "schema": PICK_SCHEMA,
         "spec_id": spec_id,
         "sm_arch": norm_sm,
         "device": eff_cached_dev,
-        "observed_device_name": observed_bench_device,
+        "observed_device_name": observed_dev_sig[0] if observed_dev_sig else None,
+        "observed_device_index": observed_dev_sig[1] if observed_dev_sig else None,
+        "observed_device_uuid": observed_dev_sig[2] if observed_dev_sig else None,
         "toolchain": manifest.get("toolchain") or variants[0].get("toolchain"),
         "base_shape": base_shape,
         "base_output_elements": expected_out_elems,
@@ -1082,9 +1283,14 @@ def run_pick(
         "schema": PICK_SCHEMA,
         "ok": True,
         "status": "PICKED",
+        "winner_selected": True,
+        "cache_written": bool(saved_path),
         "spec_id": spec_id,
         "sm_arch": norm_sm,
         "device": manifest["device"],
+        "observed_device_name": observed_dev_sig[0] if observed_dev_sig else None,
+        "observed_device_index": observed_dev_sig[1] if observed_dev_sig else None,
+        "observed_device_uuid": observed_dev_sig[2] if observed_dev_sig else None,
         "base_shape": base_shape,
         "workload_digest": workload_digest,
         "shapes_digest": receipt_obj["shapes_digest"],

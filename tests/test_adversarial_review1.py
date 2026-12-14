@@ -239,16 +239,33 @@ class TestP0_3_TimingIntegrityAndDrift(unittest.TestCase):
             self.assertFalse(cache.exists())
 
             # 2. Matching identity, but runner reports 256 MiB L2 while only flushing 160 MiB -> REFUSED_L2_FLUSH_UNVERIFIED
-            def underflush_runner(v, slot, warm, mib):
-                med = 100.0 if v["label"] == "A" else 80.0
-                return dict(
+            ts_ctr = [1000.0]
+
+            def _base_slot(v, slot, med, l2_b, flush_b, *, with_telem=True, run_nonce=None):
+                ts_ctr[0] += 1.0
+                t0, t1 = ts_ctr[0], ts_ctr[0] + 0.5
+                d = dict(
                     ok=True, mode="bench", dtype="f32", output_elements=4096,
                     median_us=med, raw_samples_us=[med, med, med], iters=3,
-                    l2_flushed_bytes=160 << 20, l2_cache_bytes=256 << 20,
-                    sm_arch="sm_120a", device="NVIDIA GeForce RTX 5090", variant=v["label"], n=4096,
+                    l2_flushed_bytes=flush_b, l2_cache_bytes=l2_b,
+                    sm_arch="sm_120a", device="NVIDIA GeForce RTX 5090", device_index=0,
+                    device_uuid="GPU-11111111-2222-3333-4444-555555555555",
+                    variant=v["label"], n=4096,
                     slot=slot, warmup=2,
-                    clock_sm_mhz=2500.0, power_w=300.0, temp_c=60.0,
+                    run_nonce=run_nonce or os.environ.get("CUDA_XRAY_RUN_NONCE", ""),
+                    measurement_start_s=t0, measurement_end_s=t1, timestamp=t1,
                 )
+                if with_telem:
+                    d.update(
+                        telemetry_device_uuid="GPU-11111111-2222-3333-4444-555555555555",
+                        telemetry_timestamps_s=[t0 + 0.25],
+                        clock_sm_mhz=2500.0, power_w=300.0, temp_c=60.0,
+                    )
+                return d
+
+            def underflush_runner(v, slot, warm, mib):
+                med = 100.0 if v["label"] == "A" else 80.0
+                return _base_slot(v, slot, med, 256 << 20, 160 << 20)
 
             r_l2 = run_pick(spec, diff_receipt=receipt, l2_flush_mib=160, bench_fn=underflush_runner, cache_path=cache)
             self.assertFalse(r_l2["ok"])
@@ -258,13 +275,7 @@ class TestP0_3_TimingIntegrityAndDrift(unittest.TestCase):
             # 3. Missing hardware telemetry (null clock/power/temp) -> REFUSED_MISSING_TELEMETRY
             def no_telem_runner(v, slot, warm, mib):
                 med = 100.0 if v["label"] == "A" else 80.0
-                return dict(
-                    ok=True, mode="bench", dtype="f32", output_elements=4096,
-                    median_us=med, raw_samples_us=[med, med, med], iters=3,
-                    l2_flushed_bytes=mib << 20, l2_cache_bytes=96 << 20,
-                    sm_arch="sm_120a", device="NVIDIA GeForce RTX 5090", variant=v["label"], n=4096,
-                    slot=slot, warmup=2,
-                )
+                return _base_slot(v, slot, med, 96 << 20, mib << 20, with_telem=False)
 
             r_nt = run_pick(spec, diff_receipt=receipt, l2_flush_mib=192, bench_fn=no_telem_runner, cache_path=cache)
             self.assertFalse(r_nt["ok"])
@@ -276,14 +287,7 @@ class TestP0_3_TimingIntegrityAndDrift(unittest.TestCase):
 
             def step_runner(v, slot, warm, mib):
                 dur = 100.0 if warm else (next(a_times) if v["label"] == "A" else 80.0)
-                return dict(
-                    ok=True, mode="bench", dtype="f32", output_elements=4096,
-                    median_us=dur, raw_samples_us=[dur, dur, dur], iters=3,
-                    l2_flushed_bytes=mib << 20, l2_cache_bytes=96 << 20,
-                    sm_arch="sm_120a", device="NVIDIA GeForce RTX 5090", variant=v["label"], n=4096,
-                    slot=slot, warmup=2,
-                    clock_sm_mhz=2500.0, power_w=300.0, temp_c=60.0,
-                )
+                return _base_slot(v, slot, dur, 96 << 20, mib << 20)
 
             r_step = run_pick(spec, diff_receipt=receipt, rounds=3, l2_flush_mib=192, bench_fn=step_runner, cache_path=cache)
             self.assertFalse(r_step["ok"])

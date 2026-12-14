@@ -51,19 +51,31 @@ def _write_cli_runner(
     bench_mode: str = "bench",
     device_a: str = "lab-gpu0",
     device_b: str = "lab-gpu0",
+    device_index_a: int = 0,
+    device_index_b: int = 0,
+    device_uuid_a: str = "GPU-aaaa0000-0000-0000-0000-000000000000",
+    device_uuid_b: str = "GPU-aaaa0000-0000-0000-0000-000000000000",
     omit_slot: bool = False,
     omit_raw: bool = False,
-    iters_override: int | None = None,
+    omit_nonce: bool = False,
+    omit_interval: bool = False,
+    iters_override: object = None,
+    omit_iters: bool = False,
     fixed_ts: float | None = None,
     bad_nonce: str | None = None,
+    telem_uuid_override: str | None = None,
+    telem_offset_s: float = 0.0,
 ) -> Path:
     code = f"""#!{sys.executable}
-import json, statistics, struct, sys, time
+import json, os, statistics, struct, sys, time
 from pathlib import Path
 
 mode = sys.argv[1]
 var = sys.argv[2]
-dev = {device_a!r} if var in ("A", "base") else {device_b!r}
+is_a = var in ("A", "base")
+dev = {device_a!r} if is_a else {device_b!r}
+dev_idx = {device_index_a!r} if is_a else {device_index_b!r}
+dev_uuid = {device_uuid_a!r} if is_a else {device_uuid_b!r}
 
 if mode == "diff":
     n = int(sys.argv[3])
@@ -87,6 +99,8 @@ if mode == "diff":
         "variant": var,
         "sm_arch": "sm_120",
         "device": dev,
+        "device_index": dev_idx,
+        "device_uuid": dev_uuid,
         "dtype": "f32",
         "output_elements": elems,
         "output_bytes": len(payload),
@@ -98,38 +112,49 @@ elif mode == "bench":
     mib = int(sys.argv[4])
     warm = int(sys.argv[5])
     slot = sys.argv[6]
-    nonce = sys.argv[7] if len(sys.argv) > 7 else ""
-    samples = {list(a_samples)!r} if var in ("A", "base") else {list(b_samples)!r}
-    rep_med = ({a_reported_med!r} if var in ("A", "base") else {b_reported_med!r})
+    nonce = sys.argv[7] if len(sys.argv) > 7 else os.environ.get("CUDA_XRAY_RUN_NONCE", "")
+    samples = {list(a_samples)!r} if is_a else {list(b_samples)!r}
+    rep_med = ({a_reported_med!r} if is_a else {b_reported_med!r})
     if rep_med is None:
         rep_med = float(statistics.median(samples))
     out_el = {bench_out_override!r} if {bench_out_override is not None!r} else n
+    t0 = {fixed_ts!r} if {fixed_ts is not None!r} else time.time()
+    time.sleep(0.002)
+    t1 = {fixed_ts!r} if {fixed_ts is not None!r} else time.time()
+    t_mid = (t0 + t1) / 2.0 + {telem_offset_s!r}
     rec = {{
         "ok": True,
         "mode": {bench_mode!r},
         "variant": var,
         "sm_arch": "sm_120",
         "device": dev,
+        "device_index": dev_idx,
+        "device_uuid": dev_uuid,
         "dtype": {bench_dtype!r},
         "n": n,
         "output_elements": out_el,
         "warmup": warm,
-        "iters": {iters_override!r} if {iters_override is not None!r} else len(samples),
         "median_us": rep_med,
-        "timestamp": {fixed_ts!r} if {fixed_ts is not None!r} else time.time(),
         "l2_cache_bytes": 96 << 20,
         "l2_flushed_bytes": mib << 20,
+        "telemetry_device_uuid": {telem_uuid_override!r} if {telem_uuid_override is not None!r} else dev_uuid,
+        "telemetry_timestamps_s": [t_mid],
         "clock_sm_mhz": 2100.0,
         "power_w": 300.0,
         "temp_c": 55.0,
     }}
+    if not {omit_iters!r}:
+        rec["iters"] = {iters_override!r} if {iters_override is not None!r} else len(samples)
+    if not {omit_interval!r}:
+        rec["measurement_start_s"] = t0
+        rec["measurement_end_s"] = t1
+        rec["timestamp"] = t1
     if not {omit_slot!r}:
         rec["slot"] = slot
     if not {omit_raw!r}:
         rec["raw_samples_us"] = samples
-    if nonce:
+    if not {omit_nonce!r} and nonce:
         rec["run_nonce"] = {bad_nonce!r} if {bad_nonce is not None!r} else nonce
-    time.sleep(0.002)
     print(json.dumps(rec))
 """
     path.write_text(code, encoding="utf-8")
@@ -207,7 +232,7 @@ class TestRecheck2_P0_3_TiedRawSamplesAndFreshnessCLI(unittest.TestCase):
             self.assertIsNone(out_bias.get("winner_label"))
             self.assertFalse(cache_p.exists())
 
-            # 2. Tied valid raw=[100,100,100] with honest median=100.0 -> B is NEVER selected as winner!
+            # 2. Tied valid raw=[100,100,100] with honest median=100.0 -> explicit NO_WINNER, NO cache write!
             tie_runner = _write_cli_runner(
                 tmp / "tie_runner.py",
                 a_samples=[100.0, 100.0, 100.0],
@@ -215,9 +240,14 @@ class TestRecheck2_P0_3_TiedRawSamplesAndFreshnessCLI(unittest.TestCase):
             )
             spec_tie = _make_spec(tmp, tie_runner)
             rec_tie = run_diff_test(spec_tie)
-            pk_tie = run_pick(spec_tie, diff_receipt=rec_tie, rounds=3, warmup=2, l2_flush_mib=160, write_cache=False)
+            c_tie = tmp / "cache_tie.json"
+            pk_tie = run_pick(spec_tie, diff_receipt=rec_tie, rounds=3, warmup=2, l2_flush_mib=160, cache_path=c_tie)
             self.assertTrue(pk_tie["ok"], pk_tie)
-            self.assertEqual(pk_tie["winner_label"], "A")
+            self.assertEqual(pk_tie["status"], "NO_WINNER")
+            self.assertFalse(pk_tie["winner_selected"])
+            self.assertIsNone(pk_tie["winner_label"])
+            self.assertFalse(pk_tie["cache_written"])
+            self.assertFalse(c_tie.exists())
             self.assertFalse(pk_tie["comparisons"]["B"]["statistically_significant"])
 
             # 3. Missing slot, missing raw_samples, contradictory iters, repeated timestamp=1, wrong run_nonce -> ALL refused!
@@ -358,27 +388,31 @@ class TestRecheck2_P0_4_LosslessCppKernelAttribution(unittest.TestCase):
         self.assertNotEqual(canonical_kernel_id("one::reduce<float>"), canonical_kernel_id("two::reduce<int>"))
         self.assertNotEqual(canonical_kernel_id("foo<int>"), canonical_kernel_id("foo<double>"))
         self.assertNotEqual(canonical_kernel_id("b"), canonical_kernel_id("B"))
-        self.assertEqual(canonical_kernel_id("void one::reduce<float>(float*, int)"), "one::reduce<float>")
+        self.assertEqual(canonical_kernel_id("void one::reduce<float>(float*, int)"), "one::reduce<float>(float*,int)")
+        self.assertEqual(canonical_kernel_id("_ZN3one6reduceIfEEvPT_i"), "one::reduce<float>(float*,int)")
 
         with tempfile.TemporaryDirectory() as td:
             wm = Path(td) / "wm.json"
             hdr = "ID,Kernel Name,Metric Name,Metric Unit,Metric Value\n"
 
-            # Invalid cross-namespace, cross-template, and wrong-case attributions MUST BLOCK!
+            # Invalid cross-namespace, cross-template, cross-overload, and wrong-case attributions MUST BLOCK!
             for row_k, req_k in (
                 ("one::reduce<float>", "two::reduce<int>"),
                 ("foo<int>", "foo<double>"),
                 ("b", "B"),
                 ("one::reduce<float>", "reduce"),
+                ("_Z3fooPi", "_Z3fooPf"),
+                ("void foo(float*)", "foo(int*)"),
             ):
                 ncu = parse_ncu_csv(f"{hdr}0,{row_k},sm__throughput.avg.pct_of_peak_sustained_elapsed,%,30\n")
                 d = build_dossier(kernel_name=req_k, profile={"ok": True, "kernel_metrics": ncu}, world_model_path=wm)
                 self.assertFalse(d["ok"], f"{row_k} must NOT authorize {req_k}!")
                 self.assertEqual(d["gate"]["status"], "BLOCK_MISSING_EVIDENCE")
 
-            # Valid controls: exact qualified template, exact case, and parameter-list stripping on same qualified template PASS!
+            # Valid controls: exact qualified overload, proven mangled<->demangled equivalence, exact template, exact case PASS!
             for row_k, req_k in (
-                ("void one::reduce<float>(float*, int)", "one::reduce<float>"),
+                ("void one::reduce<float>(float*, int)", "_ZN3one6reduceIfEEvPT_i"),
+                ("void one::reduce<float>(float*, int)", "one::reduce<float>(float*, int)"),
                 ("foo<int>", "foo<int>"),
                 ("B", "B"),
             ):
@@ -492,13 +526,13 @@ class TestRecheck2_P1_3_P1_5_P1_6_P1_7_PartialClosures(unittest.TestCase):
             self.assertTrue(
                 replay_capture(cap, replay_cmd_template=["echo", '{"ok":true,"kernel":"foo","shape_id":"{shape_id}"}'])["ok"]
             )
-            # Valid 2: complete equivalent geometry + all semantic shapes -> PASSES!
+            # Valid 2: complete equivalent geometry (including shared_mem_bytes) + all semantic shapes -> PASSES!
             self.assertTrue(
                 replay_capture(
                     cap,
                     replay_cmd_template=[
                         "echo",
-                        '{"ok":true,"kernel":"foo","grid":[1,1,1],"block":[256,1,1],"shapes":{"M":5,"N":37,"K":19}}',
+                        '{"ok":true,"kernel":"foo","grid":[1,1,1],"block":[256,1,1],"shared_mem_bytes":0,"shapes":{"M":5,"N":37,"K":19}}',
                     ],
                 )["ok"]
             )
@@ -580,15 +614,19 @@ class TestRecheck2_P2_SimulatedReadmeWorkflow(unittest.TestCase):
         self.assertEqual(len(readme_spec["inputs"]), 2)
         self.assertIn("--n", readme_spec["variants"][0]["diff_cmd"])
         self.assertIn("--device", readme_spec["variants"][0]["bench_cmd"])
-        self.assertIn("nvidia-smi\", \"-i\", dev_id", readme_text)
+        self.assertIn("CUDA_VISIBLE_DEVICES", readme_text)
+        m_py = re.search(r"```python\s*(# bench_adapter\.py.*?)```", readme_text, re.DOTALL)
+        self.assertIsNotNone(m_py, "README.md must contain the bench_adapter.py code block")
+        readme_adapter_code = m_py.group(1)
 
         with tempfile.TemporaryDirectory() as td:
             tmp = Path(td)
+            sim_uuid = "GPU-5090aaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
             # Host-simulated CPU runner implementing the exact README CLI flags & AXPY math (fast N=4096)
             sim_runner = tmp / "cuda_xray_runner"
             sim_runner.write_text(
                 f"""#!{sys.executable}
-import json, statistics, struct, sys, time
+import json, os, statistics, struct, sys, time
 from pathlib import Path
 
 args = sys.argv[1:]
@@ -599,6 +637,7 @@ mode = _get("--mode")
 var = _get("--variant")
 dev_id = int(_get("--device", "0"))
 n = int(_get("--n"))
+dev_uuid = {sim_uuid!r}
 
 if mode == "diff":
     in_a = Path(_get("--input-a"))
@@ -615,6 +654,7 @@ if mode == "diff":
     out_f.write_bytes(bytes(g))
     print(json.dumps({{
         "ok": True, "mode": "diff", "variant": var, "device": "NVIDIA GeForce RTX 5090",
+        "device_index": dev_id, "device_uuid": dev_uuid,
         "sm_arch": "sm_120", "dtype": "f32", "n": n, "elements": n, "output_elements": n,
         "output_bytes": n * 4, "canary_bytes": cbytes, "inputs_immutable": True,
     }}))
@@ -622,14 +662,18 @@ elif mode == "bench":
     warm = int(_get("--warmup", "2"))
     mib = int(_get("--l2-flush-mib", "192"))
     slot = _get("--slot", "")
-    nonce = _get("--run-nonce", "")
-    time.sleep(0.01)  # simulate work interval so in-interval telemetry sampler collects samples
+    nonce = _get("--run-nonce", "") or os.environ.get("CUDA_XRAY_RUN_NONCE", "")
+    t0 = time.time()
+    time.sleep(0.03)  # active measured interval so in-window telemetry sampler captures samples
+    t1 = time.time()
     samples = [100.0, 100.2, 99.8] if var == "base" else [72.0, 72.1, 71.9]
     print(json.dumps({{
         "ok": True, "mode": "bench", "variant": var, "device": "NVIDIA GeForce RTX 5090",
-        "device_index": dev_id, "sm_arch": "sm_120", "dtype": "f32", "n": n, "output_elements": n,
-        "warmup": warm, "iters": len(samples), "median_us": statistics.median(samples),
-        "raw_samples_us": samples, "slot": slot, "run_nonce": nonce, "timestamp": time.time(),
+        "device_index": dev_id, "device_uuid": dev_uuid, "sm_arch": "sm_120", "dtype": "f32",
+        "n": n, "output_elements": n, "warmup": warm, "iters": len(samples),
+        "median_us": statistics.median(samples), "raw_samples_us": samples,
+        "slot": slot, "run_nonce": nonce,
+        "measurement_start_s": t0, "measurement_end_s": t1, "timestamp": t1,
         "l2_cache_bytes": 96 << 20, "l2_flushed_bytes": mib << 20,
     }}))
 """,
@@ -637,33 +681,19 @@ elif mode == "bench":
             )
             sim_runner.chmod(sim_runner.stat().st_mode | stat.S_IXUSR)
 
-            # In-interval target-GPU telemetry adapter matching README.md pattern (CPU-only mock nvidia-smi)
+            # Use the EXACT README.md bench_adapter.py code against a CPU-only fake nvidia-smi on PATH!
+            fake_bin = tmp / "fakebin"
+            fake_bin.mkdir()
+            fake_smi = fake_bin / "nvidia-smi"
+            fake_smi.write_text(
+                f"#!{sys.executable}\nimport sys\nprint('{sim_uuid}, 2520, 310.0, 62')\n",
+                encoding="utf-8",
+            )
+            fake_smi.chmod(fake_smi.stat().st_mode | stat.S_IXUSR)
+
             sim_adapter = tmp / "bench_adapter.py"
             sim_adapter.write_text(
-                f"""import json, statistics, subprocess, sys, threading
-args = sys.argv[1:]
-dev_id = args[args.index("--device") + 1] if "--device" in args else "0"
-samples = []
-stop = threading.Event()
-def _poll():
-    while not stop.is_set():
-        samples.append((2520.0, 310.0, 62.0, dev_id))
-        stop.wait(0.002)
-th = threading.Thread(target=_poll, daemon=True)
-th.start()
-try:
-    out = json.loads(subprocess.check_output([{str(sim_runner)!r}, "--mode", "bench", *args], text=True))
-finally:
-    stop.set()
-    th.join(timeout=2.0)
-assert samples and str(out.get("device_index")) == str(dev_id)
-out.update(
-    clock_sm_mhz=statistics.median(s[0] for s in samples),
-    power_w=statistics.median(s[1] for s in samples),
-    temp_c=max(s[2] for s in samples),
-)
-print(json.dumps(out))
-""",
+                readme_adapter_code.replace("./cuda_xray_runner", str(sim_runner)),
                 encoding="utf-8",
             )
 
@@ -682,15 +712,19 @@ print(json.dumps(out))
             cache_p = tmp / "pick.json"
             spec_p.write_text(json.dumps(spec), encoding="utf-8")
 
+            env_sim = os.environ.copy()
+            env_sim["PATH"] = f"{fake_bin}:{env_sim.get('PATH', '')}"
+            env_sim["CUDA_VISIBLE_DEVICES"] = ""
+
             # 1. CLI diff-test
-            p1 = subprocess.run([str(WRAPPER), "diff-test", "--spec", str(spec_p), "--out", str(rec_p)], capture_output=True, text=True, check=False)
+            p1 = subprocess.run([str(WRAPPER), "diff-test", "--spec", str(spec_p), "--out", str(rec_p)], capture_output=True, text=True, check=False, env=env_sim)
             self.assertEqual(p1.returncode, 0, p1.stdout + p1.stderr)
             self.assertTrue(json.loads(p1.stdout)["eligible_for_pick"])
 
             # 2. CLI pick (3 ABBA rounds)
             p2 = subprocess.run(
                 [str(WRAPPER), "pick", "--spec", str(spec_p), "--diff-receipt", str(rec_p), "--rounds", "3", "--warmup", "2", "--l2-flush-mib", "192", "--cache", str(cache_p)],
-                capture_output=True, text=True, check=False,
+                capture_output=True, text=True, check=False, env=env_sim,
             )
             self.assertEqual(p2.returncode, 0, p2.stdout + p2.stderr)
             pk = json.loads(p2.stdout)
@@ -706,7 +740,7 @@ print(json.dumps(out))
                     "--expected-sha256", pk["winner_binary_sha256"],
                     "--cache", str(cache_p),
                 ],
-                capture_output=True, text=True, check=False,
+                capture_output=True, text=True, check=False, env=env_sim,
             )
             self.assertEqual(p3.returncode, 0, p3.stdout + p3.stderr)
             rp = json.loads(p3.stdout)

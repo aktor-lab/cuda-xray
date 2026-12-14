@@ -147,14 +147,16 @@ class TestCaptureAndReplay(unittest.TestCase):
                 "args = sys.argv[1:]\n"
                 "def _arg(flag): return args[args.index(flag) + 1] if flag in args else None\n"
                 "print(json.dumps({'ok': True, 'kernel': _arg('--kernel'), 'grid': _arg('--grid'), "
-                "'block': _arg('--block'), 'M': _arg('--m'), 'N': _arg('--n'), 'K': _arg('--k'), 'args': args}))\n",
+                "'block': _arg('--block'), 'shared_mem_bytes': int(_arg('--smem')), "
+                "'M': int(_arg('--m')), 'N': int(_arg('--n')), 'K': int(_arg('--k')), 'args': args}))\n",
                 encoding="utf-8",
             )
             rep = replay_capture(
                 cap_json,
                 replay_cmd_template=[
                     sys.executable, str(fake_replayer),
-                    "--kernel", "{kernel}", "--grid", "{grid}", "--block", "{block}", "--m", "{M}", "--n", "{N}", "--k", "{K}",
+                    "--kernel", "{kernel}", "--grid", "{grid}", "--block", "{block}",
+                    "--smem", "{shared_mem_bytes}", "--m", "{M}", "--n", "{N}", "--k", "{K}",
                 ],
             )
             self.assertTrue(rep["ok"])

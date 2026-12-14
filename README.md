@@ -9,8 +9,8 @@ Concept, workflow architecture, and MIT license adapted from and crediting [Meta
 ## Premise & Priors
 
 1. **Source text does not predict CUDA occupancy or speed.** Registers allocate in 256-register warp chunks across 4 SM sub-partitions; shared memory allocates in 128-byte blocks against a 100 KiB SM pool after adding NVIDIA's **1,024 B runtime SMEM reservation per CTA** (aligned with CUDA 13.1 `cuda_occupancy.h`); on CC 12.x (`sm_120`/`sm_121`), hardware barrier allocation (`EIATTR_NUM_BARRIERS`, capped by `24 / barriers_used`) also limits active CTAs per SM.
-2. **Never authorize a benchmark or cache entry on stale or incomplete evidence.** Modern Ada and Blackwell GPUs carry large L2 caches and dynamic boost clocks. `pick` requires a verified, bitwise-equal `diff-test` receipt bound via an unkeyed SHA-256 canonical manifest (stale-edit detection for honest local workflows, not cryptographic anti-tamper against a hostile local actor) to the exact on-disk binaries, POSIX `PATH`-resolved `argv[0]` executables, literal and shape-expanded invoked scripts, ordered variant roles, exact timed workload (`base_shape`, `dtype`, `base_output_elements`), consistent device identity, and matching target-compatible toolchain. Timing slots must supply matching `slot`, `warmup`, `iters`, positive `raw_samples_us` (medians and CIs are recomputed **solely** from `raw_samples_us`), consistent measured `l2_cache_bytes` (`l2_flushed_bytes > max(128 MiB, measured L2)`), strictly increasing timestamps (when present), optional per-run `run_nonce`, and fresh finite SM clock/power/temperature telemetry sampled on the target GPU during work.
-3. **Never burn optimization turns on unmeasured, saturated, or exhausted kernels.** `dossier` blocks when valid profile evidence is missing (`BLOCK_MISSING_EVIDENCE`), vetoes structural micro-tweaks at `>= 88%` SOL (`BLOCK_SOL_SATURATED`), requires `>= 15%` SOL headroom **OR** `>= 2%` verified single-device GPU trace span exclusive share (note: GPU trace span share does not by itself prove whole-application wall-clock E2E latency), uses lossless case-sensitive qualified/mangled C++ kernel attribution, and enforces a persistent **hard 2-attempt cap** on failed structural hypotheses via a lock-protected, schema-validated `world_model.json`. Downstream enforcement of a passed dossier before editing code is procedural in the workflow harness.
+2. **Never authorize a benchmark or cache entry on stale, incomplete, or tied evidence.** Modern Ada and Blackwell GPUs carry large L2 caches and dynamic boost clocks. `pick` requires a verified, bitwise-equal `diff-test` receipt bound via an unkeyed SHA-256 canonical manifest (stale-edit detection for honest local workflows, not cryptographic anti-tamper against a hostile local actor) to the exact on-disk binaries, POSIX `PATH`-resolved `argv[0]` executables, literal and shape-expanded invoked scripts, ordered variant roles, exact timed workload (`base_shape`, `dtype`, `base_output_elements`), consistent device identity (`device` name, exact CUDA ordinal `device_index`, and `device_uuid`), and matching target-compatible toolchain. Every timed slot must supply exact integral counts (`N`/shape dims, `output_elements`, `warmup`, `iters == len(raw_samples_us)`, `l2_cache_bytes`, `l2_flushed_bytes`), matching `slot`, mandatory per-slot `run_nonce`, advancing measurement interval `[measurement_start_s, measurement_end_s]`, positive `raw_samples_us` (medians and CIs are recomputed **solely** from `raw_samples_us`), consistent measured `l2_cache_bytes` (`l2_flushed_bytes > max(128 MiB, measured L2)`), and fresh finite SM clock/power/temperature telemetry matched by `device_uuid` (accounting for `CUDA_VISIBLE_DEVICES` remapping) with at least one reading inside `[measurement_start_s, measurement_end_s]`. Tied, near-tied, or inconclusive runs return explicit `NO_WINNER` (`winner_label: null`, `cache_written: false`) and leave any prior cached winner byte-for-byte unchanged.
+3. **Never burn optimization turns on unmeasured, saturated, or exhausted kernels.** `dossier` blocks when valid profile evidence is missing (`BLOCK_MISSING_EVIDENCE`), vetoes structural micro-tweaks at `>= 88%` SOL (`BLOCK_SOL_SATURATED`), requires `>= 15%` SOL headroom **OR** `>= 2%` verified share (explicitly separating GPU-only trace span share `gpu_span_share_pct` from verified whole-application wall-clock E2E share `e2e_share_pct` throughout gates and dossier text), uses lossless case-sensitive C++ overload signature attribution (preserving namespaces, templates, parameter lists, and proven aliases only), and enforces a persistent **hard 2-attempt cap** on failed structural hypotheses via a lock-protected, schema-validated `world_model.json`. Downstream enforcement of a passed dossier before editing code is procedural in the workflow harness.
 4. **Separate curated reference specs from live hardware queries.** Offline analysis and tests never invoke a GPU. Architecture-level occupancy constants match CUDA 13.1 `cuda_occupancy.h`; board-specific SKU datasheet fields (SM count, L2, BW, TDP) are explicitly tagged as `datasheet_estimate_fields` (unverified until live hardware measurement) and kept separate from validated `--live` `nvidia-smi` / CUDA runtime queries (live consistency checks verify base SM architecture).
 
 ---
@@ -21,7 +21,7 @@ CUDA kernel optimization runs as a **five-stage closed loop** with fail-closed C
 
 1. **Target & Ceiling (`chip-info`, `toolchain`)** — Inspect `cuda_occupancy.h`-aligned architecture limits (`--arch sm_86|sm_89|sm_120|sm_120a|sm_121|sm_121a`) or exact curated SKUs (`--chip rtx_5090`, `--chip gb10`), keeping validated live queries separate (`--live`) and verifying A/B compiler toolchains are known, matching, and compatible with the target SM.
 2. **Offline Compiler Forensics (`analyze`)** — Analyze `.cu`, `.ptx`, or `.cubin` offline via `nvcc -Xptxas=-v`, `ptxas -v`, and `cuobjdump` (`--dump-elf`, `--dump-resource-usage`, `--dump-sass`, `--dump-ptx`). Verifies cubin ELF validity, target/symbol/register/SMEM/barrier agreement with any sidecars (`ptxas`, `SASS`, `PTX`), and `EIATTR_NUM_BARRIERS`; normalizes `sm_120*`/`sm_121*` 1 KiB reserved SMEM once; reports unavailable bare-cubin counts explicitly as `null`; and falls back to PTX/ELF when `nvdisasm` is not installed.
-3. **Real Measurement (`profile`, `capture`, `replay`)** — Auto-discovers `ncu` and `nsys` in `PATH` and `/opt/nvidia/nsight-*`. Parses all three real Nsight Compute CSV formats (default labels, `--print-metric-name name --print-units base`, and `--page raw`) with per-kernel `missing_metrics` and complete read+write DRAM accounting (counter availability varies by board catalog), plus Nsight Systems `cuda_gpu_trace` CSV/text with per-device interval-sweep exclusive time (explicitly separating `gpu_trace_span_established` from `whole_application_e2e_established`, and rejecting summary/multi-device spans for dossier gating). Replay verification requires matching `shape_id` or complete equivalent geometry (`grid`, `block`, and all semantic `shapes`). On `ERR_NVGPUCTRPERM`, discards partial failed CSVs and falls back **only** to an explicit validated `--fallback-cmd` timing adapter while listing every missing hardware counter in `missing_metrics`.
+3. **Real Measurement (`profile`, `capture`, `replay`)** — Auto-discovers `ncu` and `nsys` in `PATH` and `/opt/nvidia/nsight-*`. Parses all three real Nsight Compute CSV formats (default labels, `--print-metric-name name --print-units base`, and `--page raw`) with per-kernel `missing_metrics` and complete read+write DRAM accounting (counter availability varies by board catalog), plus Nsight Systems `cuda_gpu_trace` CSV/text with per-device interval-sweep exclusive time (explicitly separating `gpu_trace_span_established` from `whole_application_e2e_established: false`, and rejecting summary/multi-device spans for dossier gating). Replay verification requires exact matching `shape_id` or ALL distinguishing launch fields (`grid`, `block`, `shared_mem_bytes`, all semantic `shapes`, and `tensors` if captured), rejecting contradictions. On `ERR_NVGPUCTRPERM`, discards partial failed CSVs and falls back **only** to an explicit validated `--fallback-cmd` timing adapter while listing every missing hardware counter in `missing_metrics`.
 4. **Pre-Gated Dossier (`dossier`, `world-model`)** — Combines lossless qualified/mangled static forensics, verified matched profiler stalls/SOL (unrounded), and architecture-valid `STALL_TO_TRANSFORM_MENU` hints into a strict `< 15 KB` (`<= 14,999` bytes) packet with separately budgeted variable fields (preserving all 5 required sections) backed by a required, lock-protected, persisted `--world-model` file. `--force` emits diagnostics only and still exits `3` when blocked.
 5. **Diff-Test Before Pick (`diff-test` → `pick` → `read-pick`)** — Verifies the exact deployment `base_shape`, a warp-aligned case (`% 32 == 0`), and every missing mod-4 residue `{1, 2, 3}` (`% 32 != 0`) per relevant dimension with leading & trailing guard canaries, interior poison (with fully validated dual-poison disambiguation for integer `u8` `0xA5`), affirmative runner identity/count receipts, and read-only input post-image immutability checks. Selection (`eligible_for_pick`) strictly requires bitwise equality and zero non-finites. Only a valid, matching receipt unlocks warm palindromic ABBA timing (recomputing all stats exclusively from `raw_samples_us`), consistent measured cold-L2 flushes, same-device & tested-vs-timed workload reconciliation, telemetry/drift checks, fixed-horizon log-space paired Student-t 95% CIs with Holm-Bonferroni correction across multiple candidates, and integrity-checked, manifest-bound per-SM `pick.json` caching. (Note: physical CUDA execution, cache eviction, live telemetry, real counter access, and empirical coverage under dependent hardware timings require live GPU Phase 2 validation.)
 
@@ -76,7 +76,7 @@ cuda-xray profile --chip rtx_5090 \
 # Build LD_PRELOAD hook (CPU-only; target binary must use --cudart=shared) or ingest nsys CSV
 cuda-xray capture --build-hook-so ./build/libcuda_xray_capture.so
 cuda-xray capture --from-nsys trace.csv --out capture.json
-cuda-xray replay capture.json -- ./my_replay_harness --kernel {kernel} --grid {grid} --block {block}
+cuda-xray replay capture.json -- ./my_replay_harness --kernel {kernel} --shape-id {shape_id} --grid {grid} --block {block} --smem {shared_mem_bytes}
 ```
 
 ### 5. Build a pre-gated `< 15 KB` kernel dossier & track persistent attempts
@@ -106,26 +106,40 @@ Build the bundled runner (CPU-only build; use `--cudart=shared` if testing `LD_P
 nvcc -O3 -arch=sm_120a src/cuda_xray/native/cuda_xray_runner.cu -o ./cuda_xray_runner
 ```
 
-Write a per-slot telemetry adapter (`bench_adapter.py`) that invokes `./cuda_xray_runner --mode bench --device <id>` and polls `nvidia-smi -i <id>` **on that exact target GPU during the active execution interval** (never reading GPU 0 after the runner exits):
+Write a per-slot telemetry adapter (`bench_adapter.py`) that invokes `./cuda_xray_runner --mode bench --device <id>`, resolves `<id>` through `CUDA_VISIBLE_DEVICES` to the physical GPU for `nvidia-smi`, matches readings by `device_uuid`, and requires at least one telemetry reading **strictly inside `[measurement_start_s, measurement_end_s]`**:
 
 ```python
-# bench_adapter.py (user-supplied live GPU telemetry wrapper bound to target device & execution interval)
-import json, statistics, subprocess, sys, threading, time
+# bench_adapter.py (user-supplied live GPU telemetry wrapper bound to device UUID & measured interval)
+import json, os, statistics, subprocess, sys, threading, time
 
 args = sys.argv[1:]
-dev_id = args[args.index("--device") + 1] if "--device" in args else "0"
-samples = []
+cuda_idx = int(args[args.index("--device") + 1]) if "--device" in args else 0
+
+# Map CUDA ordinal through CUDA_VISIBLE_DEVICES to the physical GPU selector for nvidia-smi
+vis = os.environ.get("CUDA_VISIBLE_DEVICES", "").strip()
+if vis:
+    vis_list = [x.strip() for x in vis.split(",") if x.strip()]
+    smi_target = vis_list[cuda_idx]
+else:
+    smi_target = str(cuda_idx)
+
+samples = []  # (timestamp_s, uuid, clock_sm_mhz, power_w, temp_c)
 stop = threading.Event()
 
 def _poll():
     while not stop.is_set():
         line = subprocess.check_output(
-            ["nvidia-smi", "-i", dev_id, "--query-gpu=clocks.current.sm,power.draw,temperature.gpu", "--format=csv,noheader,nounits"],
+            [
+                "nvidia-smi", "-i", smi_target,
+                "--query-gpu=uuid,clocks.current.sm,power.draw,temperature.gpu",
+                "--format=csv,noheader,nounits",
+            ],
             text=True,
         ).splitlines()[0]
-        c, p, t = [float(x.strip()) for x in line.split(",")]
-        samples.append((c, p, t))
-        stop.wait(0.02)
+        t_sample = time.time()
+        parts = [x.strip() for x in line.split(",")]
+        samples.append((t_sample, parts[0], float(parts[1]), float(parts[2]), float(parts[3])))
+        stop.wait(0.01)
 
 th = threading.Thread(target=_poll, daemon=True)
 th.start()
@@ -135,11 +149,20 @@ finally:
     stop.set()
     th.join(timeout=2.0)
 
-assert samples and str(out.get("device_index", dev_id)) == str(dev_id), "telemetry must sample the measured GPU during work"
+t0 = float(out["measurement_start_s"])
+t1 = float(out["measurement_end_s"])
+run_uuid = str(out["device_uuid"]).strip()
+in_window = [s for s in samples if s[1] == run_uuid and t0 <= s[0] <= t1]
+if not in_window:
+    raise SystemExit(
+        f"telemetry error: no nvidia-smi sample for {run_uuid} inside measured interval [{t0:.6f}, {t1:.6f}]"
+    )
 out.update(
-    clock_sm_mhz=statistics.median(s[0] for s in samples),
-    power_w=statistics.median(s[1] for s in samples),
-    temp_c=max(s[2] for s in samples),
+    telemetry_device_uuid=run_uuid,
+    telemetry_timestamps_s=[s[0] for s in in_window],
+    clock_sm_mhz=statistics.median(s[2] for s in in_window),
+    power_w=statistics.median(s[3] for s in in_window),
+    temp_c=max(s[4] for s in in_window),
 )
 print(json.dumps(out))
 ```
@@ -208,11 +231,12 @@ cuda-xray read-pick \
   --cache ~/.cuda-xray/pick.json
 ```
 
-**Expected failure examples (all fail closed with exit code 2 or 3 and zero cache writes):**
+**Expected failure & no-winner examples (zero cache writes; any prior winner stays byte-for-byte intact):**
+- Tied, near-tied, or statistically inconclusive raw samples → `pick` returns `status: "NO_WINNER"` (`winner_label: null`, `cache_written: false`) and never creates or overwrites `pick.json`.
 - Mutating `spec.json` (`base_shape`, `function_name`, `bench_cmd`, binary bytes) after `diff-test` → `pick` exits `2` with `REFUSED_DIFF_TEST`.
-- Omitting clock/power/temperature telemetry or exceeding drift thresholds → `pick` exits `2` with `REFUSED_MISSING_TELEMETRY` or `REJECTED_DRIFT`.
+- Omitting telemetry, mismatched `device_uuid`, out-of-window telemetry timestamps, or exceeding drift thresholds → `pick` exits `2` with `REFUSED_RUNNER_MISMATCH`, `REFUSED_MISSING_TELEMETRY`, or `REJECTED_DRIFT`.
 - Passing `--l2-flush-mib 128` (or `<= device L2`) → `pick` exits `2` with `REFUSED_L2_FLUSH`.
-- Running `dossier` with no SOL/E2E evidence or after 2 failed structural attempts → exits `3` (`BLOCK_MISSING_EVIDENCE` / `BLOCK_HARD_STOP_ATTEMPTS`, even with `--force`).
+- Running `dossier` with no SOL/share evidence or after 2 failed structural attempts → exits `3` (`BLOCK_MISSING_EVIDENCE` / `BLOCK_HARD_STOP_ATTEMPTS`, even with `--force`).
 
 ---
 

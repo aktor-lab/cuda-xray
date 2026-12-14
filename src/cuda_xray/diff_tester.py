@@ -605,6 +605,15 @@ def _is_pure_runtime_placeholder(tok: str, shape: dict[str, Any]) -> bool:
     return False
 
 
+def require_strict_int(val: Any, field: str, *, min_val: int = 0) -> tuple[int | None, str | None]:
+    """Validate that `val` is an exact JSON integer (rejecting None, bool, float/fractional, or str)."""
+    if val is None or isinstance(val, bool) or not isinstance(val, int):
+        return None, f"{field} must be an exact integer (got {val!r})"
+    if val < min_val:
+        return None, f"{field}={val} must be >= {min_val}"
+    return val, None
+
+
 def resolve_argv0_executable(tok: str) -> Path:
     """Resolve command `argv[0]` with exact POSIX `execvp` semantics.
 
@@ -841,7 +850,7 @@ def _subprocess_variant_exec(
     expected_device: dict[str, Any] | None = None,
     expected_dtype: str | None = None,
     expected_output_elements: int | None = None,
-    observed_devices: list[str] | None = None,
+    observed_devices: list[tuple[str, int, str]] | None = None,
 ) -> tuple[bool, bytes, dict[str, bytes] | None, str]:
     """Execute an external diff-runner command, requiring affirmative JSON metadata, exact identity/counts, and ALL input post-images."""
     cmd_tmpl = variant.get("diff_cmd") or variant.get("cmd")
@@ -941,16 +950,32 @@ def _subprocess_variant_exec(
             got_dev = str(obj.get("device") or "").strip()
             if not got_dev:
                 return False, b"", None, "diff runner omitted required non-empty 'device' field"
+            got_dev_idx, idx_err = require_strict_int(obj.get("device_index"), "device_index", min_val=0)
+            if idx_err is not None or got_dev_idx is None:
+                return False, b"", None, f"diff runner invalid/missing device_index: {idx_err}"
+            got_dev_uuid = str(obj.get("device_uuid") or "").strip()
+            if not got_dev_uuid:
+                return False, b"", None, "diff runner omitted required non-empty 'device_uuid' field"
+
             exp_dev = str(expected_device.get("name") or "").strip()
-            if exp_dev and exp_dev != "unknown-device":
-                if got_dev != exp_dev:
-                    return False, b"", None, f"diff runner device mismatch: got {got_dev!r}, expected {exp_dev!r}"
+            if exp_dev and exp_dev != "unknown-device" and got_dev != exp_dev:
+                return False, b"", None, f"diff runner device mismatch: got {got_dev!r}, expected {exp_dev!r}"
+            exp_idx = expected_device.get("device_index", expected_device.get("index"))
+            if exp_idx is not None:
+                exp_idx_i, exp_idx_err = require_strict_int(exp_idx, "spec.device.device_index", min_val=0)
+                if exp_idx_err is not None or got_dev_idx != exp_idx_i:
+                    return False, b"", None, f"diff runner device_index mismatch: got {got_dev_idx!r}, expected {exp_idx!r}"
+            exp_uuid = str(expected_device.get("device_uuid") or expected_device.get("uuid") or "").strip()
+            if exp_uuid and got_dev_uuid != exp_uuid:
+                return False, b"", None, f"diff runner device_uuid mismatch: got {got_dev_uuid!r}, expected {exp_uuid!r}"
+
+            dev_sig = (got_dev, got_dev_idx, got_dev_uuid)
             if observed_devices is not None:
-                if observed_devices and observed_devices[0] != got_dev:
+                if observed_devices and observed_devices[0] != dev_sig:
                     return False, b"", None, (
-                        f"diff runner reported inconsistent device {got_dev!r} vs earlier {observed_devices[0]!r}"
+                        f"diff runner reported inconsistent device identity {dev_sig!r} vs earlier {observed_devices[0]!r}"
                     )
-                observed_devices.append(got_dev)
+                observed_devices.append(dev_sig)
 
         if expected_dtype:
             got_dtype = str(obj.get("dtype") or "").strip().lower()
@@ -958,25 +983,27 @@ def _subprocess_variant_exec(
                 return False, b"", None, f"diff runner dtype mismatch: got {got_dtype!r}, expected {expected_dtype!r}"
 
         if expected_output_elements is not None:
-            raw_count = obj.get("output_elements")
-            if raw_count is None:
-                raw_count = obj.get("elements")
-            if raw_count is None:
-                raw_count = obj.get("n")
-            if raw_count is None or isinstance(raw_count, bool):
+            present_counts = [
+                (ck, obj[ck])
+                for ck in ("output_elements", "elements", "n")
+                if ck in obj and obj[ck] is not None
+            ]
+            if not present_counts:
                 return False, b"", None, f"diff runner omitted required element count (expected {expected_output_elements})"
-            try:
-                got_count = int(raw_count)
-            except (TypeError, ValueError):
-                return False, b"", None, f"diff runner reported non-integer element count {raw_count!r}"
-            if got_count != int(expected_output_elements):
-                return False, b"", None, f"diff runner element count mismatch: got {got_count}, expected {expected_output_elements}"
+            for ck, cv in present_counts:
+                got_c, c_err = require_strict_int(cv, ck, min_val=1)
+                if c_err is not None or got_c is None:
+                    return False, b"", None, f"diff runner invalid {c_err}"
+                if got_c != int(expected_output_elements):
+                    return False, b"", None, f"diff runner {ck} mismatch: got {got_c}, expected {expected_output_elements}"
 
         if "output_bytes" in obj and obj["output_bytes"] is not None:
-            if isinstance(obj["output_bytes"], bool) or int(obj["output_bytes"]) != int(output_bytes):
+            got_ob, ob_err = require_strict_int(obj["output_bytes"], "output_bytes", min_val=1)
+            if ob_err is not None or got_ob != int(output_bytes):
                 return False, b"", None, f"diff runner output_bytes mismatch: got {obj['output_bytes']!r}, expected {output_bytes}"
         if "canary_bytes" in obj and obj["canary_bytes"] is not None:
-            if isinstance(obj["canary_bytes"], bool) or int(obj["canary_bytes"]) != int(canary_bytes):
+            got_cb, cb_err = require_strict_int(obj["canary_bytes"], "canary_bytes", min_val=0)
+            if cb_err is not None or got_cb != int(canary_bytes):
                 return False, b"", None, f"diff runner canary_bytes mismatch: got {obj['canary_bytes']!r}, expected {canary_bytes}"
 
         if not out_path.is_file():
@@ -1067,7 +1094,7 @@ def run_diff_test(
     output_expr = manifest["output_elements"]
     input_specs = manifest["inputs"]
 
-    observed_devices: list[str] = []
+    observed_devices: list[tuple[str, int, str]] = []
 
     def _invoke(
         v: dict[str, Any],
@@ -1355,7 +1382,9 @@ def run_diff_test(
         "tolerance": manifest["tolerance"],
         "canary_bytes_each_side": canary_bytes,
         "device": manifest["device"],
-        "observed_device_name": observed_devices[0] if observed_devices else None,
+        "observed_device_name": observed_devices[0][0] if observed_devices else None,
+        "observed_device_index": observed_devices[0][1] if observed_devices else None,
+        "observed_device_uuid": observed_devices[0][2] if observed_devices else None,
         "device_digest": _canonical_digest(manifest["device"]),
         "workload_digest": manifest["workload_digest"],
         "shapes_digest": _canonical_digest(manifest["cases"]),

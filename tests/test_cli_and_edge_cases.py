@@ -101,21 +101,32 @@ class TestAdditionalNegativePaths(unittest.TestCase):
             spec = _make_simple_spec(tmp, dtype="f32")
             rec = run_diff_test(spec, exec_fn=lambda *a: _copy_exec(*a, dtype="f32"))
 
+            ts_c = [1000.0]
+
             def _mk_slot(v, s, fm, *, median_us=100.0, power_w=300.0, temp_c=65.0, warmup=2):
+                ts_c[0] += 1.0
+                t0, t1 = ts_c[0], ts_c[0] + 0.5
+                uid = "GPU-60000000-0000-0000-0000-000000000000"
                 return {
                     "ok": True,
                     "mode": "bench",
                     "variant": v["label"],
                     "sm_arch": "sm_120",
                     "device": "NVIDIA RTX PRO 6000 Blackwell",
+                    "device_index": 0,
+                    "device_uuid": uid,
                     "dtype": "f32",
                     "M": 32, "N": 64, "K": 32,
                     "output_elements": 32 * 64,
                     "slot": s, "warmup": warmup, "iters": 3,
+                    "run_nonce": os.environ.get("CUDA_XRAY_RUN_NONCE", ""),
+                    "measurement_start_s": t0, "measurement_end_s": t1, "timestamp": t1,
                     "median_us": median_us,
                     "raw_samples_us": [median_us, median_us, median_us],
                     "l2_cache_bytes": 128 * 1024 * 1024,
                     "l2_flushed_bytes": fm * 1024 * 1024,
+                    "telemetry_device_uuid": uid,
+                    "telemetry_timestamps_s": [t0 + 0.25],
                     "clock_sm_mhz": 2500.0, "power_w": power_w, "temp_c": temp_c,
                 }
 
@@ -240,20 +251,29 @@ class TestCLISubprocessEndToEnd(unittest.TestCase):
                 "g[cbytes:cbytes+len(a)] = a\n"
                 "out_f.write_bytes(bytes(g))\n"
                 "print(json.dumps({'ok': True, 'mode': 'diff', 'variant': lbl, 'sm_arch': 'sm_120', "
-                "'device': 'NVIDIA GeForce RTX 5090', 'dtype': 'f32', 'output_elements': len(a)//4, "
+                "'device': 'NVIDIA GeForce RTX 5090', 'device_index': 0, "
+                "'device_uuid': 'GPU-50900000-0000-0000-0000-000000000000', 'dtype': 'f32', 'output_elements': len(a)//4, "
                 "'output_bytes': len(a), 'canary_bytes': cbytes, 'inputs_immutable': True}))\n",
                 encoding="utf-8",
             )
             bench_runner = tmp / "mock_bench_runner.py"
             bench_runner.write_text(
-                "import json, sys\n"
+                "import json, os, sys, time\n"
                 "lbl, fm, w, slot = sys.argv[1], int(sys.argv[2]), int(sys.argv[3]), sys.argv[4]\n"
                 "med = 100.0 if lbl == 'base' else 80.0\n"
+                "t0 = time.time()\n"
+                "time.sleep(0.002)\n"
+                "t1 = time.time()\n"
+                "uid = 'GPU-50900000-0000-0000-0000-000000000000'\n"
                 "print(json.dumps({'ok': True, 'mode': 'bench', 'variant': lbl, 'sm_arch': 'sm_120', "
-                "'device': 'NVIDIA GeForce RTX 5090', 'dtype': 'f32', 'M': 32, 'N': 32, 'K': 32, "
+                "'device': 'NVIDIA GeForce RTX 5090', 'device_index': 0, 'device_uuid': uid, "
+                "'dtype': 'f32', 'M': 32, 'N': 32, 'K': 32, "
                 "'output_elements': 1024, 'slot': slot, 'warmup': w, 'iters': 3, "
+                "'run_nonce': os.environ.get('CUDA_XRAY_RUN_NONCE', ''), "
+                "'measurement_start_s': t0, 'measurement_end_s': t1, 'timestamp': t1, "
                 "'median_us': med, 'raw_samples_us': [med, med, med], "
                 "'l2_cache_bytes': 96 * 1024 * 1024, 'l2_flushed_bytes': fm * 1024 * 1024, "
+                "'telemetry_device_uuid': uid, 'telemetry_timestamps_s': [(t0 + t1) / 2.0], "
                 "'clock_sm_mhz': 2500.0, 'power_w': 300.0, 'temp_c': 62.0}))\n",
                 encoding="utf-8",
             )

@@ -476,7 +476,9 @@ def replay_capture(
             "by": str(block[1]),
             "bz": str(block[2]),
             "smem": str(int(entry.get("shared_mem_bytes") or 0)),
+            "shared_mem_bytes": str(int(entry.get("shared_mem_bytes") or 0)),
             "shapes_json": json.dumps(shapes, sort_keys=True, separators=(",", ":")),
+            "tensors_json": json.dumps(entry.get("tensors") or [], sort_keys=True, separators=(",", ":")),
         }
         for sk, sv in shapes.items():
             subs[str(sk)] = str(sv)
@@ -523,12 +525,19 @@ def replay_capture(
                 except ValueError:
                     continue
 
+        def _strict_int(val: Any) -> int | None:
+            if val is None or isinstance(val, bool) or not isinstance(val, int):
+                return None
+            return val
+
         def _parse_dim3_receipt(val: Any) -> list[int] | None:
             if isinstance(val, str):
                 parts = [p.strip() for p in val.split(",") if p.strip()]
                 if 1 <= len(parts) <= 3:
                     try:
                         nums = [int(p) for p in parts]
+                        if any(n < 1 for n in nums):
+                            return None
                         while len(nums) < 3:
                             nums.append(1)
                         return nums
@@ -536,25 +545,33 @@ def replay_capture(
                         return None
                 return None
             if isinstance(val, (list, tuple)) and 1 <= len(val) <= 3:
-                try:
-                    nums = [int(x) for x in val]
-                    while len(nums) < 3:
-                        nums.append(1)
-                    return nums
-                except (TypeError, ValueError):
-                    return None
+                nums: list[int] = []
+                for x in val:
+                    xi = _strict_int(x)
+                    if xi is None or xi < 1:
+                        return None
+                    nums.append(xi)
+                while len(nums) < 3:
+                    nums.append(1)
+                return nums
             if isinstance(val, dict):
-                try:
-                    return [int(val.get("x", 1)), int(val.get("y", 1)), int(val.get("z", 1))]
-                except (TypeError, ValueError):
-                    return None
+                out_d: list[int] = []
+                for k in ("x", "y", "z"):
+                    raw_k = val.get(k, 1)
+                    xi = _strict_int(raw_k)
+                    if xi is None or xi < 1:
+                        return None
+                    out_d.append(xi)
+                return out_d
             return None
 
         exited_zero = rc == 0
         identity_err: str | None = None
+        expected_smem = int(entry.get("shared_mem_bytes") or 0)
+        expected_tensors = list(entry.get("tensors") or [])
         if parsed_json is not None and parsed_json.get("ok") is True:
-            # Bind JSON verification receipt to kernel identity AND (shape_id OR complete geometry + shapes),
-            # while rejecting ANY contradictory nested shapes, grid, block, or shared_mem_bytes!
+            # Bind JSON verification receipt to kernel identity AND (exact shape_id OR ALL distinguishing launch fields:
+            # grid, block, shared_mem_bytes, all semantic shapes, and tensors when present), rejecting ANY contradiction!
             rep_kernel = parsed_json.get("kernel")
             rep_sid = parsed_json.get("shape_id")
             if rep_kernel is None and rep_sid is None:
@@ -571,9 +588,10 @@ def replay_capture(
                     else:
                         sid_matched = True
 
-                # Check grid & block whenever present
+                # Check grid, block, and shared_mem_bytes (or smem_bytes/smem) whenever present
                 grid_matched = False
                 block_matched = False
+                smem_matched = False
                 if identity_err is None and "grid" in parsed_json and parsed_json["grid"] is not None:
                     got_g = _parse_dim3_receipt(parsed_json["grid"])
                     if got_g != grid:
@@ -586,9 +604,19 @@ def replay_capture(
                         identity_err = f"replay JSON reported mismatched block {parsed_json['block']!r} (expected {block})"
                     else:
                         block_matched = True
-                if identity_err is None and "shared_mem_bytes" in parsed_json and parsed_json["shared_mem_bytes"] is not None:
-                    if isinstance(parsed_json["shared_mem_bytes"], bool) or int(parsed_json["shared_mem_bytes"]) != int(entry.get("shared_mem_bytes") or 0):
-                        identity_err = f"replay JSON reported mismatched shared_mem_bytes {parsed_json['shared_mem_bytes']!r}"
+                if identity_err is None:
+                    smem_keys = [
+                        (sk, parsed_json[sk])
+                        for sk in ("shared_mem_bytes", "smem_bytes", "smem")
+                        if sk in parsed_json and parsed_json[sk] is not None
+                    ]
+                    for sk, sv in smem_keys:
+                        sv_i = _strict_int(sv)
+                        if sv_i is None or sv_i < 0 or sv_i != expected_smem:
+                            identity_err = f"replay JSON reported mismatched {sk}={sv!r} (expected {expected_smem})"
+                            break
+                    if identity_err is None and smem_keys:
+                        smem_matched = True
 
                 # Check BOTH top-level AND nested `shapes` dict for contradictions AND completeness!
                 nested_shapes = parsed_json.get("shapes")
@@ -596,27 +624,46 @@ def replay_capture(
                     identity_err = f"replay JSON 'shapes' must be an object, got {type(nested_shapes).__name__}"
                 if identity_err is None and isinstance(nested_shapes, dict):
                     for nsk, nsv in nested_shapes.items():
-                        if nsk in shapes and str(nsv) != str(shapes[nsk]):
-                            identity_err = f"replay JSON nested shapes[{nsk!r}]={nsv!r} != expected {shapes[nsk]!r}"
-                            break
+                        if nsk in shapes:
+                            exp_v = shapes[nsk]
+                            if isinstance(exp_v, int) and not isinstance(exp_v, bool):
+                                if _strict_int(nsv) != exp_v:
+                                    identity_err = f"replay JSON nested shapes[{nsk!r}]={nsv!r} != expected {exp_v!r}"
+                                    break
+                            elif str(nsv) != str(exp_v):
+                                identity_err = f"replay JSON nested shapes[{nsk!r}]={nsv!r} != expected {exp_v!r}"
+                                break
                 if identity_err is None:
                     for sk, sv in shapes.items():
                         if sk in parsed_json and parsed_json[sk] is not None:
-                            if str(parsed_json[sk]) != str(sv):
+                            if isinstance(sv, int) and not isinstance(sv, bool):
+                                if _strict_int(parsed_json[sk]) != sv:
+                                    identity_err = f"replay JSON reported {sk}={parsed_json[sk]!r} != expected {sv!r}"
+                                    break
+                            elif str(parsed_json[sk]) != str(sv):
                                 identity_err = f"replay JSON reported {sk}={parsed_json[sk]!r} != expected {sv!r}"
                                 break
 
-                # Require EITHER matching `shape_id` OR complete geometry (grid+block) + all semantic shapes!
+                # Check `tensors` whenever present (and require match if non-empty in capture record when shape_id omitted)
+                tensors_matched = not expected_tensors
+                if identity_err is None and "tensors" in parsed_json and parsed_json["tensors"] is not None:
+                    if parsed_json["tensors"] != expected_tensors:
+                        identity_err = f"replay JSON reported mismatched tensors {parsed_json['tensors']!r} (expected {expected_tensors!r})"
+                    else:
+                        tensors_matched = True
+
+                # Require EITHER exact matching `shape_id` OR ALL distinguishing launch fields
+                # (grid + block + shared_mem_bytes + all semantic shapes + tensors)!
                 if identity_err is None and not sid_matched:
                     all_shapes_present = all(
                         (sk in parsed_json and parsed_json[sk] is not None)
                         or (isinstance(nested_shapes, dict) and sk in nested_shapes and nested_shapes[sk] is not None)
                         for sk in shapes
                     )
-                    if not (grid_matched and block_matched and all_shapes_present):
+                    if not (grid_matched and block_matched and smem_matched and all_shapes_present and tensors_matched):
                         identity_err = (
-                            "replay JSON receipt incomplete: must provide matching 'shape_id' OR complete "
-                            "equivalent geometry ('grid' and 'block') and all semantic shape dimensions"
+                            "replay JSON receipt incomplete: must provide matching 'shape_id' OR all distinguishing "
+                            "launch fields ('grid', 'block', 'shared_mem_bytes', all semantic shapes, and 'tensors' if captured)"
                         )
 
         verified = exited_zero and (parsed_json is not None and parsed_json.get("ok") is True) and (identity_err is None)
