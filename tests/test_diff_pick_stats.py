@@ -37,6 +37,7 @@ def _make_spec(tmp: Path, *, dtype: str = "f32", atol: float = 0.0, rtol: float 
             {"name": "b", "elements": "M*N", "dtype": dtype, "init": "rand"},
         ],
         "device": {"name": "NVIDIA GeForce RTX 5090", "sm_arch": "sm_120a", "l2_cache_mib": 96.0},
+        "toolchain": {"cuda_version": "13.1.115", "sm_arch": "sm_120a", "cxx_id": "GNU", "cxx_version": "15.2.0", "flags": ["-O3"]},
         "variants": [
             {"label": "base", "binary": str(b0), "function_name": "axpy_base"},
             {"label": "vec4", "binary": str(b1), "function_name": "axpy_vec4"},
@@ -191,7 +192,16 @@ class TestPickABBAAndCache(unittest.TestCase):
                 base_us = 100.0 if variant["label"] == "base" else 82.0
                 return {
                     "ok": True,
+                    "variant": variant["label"],
+                    "sm_arch": "sm_120",
+                    "device": "NVIDIA GeForce RTX 5090",
+                    "M": 64,
+                    "N": 64,
+                    "K": 32,
+                    "slot": slot,
+                    "warmup": 2,
                     "median_us": base_us,
+                    "l2_cache_bytes": 96 * 1024 * 1024,
                     "l2_flushed_bytes": flush_mib * 1024 * 1024,
                     "clock_sm_mhz": 2520.0,
                     "power_w": 310.0,
@@ -256,12 +266,13 @@ class TestPickABBAAndCache(unittest.TestCase):
             self.assertTrue(r_ok["cold_l2_verified"])
             self.assertTrue(r_ok["winner_stats"]["statistically_significant"])
 
-            # Verify read_pick matches sm_120a with exact workload_digest + binary SHA and returns None for uncached sm_86
+            # Verify read_pick matches sm_120a with exact manifest + workload_digest + binary SHA and returns None for uncached sm_86
             cached = read_pick(
                 spec_id=spec["id"],
                 sm_arch="sm_120a",
                 workload_digest=r_ok["workload_digest"],
                 expected_winner_sha256=r_ok["winner_binary_sha256"],
+                manifest_sha256=r_ok["manifest_sha256"],
                 cache_path=cache_file,
             )
             self.assertIsNotNone(cached)
@@ -272,23 +283,27 @@ class TestPickABBAAndCache(unittest.TestCase):
                     sm_arch="sm_86",
                     workload_digest=r_ok["workload_digest"],
                     expected_winner_sha256=r_ok["winner_binary_sha256"],
+                    manifest_sha256=r_ok["manifest_sha256"],
                     cache_path=cache_file,
                 )
             )
 
             # CLI smoke check for chip-info & read-pick (offline)
-            self.assertEqual(cli_main(["chip-info", "--chip", "gb10"]), 0)
-            self.assertEqual(
-                cli_main([
-                    "read-pick",
-                    "--spec-id", spec["id"],
-                    "--sm", "sm_120a",
-                    "--workload-digest", r_ok["workload_digest"],
-                    "--expected-sha256", r_ok["winner_binary_sha256"],
-                    "--cache", str(cache_file),
-                ]),
-                0,
-            )
+            import contextlib, io
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(cli_main(["chip-info", "--chip", "gb10"]), 0)
+                self.assertEqual(
+                    cli_main([
+                        "read-pick",
+                        "--spec-id", spec["id"],
+                        "--sm", "sm_120a",
+                        "--workload-digest", r_ok["workload_digest"],
+                        "--expected-sha256", r_ok["winner_binary_sha256"],
+                        "--manifest-sha256", r_ok["manifest_sha256"],
+                        "--cache", str(cache_file),
+                    ]),
+                    0,
+                )
 
 
 if __name__ == "__main__":

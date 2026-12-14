@@ -362,17 +362,21 @@ def parse_ncu_csv(
         dur_us = round(dur_us_raw, 3) if (dur_us_raw is not None and dur_us_raw > 0) else None
 
         dram_bytes: float | None = None
+        dram_read_bytes: float | None = None
+        dram_write_bytes: float | None = None
         dt_v, dt_u = _pick_exact(_EXACT_DRAM_BYTES_TOTAL, unit_filter=_is_not_rate)
         if dt_v is not None:
             dram_bytes = _unit_to_bytes(dt_v, dt_u)
         else:
             dr_v, dr_u = _pick_exact(_EXACT_DRAM_BYTES_READ, unit_filter=_is_not_rate)
             dw_v, dw_u = _pick_exact(_EXACT_DRAM_BYTES_WRITE, unit_filter=_is_not_rate)
-            if dr_v is not None or dw_v is not None:
-                b_rd = _unit_to_bytes(dr_v, dr_u) if dr_v is not None else 0.0
-                b_wr = _unit_to_bytes(dw_v, dw_u) if dw_v is not None else 0.0
-                if b_rd is not None and b_wr is not None:
-                    dram_bytes = b_rd + b_wr
+            if dr_v is not None:
+                dram_read_bytes = _unit_to_bytes(dr_v, dr_u)
+            if dw_v is not None:
+                dram_write_bytes = _unit_to_bytes(dw_v, dw_u)
+            # Only synthesize total dram_bytes when BOTH read and write counters are present!
+            if dram_read_bytes is not None and dram_write_bytes is not None:
+                dram_bytes = dram_read_bytes + dram_write_bytes
         if dram_bytes is None and dur_us is not None:
             bps_v, bps_u = _pick_exact(_EXACT_DRAM_BW_BPS, unit_filter=_is_rate)
             if bps_v is not None:
@@ -409,7 +413,7 @@ def parse_ncu_csv(
             stalls = [s for s in stalls if s["unit"] == "%"]
         stalls.sort(key=lambda s: s["value"], reverse=True)
 
-        # Keep DRAM BW SOL (`sol_bw_pct`) and Memory Subsystem SOL (`sol_memory_pct`) distinct!
+        # Keep DRAM BW SOL (`sol_bw_pct`) and Memory Subsystem SOL (`sol_memory_pct`) distinct and UNROUNDED!
         roof = compute_roofline_floor(
             dram_bytes=dram_bytes, ideal_bytes=ideal_bytes, duration_us=dur_us, peak_bw_gbs=peak_bw_gbs
         )
@@ -417,28 +421,46 @@ def parse_ncu_csv(
             "id": rid,
             "kernel": kname,
             "short_name": short,
-            "sol_bw_pct": round(sol_dram, 2) if sol_dram is not None else None,
-            "sol_memory_pct": round(sol_mem, 2) if sol_mem is not None else None,
-            "sol_compute_pct": round(sol_sm, 2) if sol_sm is not None else None,
-            "achieved_occupancy_pct": round(occ, 2) if occ is not None else None,
-            "l1_hit_pct": round(l1, 2) if l1 is not None else None,
-            "l2_hit_pct": round(l2, 2) if l2 is not None else None,
+            "sol_bw_pct": float(sol_dram) if sol_dram is not None else None,
+            "sol_memory_pct": float(sol_mem) if sol_mem is not None else None,
+            "sol_compute_pct": float(sol_sm) if sol_sm is not None else None,
+            "achieved_occupancy_pct": float(occ) if occ is not None else None,
+            "l1_hit_pct": float(l1) if l1 is not None else None,
+            "l2_hit_pct": float(l2) if l2 is not None else None,
             "dram_bytes": round(dram_bytes, 1) if dram_bytes is not None else None,
+            "dram_read_bytes": round(dram_read_bytes, 1) if dram_read_bytes is not None else None,
+            "dram_write_bytes": round(dram_write_bytes, 1) if dram_write_bytes is not None else None,
             "duration_us": dur_us,
             "top_stalls": stalls[:5],
             "roofline": roof,
         }
+        k_missing: list[str] = []
+        for mk in EXPECTED_NCU_METRICS:
+            mv = rec.get(mk)
+            if mv is None or (mk == "top_stalls" and not mv):
+                k_missing.append(mk)
+        if dram_bytes is None and (dram_read_bytes is not None or dram_write_bytes is not None):
+            if dram_write_bytes is None:
+                k_missing.append("dram_bytes_write")
+            if dram_read_bytes is None:
+                k_missing.append("dram_bytes_read")
+        rec["missing_metrics"] = k_missing
         parsed_kernels.append(rec)
 
     primary = parsed_kernels[0] if parsed_kernels else {}
-    missing: list[str] = []
-    for k in EXPECTED_NCU_METRICS:
-        v = primary.get(k)
-        if v is None or (k == "top_stalls" and not v):
-            missing.append(k)
+    if parsed_kernels:
+        union_missing: list[str] = []
+        for rec in parsed_kernels:
+            for mk in rec["missing_metrics"]:
+                if mk not in union_missing:
+                    union_missing.append(mk)
+        missing = union_missing
+    else:
+        missing = list(EXPECTED_NCU_METRICS)
 
     has_any_core = any(
-        primary.get(k) is not None for k in ("sol_bw_pct", "sol_memory_pct", "sol_compute_pct", "achieved_occupancy_pct", "duration_us", "dram_bytes")
+        any(r.get(k) is not None for k in ("sol_bw_pct", "sol_memory_pct", "sol_compute_pct", "achieved_occupancy_pct", "duration_us", "dram_bytes"))
+        for r in parsed_kernels
     )
 
     return {
@@ -672,7 +694,14 @@ def parse_nsys_timeline(
         start_col = low_map.get("start (ns)") or low_map.get("start_ns") or low_map.get("start") or low_map.get("start_us")
         end_col = low_map.get("end (ns)") or low_map.get("end_ns") or low_map.get("end") or low_map.get("end_us")
         dur_col = low_map.get("duration (ns)") or low_map.get("duration_ns") or low_map.get("duration") or low_map.get("duration_us")
-        graph_col = low_map.get("graph") or low_map.get("cuda graph") or low_map.get("graph_id") or low_map.get("launch_type")
+        graph_col = (
+            low_map.get("graph")
+            or low_map.get("cuda graph")
+            or low_map.get("graph_id")
+            or low_map.get("graph id")
+            or low_map.get("cuda graph id")
+            or low_map.get("launch_type")
+        )
         dev_col = low_map.get("device") or low_map.get("gpu")
         strm_col = low_map.get("strm") or low_map.get("stream")
         src_mem_col = low_map.get("srcmemkd")
@@ -744,17 +773,22 @@ def parse_nsys_timeline(
             "total_us": round(k_us, 3),
             "calls": calls,
             "avg_us": round(k_us / max(1, calls), 3),
-            "raw_share_pct": round(pct, 2) if pct is not None else None,
+            "raw_share_pct": float(pct) if pct is not None else None,
             "exclusive_share_pct": None,  # Summary CSV cannot determine overlap/exclusivity!
         })
 
     for rec in per_kernel:
         if rec["raw_share_pct"] is None and tot_us > 0:
-            rec["raw_share_pct"] = round(100.0 * rec["total_us"] / tot_us, 2)
+            rec["raw_share_pct"] = 100.0 * rec["total_us"] / tot_us
     per_kernel.sort(key=lambda r: r["total_us"], reverse=True)
     return {
         "ok": bool(per_kernel),
         "mode": "summary_csv",
+        "multi_device": False,
+        "device_count": None,
+        "exclusive_available": False,
+        "application_e2e_established": False,
+        "e2e_denominator": "summary_kernel_sum_unknown_exclusivity",
         "top_kernels": per_kernel[:top_n],
         "memory_ops": [],
         "total_kernel_time_us": round(tot_us, 3),
@@ -786,6 +820,11 @@ def _analyze_launch_events(
         return {
             "ok": False,
             "mode": "timeline",
+            "multi_device": False,
+            "device_count": 0,
+            "exclusive_available": False,
+            "application_e2e_established": False,
+            "e2e_denominator": "none",
             "top_kernels": [],
             "memory_ops": [],
             "total_kernel_time_us": 0.0,
@@ -805,6 +844,7 @@ def _analyze_launch_events(
         dev = str(ev.get("device") or "0")
         by_device.setdefault(dev, []).append(ev)
 
+    multi_device = len(by_device) > 1
     per_device_summary: dict[str, dict[str, Any]] = {}
     excl_total_by_kernel: dict[str, float] = {}
     total_wall_us = 0.0
@@ -835,8 +875,8 @@ def _analyze_launch_events(
             "wall_span_us": round(span, 3),
             "gpu_busy_us": round(busy, 3),
             "gpu_idle_us": round(idle, 3),
-            "gpu_busy_pct": round(100.0 * busy / span, 2),
-            "gpu_idle_pct": round(100.0 * idle / span, 2),
+            "gpu_busy_pct": 100.0 * busy / span,
+            "gpu_idle_pct": 100.0 * idle / span,
             "overlap_us": round(dev_ov, 3),
             "gap_count": len(gaps),
             "largest_gap_us": round(max(gaps, default=0.0), 3),
@@ -893,6 +933,8 @@ def _analyze_launch_events(
     top_rows: list[dict[str, Any]] = []
     for rec in sorted(kern_agg.values(), key=lambda r: r["total_us"], reverse=True)[:top_n]:
         excl_us = excl_total_by_kernel.get(rec["kernel"], 0.0)
+        raw_share = 100.0 * rec["total_us"] / denom_us
+        excl_share = 100.0 * excl_us / denom_us
         top_rows.append({
             "kernel": rec["kernel"],
             "short_name": rec["short_name"],
@@ -902,8 +944,10 @@ def _analyze_launch_events(
             "avg_us": round(rec["total_us"] / max(1, rec["calls"]), 3),
             "min_us": round(rec["min_us"], 3),
             "max_us": round(rec["max_us"], 3),
-            "raw_share_pct": round(100.0 * rec["total_us"] / denom_us, 2),
-            "exclusive_share_pct": round(100.0 * excl_us / denom_us, 2),
+            "raw_share_pct": raw_share,
+            # On multi-device traces, summed per-device spans do NOT establish application wall-clock E2E share!
+            "exclusive_share_pct": None if multi_device else excl_share,
+            "summed_device_exclusive_share_pct": excl_share if multi_device else None,
             "graph_calls": rec["graph_calls"] if graph_known else None,
         })
 
@@ -930,10 +974,14 @@ def _analyze_launch_events(
             "note": "Trace does not contain CUDA Graph launch IDs; graph usage is unknown.",
         }
 
-    return {
+    out_tl = {
         "ok": bool(top_rows or mem_rows),
         "mode": "timeline",
-        "e2e_denominator": "sum_of_per_device_wall_spans_us",
+        "multi_device": multi_device,
+        "device_count": len(by_device),
+        "exclusive_available": not multi_device,
+        "application_e2e_established": bool(top_rows or mem_rows) and (not multi_device),
+        "e2e_denominator": "sum_of_per_device_wall_spans_us" if multi_device else "single_device_wall_span_us",
         "devices": per_device_summary,
         "top_kernels": top_rows,
         "memory_ops": mem_rows,
@@ -942,7 +990,7 @@ def _analyze_launch_events(
         "wall_span_us": round(total_wall_us, 3),
         "gpu_busy_pct": round(100.0 * total_busy_us / denom_us, 2),
         "gpu_idle_pct": idle_pct,
-        "host_gap_pct": idle_pct,  # Retained alias; note gaps alone do not prove host causation without API/NVTX
+        "host_gap_pct": idle_pct,
         "gpu_idle_us": round(idle_us, 3),
         "overlap_us": round(total_overlap_us, 3),
         "overlap_ratio": overlap_ratio,
@@ -951,6 +999,12 @@ def _analyze_launch_events(
         "cuda_graphs": cuda_graphs,
         "gap_attribution_note": "GPU idle gaps reflect inter-op intervals; proving host-launch causation requires CUDA API / NVTX trace correlation.",
     }
+    if multi_device:
+        out_tl["note"] = (
+            f"Multi-device trace ({len(by_device)} devices): wall_span_us sums per-device spans and does not "
+            "establish application wall-clock E2E share for dossier pre-gating."
+        )
+    return out_tl
 
 
 # --------------------------------------------------------------------------- Validated Fallback Runner Parser
@@ -1075,11 +1129,29 @@ def run_profile(
                 ideal_bytes=ideal_bytes,
             )
             if rc != 0:
-                ncu_data["ok"] = False
-                if "ERR_NVGPUCTRPERM" in combined:
-                    ncu_data["permission_error"] = "ERR_NVGPUCTRPERM"
-                else:
+                perm_err = "ERR_NVGPUCTRPERM" if "ERR_NVGPUCTRPERM" in combined else None
+                if perm_err is None:
                     warnings.append(f"ncu exited with rc={rc}: {(err or out).strip()[:200]}")
+                # Discard any partial CSV metrics emitted by a failed ncu invocation so stale/partial counters NEVER authorize gating!
+                ncu_data = {
+                    "ok": False,
+                    "permission_error": perm_err,
+                    "kernels": [],
+                    "sol_bw_pct": None,
+                    "sol_memory_pct": None,
+                    "sol_compute_pct": None,
+                    "achieved_occupancy_pct": None,
+                    "l1_hit_pct": None,
+                    "l2_hit_pct": None,
+                    "dram_bytes": None,
+                    "duration_us": None,
+                    "top_stalls": [],
+                    "roofline": compute_roofline_floor(
+                        dram_bytes=None, ideal_bytes=ideal_bytes, duration_us=None, peak_bw_gbs=peak_bw_gbs
+                    ),
+                    "missing_metrics": list(EXPECTED_NCU_METRICS),
+                    "warnings": list(ncu_data.get("warnings") or []),
+                }
         else:
             warnings.append("ncu not found in PATH or /opt/nvidia/nsight-compute/*/ncu.")
             ncu_data = {

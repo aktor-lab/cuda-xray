@@ -32,6 +32,7 @@ def _make_simple_spec(tmp: Path, *, dtype: str = "f16", atol: float = 0.0, rtol:
         "base_shape": {"M": 32, "N": 64, "K": 32},
         "inputs": [{"name": "a", "elements": "M*N", "dtype": dtype, "init": "rand"}],
         "device": {"name": "NVIDIA RTX PRO 6000 Blackwell", "sm_arch": "sm_120a", "l2_cache_mib": 128.0},
+        "toolchain": {"cuda_version": "13.1.115", "sm_arch": "sm_120a", "cxx_id": "GNU", "cxx_version": "15.2.0", "flags": ["-O3"]},
         "variants": [
             {"label": "v0", "binary": str(b0), "function_name": "k0"},
             {"label": "v1", "binary": str(b1), "function_name": "k1"},
@@ -100,14 +101,25 @@ class TestAdditionalNegativePaths(unittest.TestCase):
             spec = _make_simple_spec(tmp, dtype="f32")
             rec = run_diff_test(spec, exec_fn=lambda *a: _copy_exec(*a, dtype="f32"))
 
+            def _mk_slot(v, s, fm, *, median_us=100.0, power_w=300.0, temp_c=65.0, warmup=2):
+                return {
+                    "ok": True,
+                    "variant": v["label"],
+                    "sm_arch": "sm_120",
+                    "device": "NVIDIA RTX PRO 6000 Blackwell",
+                    "M": 32, "N": 64, "K": 32,
+                    "slot": s, "warmup": warmup,
+                    "median_us": median_us,
+                    "l2_cache_bytes": 128 * 1024 * 1024,
+                    "l2_flushed_bytes": fm * 1024 * 1024,
+                    "clock_sm_mhz": 2500.0, "power_w": power_w, "temp_c": temp_c,
+                }
+
             # Power drift rejection
             pwrs = iter([300.0, 300.0, 380.0, 380.0] * 10)
             r_pwr = run_pick(
                 spec, diff_receipt=rec, rounds=2, l2_flush_mib=256, write_cache=False,
-                bench_fn=lambda v, s, w, fm: {
-                    "ok": True, "median_us": 100.0, "l2_flushed_bytes": fm * 1024 * 1024,
-                    "clock_sm_mhz": 2500.0, "power_w": 300.0 if w else next(pwrs), "temp_c": 65.0,
-                },
+                bench_fn=lambda v, s, w, fm: _mk_slot(v, s, fm, power_w=300.0 if w else next(pwrs)),
             )
             self.assertFalse(r_pwr["ok"])
             self.assertEqual(r_pwr["status"], "REJECTED_DRIFT")
@@ -115,10 +127,7 @@ class TestAdditionalNegativePaths(unittest.TestCase):
             # Thermal ceiling rejection (>85C)
             r_hot = run_pick(
                 spec, diff_receipt=rec, rounds=2, l2_flush_mib=256, write_cache=False,
-                bench_fn=lambda v, s, w, fm: {
-                    "ok": True, "median_us": 100.0, "l2_flushed_bytes": fm * 1024 * 1024,
-                    "clock_sm_mhz": 2500.0, "power_w": 300.0, "temp_c": 88.5,
-                },
+                bench_fn=lambda v, s, w, fm: _mk_slot(v, s, fm, temp_c=88.5),
             )
             self.assertFalse(r_hot["ok"])
             self.assertEqual(r_hot["status"], "REJECTED_DRIFT")
@@ -127,10 +136,7 @@ class TestAdditionalNegativePaths(unittest.TestCase):
             seq_us = iter([100.0, 90.0, 90.0, 110.0] * 5)
             r_tdrift = run_pick(
                 spec, diff_receipt=rec, rounds=2, l2_flush_mib=256, write_cache=False,
-                bench_fn=lambda v, s, w, fm: {
-                    "ok": True, "median_us": 100.0 if w else next(seq_us), "l2_flushed_bytes": fm * 1024 * 1024,
-                    "clock_sm_mhz": 2500.0, "power_w": 300.0, "temp_c": 65.0,
-                },
+                bench_fn=lambda v, s, w, fm: _mk_slot(v, s, fm, median_us=100.0 if w else next(seq_us)),
             )
             self.assertFalse(r_tdrift["ok"])
             self.assertEqual(r_tdrift["status"], "REJECTED_DRIFT")
@@ -143,12 +149,12 @@ class TestAdditionalNegativePaths(unittest.TestCase):
             rec3 = run_diff_test(spec3, exec_fn=lambda *a: _copy_exec(*a, dtype="f32"))
             r3 = run_pick(
                 spec3, diff_receipt=rec3, rounds=2, warmup=1, l2_flush_mib=256, write_cache=False,
-                bench_fn=lambda v, s, w, fm: {
-                    "ok": True,
-                    "median_us": {"v0": 100.0, "v1": 99.9, "v2": 75.0}[v["label"]],
-                    "l2_flushed_bytes": fm * 1024 * 1024,
-                    "clock_sm_mhz": 2500.0, "power_w": 300.0, "temp_c": 64.0,
-                },
+                bench_fn=lambda v, s, w, fm: _mk_slot(
+                    v, s, fm,
+                    median_us={"v0": 100.0, "v1": 99.9, "v2": 75.0}[v["label"]],
+                    temp_c=64.0,
+                    warmup=1,
+                ),
             )
             self.assertTrue(r3["ok"], r3)
             self.assertEqual(r3["execution_order"], ["v0", "v1", "v2", "v2", "v1", "v0"] * 2)
@@ -222,21 +228,27 @@ class TestCLISubprocessEndToEnd(unittest.TestCase):
             # 2. diff-test & pick via real subprocess mock runner scripts (no GPU)
             diff_runner = tmp / "mock_diff_runner.py"
             diff_runner.write_text(
-                "import sys\n"
+                "import json, sys\n"
                 "from pathlib import Path\n"
-                "in_a, out_f, cbytes = Path(sys.argv[1]), Path(sys.argv[2]), int(sys.argv[3])\n"
+                "lbl, in_a, out_f, cbytes = sys.argv[1], Path(sys.argv[2]), Path(sys.argv[3]), int(sys.argv[4])\n"
                 "g = bytearray(out_f.read_bytes())\n"
                 "a = in_a.read_bytes()\n"
                 "g[cbytes:cbytes+len(a)] = a\n"
-                "out_f.write_bytes(bytes(g))\n",
+                "out_f.write_bytes(bytes(g))\n"
+                "print(json.dumps({'ok': True, 'mode': 'diff', 'variant': lbl, 'sm_arch': 'sm_120', "
+                "'device': 'NVIDIA GeForce RTX 5090', 'dtype': 'f32', 'output_elements': len(a)//4, "
+                "'output_bytes': len(a), 'canary_bytes': cbytes, 'inputs_immutable': True}))\n",
                 encoding="utf-8",
             )
             bench_runner = tmp / "mock_bench_runner.py"
             bench_runner.write_text(
                 "import json, sys\n"
-                "lbl, fm = sys.argv[1], int(sys.argv[2])\n"
-                "print(json.dumps({'ok': True, 'median_us': 100.0 if lbl == 'base' else 80.0, "
-                "'l2_flushed_bytes': fm * 1024 * 1024, 'clock_sm_mhz': 2500.0, 'power_w': 300.0, 'temp_c': 62.0}))\n",
+                "lbl, fm, w, slot = sys.argv[1], int(sys.argv[2]), int(sys.argv[3]), sys.argv[4]\n"
+                "print(json.dumps({'ok': True, 'variant': lbl, 'sm_arch': 'sm_120', 'device': 'NVIDIA GeForce RTX 5090', "
+                "'M': 32, 'N': 32, 'K': 32, 'slot': slot, 'warmup': w, "
+                "'median_us': 100.0 if lbl == 'base' else 80.0, "
+                "'l2_cache_bytes': 96 * 1024 * 1024, 'l2_flushed_bytes': fm * 1024 * 1024, "
+                "'clock_sm_mhz': 2500.0, 'power_w': 300.0, 'temp_c': 62.0}))\n",
                 encoding="utf-8",
             )
             b0 = tmp / "b0.bin"
@@ -252,16 +264,17 @@ class TestCLISubprocessEndToEnd(unittest.TestCase):
                 "base_shape": {"M": 32, "N": 32, "K": 32},
                 "inputs": [{"name": "a", "elements": "M*N", "dtype": "f32", "init": "rand"}],
                 "device": {"name": "NVIDIA GeForce RTX 5090", "sm_arch": "sm_120a", "l2_cache_mib": 96.0},
+                "toolchain": {"cuda_version": "13.1.115", "sm_arch": "sm_120a", "cxx_id": "GNU", "cxx_version": "15.2.0", "flags": ["-O3"]},
                 "variants": [
                     {
                         "label": "base", "binary": str(b0), "function_name": "k_base",
-                        "diff_cmd": [sys.executable, str(diff_runner), "{input_a}", "{output_file}", "{canary_bytes}"],
-                        "bench_cmd": [sys.executable, str(bench_runner), "{variant}", "{l2_flush_mib}"],
+                        "diff_cmd": [sys.executable, str(diff_runner), "{variant}", "{input_a}", "{output_file}", "{canary_bytes}"],
+                        "bench_cmd": [sys.executable, str(bench_runner), "{variant}", "{l2_flush_mib}", "{warmup}", "{slot}"],
                     },
                     {
                         "label": "opt", "binary": str(b1), "function_name": "k_opt",
-                        "diff_cmd": [sys.executable, str(diff_runner), "{input_a}", "{output_file}", "{canary_bytes}"],
-                        "bench_cmd": [sys.executable, str(bench_runner), "{variant}", "{l2_flush_mib}"],
+                        "diff_cmd": [sys.executable, str(diff_runner), "{variant}", "{input_a}", "{output_file}", "{canary_bytes}"],
+                        "bench_cmd": [sys.executable, str(bench_runner), "{variant}", "{l2_flush_mib}", "{warmup}", "{slot}"],
                     },
                 ],
             }

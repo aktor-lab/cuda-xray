@@ -259,12 +259,14 @@ def _cmd_pick(args: argparse.Namespace) -> int:
 
 
 def _cmd_read_pick(args: argparse.Namespace) -> int:
+    spec_obj = json.loads(Path(args.spec).read_text(encoding="utf-8")) if args.spec else None
     entry = read_pick(
         spec_id=args.spec_id,
         sm_arch=args.sm,
         workload_digest=args.workload_digest,
         expected_winner_sha256=args.expected_sha256,
         manifest_sha256=args.manifest_sha256,
+        spec=spec_obj,
         expected_device_name=args.device_name,
         cache_path=args.cache,
     )
@@ -416,12 +418,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_pk.set_defaults(func=_cmd_pick)
 
     # read-pick
-    p_rp = sub.add_parser("read-pick", help="Query persistent per-SM pick.json winner (requires workload digest and binary SHA-256)")
+    p_rp = sub.add_parser("read-pick", help="Query persistent per-SM pick.json winner (requires manifest/spec, workload digest, and binary SHA-256)")
     p_rp.add_argument("--spec-id", required=True)
     p_rp.add_argument("--sm", required=True, choices=TARGET_ARCHS)
     p_rp.add_argument("--workload-digest", required=True)
     p_rp.add_argument("--expected-sha256", required=True)
     p_rp.add_argument("--manifest-sha256", default=None)
+    p_rp.add_argument("--spec", default=None, help="Optional spec JSON to compute canonical manifest_sha256")
     p_rp.add_argument("--device-name", default=None)
     p_rp.add_argument("--cache", default=None)
     p_rp.set_defaults(func=_cmd_read_pick)

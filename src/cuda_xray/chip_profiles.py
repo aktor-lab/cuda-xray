@@ -679,15 +679,15 @@ def compute_occupancy(
     static_smem = max(0, int(smem_bytes))
     dyn_smem = max(0, int(dynamic_smem_bytes))
     user_smem = static_smem + dyn_smem
-    threads = max(1, int(block_threads))
+    threads = int(block_threads)
     n_barriers = max(0, int(barriers))
 
-    if threads > spec.max_threads_per_block:
+    if threads <= 0 or threads > spec.max_threads_per_block:
         return {
             "arch": normalize_arch(arch),
             "base_arch": spec.arch,
             "valid_launch": False,
-            "error": f"block_threads={threads} exceeds max_threads_per_block={spec.max_threads_per_block}",
+            "error": f"block_threads={threads} out of valid launch range [1, {spec.max_threads_per_block}]",
             "theoretical_occupancy_pct": 0.0,
             "active_blocks_per_sm": 0,
             "active_warps_per_sm": 0,
@@ -1029,11 +1029,46 @@ def query_live_devices(
                     cuda_block["error"] = str(parsed.get("error") or parsed.get("cuda_error") or "CUDA query helper reported ok=false")
                 else:
                     devs = parsed.get("devices") if isinstance(parsed, dict) else parsed
-                    if isinstance(devs, list) and devs and all(isinstance(d, dict) for d in devs):
+                    valid_devs: list[dict[str, Any]] = []
+                    bad_reasons: list[str] = []
+                    if isinstance(devs, list) and devs:
+                        for d_idx, d in enumerate(devs):
+                            if not isinstance(d, dict):
+                                bad_reasons.append(f"devices[{d_idx}] is not an object")
+                                continue
+                            d_name = d.get("name")
+                            d_sm = d.get("sm_arch")
+                            d_idx_val = d.get("index")
+                            d_l2 = d.get("l2_cache_bytes")
+                            if not isinstance(d_name, str) or not d_name.strip():
+                                bad_reasons.append(f"devices[{d_idx}] missing non-empty 'name'")
+                                continue
+                            if not isinstance(d_sm, str) or not d_sm.strip():
+                                bad_reasons.append(f"devices[{d_idx}] missing 'sm_arch'")
+                                continue
+                            try:
+                                norm_d_sm = normalize_arch(d_sm)
+                            except ValueError as exc:
+                                bad_reasons.append(f"devices[{d_idx}] invalid sm_arch: {exc}")
+                                continue
+                            if not isinstance(d_idx_val, int) or isinstance(d_idx_val, bool) or d_idx_val < 0:
+                                bad_reasons.append(f"devices[{d_idx}] missing valid non-negative integer 'index'")
+                                continue
+                            if not isinstance(d_l2, (int, float)) or isinstance(d_l2, bool) or not math.isfinite(float(d_l2)) or float(d_l2) <= 0:
+                                bad_reasons.append(f"devices[{d_idx}] missing positive finite 'l2_cache_bytes'")
+                                continue
+                            norm_dev = dict(d)
+                            norm_dev["sm_arch"] = norm_d_sm
+                            valid_devs.append(norm_dev)
+                    if valid_devs and not bad_reasons:
                         cuda_block["available"] = True
-                        cuda_block["devices"] = devs
+                        cuda_block["devices"] = valid_devs
                     else:
-                        cuda_block["error"] = "CUDA query helper returned empty or invalid devices list"
+                        cuda_block["error"] = (
+                            "CUDA query helper returned invalid device records: " + "; ".join(bad_reasons)
+                            if bad_reasons
+                            else "CUDA query helper returned empty or invalid devices list"
+                        )
             except ValueError as exc:
                 cuda_block["error"] = f"invalid JSON from CUDA query helper: {exc}"
         else:
@@ -1091,6 +1126,33 @@ def build_chip_info(
             "requested_arch": norm,
             "architecture": spec.to_dict(),
             "matching_chips": matching_chips,
+        }
+
+    expected_base: str | None = None
+    if chip is not None:
+        expected_base = resolve_chip_profile(chip).arch
+    elif arch is not None:
+        expected_base = base_arch(arch)
+    if live and expected_base is not None:
+        mismatched: list[dict[str, Any]] = []
+        observed_count = 0
+        for src_key in ("cuda_query", "nvidia_smi"):
+            blk = live_info.get(src_key) or {}
+            if blk.get("available"):
+                for d in blk.get("devices") or []:
+                    d_sm = d.get("sm_arch")
+                    if d_sm:
+                        observed_count += 1
+                        try:
+                            if base_arch(str(d_sm)) != expected_base:
+                                mismatched.append({"source": src_key, "device": d.get("name"), "sm_arch": d_sm})
+                        except ValueError:
+                            mismatched.append({"source": src_key, "device": d.get("name"), "sm_arch": d_sm})
+        live_info["target_consistency"] = {
+            "checked": observed_count > 0,
+            "expected_base_arch": expected_base,
+            "consistent": (observed_count > 0 and len(mismatched) == 0),
+            "mismatched_devices": mismatched,
         }
 
     return {

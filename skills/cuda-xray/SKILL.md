@@ -36,9 +36,9 @@ Concept and MIT license adapted from and crediting [Metal X-Ray (`jasontitus/met
 ./scripts/cuda-xray toolchain --arch sm_120a
 ```
 
-- Use `--arch` for generic architecture limits (`sm_86`, `sm_89`, `sm_120`, `sm_120a`, `sm_121`, `sm_121a`) and `--chip` only for exact curated SKUs (ambiguous names and bare `sm_XX` strings are rejected by `--chip`).
-- Curated specs (`curated_reference`) and live hardware queries (`live_query`, via `--live`) are strictly separated.
-- Compare A/B build toolchains (`cuda-xray toolchain --compare-parent parent_tc.json --compare-candidate cand_tc.json`); empty or missing toolchain metadata never passes as a match.
+- Use `--arch` for `cuda_occupancy.h`-aligned architecture limits (`sm_86`, `sm_89`, `sm_120`, `sm_120a`, `sm_121`, `sm_121a`) and `--chip` only for exact curated SKUs (ambiguous names and bare `sm_XX` strings are rejected by `--chip`; SKU datasheet fields are tagged as `datasheet_estimate_fields` and unverified until live measurement).
+- Curated specs (`curated_reference`) and validated live hardware queries (`live_query`, via `--live`) are strictly separated; empty or malformed live device records are rejected (`available: false`).
+- Compare A/B build toolchains (`cuda-xray toolchain --compare-parent parent_tc.json --compare-candidate cand_tc.json`); `pick` requires known, matching, target-compatible toolchains on every variant (empty, missing, or cross-SM toolchains are refused).
 
 ### 2. Rank Real Hotspots & Capture Shapes (`profile`, `capture`, `replay`)
 
@@ -51,8 +51,8 @@ Concept and MIT license adapted from and crediting [Metal X-Ray (`jasontitus/met
 ./scripts/cuda-xray replay capture.json -- ./my_replay_harness --kernel {kernel} --grid {grid} --block {block}
 ```
 
-- `timeline.top_kernels` uses a **per-device interval sweep** for true exclusive share (concurrently nested kernels receive `0%` exclusive share) and separates memory copies/memsets into `memory_ops`. Graph usage is reported as `null` (`available: false`) unless graph columns exist in the trace.
-- On `ERR_NVGPUCTRPERM`, `profile` requires an explicit validated `--fallback-cmd` returning JSON `{"ok": true, "duration_us": <positive>}` and lists every unmeasured hardware counter in `missing_metrics`. **Never treat missing metrics as zero.**
+- `timeline.top_kernels` uses a **per-device interval sweep** for exclusive share on single-device traces (concurrently nested kernels receive `0%` exclusive share) and separates memory copies/memsets into `memory_ops`. Summary CSVs and multi-device summed spans set `application_e2e_established: false` and cannot authorize dossier E2E gating; graph usage is reported as `null` (`available: false`) unless graph columns exist in the trace.
+- On `ERR_NVGPUCTRPERM` (or any non-zero `ncu` exit), partial CSV counters are discarded and `profile` falls back **only** to an explicit validated `--fallback-cmd` returning JSON `{"ok": true, "duration_us": <positive>}`, listing every unmeasured counter per kernel in `missing_metrics`. Split DRAM read/write counters require both read and write to synthesize `dram_bytes` (note: specific DRAM metric availability varies across board Nsight catalogs). **Never treat missing metrics as zero.**
 
 ### 3. Run Offline Compiler / SASS / PTX Forensics (`analyze`)
 
@@ -79,13 +79,13 @@ Concept and MIT license adapted from and crediting [Metal X-Ray (`jasontitus/met
   --out dossier.md
 ```
 
-- **Hard Pre-Gate Rules (unrounded comparisons, fail closed with exit code 3):**
-  - `--world-model` is **required** (lock-protected with `fcntl.flock`; malformed JSON is rejected, never reset).
-  - Missing SOL% and E2E share% evidence blocks (`BLOCK_MISSING_EVIDENCE`).
+- **Pre-Gate Rules (unrounded comparisons, fail closed with exit code 3; downstream enforcement before code edits is procedural in the caller harness):**
+  - `--world-model` is **required** (lock-protected with `fcntl.flock`, initialized/persisted on fresh paths, strictly validated on schema/enums/canonical_target, and never silently reset).
+  - Missing, failed, unnamed, or non-exclusive/multi-device profile evidence blocks (`BLOCK_MISSING_EVIDENCE`).
   - Kernel matching in NCU and static analysis is exact/canonical (never falls back to `kernels[0]`; ambiguous multi-match blocks as `BLOCK_AMBIGUOUS_KERNEL`).
-  - Requires `>= 15%` SOL headroom **OR** `>= 2%` E2E share.
+  - Requires `>= 15%` SOL headroom **OR** `>= 2%` verified single-device exclusive E2E share (unrounded).
   - **88% SOL saturation veto:** `max_sol >= 88%` blocks `structural` tweaks (`BLOCK_SOL_SATURATED`); switch to `byte_volume`, `fusion`, or `algorithmic`.
-  - **Persistent hard 2-attempt cap:** `failed_structural_attempts >= 2` blocks (`BLOCK_HARD_STOP_ATTEMPTS`). `--force` prints diagnostics only and still exits `3`.
+  - **Persistent hard 2-attempt cap:** `failed_structural_attempts >= 2` blocks (`BLOCK_HARD_STOP_ATTEMPTS`). `--force` prints diagnostics only and still exits `3`. Variable dossier fields are budgeted separately so all 5 required sections survive within `< 15 KB`.
 - Record every completed attempt using a valid single status value (never unquoted `KEEP|REJECT`):
   ```bash
   ./scripts/cuda-xray world-model add --file world_model.json --target my_kernel --id a1 \
@@ -101,10 +101,10 @@ Concept and MIT license adapted from and crediting [Metal X-Ray (`jasontitus/met
 ./scripts/cuda-xray diff-test --spec spec.json --out diff_receipt.json
 ```
 
-- Tests the exact deployment `base_shape`, an aligned case, and real odd/vector-residue tail cases (`mod 4 in {1, 2, 3}` and `mod 32 != 0`).
-- Wraps outputs in leading + trailing guard canaries (`0xDEADBEEF` / `0xCAFEBABE`) and interior poison (with dual-poison disambiguation for integer `u8` `0xA5`).
-- Verifies EVERY read-only input post-image is present and unchanged (the bundled `cuda_xray_runner.cu` copies `d_a` and `d_b` back from device to detect device-side mutations).
-- Emits an unkeyed SHA-256 canonical manifest and full-receipt integrity checksum (`manifest_sha256`, `receipt_sha256`) covering rehashed on-disk binaries, runner executables, ordered roles, functions, argv, deployment shape, policy, device, and toolchain. (Wrap externally with HMAC if defending against hostile local edits.)
+- Tests the exact deployment `base_shape`, a warp-aligned case (`% 32 == 0`), and every missing mod-4 residue `{1, 2, 3}` (`% 32 != 0`) per relevant dimension (metadata keys like `batch=1` never suppress spatial tails).
+- Wraps outputs in leading + trailing guard canaries (`0xDEADBEEF` / `0xCAFEBABE`) and interior poison (with fully validated dual-poison disambiguation for integer `u8` `0xA5`, checking inputs, canaries, and output determinism on every rerun). Selection (`eligible_for_pick`) strictly requires bitwise equality and zero non-finites.
+- Requires affirmative JSON verification metadata (`ok`, `mode`, `variant`, `sm_arch`, `device`, `dtype`, exact element count, `inputs_immutable: true`) from subprocess diff runners and verifies EVERY read-only input post-image is present and unchanged (`cuda_xray_runner.cu` copies `d_a` and `d_b` back from device and checks `--n` against buffer lengths with wide arithmetic).
+- Emits an unkeyed SHA-256 canonical manifest and full-receipt integrity checksum (`manifest_sha256`, `receipt_sha256`) covering rehashed on-disk binaries, literal and shape-expanded invoked runner scripts (rejecting dynamic/unresolved executable paths), ordered roles, functions, argv, deployment shape, policy, device, and toolchain. (Wrap externally with HMAC if defending against hostile local edits.)
 
 ### 6. Warm Palindromic ABBA Selection (`pick`, `read-pick`)
 
@@ -118,14 +118,14 @@ Concept and MIT license adapted from and crediting [Metal X-Ray (`jasontitus/met
   --out pick_result.json
 ```
 
-- Verifies `diff_receipt.json` **before warmup** AND re-verifies **before cache write** (zero benchmark calls and zero cache writes on any mismatch).
-- Validates runner-reported `variant`, `sm_arch`, `device`, workload shape, positive finite `median_us`, and actual `l2_flushed_bytes > max(128 MiB, actual device L2)`.
-- Requires fresh finite hardware telemetry (`clock_sm_mhz`, `power_w`, `temp_c`) on every timed slot and rejects clock, power, thermal, within-round, or across-round baseline drift (`REFUSED_MISSING_TELEMETRY` / `REJECTED_DRIFT`).
-- Uses fixed-horizon log-space paired Student-t 95% CIs (exact regularized-beta p-values) with Holm-Bonferroni multiplicity correction across multiple candidates.
-- Engine-side verified lookup requires both `--workload-digest` and `--expected-sha256`:
+- Verifies `diff_receipt.json` **before warmup** AND re-verifies **before cache write** (zero benchmark calls and zero cache writes on any mismatch, including edited/missing shape-expanded adapter scripts).
+- Requires full normalized runner identity (`variant`, `sm_arch`, `device`, all case-insensitive `base_shape` dims, `slot` freshness, `warmup`, positive finite `median_us`, consistent `raw_samples_us`) and consistent measured `l2_cache_bytes` with `l2_flushed_bytes > max(128 MiB, measured L2)` on every timed slot.
+- Requires fresh finite hardware telemetry (`clock_sm_mhz`, `power_w`, `temp_c`—supplied via a telemetry adapter wrapping `cuda_xray_runner.cu`) on every timed slot and rejects clock, power, thermal, within-round, or across-round baseline drift using unrounded comparisons (`REFUSED_MISSING_TELEMETRY` / `REJECTED_DRIFT`).
+- Uses fixed-horizon log-space paired Student-t 95% CIs (exact regularized-beta p-values) with Holm-Bonferroni multiplicity correction across multiple candidates (empirical coverage under dependent live GPU timings remains subject to Phase 2 hardware validation).
+- Engine-side verified lookup requires `--manifest-sha256` (or `--spec`), `--workload-digest`, and `--expected-sha256`, and validates internal entry consistency (`spec_id`, `sm_arch`, `winner_label` membership, and binary hash):
   ```bash
   ./scripts/cuda-xray read-pick --spec-id my_kernel.n1048576 --sm sm_120a \
-    --workload-digest "<workload_digest>" --expected-sha256 "<winner_binary_sha256>" \
+    --spec spec.json --workload-digest "<workload_digest>" --expected-sha256 "<winner_binary_sha256>" \
     --cache ~/.cuda-xray/pick.json
   ```
 

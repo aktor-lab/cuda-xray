@@ -144,7 +144,9 @@ class TestCaptureAndReplay(unittest.TestCase):
             fake_replayer = tmp / "replayer.py"
             fake_replayer.write_text(
                 "import json, sys\n"
-                "print(json.dumps({'ok': True, 'args': sys.argv[1:]}))\n",
+                "args = sys.argv[1:]\n"
+                "k = args[args.index('--kernel') + 1] if '--kernel' in args else ''\n"
+                "print(json.dumps({'ok': True, 'kernel': k, 'args': args}))\n",
                 encoding="utf-8",
             )
             rep = replay_capture(

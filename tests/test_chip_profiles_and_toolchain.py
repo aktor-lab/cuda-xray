@@ -120,7 +120,15 @@ class TestChipProfilesAndOccupancy(unittest.TestCase):
         def fake_live(cmd: list[str]) -> tuple[int, str, str]:
             if "nvidia-smi" in cmd[0]:
                 return 0, "0, NVIDIA GeForce RTX 5090, 12.0, 570.12, 32607, 2520, 14001, 310.5, 62\n", ""
-            return 0, json.dumps({"ok": True, "devices": [{"name": "NVIDIA GeForce RTX 5090", "sm_arch": "sm_120"}]}), ""
+            return 0, json.dumps({
+                "ok": True,
+                "devices": [{
+                    "index": 0,
+                    "name": "NVIDIA GeForce RTX 5090",
+                    "sm_arch": "sm_120",
+                    "l2_cache_bytes": 96 * 1024 * 1024,
+                }],
+            }), ""
 
         live_info = build_chip_info(
             chip="rtx_5090",

@@ -155,12 +155,24 @@ class TestAnalyzerOfflineCrossCompile(unittest.TestCase):
                 "ptxas info : Used 64 registers, used 2 barriers, 8192 bytes smem\n",
                 encoding="utf-8",
             )
+            def _mock_cuobjdump(cmd: list[str]) -> tuple[int, str, str]:
+                if "--dump-elf" in cmd:
+                    return (
+                        0,
+                        "64-bit ELF: type=ET_EXEC, ABI=8, sm=86, toolkit=13.1\n"
+                        ".nv.info\n"
+                        "  Value: function: kernel_fp8_spill(0x1) register count: 64\n"
+                        ".text.kernel_fp8_spill\n",
+                        "",
+                    )
+                return 1, "", "mocked"
+
             res = analyze_file(
                 fake_cubin,
                 arch="sm_86",
                 sass_file=sass_f,
                 ptxas_log=ptxas_f,
-                runner=lambda cmd: (1, "", "mocked"),
+                runner=_mock_cuobjdump,
             )
             self.assertTrue(res["ok"])
             k = res["kernels"][0]

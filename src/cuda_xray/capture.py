@@ -109,6 +109,10 @@ def normalize_launch_record(raw: dict[str, Any]) -> dict[str, Any]:
         "grid": grid,
         "block": block,
         "shared_mem_bytes": smem,
+        "static_shared_mem_bytes": raw.get("static_shared_mem_bytes"),
+        "dynamic_shared_mem_bytes": raw.get("dynamic_shared_mem_bytes"),
+        "static_shared_mem_unit_raw": raw.get("static_shared_mem_unit_raw"),
+        "dynamic_shared_mem_unit_raw": raw.get("dynamic_shared_mem_unit_raw"),
         "shapes": shapes,
         "tensors": tensors,
         "stream": raw.get("stream"),
@@ -178,6 +182,21 @@ def parse_nsys_capture_csv(text: str, *, kernel_filter: str | None = None) -> li
         except ValueError:
             return None
 
+    def _smem_bytes_and_raw(row: dict[str, Any], prefix: str) -> tuple[int, dict[str, Any] | None]:
+        # Nsight Systems uses SI MB (1e6), KB (1e3), or explicit MiB (1048576) / KiB (1024) / B (1)
+        for suffix, scale, unit_lbl in (
+            ("(mb)", 1_000_000.0, "MB"),
+            ("(mib)", 1024.0 * 1024.0, "MiB"),
+            ("(kb)", 1_000.0, "KB"),
+            ("(kib)", 1024.0, "KiB"),
+            ("(b)", 1.0, "B"),
+            ("(bytes)", 1.0, "B"),
+        ):
+            val = _float(row, f"{prefix} {suffix}")
+            if val is not None:
+                return int(round(val * scale)), {"value": val, "unit": unit_lbl}
+        return 0, None
+
     for row in reader:
         name = str(row.get(low_map.get("name", "")) or "").strip()
         if not name:
@@ -186,15 +205,19 @@ def parse_nsys_capture_csv(text: str, *, kernel_filter: str | None = None) -> li
         dst_m = str(row.get(low_map.get("dstmemkd", "")) or "").strip()
         if src_m or dst_m or name.lower().startswith(("[cuda memcpy", "[cuda memset")):
             continue
-        stc_mb = _float(row, "stcsmem (mb)") or 0.0
-        dyn_mb = _float(row, "dymsmem (mb)") or 0.0
-        smem_bytes = int(round((stc_mb + dyn_mb) * 1024.0 * 1024.0))
+        stc_bytes, stc_raw = _smem_bytes_and_raw(row, "stcsmem")
+        dyn_bytes, dyn_raw = _smem_bytes_and_raw(row, "dymsmem")
         dur_ns = _float(row, "duration (ns)")
         rec = normalize_launch_record({
             "kernel": name,
             "grid": [_int(row, "grdx", 1), _int(row, "grdy", 1), _int(row, "grdz", 1)],
             "block": [_int(row, "blkx", 1), _int(row, "blky", 1), _int(row, "blkz", 1)],
-            "shared_mem_bytes": smem_bytes,
+            # Dynamic launch SMEM is the CUDA launch parameter; static SMEM is retained separately!
+            "shared_mem_bytes": dyn_bytes,
+            "static_shared_mem_bytes": stc_bytes,
+            "dynamic_shared_mem_bytes": dyn_bytes,
+            "static_shared_mem_unit_raw": stc_raw,
+            "dynamic_shared_mem_unit_raw": dyn_raw,
             "stream": str(row.get(low_map.get("strm", "")) or "").strip() or None,
             "device": str(row.get(low_map.get("device", "")) or "").strip() or None,
             "duration_us": round(dur_ns / 1000.0, 3) if dur_ns is not None else None,
@@ -217,7 +240,7 @@ def aggregate_captures(
     for rec in records:
         sid = rec["shape_id"]
         if sid not in grouped:
-            grouped[sid] = {
+            entry_obj: dict[str, Any] = {
                 "shape_id": sid,
                 "kernel": rec["kernel"],
                 "short_name": rec["short_name"],
@@ -233,6 +256,15 @@ def aggregate_captures(
                 "total_duration_us": 0.0,
                 "has_duration": False,
             }
+            if rec.get("static_shared_mem_bytes") is not None:
+                entry_obj["static_shared_mem_bytes"] = rec["static_shared_mem_bytes"]
+            if rec.get("dynamic_shared_mem_bytes") is not None:
+                entry_obj["dynamic_shared_mem_bytes"] = rec["dynamic_shared_mem_bytes"]
+            if rec.get("static_shared_mem_unit_raw") is not None:
+                entry_obj["static_shared_mem_unit_raw"] = rec["static_shared_mem_unit_raw"]
+            if rec.get("dynamic_shared_mem_unit_raw") is not None:
+                entry_obj["dynamic_shared_mem_unit_raw"] = rec["dynamic_shared_mem_unit_raw"]
+            grouped[sid] = entry_obj
         entry = grouped[sid]
         entry["call_count"] += 1
         if rec.get("in_cuda_graph") is True:
@@ -273,16 +305,18 @@ def capture_from_command(
     """
     run_fn = runner or _default_run
     with tempfile.TemporaryDirectory(prefix="cuda_xray_cap_") as tmpdir:
-        jsonl_file = Path(capture_jsonl_path) if capture_jsonl_path else (Path(tmpdir) / "launches.jsonl")
+        # Always isolate capture output to a fresh per-invocation temp file so reused paths
+        # can NEVER credit stale launches from earlier runs to an empty command!
+        isolated_jsonl = Path(tmpdir) / "launches.jsonl"
         env = dict(os.environ)
-        env["CUDA_XRAY_CAPTURE_OUT"] = str(jsonl_file)
+        env["CUDA_XRAY_CAPTURE_OUT"] = str(isolated_jsonl)
         env.pop("CUDA_XRAY_CAPTURE_FILTER", None)  # Apply regex filtering once in Python
         if ld_preload:
             prev = env.get("LD_PRELOAD", "")
             env["LD_PRELOAD"] = f"{ld_preload}:{prev}".strip(":")
 
         rc, stdout, stderr = run_fn(list(cmd), env)
-        text = jsonl_file.read_text(encoding="utf-8", errors="replace") if jsonl_file.is_file() else ""
+        text = isolated_jsonl.read_text(encoding="utf-8", errors="replace") if isolated_jsonl.is_file() else ""
         if not text.strip():
             extracted = [
                 ln.split("CUDA_XRAY_CAPTURE:", 1)[1].strip()
@@ -290,6 +324,12 @@ def capture_from_command(
                 if "CUDA_XRAY_CAPTURE:" in ln
             ]
             text = "\n".join(extracted)
+        if capture_jsonl_path is not None:
+            dest = Path(capture_jsonl_path)
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            tmp_dest = dest.with_name(f".{dest.name}.tmp.{os.getpid()}")
+            tmp_dest.write_text(text, encoding="utf-8")
+            os.replace(tmp_dest, dest)
 
     records = parse_capture_jsonl(text, kernel_filter=kernel_filter)
     manifest = aggregate_captures(records, engine=engine, source="command_hook")
@@ -484,8 +524,31 @@ def replay_capture(
                     continue
 
         exited_zero = rc == 0
-        verified = exited_zero and (parsed_json is not None and parsed_json.get("ok") is True)
-        ok = verified if require_json_verification else (exited_zero and (parsed_json is None or parsed_json.get("ok") is True))
+        identity_err: str | None = None
+        if parsed_json is not None and parsed_json.get("ok") is True:
+            # Bind JSON verification receipt to kernel identity, shape_id, and reported shape dimensions!
+            rep_kernel = parsed_json.get("kernel")
+            rep_sid = parsed_json.get("shape_id")
+            if rep_kernel is None and rep_sid is None:
+                identity_err = "replay JSON receipt missing required 'kernel' (or 'shape_id') identity"
+            else:
+                if rep_kernel is not None:
+                    allowed_k = {str(entry["kernel"]), str(entry.get("short_name") or demangle_short_name(entry["kernel"]))}
+                    if str(rep_kernel) not in allowed_k:
+                        identity_err = f"replay JSON reported mismatched kernel {rep_kernel!r} (expected {sorted(allowed_k)})"
+                if identity_err is None and rep_sid is not None and str(rep_sid) != str(entry.get("shape_id")):
+                    identity_err = f"replay JSON reported mismatched shape_id {rep_sid!r} (expected {entry.get('shape_id')!r})"
+                if identity_err is None:
+                    for sk, sv in shapes.items():
+                        if sk in parsed_json and parsed_json[sk] is not None:
+                            if str(parsed_json[sk]) != str(sv):
+                                identity_err = f"replay JSON reported {sk}={parsed_json[sk]!r} != expected {sv!r}"
+                                break
+
+        verified = exited_zero and (parsed_json is not None and parsed_json.get("ok") is True) and (identity_err is None)
+        ok = verified if require_json_verification else (
+            exited_zero and (parsed_json is None or (parsed_json.get("ok") is True and identity_err is None))
+        )
         if not ok:
             all_ok = False
         if not verified:
@@ -503,9 +566,13 @@ def replay_capture(
             "ok": ok,
             "error": (
                 None if ok else (
-                    "replay command did not emit JSON {\"ok\": true} verification receipt"
-                    if (exited_zero and require_json_verification and not verified)
-                    else ((stderr or stdout).strip()[-200:] or f"rc={rc}")
+                    identity_err
+                    if identity_err
+                    else (
+                        "replay command did not emit JSON {\"ok\": true, \"kernel\": ...} verification receipt"
+                        if (exited_zero and require_json_verification and not verified)
+                        else ((stderr or stdout).strip()[-200:] or f"rc={rc}")
+                    )
                 )
             ),
             "result": parsed_json,

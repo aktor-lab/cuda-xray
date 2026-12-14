@@ -226,17 +226,54 @@ def _locked_world_model(path: Path) -> Iterator[None]:
             fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
 
 
+VALID_ATTEMPT_KINDS: frozenset[str] = frozenset({"structural", "param"})
+VALID_ATTEMPT_STATUSES: frozenset[str] = frozenset({"KEEP", "REJECT", "FAIL", "FAILED", "REVERT", "CONDITIONAL", "PENDING"})
+
+
 def _validate_world_model_obj(data: Any, path: Path) -> dict[str, Any]:
     if not isinstance(data, dict):
         raise ValueError(f"Malformed world-model {path}: expected JSON object")
     if data.get("schema") != WORLD_MODEL_SCHEMA:
         raise ValueError(f"Invalid world-model schema in {path}: expected {WORLD_MODEL_SCHEMA!r}, got {data.get('schema')!r}")
+    root_target = data.get("target")
+    root_ctarget = data.get("canonical_target")
+    if root_target and root_ctarget is not None and root_ctarget != canonical_kernel_id(str(root_target)):
+        raise ValueError(
+            f"Malformed world-model {path}: root canonical_target {root_ctarget!r} disagrees with target {root_target!r}"
+        )
     attempts = data.get("attempts")
     if not isinstance(attempts, list):
         raise ValueError(f"Malformed world-model {path}: missing 'attempts' list")
+    seen_ids: set[tuple[str, str]] = set()
     for idx, a in enumerate(attempts):
-        if not isinstance(a, dict) or not a.get("id") or not a.get("kind") or not a.get("status"):
-            raise ValueError(f"Malformed world-model attempt[{idx}] in {path}")
+        if not isinstance(a, dict):
+            raise ValueError(f"Malformed world-model attempt[{idx}] in {path}: expected object")
+        aid = a.get("id")
+        if not isinstance(aid, str) or not aid or aid != aid.strip():
+            raise ValueError(f"Malformed world-model attempt[{idx}] in {path}: invalid id {aid!r}")
+        kind = a.get("kind")
+        if not isinstance(kind, str) or kind not in VALID_ATTEMPT_KINDS:
+            raise ValueError(
+                f"Malformed world-model attempt[{idx}] in {path}: invalid kind {kind!r} (expected one of {sorted(VALID_ATTEMPT_KINDS)})"
+            )
+        status = a.get("status")
+        if not isinstance(status, str) or status not in VALID_ATTEMPT_STATUSES:
+            raise ValueError(
+                f"Malformed world-model attempt[{idx}] in {path}: invalid status {status!r} (expected one of {sorted(VALID_ATTEMPT_STATUSES)})"
+            )
+        t_raw = a.get("target") or root_target
+        if not isinstance(t_raw, str) or not t_raw.strip():
+            raise ValueError(f"Malformed world-model attempt[{idx}] in {path}: missing non-empty target")
+        exp_ct = canonical_kernel_id(t_raw)
+        got_ct = a.get("canonical_target")
+        if got_ct is not None and got_ct != exp_ct:
+            raise ValueError(
+                f"Malformed world-model attempt[{idx}] in {path}: stale canonical_target {got_ct!r} != canonical({t_raw!r})={exp_ct!r}"
+            )
+        key = (exp_ct, aid)
+        if key in seen_ids:
+            raise ValueError(f"Malformed world-model {path}: duplicate attempt id {aid!r} for target {exp_ct!r}")
+        seen_ids.add(key)
     return data
 
 
@@ -637,7 +674,10 @@ def build_dossier(
     wm_path = Path(world_model_path)
     try:
         with _locked_world_model(wm_path):
+            existed = wm_path.exists()
             wm = load_world_model(wm_path, target=kernel_name, arch=norm_arch, allow_create=True)
+            if not existed:
+                _atomic_write_world_model(wm_path, wm)
     except ValueError as exc:
         gate = {
             "passed": False,
@@ -670,46 +710,58 @@ def build_dossier(
 
     failed_attempts = count_failed_structural_attempts(wm, target=kernel_name)
 
-    # 2. Strict kernel matching in static analysis & profiler (NEVER fall back to kernels[0]!)
+    # 2. Strict kernel matching in static analysis & profiler (NEVER fall back to kernels[0] or failed/partial profiles!)
     k_analysis: dict[str, Any] | None = None
     analysis_match_status = "none"
-    if analysis and isinstance(analysis.get("kernels"), list):
+    if analysis and analysis.get("ok") is not False and isinstance(analysis.get("kernels"), list):
         k_analysis, analysis_match_status = _match_kernel_entry(analysis["kernels"], kernel_name)
 
-    km_root = (profile or {}).get("kernel_metrics") if isinstance(profile, dict) else None
-    tl = (profile or {}).get("timeline") if isinstance(profile, dict) else None
+    profile_failed = isinstance(profile, dict) and profile.get("ok") is False
+    km_root = (profile or {}).get("kernel_metrics") if (isinstance(profile, dict) and not profile_failed) else None
+    tl = (profile or {}).get("timeline") if (isinstance(profile, dict) and not profile_failed) else None
     missing_metrics = list((profile or {}).get("missing_metrics") or [])
 
     matched_km: dict[str, Any] | None = None
-    ncu_match_status = "none"
+    ncu_match_status = "failed_profile" if profile_failed else "none"
     if isinstance(km_root, dict):
-        if isinstance(km_root.get("kernels"), list) and km_root["kernels"]:
+        if km_root.get("ok") is False:
+            ncu_match_status = "failed_profile"
+        elif isinstance(km_root.get("kernels"), list) and km_root["kernels"]:
             matched_km, ncu_match_status = _match_kernel_entry(km_root["kernels"], kernel_name)
+            if matched_km is not None and isinstance(matched_km.get("missing_metrics"), list):
+                missing_metrics = sorted(set(missing_metrics) | set(matched_km["missing_metrics"]))
         elif any(km_root.get(k) is not None for k in ("sol_bw_pct", "sol_compute_pct")):
-            # Single summary dict without kernels list: accept only if its kernel matches or is unspecified
+            # Single summary dict without kernels list: REQUIRE explicit matching kernel name (never accept unnamed summaries!)
             km_k = km_root.get("kernel")
-            if not km_k or canonical_kernel_id(str(km_k)) == canonical_kernel_id(kernel_name):
+            if isinstance(km_k, str) and km_k.strip() and canonical_kernel_id(km_k) == canonical_kernel_id(kernel_name):
                 matched_km = km_root
                 ncu_match_status = "matched"
             else:
-                ncu_match_status = "missing"
+                ncu_match_status = "unnamed_or_missing"
 
     matched_tl: dict[str, Any] | None = None
-    tl_match_status = "none"
-    if isinstance(tl, dict) and isinstance(tl.get("top_kernels"), list) and tl["top_kernels"]:
-        matched_tl, tl_match_status = _match_kernel_entry(tl["top_kernels"], kernel_name)
+    tl_match_status = "failed_profile" if profile_failed else "none"
+    tl_e2e_established = False
+    if isinstance(tl, dict):
+        if tl.get("ok") is False:
+            tl_match_status = "failed_profile"
+        elif isinstance(tl.get("top_kernels"), list) and tl["top_kernels"]:
+            matched_tl, tl_match_status = _match_kernel_entry(tl["top_kernels"], kernel_name)
+            # Only trust timeline share when exclusivity AND application E2E denominator are genuinely established!
+            tl_e2e_established = bool(
+                tl.get("application_e2e_established", False)
+                and not tl.get("multi_device", False)
+            )
 
     eff_sol_bw = sol_bw_pct if sol_bw_pct is not None else (matched_km.get("sol_bw_pct") if matched_km else None)
     eff_sol_sm = sol_compute_pct if sol_compute_pct is not None else (matched_km.get("sol_compute_pct") if matched_km else None)
     eff_overlap = overlap_ratio
     eff_share = e2e_share_pct
-    if eff_share is None and matched_tl is not None:
+    if eff_share is None and matched_tl is not None and tl_e2e_established:
         if matched_tl.get("exclusive_share_pct") is not None:
             eff_share = matched_tl["exclusive_share_pct"]
             eff_overlap = None
-        else:
-            eff_share = matched_tl.get("raw_share_pct")
-    eff_host_gap = host_gap_pct if host_gap_pct is not None else (tl.get("host_gap_pct") if tl else None)
+    eff_host_gap = host_gap_pct if host_gap_pct is not None else (tl.get("host_gap_pct") if (isinstance(tl, dict) and tl.get("ok") is not False) else None)
 
     if ncu_match_status == "ambiguous" or tl_match_status == "ambiguous" or analysis_match_status == "ambiguous":
         gate = {
@@ -748,17 +800,31 @@ def build_dossier(
     )
     src_extract = extract_kernel_source(source_path, kernel_name) if source_path else {"found": False}
 
-    def _render(code_line_limit: int) -> str:
+    def _cap_field(text: str, max_field_bytes: int) -> str:
+        raw = str(text or "")
+        if len(raw.encode("utf-8")) <= max_field_bytes:
+            return raw
+        return _trim_utf8_bytes(raw, max_field_bytes).rstrip()
+
+    def _render(
+        code_line_limit: int,
+        *,
+        hyp_bytes: int = 320,
+        max_attempts_shown: int = 8,
+        max_hints_shown: int = 6,
+        max_heuristics_shown: int = 6,
+        compact: bool = False,
+    ) -> str:
         md_lines: list[str] = [
-            f"# CUDA X-Ray Kernel Dossier: `{kernel_name}` (`{norm_arch}` · {chip_prof.display_name if chip_prof else arch_spec.family})",
+            f"# CUDA X-Ray Kernel Dossier: `{_cap_field(kernel_name, 120)}` (`{norm_arch}` · {chip_prof.display_name if chip_prof else arch_spec.family})",
             "",
             "## 1. Pre-Gate & Hard Attempt Cap",
-            f"- **Status:** `{gate['status']}` (`passed={gate['passed']}`) — {gate['reason']}",
+            f"- **Status:** `{gate['status']}` (`passed={gate['passed']}`) — {_cap_field(gate['reason'], 180 if compact else 320)}",
             f"- **Metrics:** max_SOL=`{gate['max_sol_pct']}`% | headroom=`{gate['sol_headroom_pct']}`% | "
             f"e2e_share=`{gate['e2e_share_pct']}`% | failed_structural=`{gate['failed_structural_attempts']}/{gate['max_failed_attempts']}`",
         ]
-        if hypothesis:
-            md_lines.append(f"- **Hypothesis ({hypothesis_class}):** {hypothesis}")
+        if hypothesis and hyp_bytes > 0:
+            md_lines.append(f"- **Hypothesis ({hypothesis_class}):** {_cap_field(hypothesis, hyp_bytes)}")
 
         md_lines.extend(["", "## 2. Static Compiler / SASS / PTX Forensics"])
         if k_analysis:
@@ -766,62 +832,62 @@ def build_dossier(
             rc = occ.get("next_register_cliff") or {}
             sc = occ.get("next_smem_cliff") or {}
             inst = k_analysis.get("instructions") or {}
-            md_lines.extend([
+            md_lines.append(
                 f"- **Resources:** regs=`{k_analysis['registers']}` (eff `{occ.get('effective_registers_per_thread')}`/thr), "
-                f"SMEM=`{k_analysis['smem_bytes']}` B (+`{k_analysis.get('dynamic_smem_bytes', 0)}` B dyn, +{occ.get('reserved_smem_per_block_bytes', 1024)} B rsvd), "
-                f"spills=`{k_analysis['spill_stores']}B st / {k_analysis['spill_loads']}B ld`, "
-                f"stack=`{k_analysis['stack_bytes']}` B, BAR.SYNC=`{k_analysis['bar_sync_count']}` (inst source: `{inst.get('source')}`)",
-                f"- **Theoretical Occupancy:** `{occ.get('theoretical_occupancy_pct')}`% "
-                f"(`{occ.get('active_blocks_per_sm')}` blocks/SM, `{occ.get('active_warps_per_sm')}/{occ.get('max_warps_per_sm')}` warps/SM; "
-                f"limiters: `{', '.join(occ.get('limiting_factors') or [])}`)",
-                f"- **Next Register Cliff:** {rc.get('note', 'n/a')}",
-                f"- **Next SMEM Byte Cliff:** {sc.get('note', 'n/a')}",
-            ])
-            for h in k_analysis.get("heuristics") or []:
-                md_lines.append(f"- **[{h['kind'].upper()}/{h['severity']}]** {h['message']}")
-            for note in k_analysis.get("fp8_nvfp4_isa_notes") or []:
-                if note["level"] != "info":
-                    md_lines.append(f"- **ISA {note['level'].upper()}:** {note['note']}")
+                f"SMEM=`{k_analysis['smem_bytes']}` B, BAR.SYNC=`{k_analysis['bar_sync_count']}`, "
+                f"Occ=`{occ.get('theoretical_occupancy_pct')}`% (`{occ.get('active_blocks_per_sm')}` blk/SM)"
+            )
+            if not compact:
+                md_lines.extend([
+                    f"- **Spills/Stack:** `{k_analysis['spill_stores']}B st / {k_analysis['spill_loads']}B ld`, stack=`{k_analysis['stack_bytes']}` B (inst: `{inst.get('source')}`)",
+                    f"- **Next Register Cliff:** {_cap_field(rc.get('note', 'n/a'), 220)}",
+                    f"- **Next SMEM Byte Cliff:** {_cap_field(sc.get('note', 'n/a'), 220)}",
+                ])
+                for h in (k_analysis.get("heuristics") or [])[:max_heuristics_shown]:
+                    md_lines.append(f"- **[{h['kind'].upper()}/{h['severity']}]** {_cap_field(h['message'], 240)}")
+                for note in k_analysis.get("fp8_nvfp4_isa_notes") or []:
+                    if note["level"] != "info":
+                        md_lines.append(f"- **ISA {note['level'].upper()}:** {_cap_field(note['note'], 220)}")
         else:
-            md_lines.append(f"- No matching static compiler/SASS entry (status=`{analysis_match_status}`).")
+            md_lines.append(f"- No matching static entry (`{analysis_match_status}`).")
 
         md_lines.extend(["", "## 3. Profiler SOL, Top-5 Warp Stalls & Roofline"])
         if matched_km:
             roof = matched_km.get("roofline") or {}
             md_lines.append(
                 f"- **SOL:** DRAM_BW=`{eff_sol_bw}`% | Mem=`{matched_km.get('sol_memory_pct')}`% | Compute=`{eff_sol_sm}`% | "
-                f"Achieved Occ=`{matched_km.get('achieved_occupancy_pct')}`% | L1=`{matched_km.get('l1_hit_pct')}`% | "
+                f"Occ=`{matched_km.get('achieved_occupancy_pct')}`% | L1=`{matched_km.get('l1_hit_pct')}`% | "
                 f"L2=`{matched_km.get('l2_hit_pct')}`% | Dur=`{matched_km.get('duration_us')}` us"
             )
-            if roof.get("roofline_floor_us") is not None:
+            if not compact and roof.get("roofline_floor_us") is not None:
                 md_lines.append(
                     f"- **DRAM Roofline:** measured=`{roof.get('dram_bytes_measured')}` B | floor=`{roof.get('roofline_floor_us')}` us | "
                     f"gap=`{roof.get('roofline_gap_ratio')}`x | amp=`{roof.get('dram_amplification_ratio')}`x"
                 )
             if stalls:
-                md_lines.append("- **Top-5 Stalls:** " + ", ".join(f"`{s['stall']}`={s['value']}{s.get('unit', '%')}" for s in stalls[:5]))
+                st_lim = 3 if compact else 5
+                md_lines.append("- **Top-5 Stalls:** " + ", ".join(f"`{s['stall']}`={s['value']}{s.get('unit', '%')}" for s in stalls[:st_lim]))
         else:
-            md_lines.append(f"- No matching Nsight Compute metrics for `{kernel_name}` (status=`{ncu_match_status}`).")
-        if missing_metrics:
-            md_lines.append(f"- **Missing Metrics (explicit):** `{', '.join(missing_metrics)}`")
+            md_lines.append(f"- No matching Nsight Compute metrics (`{ncu_match_status}`).")
+        if missing_metrics and not compact:
+            md_lines.append(f"- **Missing Metrics:** `{_cap_field(', '.join(missing_metrics), 200)}`")
 
-        md_lines.extend(["", f"## 4. Architecture Transform Menu (`{norm_arch}` — `STALL_TO_TRANSFORM_MENU`)"])
-        if hints:
-            for h in hints:
-                md_lines.append(f"- `{h['key']}` ({h['value']}{h['unit']}): {h['prescription']}")
+        md_lines.extend(["", f"## 4. Architecture Transform Menu (`{norm_arch}`)"])
+        if hints and max_hints_shown > 0:
+            for h in hints[:max_hints_shown]:
+                md_lines.append(f"- `{h['key']}` ({h['value']}{h['unit']}): {_cap_field(h['prescription'], 140 if compact else 260)}")
         else:
-            md_lines.append("- No matching stall/underfill/gap triggers above threshold.")
+            md_lines.append("- No matching triggers.")
 
         md_lines.extend(["", "## 5. Persistent World-Model (Tried Hypotheses)"])
-        attempts = (wm.get("attempts") or [])[-8:]
+        attempts = (wm.get("attempts") or [])[-max_attempts_shown:] if max_attempts_shown > 0 else []
         if attempts:
             for a in attempts:
                 md_lines.append(
-                    f"- `{a.get('id')}` [{a.get('kind')}/{a.get('status')}] {a.get('hypothesis')} "
-                    f"(delta={a.get('delta') or 'n/a'}; {a.get('why') or ''})"
+                    f"- `{a.get('id')}` [{a.get('kind')}/{a.get('status')}] {_cap_field(a.get('hypothesis') or '', 80 if compact else 160)}"
                 )
         else:
-            md_lines.append(f"- None recorded yet (`failed_structural_attempts=0/{HARD_MAX_FAILED_STRUCTURAL_ATTEMPTS}`).")
+            md_lines.append(f"- Recorded=`{len(wm.get('attempts') or [])}`, failed_structural=`{failed_attempts}/{HARD_MAX_FAILED_STRUCTURAL_ATTEMPTS}`.")
 
         if src_extract.get("found") and code_line_limit > 0:
             code_lines = src_extract["code"].splitlines()
@@ -840,10 +906,26 @@ def build_dossier(
             ])
         return "\n".join(md_lines).rstrip() + "\n"
 
-    # Trim kernel source code progressively FIRST so required sections 1..5 are always preserved!
+    # Budget variable fields and source code progressively so ALL 5 required section headers survive!
+    budget_tiers = [
+        (160, 400, 8, 6, 6, False),
+        (80, 320, 8, 6, 6, False),
+        (30, 240, 6, 4, 4, False),
+        (10, 180, 4, 3, 2, False),
+        (0, 160, 4, 3, 2, False),
+        (0, 80, 2, 2, 0, True),
+        (0, 32, 0, 0, 0, True),
+    ]
     markdown = ""
-    for limit in (160, 80, 30, 10, 0):
-        markdown = _render(limit)
+    for code_lim, hyp_b, att_n, hint_n, heur_n, comp_flag in budget_tiers:
+        markdown = _render(
+            code_lim,
+            hyp_bytes=hyp_b,
+            max_attempts_shown=att_n,
+            max_hints_shown=hint_n,
+            max_heuristics_shown=heur_n,
+            compact=comp_flag,
+        )
         if len(markdown.encode("utf-8")) <= eff_max_bytes:
             break
     if len(markdown.encode("utf-8")) > eff_max_bytes:

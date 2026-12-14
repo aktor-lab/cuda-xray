@@ -61,7 +61,10 @@ class TestDossierAndPreGate(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             wm_path = Path(td) / "world_model.json"
             profile = {
+                "ok": True,
                 "kernel_metrics": {
+                    "ok": True,
+                    "kernel": "my_gemm",
                     "sol_bw_pct": 58.0,
                     "sol_compute_pct": 30.0,
                     "achieved_occupancy_pct": 50.0,
@@ -74,7 +77,14 @@ class TestDossierAndPreGate(unittest.TestCase):
                     ],
                     "roofline": {"dram_bytes_measured": 64e6, "roofline_floor_us": 36.0, "roofline_gap_ratio": 3.05, "dram_amplification_ratio": 1.1},
                 },
-                "timeline": {"host_gap_pct": 14.0, "overlap_ratio": 1.1, "top_kernels": [{"short_name": "my_gemm", "exclusive_share_pct": 18.0}]},
+                "timeline": {
+                    "ok": True,
+                    "application_e2e_established": True,
+                    "multi_device": False,
+                    "host_gap_pct": 14.0,
+                    "overlap_ratio": 1.1,
+                    "top_kernels": [{"kernel": "my_gemm", "short_name": "my_gemm", "exclusive_share_pct": 18.0}],
+                },
                 "missing_metrics": [],
             }
             analysis = {

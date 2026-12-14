@@ -29,7 +29,7 @@ import subprocess
 import tempfile
 from typing import Any, Callable, Sequence
 
-from .chip_profiles import normalize_arch
+from .chip_profiles import base_arch, normalize_arch
 
 SCHEMA = "cuda-xray-diff-receipt/2"
 
@@ -181,13 +181,35 @@ def generate_deterministic_buffer(
 
 # --------------------------------------------------------------------------- Aligned + Vector-Residue Odd Tail + Deployment Shapes
 
+_META_DIM_KEYS: frozenset[str] = frozenset({
+    "batch", "batch_size", "bs", "heads", "num_heads", "n_heads", "kv_heads",
+    "groups", "group_size", "rank", "world_size", "stride", "pad", "padding",
+    "dilation", "device", "seed", "iters", "warmup",
+})
+
+
 def _int_dims(shape: dict[str, Any]) -> dict[str, int]:
     return {k: int(v) for k, v in shape.items() if isinstance(v, int) and not isinstance(v, bool) and int(v) > 0}
 
 
+def _relevant_dims(shape: dict[str, Any]) -> dict[str, int]:
+    """Return tensor/spatial integer dimensions, excluding metadata keys like `batch` when other dims exist."""
+    all_dims = _int_dims(shape)
+    non_meta = {k: v for k, v in all_dims.items() if k.lower() not in _META_DIM_KEYS}
+    return non_meta if non_meta else all_dims
+
+
+def is_warp_aligned_shape(shape: dict[str, Any]) -> bool:
+    """True iff EVERY relevant integer dimension is a positive multiple of 32 (warp-aligned)."""
+    dims = list(_relevant_dims(shape).values())
+    if not dims:
+        return False
+    return all((d >= 32) and (d % 32 == 0) for d in dims)
+
+
 def is_odd_tail_shape(shape: dict[str, Any]) -> bool:
-    """True iff at least one integer dimension has a non-zero vector residue (mod 4 != 0) AND mod 32 != 0."""
-    dims = list(_int_dims(shape).values())
+    """True iff at least one relevant integer dimension has a non-zero vector residue (mod 4 != 0) AND mod 32 != 0."""
+    dims = list(_relevant_dims(shape).values())
     if not dims:
         return False
     return any((d % 4 != 0) and (d % 32 != 0) for d in dims)
@@ -195,8 +217,6 @@ def is_odd_tail_shape(shape: dict[str, Any]) -> bool:
 
 def _odd_value_for(val: int, residue: int) -> int:
     """Choose a compact positive integer with `(x % 4) == residue` (1, 2, or 3) and `(x % 32) != 0`."""
-    # Map residue 1->37 (1 mod 4, 5 mod 32), 2->38 (2 mod 4, 6 mod 32), 3->39 (3 mod 4, 7 mod 32)
-    # Keep small if base dim is small, preserving exact vector residue.
     res = residue if residue in (1, 2, 3) else 1
     if val <= 8:
         cand = res if res != val else (res + 4)
@@ -212,20 +232,29 @@ def ensure_aligned_and_odd_cases(
     base_shape: dict[str, Any] | None = None,
 ) -> list[dict[str, Any]]:
     """Build test cases guaranteeing:
-      1. The exact deployment/timed `base_shape` is tested (never silently collapsed!)
-      2. At least one warp/vector-aligned case (all int dims divisible by 32)
-      3. Real odd/vector-residue tail coverage across dimensions (mod 4 in {1, 2, 3} AND mod 32 != 0)
-      4. Never emits duplicate identical shapes under contradictory aligned/odd labels.
+      1. The exact deployment/timed `base_shape` is tested (never silently collapsed)
+      2. At least one real warp-aligned case (all relevant dims >= 32 and divisible by 32)
+      3. Every missing mod-4 residue in {1, 2, 3} (with mod 32 != 0) is tested for EVERY relevant dimension
+         individually (plus a combined multi-dim odd tail for multi-dim shapes like GEMM M/N/K)
+      4. Metadata dims like `batch=1` never suppress vector-tail generation on spatial dims
+      5. Never emits duplicate identical shapes under contradictory labels.
     """
     normalized: list[dict[str, Any]] = []
     seen_shapes: set[str] = set()
+
+    def _classify(shape: dict[str, Any]) -> str:
+        if is_odd_tail_shape(shape):
+            return "odd_tail"
+        if is_warp_aligned_shape(shape):
+            return "aligned"
+        return "unaligned"
 
     def _add(label: str, shape: dict[str, Any], force_kind: str | None = None) -> None:
         sig = _canonical_digest(shape)
         if sig in seen_shapes:
             return
         seen_shapes.add(sig)
-        kind = force_kind or ("odd_tail" if is_odd_tail_shape(shape) else "aligned")
+        kind = force_kind or _classify(shape)
         normalized.append({"label": label, "kind": kind, "shape": dict(shape)})
 
     for idx, c in enumerate(cases or []):
@@ -238,37 +267,64 @@ def ensure_aligned_and_odd_cases(
         _add(lbl, shp)
 
     ref_shape = dict(base_shape or (normalized[0]["shape"] if normalized else {"M": 64, "N": 128, "K": 64}))
-    if not _int_dims(ref_shape):
+    rel_dims = _relevant_dims(ref_shape)
+    if not rel_dims:
         raise ValueError(f"base_shape must contain at least one positive integer dimension, got {ref_shape!r}")
 
-    # Always include the exact deployment/timed base_shape!
+    # 1. Always include the exact deployment/timed base_shape!
     _add("deployment", ref_shape)
 
-    # Guarantee an aligned case (all positive int dims multiples of 32)
-    if not any(c["kind"] == "aligned" for c in normalized):
-        aligned = {}
-        for k, v in ref_shape.items():
-            if isinstance(v, int) and not isinstance(v, bool) and v > 0:
-                aligned[k] = max(32, ((min(v, 256) + 31) // 32) * 32)
-            else:
-                aligned[k] = v
+    # 2. Guarantee a real warp-aligned case (all relevant dims >= 32 and % 32 == 0)
+    if not any(is_warp_aligned_shape(c["shape"]) for c in normalized):
+        aligned = dict(ref_shape)
+        for k, v in rel_dims.items():
+            aligned[k] = max(32, ((min(v, 256) + 31) // 32) * 32)
         _add("aligned", aligned, force_kind="aligned")
 
-    # Guarantee real odd/vector-residue tail shapes (covering mod 4 residues 1, 2, 3 across int dims!)
-    if not any(c["kind"] == "odd_tail" for c in normalized):
-        int_keys = sorted(_int_dims(ref_shape).keys())
-        # Primary combined odd tail with distinct residues per dimension (handles GEMM M/N/K and 1D N/size)
-        odd_all = dict(ref_shape)
-        for idx, k in enumerate(int_keys):
-            odd_all[k] = _odd_value_for(int(ref_shape[k]), (idx % 3) + 1)
-        _add("odd_tail_r1", odd_all, force_kind="odd_tail")
-        # For single-dim or vector workloads, also ensure mod-4 residues 2 and 3 are covered
-        if len(int_keys) == 1:
-            k0 = int_keys[0]
-            for r_idx, res in ((2, 2), (3, 3)):
-                odd_r = dict(ref_shape)
-                odd_r[k0] = _odd_value_for(int(ref_shape[k0]), res)
-                _add(f"odd_tail_r{r_idx}", odd_r, force_kind="odd_tail")
+    # 3. Guarantee EVERY missing mod-4 residue {1, 2, 3} (and % 32 != 0) per relevant dimension!
+    rel_keys = sorted(rel_dims.keys())
+    # Hold non-target dims at warp-aligned compact sizes for per-dimension isolation (or ref_shape for 1D)
+    base_for_iso = dict(ref_shape)
+    if len(rel_keys) > 1:
+        for k, v in rel_dims.items():
+            base_for_iso[k] = max(32, ((min(v, 128) + 31) // 32) * 32)
+
+    for k in rel_keys:
+        covered_residues: set[int] = set()
+        for c in normalized:
+            val = c["shape"].get(k)
+            if isinstance(val, int) and not isinstance(val, bool) and val > 0 and (val % 32 != 0) and (val % 4 in (1, 2, 3)):
+                # For multi-dim shapes, count isolated coverage OR combined coverage?
+                # Require isolated per-dim coverage when len(rel_keys) > 1 so each dim's tail is tested cleanly!
+                if len(rel_keys) == 1:
+                    covered_residues.add(val % 4)
+                else:
+                    others_aligned = all(
+                        isinstance(c["shape"].get(ok), int) and c["shape"][ok] > 0 and c["shape"][ok] % 32 == 0
+                        for ok in rel_keys if ok != k
+                    )
+                    if others_aligned:
+                        covered_residues.add(val % 4)
+        for res in (1, 2, 3):
+            if res not in covered_residues:
+                odd_k = dict(base_for_iso)
+                odd_k[k] = _odd_value_for(int(ref_shape[k]), res)
+                _add(f"odd_tail_{k}_r{res}", odd_k, force_kind="odd_tail")
+
+    # 4. For multi-dim shapes (e.g. GEMM M/N/K), also ensure a combined all-dims odd-tail case exists!
+    if len(rel_keys) > 1:
+        has_combined = any(
+            all(
+                isinstance(c["shape"].get(k), int) and c["shape"][k] > 0 and (c["shape"][k] % 4 != 0) and (c["shape"][k] % 32 != 0)
+                for k in rel_keys
+            )
+            for c in normalized
+        )
+        if not has_combined:
+            odd_all = dict(ref_shape)
+            for idx, k in enumerate(rel_keys):
+                odd_all[k] = _odd_value_for(int(ref_shape[k]), (idx % 3) + 1)
+            _add("odd_tail_combined", odd_all, force_kind="odd_tail")
 
     return normalized
 
@@ -514,14 +570,100 @@ def _cmd_tokens(raw_cmd: Any) -> list[str]:
     return [str(t) for t in raw_cmd]
 
 
-def _hash_invoked_files(cmd_tokens: Sequence[str]) -> list[dict[str, str]]:
-    """Hash executable/script files referenced in a command argv so runner edits invalidate receipts."""
+_PURE_RUNTIME_PLACEHOLDERS: frozenset[str] = frozenset({
+    "{variant}", "{kernel}", "{inputs_dir}", "{output_file}", "{canary_bytes}",
+    "{output_bytes}", "{shape_json}", "{l2_flush_mib}", "{warmup}", "{slot}",
+    "{iters}", "{rounds}",
+})
+_RE_BRACED_TOKEN = re.compile(r"\{[A-Za-z0-9_]+\}")
+_SCRIPT_SUFFIXES: tuple[str, ...] = (".py", ".sh", ".bash", ".pl", ".rb", ".so", ".cubin", ".ptx", ".bin", ".out", ".exe")
+
+
+def _expand_static_token(tok: str, variant: dict[str, Any], shape: dict[str, Any]) -> str:
+    subs: dict[str, str] = {
+        "variant": str(variant.get("label") or ""),
+        "binary": str(variant.get("binary") or variant.get("cubin") or variant.get("source") or ""),
+        "kernel": str(variant.get("function_name") or variant.get("kernel") or ""),
+    }
+    for k, v in shape.items():
+        subs[str(k)] = str(v)
+    out = tok
+    for k, v in subs.items():
+        out = out.replace("{" + k + "}", v)
+    return out
+
+
+def _is_pure_runtime_placeholder(tok: str, shape: dict[str, Any]) -> bool:
+    if tok in _PURE_RUNTIME_PLACEHOLDERS:
+        return True
+    if tok.startswith("{input_") and tok.endswith("}"):
+        return True
+    if tok.startswith("{") and tok.endswith("}"):
+        inner = tok[1:-1]
+        if inner in shape:
+            return True
+    return False
+
+
+def _hash_invoked_files(
+    cmd_tokens: Sequence[str],
+    *,
+    variant: dict[str, Any],
+    shapes: Sequence[dict[str, Any]],
+) -> list[dict[str, str]]:
+    """Hash ALL literal AND shape/variant-expanded executable/script files in a command argv.
+
+    Rejects dynamic/unresolved executable paths (e.g. `adapter-{slot}.py`) and missing expanded
+    adapters/scripts so edits or deletions ALWAYS invalidate the diff receipt before timing.
+    """
     hashed: list[dict[str, str]] = []
     seen: set[str] = set()
+    shape_list = list(shapes) or [{}]
+
     for idx, tok in enumerate(cmd_tokens):
-        if "{" in tok or tok.startswith("-"):
+        if tok.startswith("-"):
             continue
-        cand: Path | None = None
+        has_braces = "{" in tok or "}" in tok
+        if has_braces:
+            # Skip non-executable pure parameter/I/O placeholders (e.g. `{N}`, `{output_file}`, `{slot}`, `{input_a}`)
+            if idx > 0 and all(_is_pure_runtime_placeholder(tok, shp) for shp in shape_list):
+                continue
+            for shp in shape_list:
+                expanded = _expand_static_token(tok, variant, shp)
+                looks_like_exec_or_script = (
+                    idx == 0
+                    or "/" in expanded
+                    or "\\" in expanded
+                    or expanded.lower().endswith(_SCRIPT_SUFFIXES)
+                    or Path(expanded).exists()
+                )
+                if "{" in expanded or "}" in expanded:
+                    if looks_like_exec_or_script:
+                        raise ValueError(
+                            f"Dynamic/unresolved executable or script path not allowed in command: {tok!r} -> {expanded!r}"
+                        )
+                    continue
+                if not looks_like_exec_or_script:
+                    continue
+                cand: Path | None = None
+                p = Path(expanded)
+                if p.is_file():
+                    cand = p.resolve()
+                elif idx == 0:
+                    w = shutil.which(expanded)
+                    if w and Path(w).is_file():
+                        cand = Path(w).resolve()
+                if cand is None:
+                    raise FileNotFoundError(
+                        f"Expanded invoked executable/script not found on disk: {tok!r} -> {expanded!r}"
+                    )
+                s = str(cand)
+                if s not in seen:
+                    seen.add(s)
+                    hashed.append({"path": s, "sha256": _sha256_file(cand)})
+            continue
+
+        cand = None
         p = Path(tok)
         if p.is_file():
             cand = p.resolve()
@@ -572,7 +714,8 @@ def build_canonical_spec_manifest(
         raise ValueError(f"Unsupported output dtype {dtype!r}")
     atol, rtol = _validate_tolerances(spec.get("atol", 0.0), spec.get("rtol", 0.0))
     allow_nonfinite = bool(spec.get("allow_nonfinite", False))
-    parity_mode = str(spec.get("parity_mode") or ("bit_exact" if (atol == 0.0 and rtol == 0.0) else "tolerance")).lower()
+    # Default parity_mode is ALWAYS "bit_exact"; a positive tolerance alone never downgrades bit-exact selection!
+    parity_mode = str(spec.get("parity_mode") or "bit_exact").lower()
     if parity_mode not in ("bit_exact", "tolerance"):
         raise ValueError(f"Invalid parity_mode {parity_mode!r}; expected 'bit_exact' or 'tolerance'")
     canary_bytes = int(spec.get("canary_bytes", DEFAULT_CANARY_BYTES))
@@ -622,6 +765,7 @@ def build_canonical_spec_manifest(
             if ie <= 0:
                 raise ValueError(f"input {inp['name']!r} elements evaluated to {ie} <= 0 for case {c['label']!r}")
 
+    case_shapes = [c["shape"] for c in cases]
     ordered_variants: list[dict[str, Any]] = []
     for role_idx, v in enumerate(variants):
         lbl = str(v["label"]).strip()
@@ -635,9 +779,9 @@ def build_canonical_spec_manifest(
             "binary_path": bin_path,
             "binary_sha256": bin_sha,
             "diff_cmd": diff_argv,
-            "diff_runner_hashes": _hash_invoked_files(diff_argv),
+            "diff_runner_hashes": _hash_invoked_files(diff_argv, variant=v, shapes=case_shapes),
             "bench_cmd": bench_argv,
-            "bench_runner_hashes": _hash_invoked_files(bench_argv),
+            "bench_runner_hashes": _hash_invoked_files(bench_argv, variant=v, shapes=[base_shape]),
             "toolchain": v.get("toolchain"),
         })
 
@@ -672,8 +816,12 @@ def _subprocess_variant_exec(
     guarded_output: bytes,
     canary_bytes: int,
     output_bytes: int,
+    *,
+    expected_device: dict[str, Any] | None = None,
+    expected_dtype: str | None = None,
+    expected_output_elements: int | None = None,
 ) -> tuple[bool, bytes, dict[str, bytes] | None, str]:
-    """Execute an external diff-runner command, strictly checking exit code, JSON status, variant, and ALL input post-images."""
+    """Execute an external diff-runner command, requiring affirmative JSON metadata, exact identity/counts, and ALL input post-images."""
     cmd_tmpl = variant.get("diff_cmd") or variant.get("cmd")
     if not cmd_tmpl:
         return False, b"", None, f"variant {variant.get('label')!r} missing 'diff_cmd' or 'cmd'"
@@ -718,26 +866,82 @@ def _subprocess_variant_exec(
         if proc.returncode != 0:
             return False, b"", None, (proc.stderr or proc.stdout).strip()[:300] or f"runner rc={proc.returncode}"
 
-        # Parse JSON status line if emitted by runner: reject ok=false or wrong variant!
+        # REQUIRE affirmative JSON verification metadata from subprocess diff runners (reject silent runners!)
+        obj: dict[str, Any] | None = None
         for ln in reversed((proc.stdout or "").splitlines()):
             s = ln.strip()
             if s.startswith("{") and s.endswith("}"):
                 try:
-                    obj = json.loads(s)
-                    if isinstance(obj, dict):
-                        if obj.get("ok") is False:
-                            return False, b"", None, f"runner reported ok=false: {obj.get('error') or obj}"
-                        rep_var = obj.get("variant")
-                        if rep_var is not None and str(rep_var) not in (
-                            str(variant.get("label", "")),
-                            str(variant.get("function_name") or variant.get("kernel") or ""),
-                        ):
-                            return False, b"", None, f"runner reported mismatched variant {rep_var!r} (expected {variant.get('label')!r})"
-                        if obj.get("inputs_immutable") is False:
-                            return False, b"", None, "runner reported device mutation of read-only input buffer"
+                    parsed = json.loads(s)
+                    if isinstance(parsed, dict):
+                        obj = parsed
                         break
                 except ValueError:
                     continue
+        if obj is None:
+            return False, b"", None, "diff runner produced no JSON verification receipt on stdout (silent runner refused)"
+
+        if obj.get("ok") is not True:
+            return False, b"", None, f"diff runner did not affirmatively report ok=true: {obj.get('error') or obj}"
+        if str(obj.get("mode") or "").strip().lower() != "diff":
+            return False, b"", None, f"diff runner missing or mismatched mode (expected 'diff', got {obj.get('mode')!r})"
+
+        rep_var = obj.get("variant")
+        expected_lbl = str(variant.get("label", ""))
+        if rep_var is None or str(rep_var) != expected_lbl:
+            return False, b"", None, f"diff runner reported missing/mismatched variant {rep_var!r} (expected {expected_lbl!r})"
+
+        if obj.get("inputs_immutable") is not True:
+            return False, b"", None, f"diff runner did not affirmatively confirm inputs_immutable=true (got {obj.get('inputs_immutable')!r})"
+
+        if expected_device:
+            exp_sm = expected_device.get("sm_arch")
+            if exp_sm:
+                got_sm = obj.get("sm_arch")
+                if not got_sm:
+                    return False, b"", None, f"diff runner omitted required sm_arch (expected {exp_sm!r})"
+                try:
+                    norm_exp = normalize_arch(str(exp_sm))
+                    norm_got = normalize_arch(str(got_sm))
+                except ValueError as exc:
+                    return False, b"", None, f"diff runner reported invalid sm_arch {got_sm!r}: {exc}"
+                if base_arch(norm_got) != base_arch(norm_exp):
+                    return False, b"", None, f"diff runner sm_arch mismatch: got {norm_got!r}, expected {norm_exp!r}"
+                if norm_got.endswith("a") and norm_exp.endswith("a") and norm_got != norm_exp:
+                    return False, b"", None, f"diff runner sm_arch mismatch: got {norm_got!r}, expected {norm_exp!r}"
+
+            exp_dev = str(expected_device.get("name") or "").strip()
+            if exp_dev and exp_dev != "unknown-device":
+                got_dev = str(obj.get("device") or "").strip()
+                if not got_dev or got_dev != exp_dev:
+                    return False, b"", None, f"diff runner device mismatch: got {got_dev!r}, expected {exp_dev!r}"
+
+        if expected_dtype:
+            got_dtype = str(obj.get("dtype") or "").strip().lower()
+            if not got_dtype or got_dtype != expected_dtype.lower():
+                return False, b"", None, f"diff runner dtype mismatch: got {got_dtype!r}, expected {expected_dtype!r}"
+
+        if expected_output_elements is not None:
+            raw_count = obj.get("output_elements")
+            if raw_count is None:
+                raw_count = obj.get("elements")
+            if raw_count is None:
+                raw_count = obj.get("n")
+            if raw_count is None or isinstance(raw_count, bool):
+                return False, b"", None, f"diff runner omitted required element count (expected {expected_output_elements})"
+            try:
+                got_count = int(raw_count)
+            except (TypeError, ValueError):
+                return False, b"", None, f"diff runner reported non-integer element count {raw_count!r}"
+            if got_count != int(expected_output_elements):
+                return False, b"", None, f"diff runner element count mismatch: got {got_count}, expected {expected_output_elements}"
+
+        if "output_bytes" in obj and obj["output_bytes"] is not None:
+            if isinstance(obj["output_bytes"], bool) or int(obj["output_bytes"]) != int(output_bytes):
+                return False, b"", None, f"diff runner output_bytes mismatch: got {obj['output_bytes']!r}, expected {output_bytes}"
+        if "canary_bytes" in obj and obj["canary_bytes"] is not None:
+            if isinstance(obj["canary_bytes"], bool) or int(obj["canary_bytes"]) != int(canary_bytes):
+                return False, b"", None, f"diff runner canary_bytes mismatch: got {obj['canary_bytes']!r}, expected {canary_bytes}"
 
         if not out_path.is_file():
             return False, b"", None, "runner deleted or failed to write output_file"
@@ -827,7 +1031,49 @@ def run_diff_test(
     output_expr = manifest["output_elements"]
     input_specs = manifest["inputs"]
 
-    run_variant = exec_fn or _subprocess_variant_exec
+    def _invoke(
+        v: dict[str, Any],
+        shp: dict[str, Any],
+        ins: dict[str, bytes],
+        guarded: bytes,
+        cbytes: int,
+        obytes: int,
+        oelems: int,
+    ) -> tuple[bool, bytes, dict[str, bytes] | None, str]:
+        if exec_fn is not None:
+            return exec_fn(v, shp, ins, guarded, cbytes, obytes)
+        return _subprocess_variant_exec(
+            v,
+            shp,
+            ins,
+            guarded,
+            cbytes,
+            obytes,
+            expected_device=manifest["device"],
+            expected_dtype=dtype,
+            expected_output_elements=oelems,
+        )
+
+    def _check_inputs_immutable(
+        b_after: dict[str, bytes] | None,
+        c_after: dict[str, bytes] | None,
+        in_hashes: dict[str, str],
+        pass_tag: str = "",
+    ) -> tuple[bool, str, str]:
+        prefix = f"{pass_tag} " if pass_tag else ""
+        for side_name, after_map in (("baseline", b_after), ("candidate", c_after)):
+            if after_map is None:
+                return False, "INPUT_POST_IMAGE_MISSING", f"{prefix}{side_name} did not return read-only input post-images for immutability check."
+            for k_in, pre_hash in in_hashes.items():
+                if k_in not in after_map:
+                    return False, "INPUT_MISSING_OR_DELETED", f"{prefix}{side_name} omitted or deleted read-only input {k_in!r}."
+                if _sha256_bytes(after_map[k_in]) != pre_hash:
+                    return False, "INPUT_CORRUPTION", f"{prefix}{side_name} mutated read-only input buffer {k_in!r}."
+        return True, "NONE", ""
+
+    eff_atol = 0.0 if parity_mode == "bit_exact" else atol
+    eff_rtol = 0.0 if parity_mode == "bit_exact" else rtol
+
     variant_reports: list[dict[str, Any]] = []
     overall_ok = True
     all_bitwise = True
@@ -862,12 +1108,12 @@ def run_diff_test(
                 input_hashes[iname] = _sha256_bytes(buf)
 
             base_guarded_in = make_guarded_output_buffer(out_bytes, dtype, canary_bytes=canary_bytes, alt_poison=False)
-            b_ok, b_guarded_out, b_in_after, b_err = run_variant(
-                baseline, shape, dict(inputs_map), base_guarded_in, canary_bytes, out_bytes
+            b_ok, b_guarded_out, b_in_after, b_err = _invoke(
+                baseline, shape, dict(inputs_map), base_guarded_in, canary_bytes, out_bytes, out_elems
             )
             cand_guarded_in = make_guarded_output_buffer(out_bytes, dtype, canary_bytes=canary_bytes, alt_poison=False)
-            c_ok, c_guarded_out, c_in_after, c_err = run_variant(
-                cand, shape, dict(inputs_map), cand_guarded_in, canary_bytes, out_bytes
+            c_ok, c_guarded_out, c_in_after, c_err = _invoke(
+                cand, shape, dict(inputs_map), cand_guarded_in, canary_bytes, out_bytes, out_elems
             )
 
             case_ok = True
@@ -888,28 +1134,12 @@ def run_diff_test(
                 err_msg = f"Candidate execution failed: {c_err}"
             else:
                 # Strictly require EVERY read-only input post-image to be present AND unchanged!
-                for side_name, after_map in (("baseline", b_in_after), ("candidate", c_in_after)):
-                    if after_map is None:
-                        inputs_immutable = False
-                        case_ok = False
-                        err_code = "INPUT_POST_IMAGE_MISSING"
-                        err_msg = f"{side_name} did not return read-only input post-images for immutability check."
-                        break
-                    for k_in, pre_hash in input_hashes.items():
-                        if k_in not in after_map:
-                            inputs_immutable = False
-                            case_ok = False
-                            err_code = "INPUT_MISSING_OR_DELETED"
-                            err_msg = f"{side_name} omitted or deleted read-only input {k_in!r}."
-                            break
-                        if _sha256_bytes(after_map[k_in]) != pre_hash:
-                            inputs_immutable = False
-                            case_ok = False
-                            err_code = "INPUT_CORRUPTION"
-                            err_msg = f"{side_name} mutated read-only input buffer {k_in!r}."
-                            break
-                    if not case_ok:
-                        break
+                im_ok, im_code, im_msg = _check_inputs_immutable(b_in_after, c_in_after, input_hashes)
+                if not im_ok:
+                    inputs_immutable = False
+                    case_ok = False
+                    err_code = im_code
+                    err_msg = im_msg
 
             if case_ok:
                 b_canary = verify_guarded_output(b_guarded_out, output_bytes=out_bytes, dtype=dtype, canary_bytes=canary_bytes)
@@ -924,7 +1154,8 @@ def run_diff_test(
                     err_msg = f"Candidate {c_canary['message']}"
                 else:
                     # For integer dtypes, if any element matches primary poison byte (0xA5), disambiguate
-                    # legitimate 0xA5 outputs vs genuinely unwritten bytes using secondary poison (0x5A)!
+                    # legitimate 0xA5 outputs vs genuinely unwritten bytes using secondary poison (0x5A)
+                    # AND strictly validate execution, canaries, input immutability, AND output consistency on the rerun!
                     poison_mask: set[int] | None = None
                     if dtype in INT_DTYPES:
                         p_a = make_interior_poison(out_bytes, dtype, alt=False)
@@ -940,36 +1171,76 @@ def run_diff_test(
                             p_b = make_interior_poison(out_bytes, dtype, alt=True)
                             b2_in = make_guarded_output_buffer(out_bytes, dtype, canary_bytes=canary_bytes, alt_poison=True)
                             c2_in = make_guarded_output_buffer(out_bytes, dtype, canary_bytes=canary_bytes, alt_poison=True)
-                            b2_ok, b2_out, _, _ = run_variant(baseline, shape, dict(inputs_map), b2_in, canary_bytes, out_bytes)
-                            c2_ok, c2_out, _, _ = run_variant(cand, shape, dict(inputs_map), c2_in, canary_bytes, out_bytes)
-                            if b2_ok and c2_ok:
-                                b2_v = verify_guarded_output(b2_out, output_bytes=out_bytes, dtype=dtype, canary_bytes=canary_bytes)
-                                c2_v = verify_guarded_output(c2_out, output_bytes=out_bytes, dtype=dtype, canary_bytes=canary_bytes)
-                                if b2_v["ok"] and c2_v["ok"]:
-                                    confirmed_unwritten: set[int] = set()
-                                    for i in sus_b:
-                                        if b2_v["payload"][i * esize : (i + 1) * esize] == p_b[i * esize : (i + 1) * esize]:
-                                            confirmed_unwritten.add(i)
-                                    for i in sus_c:
-                                        if c2_v["payload"][i * esize : (i + 1) * esize] == p_b[i * esize : (i + 1) * esize]:
-                                            confirmed_unwritten.add(i)
-                                    poison_mask = confirmed_unwritten
+                            b2_ok, b2_out, b2_in_after, b2_err = _invoke(
+                                baseline, shape, dict(inputs_map), b2_in, canary_bytes, out_bytes, out_elems
+                            )
+                            c2_ok, c2_out, c2_in_after, c2_err = _invoke(
+                                cand, shape, dict(inputs_map), c2_in, canary_bytes, out_bytes, out_elems
+                            )
+                            if not b2_ok:
+                                case_ok = False
+                                err_code = "ALT_POISON_BASELINE_EXEC_ERROR"
+                                err_msg = f"Alternate-poison baseline rerun failed: {b2_err}"
+                            elif not c2_ok:
+                                case_ok = False
+                                err_code = "ALT_POISON_CANDIDATE_EXEC_ERROR"
+                                err_msg = f"Alternate-poison candidate rerun failed: {c2_err}"
+                            else:
+                                im2_ok, im2_code, im2_msg = _check_inputs_immutable(
+                                    b2_in_after, c2_in_after, input_hashes, pass_tag="alternate-poison"
+                                )
+                                if not im2_ok:
+                                    inputs_immutable = False
+                                    case_ok = False
+                                    err_code = im2_code
+                                    err_msg = im2_msg
+                                else:
+                                    b2_v = verify_guarded_output(b2_out, output_bytes=out_bytes, dtype=dtype, canary_bytes=canary_bytes)
+                                    c2_v = verify_guarded_output(c2_out, output_bytes=out_bytes, dtype=dtype, canary_bytes=canary_bytes)
+                                    if not b2_v["ok"]:
+                                        case_ok = False
+                                        err_code = b2_v["error_code"]
+                                        err_msg = f"Alternate-poison baseline {b2_v['message']}"
+                                    elif not c2_v["ok"]:
+                                        case_ok = False
+                                        err_code = c2_v["error_code"]
+                                        err_msg = f"Alternate-poison candidate {c2_v['message']}"
+                                    else:
+                                        confirmed_unwritten: set[int] = set()
+                                        for i in sus_b:
+                                            if b2_v["payload"][i * esize : (i + 1) * esize] == p_b[i * esize : (i + 1) * esize]:
+                                                confirmed_unwritten.add(i)
+                                        for i in sus_c:
+                                            if c2_v["payload"][i * esize : (i + 1) * esize] == p_b[i * esize : (i + 1) * esize]:
+                                                confirmed_unwritten.add(i)
+                                        poison_mask = confirmed_unwritten
+                                        # If no unwritten poison survived, rerun outputs MUST match primary outputs deterministically!
+                                        if not confirmed_unwritten:
+                                            if b2_v["payload"] != b_canary["payload"]:
+                                                case_ok = False
+                                                err_code = "ALT_POISON_OUTPUT_MISMATCH"
+                                                err_msg = "Baseline output changed between primary (0xA5) and alternate (0x5A) poison passes."
+                                            elif c2_v["payload"] != c_canary["payload"]:
+                                                case_ok = False
+                                                err_code = "ALT_POISON_OUTPUT_MISMATCH"
+                                                err_msg = "Candidate output changed between primary (0xA5) and alternate (0x5A) poison passes."
 
-                    comp = compare_outputs(
-                        b_canary["payload"],
-                        c_canary["payload"],
-                        dtype=dtype,
-                        atol=atol,
-                        rtol=rtol,
-                        allow_nonfinite=allow_nonfinite,
-                        poison_mask_indices=poison_mask,
-                    )
-                    if not comp.get("bitwise_equal", False):
-                        all_bitwise = False
-                    if not comp["ok"]:
-                        case_ok = False
-                        err_code = comp["error_code"]
-                        err_msg = comp["message"]
+                    if case_ok:
+                        comp = compare_outputs(
+                            b_canary["payload"],
+                            c_canary["payload"],
+                            dtype=dtype,
+                            atol=eff_atol,
+                            rtol=eff_rtol,
+                            allow_nonfinite=allow_nonfinite,
+                            poison_mask_indices=poison_mask,
+                        )
+                        if not comp.get("bitwise_equal", False):
+                            all_bitwise = False
+                        if not comp["ok"]:
+                            case_ok = False
+                            err_code = comp["error_code"]
+                            err_msg = comp["message"]
 
             if not case_ok:
                 cand_ok = False
@@ -1018,12 +1289,8 @@ def run_diff_test(
             "cases": case_results,
         })
 
-    # Pre-pick eligibility: never allow nonfinites; require bit-exact when parity_mode == "bit_exact"
-    eligible_for_pick = bool(
-        overall_ok
-        and (not allow_nonfinite)
-        and (all_bitwise if parity_mode == "bit_exact" else True)
-    )
+    # Pre-pick eligibility: STRICTLY requires bitwise equality and zero non-finite values!
+    eligible_for_pick = bool(overall_ok and (not allow_nonfinite) and all_bitwise)
 
     binaries_map = {
         v["label"]: {
@@ -1094,8 +1361,8 @@ def verify_diff_receipt(
 
     if not (receipt.get("ok") is True and receipt.get("parity_passed") is True):
         errors.append(f"diff-test did not pass (bug_category={receipt.get('bug_category')!r})")
-    if require_pick_eligible and receipt.get("eligible_for_pick") is not True:
-        errors.append("diff receipt is not eligible_for_pick (e.g., diagnostic non-finite or non-bit-exact mode)")
+    if require_pick_eligible and (receipt.get("eligible_for_pick") is not True or receipt.get("all_bitwise_equal") is not True):
+        errors.append("diff receipt is not eligible_for_pick (requires bitwise equality and zero non-finite outputs)")
     if not receipt.get("has_aligned_case") or not receipt.get("has_odd_tail_case"):
         errors.append("diff receipt missing required aligned and/or odd-tail cases")
 

@@ -187,10 +187,15 @@ _RE_RU_KV = re.compile(r"([A-Z]+(?:\[\d+\])?):(\d+)")
 _RE_ELF_SM = re.compile(r"\bsm=(\d{2,3}a?)\b", re.IGNORECASE)
 _RE_ELF_VSM = re.compile(r"CUDA Virtual SM:\s*(sm_\d{2,3}a?)", re.IGNORECASE)
 _RE_ELF_RESERVED_ALIAS = re.compile(r"__nv_reservedSMEM_offset_0_alias")
+_RE_ELF_NV_INFO_FN = re.compile(r"^\s*\.nv\.info\.(\S+)\s*$")
+_RE_ELF_REGCOUNT = re.compile(r"function:\s*(\S+?)\(0x[0-9a-fA-F]+\)\s+register count:\s*(\d+)")
+_RE_ELF_ATTR = re.compile(r"^\s*Attribute:\s*(\S+)")
+_RE_ELF_VAL = re.compile(r"^\s*Value:\s*(0x[0-9a-fA-F]+|\d+)")
+_RE_ELF_TEXT_FN = re.compile(r"^\s*\.text\.(\S+)\s*$")
 
 
 def parse_cuobjdump_elf_info(text: str) -> dict[str, Any]:
-    """Extract target SM arch and reserved-SMEM presence from `cuobjdump --dump-elf`."""
+    """Extract target SM arch, reserved-SMEM presence, ELF symbols, regcounts, and EIATTR_NUM_BARRIERS from `cuobjdump --dump-elf`."""
     elf_arch: str | None = None
     virtual_sm: str | None = None
     m_sm = _RE_ELF_SM.search(text or "")
@@ -200,10 +205,54 @@ def parse_cuobjdump_elf_info(text: str) -> dict[str, Any]:
     if m_v:
         virtual_sm = m_v.group(1).lower()
     has_reserved_alias = bool(_RE_ELF_RESERVED_ALIAS.search(text or ""))
+
+    barriers_by_fn: dict[str, int] = {}
+    regcount_by_fn: dict[str, int] = {}
+    text_fns: set[str] = set()
+    cur_info_fn: str | None = None
+    pending_attr: str | None = None
+
+    for raw_line in (text or "").splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        m_txt = _RE_ELF_TEXT_FN.match(line)
+        if m_txt:
+            text_fns.add(m_txt.group(1))
+            cur_info_fn = None
+            pending_attr = None
+            continue
+        m_fn = _RE_ELF_NV_INFO_FN.match(line)
+        if m_fn:
+            cur_info_fn = m_fn.group(1)
+            pending_attr = None
+            continue
+        if line.startswith(".") and not line.startswith(".nv.info."):
+            cur_info_fn = None
+            pending_attr = None
+            continue
+        m_reg = _RE_ELF_REGCOUNT.search(line)
+        if m_reg:
+            regcount_by_fn[m_reg.group(1)] = int(m_reg.group(2))
+            continue
+        if cur_info_fn is not None:
+            m_attr = _RE_ELF_ATTR.match(line)
+            if m_attr:
+                pending_attr = m_attr.group(1)
+                continue
+            if pending_attr == "EIATTR_NUM_BARRIERS":
+                m_val = _RE_ELF_VAL.match(line)
+                if m_val:
+                    barriers_by_fn[cur_info_fn] = int(m_val.group(1), 0)
+                    pending_attr = None
+
     return {
         "elf_arch": elf_arch,
         "virtual_sm": virtual_sm,
         "has_reserved_smem_alias": has_reserved_alias,
+        "barriers_by_fn": barriers_by_fn,
+        "regcount_by_fn": regcount_by_fn,
+        "text_fns": sorted(text_fns),
     }
 
 
@@ -257,6 +306,7 @@ def _empty_inst_stats(source: str = "none") -> dict[str, Any]:
         "total_instructions": 0,
         "bar_sync_count": 0,
         "distinct_barriers_used": 0,
+        "allocated_barriers_est": 0,
         "bsync_count": 0,
         "depbar_count": 0,
         "warpsync_count": 0,
@@ -358,7 +408,11 @@ def parse_sass(text: str) -> tuple[str | None, dict[str, dict[str, Any]]]:
         if op.startswith("LDGSTS"):
             st["async_copy_count"] += 1
         elif op.startswith("UTMA") or "TMA" in op:
-            st["tma_count"] += 1
+            # Separate TMA control/flush/prefetch ops (e.g. UTMACMDFLUSH, UTMAFENCE, UTMACCTL, UTMAPF) from data transfers!
+            if any(ctrl in op for ctrl in ("FLUSH", "FENCE", "CCTL", "PF", "PREFETCH", "COMMIT", "WAIT")):
+                st["tma_control_count"] += 1
+            else:
+                st["tma_count"] += 1
         elif op.startswith("LDG"):
             b = _sass_width_bucket(op)
             st["global_loads"][b] += 1
@@ -393,9 +447,10 @@ def parse_sass(text: str) -> tuple[str | None, dict[str, dict[str, Any]]]:
             st["fp8_ops"] += 1
         elif op.startswith("OMMA"):
             st["tensor_ops"]["omma"] += 1
+            # NVFP4 OMMA (e.g. OMMA.SF.16864.F32.E2M1.E2M1.UE4M3.4X) uses UE4M3 as block-scale, NOT FP8 arithmetic!
             if "E2M1" in op or "FP4" in op or "F4" in op:
                 st["nvfp4_ops"] += 1
-            if "E4M3" in op or "E5M2" in op or "FP8" in op:
+            elif "E4M3" in op or "E5M2" in op or "FP8" in op:
                 st["fp8_ops"] += 1
         elif op.startswith("DMMA"):
             st["tensor_ops"]["dmma"] += 1
@@ -404,15 +459,23 @@ def parse_sass(text: str) -> tuple[str | None, dict[str, dict[str, Any]]]:
         elif op.startswith("TCGEN05") or op.startswith("UTCMMA"):
             st["tensor_ops"]["tcgen05"] += 1
 
-        if any(tok in op for tok in ("E4M3", "E5M2", "FP8", "F2FP.F8")):
-            if not op.startswith(("QMMA", "OMMA")):
-                st["fp8_ops"] += 1
         if any(tok in op for tok in ("E2M1", "NVF4", "MXF4", "FP4")):
             if not op.startswith("OMMA"):
                 st["nvfp4_ops"] += 1
+        elif any(tok in op for tok in ("E4M3", "E5M2", "FP8", "F2FP.F8")):
+            if not op.startswith(("QMMA", "OMMA")):
+                st["fp8_ops"] += 1
 
     for fn, st in per_fn.items():
-        st["distinct_barriers_used"] = len(barrier_ids.get(fn, set()))
+        ids = barrier_ids.get(fn, set())
+        st["distinct_barriers_used"] = len(ids)
+        max_id = -1
+        for bid in ids:
+            try:
+                max_id = max(max_id, int(bid, 0))
+            except ValueError:
+                pass
+        st["allocated_barriers_est"] = (max_id + 1) if max_id >= 0 else len(ids)
     return detected_arch, per_fn
 
 
@@ -561,7 +624,15 @@ def parse_ptx(text: str) -> tuple[str | None, dict[str, dict[str, Any]]]:
             st["fp8_ops"] += 1
 
     for fn, st in per_fn.items():
-        st["distinct_barriers_used"] = len(barrier_ids.get(fn, set()))
+        ids = barrier_ids.get(fn, set())
+        st["distinct_barriers_used"] = len(ids)
+        max_id = -1
+        for bid in ids:
+            try:
+                max_id = max(max_id, int(bid, 0))
+            except ValueError:
+                pass
+        st["allocated_barriers_est"] = (max_id + 1) if max_id >= 0 else len(ids)
     return detected_arch, per_fn
 
 
@@ -898,7 +969,9 @@ def analyze_file(
                 rc_elf, out_elf, err_elf = run_fn(cmd_elf)
                 if rc_elf == 0 and out_elf.strip():
                     elf_info = parse_cuobjdump_elf_info(out_elf)
-                elif ext == ".cubin" and not (sass_file or ptx_file or ptxas_log):
+                    if ext == ".cubin" and not elf_info.get("elf_arch"):
+                        return _fail(f"Invalid cubin ELF (missing SM architecture in --dump-elf): {cubin_path}")
+                elif ext == ".cubin":
                     return _fail(f"Invalid cubin or cuobjdump --dump-elf failed (rc={rc_elf}): {(err_elf or out_elf).strip()}")
 
                 cmd_ru = [cuobjdump, "--dump-resource-usage", str(cubin_path)]
@@ -941,9 +1014,11 @@ def analyze_file(
     sass_arch, sass_map = parse_sass(sass_text) if sass_available else (None, {})
     ptx_arch, ptx_map = parse_ptx(ptx_text) if ptx_available else (None, {})
 
-    # Enforce ELF / sidecar target agreement on `.cubin` inputs!
+    # Enforce ELF AND sidecar target, symbol, and resource agreement!
     detected_cubin_arch = elf_info.get("elf_arch") or sass_arch
-    if ext == ".cubin" and detected_cubin_arch:
+    if ext == ".cubin":
+        if not detected_cubin_arch:
+            return _fail(f"Unable to verify cubin ELF target architecture for {path}.")
         try:
             norm_det = normalize_arch(detected_cubin_arch)
         except ValueError:
@@ -952,6 +1027,50 @@ def analyze_file(
             return _fail(
                 f"Cubin ELF target mismatch: cubin targets `{norm_det}` but `--arch {norm_arch}` was requested."
             )
+        if sass_arch:
+            try:
+                norm_sass = normalize_arch(sass_arch)
+            except ValueError:
+                norm_sass = sass_arch
+            if norm_sass != norm_arch:
+                return _fail(f"Sidecar SASS target mismatch: SASS targets `{norm_sass}` vs `{norm_arch}`.")
+
+    # Verify sidecar ptxas_log target, symbols, and register counts agree with cubin ELF / resource usage!
+    cubin_known_symbols = (
+        set(ru_map.keys())
+        | set((elf_info.get("regcount_by_fn") or {}).keys())
+        | set((elf_info.get("barriers_by_fn") or {}).keys())
+        | set(elf_info.get("text_fns") or [])
+    )
+    for pe in ptxas_entries:
+        pe_arch = pe.get("arch")
+        if pe_arch:
+            try:
+                norm_pe = normalize_arch(pe_arch)
+            except ValueError:
+                norm_pe = pe_arch
+            if norm_pe != norm_arch:
+                return _fail(
+                    f"Sidecar ptxas target mismatch for kernel `{pe['kernel']}`: log targets `{norm_pe}` vs `{norm_arch}`."
+                )
+        if ext == ".cubin" and cubin_known_symbols:
+            if pe["kernel"] not in cubin_known_symbols:
+                return _fail(
+                    f"Sidecar ptxas symbol mismatch: kernel `{pe['kernel']}` does not exist in cubin symbols {sorted(cubin_known_symbols)}."
+                )
+            cubin_regs = None
+            if pe["kernel"] in ru_map:
+                cubin_regs = ru_map[pe["kernel"]].get("registers")
+            elif pe["kernel"] in (elf_info.get("regcount_by_fn") or {}):
+                cubin_regs = elf_info["regcount_by_fn"][pe["kernel"]]
+            if cubin_regs is not None and int(pe["registers"]) != int(cubin_regs):
+                return _fail(
+                    f"Sidecar ptxas resource mismatch for `{pe['kernel']}`: log reports {pe['registers']} regs vs cubin {cubin_regs} regs."
+                )
+    if ext == ".cubin" and cubin_known_symbols:
+        for s_fn in sass_map:
+            if s_fn != "<anonymous>" and s_fn not in cubin_known_symbols:
+                return _fail(f"Sidecar SASS symbol `{s_fn}` does not exist in cubin symbols {sorted(cubin_known_symbols)}.")
 
     ordered_names: list[str] = []
     seen_names: set[str] = set()
@@ -1027,6 +1146,7 @@ def analyze_file(
                 inst["tma_count"] = max(inst["tma_count"], ptx_inst["tma_count"])
                 inst["tma_control_count"] = max(inst["tma_control_count"], ptx_inst["tma_control_count"])
                 inst["distinct_barriers_used"] = max(inst["distinct_barriers_used"], ptx_inst["distinct_barriers_used"])
+                inst["allocated_barriers_est"] = max(inst.get("allocated_barriers_est", 0), ptx_inst.get("allocated_barriers_est", 0))
         elif ptx_inst is not None:
             inst = dict(ptx_inst)
         else:
@@ -1035,8 +1155,19 @@ def analyze_file(
         has_insts = inst["source"] != "none"
         bar_sync_count: int | None = int(inst["bar_sync_count"]) if has_insts else None
 
-        # Effective barriers for CC >= 9 occupancy model: prefer ptxas count, else distinct barrier IDs from SASS/PTX
-        eff_barriers = barriers_ptxas if barriers_ptxas is not None else (int(inst["distinct_barriers_used"]) if has_insts else 0)
+        # Effective barriers for CC >= 9 occupancy model:
+        # 1. Prefer ptxas -v barrier count;
+        # 2. Else prefer cubin ELF EIATTR_NUM_BARRIERS (accurate even without nvdisasm and for sparse IDs like BAR.SYNC 0x3 -> 4!);
+        # 3. Else fall back to max_barrier_id + 1 from SASS/PTX.
+        barriers_elf: int | None = (elf_info.get("barriers_by_fn") or {}).get(kname)
+        if barriers_ptxas is not None:
+            eff_barriers = barriers_ptxas
+        elif barriers_elf is not None:
+            eff_barriers = int(barriers_elf)
+        elif has_insts:
+            eff_barriers = int(inst.get("allocated_barriers_est", inst["distinct_barriers_used"]))
+        else:
+            eff_barriers = 0
 
         unavailable_fields: list[str] = []
         if spill_stores is None:
@@ -1067,6 +1198,7 @@ def analyze_file(
             "cubin_shared_bytes": cubin_shared,
             "cmem_bytes": cmem_bytes,
             "barriers_ptxas": barriers_ptxas,
+            "barriers_elf": barriers_elf,
             "bar_sync_count": bar_sync_count,
             "effective_barriers_for_occupancy": eff_barriers,
             "stack_bytes": stack_bytes,

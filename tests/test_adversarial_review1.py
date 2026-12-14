@@ -57,6 +57,7 @@ def _make_base_spec(tmp: Path) -> dict:
     return {
         "id": "target",
         "device": {"name": "NVIDIA GeForce RTX 5090", "sm_arch": "sm_120a", "l2_cache_mib": 96.0},
+        "toolchain": {"cuda_version": "13.1.115", "sm_arch": "sm_120a", "cxx_id": "GNU", "cxx_version": "15.2.0", "flags": ["-O3"]},
         "base_shape": {"N": 4096},
         "output_dtype": "f32",
         "output_elements": "N",
@@ -243,6 +244,7 @@ class TestP0_3_TimingIntegrityAndDrift(unittest.TestCase):
                     ok=True, median_us=100.0 if v["label"] == "A" else 80.0,
                     l2_flushed_bytes=160 << 20, l2_cache_bytes=256 << 20,
                     sm_arch="sm_120a", device="NVIDIA GeForce RTX 5090", variant=v["label"], n=4096,
+                    slot=slot, warmup=2,
                     clock_sm_mhz=2500.0, power_w=300.0, temp_c=60.0,
                 )
 
@@ -257,6 +259,7 @@ class TestP0_3_TimingIntegrityAndDrift(unittest.TestCase):
                     ok=True, median_us=100.0 if v["label"] == "A" else 80.0,
                     l2_flushed_bytes=mib << 20, l2_cache_bytes=96 << 20,
                     sm_arch="sm_120a", device="NVIDIA GeForce RTX 5090", variant=v["label"], n=4096,
+                    slot=slot, warmup=2,
                 )
 
             r_nt = run_pick(spec, diff_receipt=receipt, l2_flush_mib=192, bench_fn=no_telem_runner, cache_path=cache)
@@ -273,6 +276,7 @@ class TestP0_3_TimingIntegrityAndDrift(unittest.TestCase):
                     ok=True, median_us=dur,
                     l2_flushed_bytes=mib << 20, l2_cache_bytes=96 << 20,
                     sm_arch="sm_120a", device="NVIDIA GeForce RTX 5090", variant=v["label"], n=4096,
+                    slot=slot, warmup=2,
                     clock_sm_mhz=2500.0, power_w=300.0, temp_c=60.0,
                 )
 

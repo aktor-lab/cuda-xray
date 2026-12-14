@@ -106,11 +106,28 @@ def _validate_cache_entry(entry: Any) -> bool:
         return False
     req = (
         "schema", "spec_id", "sm_arch", "workload_digest", "manifest_sha256",
-        "winner_label", "winner_binary_sha256", "diff_receipt_sha256", "device",
+        "winner_label", "winner_binary_sha256", "baseline_label", "diff_receipt_sha256",
+        "device", "variant_labels", "variant_hashes",
     )
     if any(not entry.get(k) for k in req):
         return False
-    return entry.get("schema") == PICK_SCHEMA
+    if entry.get("schema") != PICK_SCHEMA:
+        return False
+    vlabels = entry.get("variant_labels")
+    vhashes = entry.get("variant_hashes")
+    if not isinstance(vlabels, list) or not isinstance(vhashes, dict):
+        return False
+    w_lbl = entry.get("winner_label")
+    b_lbl = entry.get("baseline_label")
+    if w_lbl not in vlabels or b_lbl not in vlabels:
+        return False
+    if vhashes.get(w_lbl) != entry.get("winner_binary_sha256"):
+        return False
+    try:
+        normalize_arch(str(entry["sm_arch"]))
+    except ValueError:
+        return False
+    return True
 
 
 def read_pick(
@@ -120,15 +137,23 @@ def read_pick(
     workload_digest: str,
     expected_winner_sha256: str,
     manifest_sha256: str | None = None,
+    spec: dict[str, Any] | None = None,
     expected_device_name: str | None = None,
     expected_toolchain: dict[str, Any] | None = None,
     cache_path: Path | str | None = None,
 ) -> dict[str, Any] | None:
-    """Engine-side helper: return verified cached winner ONLY on exact SM, workload, binary SHA, and optional device/toolchain match.
+    """Engine-side helper: return verified cached winner ONLY on exact full-manifest, SM, workload, binary SHA, and identity match.
 
-    Requires `workload_digest` AND `expected_winner_sha256` so stale entries can never silently match.
+    Requires `manifest_sha256` (or `spec` from which the canonical manifest is derived), `workload_digest`,
+    AND `expected_winner_sha256` so device, compiler flag, function-name, or corrupted-entry changes always miss.
     """
-    if not workload_digest or not expected_winner_sha256:
+    eff_manifest_sha = manifest_sha256
+    if not eff_manifest_sha and spec is not None:
+        try:
+            eff_manifest_sha = _canonical_digest(build_canonical_spec_manifest(spec))
+        except (ValueError, FileNotFoundError):
+            return None
+    if not spec_id or not workload_digest or not expected_winner_sha256 or not eff_manifest_sha:
         return None
     norm_sm = normalize_arch(sm_arch)
     data = load_pick_cache(cache_path)
@@ -136,35 +161,28 @@ def read_pick(
     if not isinstance(sm_bucket, dict):
         return None
 
-    candidates: list[dict[str, Any]] = []
-    if manifest_sha256:
-        k = _cache_entry_key(spec_id, workload_digest, manifest_sha256)
-        v = sm_bucket.get(k)
-        if _validate_cache_entry(v):
-            candidates.append(v)
-    else:
-        prefix = f"{spec_id}::{workload_digest[:12]}::"
-        for k, v in sm_bucket.items():
-            if k.startswith(prefix) and _validate_cache_entry(v):
-                candidates.append(v)
+    k = _cache_entry_key(spec_id, workload_digest, eff_manifest_sha)
+    entry = sm_bucket.get(k)
+    if not _validate_cache_entry(entry):
+        return None
 
-    matched: list[dict[str, Any]] = []
-    for entry in candidates:
-        if entry.get("workload_digest") != workload_digest:
-            continue
-        if entry.get("winner_binary_sha256") != expected_winner_sha256:
-            continue
-        if manifest_sha256 and entry.get("manifest_sha256") != manifest_sha256:
-            continue
-        if expected_device_name and (entry.get("device") or {}).get("name") != expected_device_name:
-            continue
-        if expected_toolchain is not None:
-            tc_chk = check_ab_toolchains(entry.get("toolchain"), expected_toolchain, require_known=True)
-            if not tc_chk["ok"]:
-                continue
-        matched.append(entry)
-
-    return matched[0] if len(matched) == 1 else None
+    if entry.get("spec_id") != spec_id:
+        return None
+    if normalize_arch(str(entry.get("sm_arch"))) != norm_sm:
+        return None
+    if entry.get("workload_digest") != workload_digest:
+        return None
+    if entry.get("manifest_sha256") != eff_manifest_sha:
+        return None
+    if entry.get("winner_binary_sha256") != expected_winner_sha256:
+        return None
+    if expected_device_name and (entry.get("device") or {}).get("name") != expected_device_name:
+        return None
+    if expected_toolchain is not None:
+        tc_chk = check_ab_toolchains(entry.get("toolchain"), expected_toolchain, require_known=True)
+        if not tc_chk["ok"]:
+            return None
+    return entry
 
 
 def build_palindromic_schedule(labels: Sequence[str], rounds: int) -> list[list[str]]:
@@ -276,41 +294,41 @@ def evaluate_telemetry_drift(
     clock_drift_pct: float | None = None
     if len(clocks) >= 2:
         med_c = statistics.median(clocks)
-        clock_drift_pct = round((max(clocks) - min(clocks)) / med_c * 100.0, 3)
+        clock_drift_pct = (max(clocks) - min(clocks)) / med_c * 100.0
         if clock_drift_pct > max_clock_drift_pct:
             violations.append(
-                f"SM clock drift {clock_drift_pct:.2f}% ({min(clocks):.0f}-{max(clocks):.0f} MHz) > {max_clock_drift_pct:.2f}%"
+                f"SM clock drift {clock_drift_pct:.4f}% ({min(clocks):.0f}-{max(clocks):.0f} MHz) > {max_clock_drift_pct:.4f}%"
             )
 
     power_drift_pct: float | None = None
     if len(powers) >= 2:
         med_p = statistics.median(powers)
-        power_drift_pct = round((max(powers) - min(powers)) / med_p * 100.0, 3)
+        power_drift_pct = (max(powers) - min(powers)) / med_p * 100.0
         if power_drift_pct > max_power_drift_pct:
             violations.append(
-                f"Power drift {power_drift_pct:.2f}% ({min(powers):.1f}-{max(powers):.1f} W) > {max_power_drift_pct:.2f}%"
+                f"Power drift {power_drift_pct:.4f}% ({min(powers):.1f}-{max(powers):.1f} W) > {max_power_drift_pct:.4f}%"
             )
 
     temp_drift_c: float | None = None
     max_temp_obs: float | None = None
     if temps:
-        max_temp_obs = round(max(temps), 2)
+        max_temp_obs = max(temps)
         if max_temp_obs > max_temp_c:
-            violations.append(f"GPU temperature {max_temp_obs:.1f} C > max_temp_c {max_temp_c:.1f} C")
+            violations.append(f"GPU temperature {max_temp_obs:.4f} C > max_temp_c {max_temp_c:.4f} C")
         if len(temps) >= 2:
-            temp_drift_c = round(max(temps) - min(temps), 2)
+            temp_drift_c = max(temps) - min(temps)
             if temp_drift_c > max_temp_drift_c:
                 violations.append(
-                    f"Thermal drift {temp_drift_c:.1f} C ({min(temps):.1f}-{max(temps):.1f} C) > {max_temp_drift_c:.1f} C"
+                    f"Thermal drift {temp_drift_c:.4f} C ({min(temps):.1f}-{max(temps):.1f} C) > {max_temp_drift_c:.4f} C"
                 )
 
     if within_round_timing_drift_pct is not None and within_round_timing_drift_pct > max_timing_drift_pct:
         violations.append(
-            f"Within-round ABBA baseline timing drift {within_round_timing_drift_pct:.2f}% > {max_timing_drift_pct:.2f}%"
+            f"Within-round ABBA baseline timing drift {within_round_timing_drift_pct:.4f}% > {max_timing_drift_pct:.4f}%"
         )
     if across_round_timing_drift_pct is not None and across_round_timing_drift_pct > max_timing_drift_pct:
         violations.append(
-            f"Across-round baseline timing drift {across_round_timing_drift_pct:.2f}% > {max_timing_drift_pct:.2f}%"
+            f"Across-round baseline timing drift {across_round_timing_drift_pct:.4f}% > {max_timing_drift_pct:.4f}%"
         )
 
     eff_timing_drift = max(
@@ -327,7 +345,7 @@ def evaluate_telemetry_drift(
         "max_temp_c_observed": max_temp_obs,
         "within_round_timing_drift_pct": within_round_timing_drift_pct,
         "across_round_timing_drift_pct": across_round_timing_drift_pct,
-        "timing_drift_pct": round(eff_timing_drift, 3),
+        "timing_drift_pct": eff_timing_drift,
         "violations": violations,
     }
 
@@ -340,9 +358,11 @@ def _validate_slot_identity(
     expected_sm: str,
     expected_device_name: str,
     expected_base_shape: dict[str, Any],
+    expected_warmup: int,
     slot: str,
-) -> list[str]:
-    """Validate runner-reported identity, SM, device, and workload match the authorized spec."""
+    prev_timestamp: float | None = None,
+) -> tuple[list[str], float | None]:
+    """Strictly require full normalized identity, dimensions, freshness, warmup, and raw-sample consistency on EVERY timed slot."""
     errs: list[str] = []
     if res.get("ok") is not True:
         errs.append(f"{slot}: runner did not report ok=true ({res.get('error') or res.get('ok')!r})")
@@ -350,40 +370,107 @@ def _validate_slot_identity(
     if dur is None:
         errs.append(f"{slot}: invalid or non-positive median_us={res.get('median_us')!r}")
 
+    # Mandatory variant match
     rep_var = res.get("variant")
-    if rep_var is not None:
-        allowed_vars = {expected_label}
-        if expected_fn:
-            allowed_vars.add(expected_fn)
-        if str(rep_var) not in allowed_vars:
-            errs.append(f"{slot}: runner reported variant={rep_var!r}, expected {sorted(allowed_vars)}")
+    if rep_var is None or str(rep_var).strip() == "":
+        errs.append(f"{slot}: runner omitted required 'variant' field (expected {expected_label!r})")
+    elif str(rep_var) != expected_label:
+        errs.append(f"{slot}: runner reported variant={rep_var!r}, expected {expected_label!r}")
 
+    # Mandatory SM target match (device base SM e.g. sm_120 matches build target sm_120a)
     rep_sm = res.get("sm_arch")
-    if rep_sm is not None:
+    if rep_sm is None or str(rep_sm).strip() == "":
+        errs.append(f"{slot}: runner omitted required 'sm_arch' field (expected {expected_sm!r})")
+    else:
         try:
-            rep_base = base_arch(str(rep_sm))
-            exp_base = base_arch(expected_sm)
-            if rep_base != exp_base:
+            norm_rep = normalize_arch(str(rep_sm))
+            norm_exp = normalize_arch(expected_sm)
+            if base_arch(norm_rep) != base_arch(norm_exp):
+                errs.append(f"{slot}: runner reported sm_arch={rep_sm!r}, expected {expected_sm!r}")
+            elif norm_rep.endswith("a") and norm_exp.endswith("a") and norm_rep != norm_exp:
                 errs.append(f"{slot}: runner reported sm_arch={rep_sm!r}, expected {expected_sm!r}")
         except ValueError:
             errs.append(f"{slot}: runner reported invalid sm_arch={rep_sm!r}")
 
+    # Mandatory device name match
     rep_dev = res.get("device")
-    if rep_dev is not None and expected_device_name and expected_device_name != "unknown-device":
+    if rep_dev is None or str(rep_dev).strip() == "":
+        errs.append(f"{slot}: runner omitted required 'device' field")
+    elif expected_device_name and expected_device_name != "unknown-device":
         if str(rep_dev).strip() != expected_device_name.strip():
             errs.append(f"{slot}: runner reported device={rep_dev!r}, expected {expected_device_name!r}")
 
-    # Check reported workload dimensions (n, M, N, K, size, etc.)
-    shape_lower = {k.lower(): v for k, v in expected_base_shape.items()}
-    for key in ("n", "m", "k", "size", "len"):
-        if key in res and key in shape_lower:
-            if int(res[key]) != int(shape_lower[key]):
-                errs.append(f"{slot}: runner reported {key}={res[key]} != spec base_shape {key}={shape_lower[key]}")
+    # Mandatory case-insensitive workload dimension matching (catches omitted dims AND uppercase N=123!)
+    res_lower_vals: dict[str, list[Any]] = {}
+    for rk, rv in res.items():
+        res_lower_vals.setdefault(str(rk).lower(), []).append(rv)
     if isinstance(res.get("shape"), dict):
         for sk, sv in res["shape"].items():
-            if sk.lower() in shape_lower and sv != shape_lower[sk.lower()]:
-                errs.append(f"{slot}: runner reported shape[{sk!r}]={sv} != spec {shape_lower[sk.lower()]}")
-    return errs
+            res_lower_vals.setdefault(str(sk).lower(), []).append(sv)
+    for dk, dv in expected_base_shape.items():
+        if not (isinstance(dv, int) and not isinstance(dv, bool)):
+            continue
+        vals = res_lower_vals.get(str(dk).lower())
+        if not vals:
+            errs.append(f"{slot}: runner omitted required workload dimension {dk!r} (expected {dv})")
+            continue
+        for got_v in vals:
+            if isinstance(got_v, bool):
+                errs.append(f"{slot}: runner reported boolean for dimension {dk!r}")
+                continue
+            try:
+                if int(got_v) != int(dv):
+                    errs.append(f"{slot}: runner reported {dk}={got_v!r} != spec base_shape {dk}={dv}")
+            except (TypeError, ValueError):
+                errs.append(f"{slot}: runner reported non-integer {dk}={got_v!r}")
+
+    # Slot freshness: slot ID must match if present (and reject missing slot or stale timestamp <= 0 / backwards!)
+    rep_slot = res.get("slot")
+    if rep_slot is not None and str(rep_slot) != slot:
+        errs.append(f"{slot}: stale or mismatched slot id {rep_slot!r} (expected {slot!r})")
+    cur_ts: float | None = prev_timestamp
+    if "timestamp" in res and res["timestamp"] is not None:
+        ts_v = _finite_pos(res["timestamp"])
+        if ts_v is None:
+            errs.append(f"{slot}: invalid or non-positive timestamp={res['timestamp']!r}")
+        else:
+            if prev_timestamp is not None and ts_v < prev_timestamp:
+                errs.append(f"{slot}: non-monotonic timestamp {ts_v} < previous {prev_timestamp}")
+            cur_ts = ts_v
+
+    # Warmup requirement
+    req_w = max(1, int(expected_warmup))
+    rep_w = res.get("warmup")
+    if rep_w is None or isinstance(rep_w, bool):
+        errs.append(f"{slot}: runner omitted required 'warmup' count (expected >= {req_w})")
+    else:
+        try:
+            if int(rep_w) < req_w:
+                errs.append(f"{slot}: runner reported warmup={rep_w} < required {req_w}")
+        except (TypeError, ValueError):
+            errs.append(f"{slot}: runner reported invalid warmup={rep_w!r}")
+
+    # Raw sample sanity & consistency with reported median_us
+    if "raw_samples_us" in res and res["raw_samples_us"] is not None:
+        raw_s = res["raw_samples_us"]
+        if not isinstance(raw_s, list) or len(raw_s) == 0:
+            errs.append(f"{slot}: raw_samples_us must be a non-empty list of positive finite numbers")
+        else:
+            parsed_s: list[float] = []
+            for sv in raw_s:
+                fv = _finite_pos(sv)
+                if fv is None:
+                    errs.append(f"{slot}: raw_samples_us contains non-positive or non-finite value {sv!r}")
+                    break
+                parsed_s.append(fv)
+            if len(parsed_s) == len(raw_s) and dur is not None:
+                calc_med = statistics.median(parsed_s)
+                if abs(calc_med - dur) > max(1e-3, 0.01 * dur):
+                    errs.append(
+                        f"{slot}: median_us={dur} inconsistent with median(raw_samples_us)={calc_med:.4f}"
+                    )
+
+    return errs, cur_ts
 
 
 def run_pick(
@@ -475,12 +562,53 @@ def run_pick(
     workload_digest = manifest["workload_digest"]
     base_shape = manifest["base_shape"]
 
-    # 2. Enforce A/B toolchain agreement if per-variant toolchains are supplied
+    # 2. Enforce known A/B toolchains AND exact target SM compatibility for EVERY variant!
     base_tc = variants[0].get("toolchain") or spec.get("toolchain")
-    for cand in variants[1:]:
-        cand_tc = cand.get("toolchain") or spec.get("toolchain")
-        if base_tc is not None or cand_tc is not None:
-            tc_res = check_ab_toolchains(base_tc, cand_tc, require_known=True)
+    for idx_v, v_obj in enumerate(variants):
+        v_tc = v_obj.get("toolchain") or spec.get("toolchain")
+        if not isinstance(v_tc, dict) or not v_tc:
+            return {
+                "schema": PICK_SCHEMA,
+                "ok": False,
+                "status": "REFUSED_TOOLCHAIN_MISMATCH",
+                "spec_id": spec_id,
+                "sm_arch": norm_sm,
+                "errors": [f"Variant {v_obj.get('label')!r} missing required toolchain metadata (CUDA/SM/C++/flags)."],
+            }
+        tc_sm = v_tc.get("sm_arch")
+        if not tc_sm:
+            return {
+                "schema": PICK_SCHEMA,
+                "ok": False,
+                "status": "REFUSED_TOOLCHAIN_MISMATCH",
+                "spec_id": spec_id,
+                "sm_arch": norm_sm,
+                "errors": [f"Variant {v_obj.get('label')!r} toolchain missing required 'sm_arch'."],
+            }
+        try:
+            norm_tc_sm = normalize_arch(str(tc_sm))
+        except ValueError as exc:
+            return {
+                "schema": PICK_SCHEMA,
+                "ok": False,
+                "status": "REFUSED_TOOLCHAIN_MISMATCH",
+                "spec_id": spec_id,
+                "sm_arch": norm_sm,
+                "errors": [f"Variant {v_obj.get('label')!r} toolchain has invalid sm_arch {tc_sm!r}: {exc}"],
+            }
+        if norm_tc_sm != norm_sm and base_arch(norm_tc_sm) != base_arch(norm_sm):
+            return {
+                "schema": PICK_SCHEMA,
+                "ok": False,
+                "status": "REFUSED_TOOLCHAIN_MISMATCH",
+                "spec_id": spec_id,
+                "sm_arch": norm_sm,
+                "errors": [
+                    f"Variant {v_obj.get('label')!r} toolchain targets {norm_tc_sm!r}, incompatible with device target {norm_sm!r}."
+                ],
+            }
+        if idx_v > 0:
+            tc_res = check_ab_toolchains(base_tc, v_tc, require_known=True)
             if not tc_res["ok"]:
                 return {
                     "schema": PICK_SCHEMA,
@@ -544,7 +672,9 @@ def run_pick(
     per_round_variant_us: dict[str, list[float]] = {lbl: [] for lbl in labels}
     base_within_drifts: list[float] = []
     base_all_slots: list[float] = []
-    max_observed_l2_bytes = int(spec_l2_mib * 1024 * 1024)
+    observed_l2_bytes_list: list[int] = []
+    prev_timestamp: float | None = None
+    req_warmup = max(1, int(warmup))
 
     for r_idx, seq in enumerate(schedule):
         round_vals: dict[str, list[float]] = {lbl: [] for lbl in labels}
@@ -558,14 +688,16 @@ def run_pick(
                     if res.get(tk) is None and telem.get(tk) is not None:
                         res[tk] = telem[tk]
 
-            slot_errs = _validate_slot_identity(
+            slot_errs, prev_timestamp = _validate_slot_identity(
                 res,
                 expected_label=lbl,
                 expected_fn=manifest_by_label[lbl]["function_name"],
                 expected_sm=norm_sm,
                 expected_device_name=expected_dev_name,
                 expected_base_shape=base_shape,
+                expected_warmup=req_warmup,
                 slot=slot,
+                prev_timestamp=prev_timestamp,
             )
             if slot_errs:
                 return {
@@ -574,19 +706,55 @@ def run_pick(
                     "status": "REFUSED_RUNNER_MISMATCH",
                     "spec_id": spec_id,
                     "sm_arch": norm_sm,
+                    "cold_l2_verified": False,
                     "execution_order": execution_order,
                     "raw_samples": raw_samples,
                     "errors": slot_errs,
                 }
 
-            # Verify actual runner-reported L2 cache size AND flushed bytes (>128 MiB AND >reported L2!)
-            rep_l2_b = res.get("l2_cache_bytes")
-            if rep_l2_b is None and res.get("l2_cache_mib") is not None:
-                rep_l2_b = int(float(res["l2_cache_mib"]) * 1024 * 1024)
-            if rep_l2_b is not None:
-                max_observed_l2_bytes = max(max_observed_l2_bytes, int(rep_l2_b))
+            # STRICTLY REQUIRE actual runner-reported positive L2 cache size (NEVER fall back to spec L2!)
+            rep_l2_raw = res.get("l2_cache_bytes")
+            rep_l2_f = _finite_pos(rep_l2_raw)
+            if rep_l2_f is None and res.get("l2_cache_mib") is not None:
+                mib_f = _finite_pos(res.get("l2_cache_mib"))
+                if mib_f is not None:
+                    rep_l2_f = mib_f * 1024.0 * 1024.0
+            if rep_l2_f is None:
+                return {
+                    "schema": PICK_SCHEMA,
+                    "ok": False,
+                    "status": "REFUSED_L2_FLUSH_UNVERIFIED",
+                    "spec_id": spec_id,
+                    "sm_arch": norm_sm,
+                    "cold_l2_verified": False,
+                    "execution_order": execution_order,
+                    "raw_samples": raw_samples,
+                    "errors": [
+                        f"Timed run {slot} omitted required measured l2_cache_bytes; cannot verify cold-L2 eviction."
+                    ],
+                }
+            rep_l2_b = int(round(rep_l2_f))
+            if observed_l2_bytes_list and rep_l2_b != observed_l2_bytes_list[0]:
+                return {
+                    "schema": PICK_SCHEMA,
+                    "ok": False,
+                    "status": "REFUSED_L2_FLUSH_UNVERIFIED",
+                    "spec_id": spec_id,
+                    "sm_arch": norm_sm,
+                    "cold_l2_verified": False,
+                    "execution_order": execution_order,
+                    "raw_samples": raw_samples,
+                    "errors": [
+                        f"Timed run {slot} reported inconsistent l2_cache_bytes={rep_l2_b} vs earlier {observed_l2_bytes_list[0]}; "
+                        "device L2 must remain consistent across all timed slots."
+                    ],
+                }
+            observed_l2_bytes_list.append(rep_l2_b)
+            max_observed_l2_bytes = max(observed_l2_bytes_list)
             required_bytes_now = max(min_flush_bytes, max_observed_l2_bytes + 1)
-            flushed = int(res.get("l2_flushed_bytes") or 0)
+
+            flushed_f = _finite_pos(res.get("l2_flushed_bytes"))
+            flushed = int(round(flushed_f)) if flushed_f is not None else 0
             if flushed < required_bytes_now:
                 return {
                     "schema": PICK_SCHEMA,
@@ -594,6 +762,7 @@ def run_pick(
                     "status": "REFUSED_L2_FLUSH_UNVERIFIED",
                     "spec_id": spec_id,
                     "sm_arch": norm_sm,
+                    "cold_l2_verified": False,
                     "execution_order": execution_order,
                     "raw_samples": raw_samples,
                     "errors": [
@@ -611,8 +780,9 @@ def run_pick(
                 "slot": slot,
                 "variant": lbl,
                 "median_us": dur,
-                "l2_cache_bytes": int(rep_l2_b) if rep_l2_b is not None else None,
+                "l2_cache_bytes": rep_l2_b,
                 "l2_flushed_bytes": flushed,
+                "warmup": int(res["warmup"]),
                 "clock_sm_mhz": _finite_pos(res.get("clock_sm_mhz")),
                 "clock_mem_mhz": _finite_pos(res.get("clock_mem_mhz")),
                 "power_w": _finite_pos(res.get("power_w")),
@@ -626,9 +796,10 @@ def run_pick(
             b0, b1 = round_vals[base_label][0], round_vals[base_label][-1]
             base_within_drifts.append(abs(b1 - b0) / b0 * 100.0)
 
-    within_drift = round(max(base_within_drifts, default=0.0), 3)
+    max_observed_l2_bytes = max(observed_l2_bytes_list)
+    within_drift = max(base_within_drifts, default=0.0)
     across_drift = (
-        round((max(base_all_slots) - min(base_all_slots)) / statistics.median(base_all_slots) * 100.0, 3)
+        (max(base_all_slots) - min(base_all_slots)) / statistics.median(base_all_slots) * 100.0
         if len(base_all_slots) >= 2 else 0.0
     )
 
@@ -729,6 +900,8 @@ def run_pick(
         "workload_digest": workload_digest,
         "shapes_digest": receipt_obj["shapes_digest"],
         "manifest_sha256": manifest_sha256,
+        "variant_labels": list(labels),
+        "variant_hashes": {lbl: manifest_by_label[lbl]["binary_sha256"] for lbl in labels},
         "winner_label": winner_label,
         "winner_binary_sha256": winner_sha,
         "baseline_label": base_label,
@@ -736,7 +909,7 @@ def run_pick(
         "l2_flush_mib": eff_flush_mib,
         "actual_l2_bytes_observed": max_observed_l2_bytes,
         "rounds": len(schedule),
-        "warmup": max(1, int(warmup)),
+        "warmup": req_warmup,
         "winner_stats": winner_stats,
         "picked_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
     }
