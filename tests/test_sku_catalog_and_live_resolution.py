@@ -1,6 +1,7 @@
 """Comprehensive offline tests for the primary-source NVIDIA GPU SKU catalog,
-strict supported vs reference-only architecture boundaries, conservative NVML/CUDA
-live device resolution, and end-to-end CLI fixtures.
+supported-only v0.1.0 architecture boundaries, fail-closed rejection of unsupported
+datacenter architectures/cards, conservative NVML/CUDA live device resolution, and
+end-to-end CLI fixtures.
 """
 from __future__ import annotations
 
@@ -15,14 +16,11 @@ import tempfile
 import unittest
 
 from cuda_xray.chip_profiles import (
-    ALL_CHIP_PROFILES,
     ARCH_SPECS,
     CATALOG_GAPS_AND_EXCLUSIONS,
     CHIP_PROFILES,
-    REFERENCE_ONLY_ARCHS,
-    REFERENCE_ONLY_ARCH_METADATA,
-    REFERENCE_ONLY_CHIP_PROFILES,
     TARGET_ARCHS,
+    UNSUPPORTED_DATACENTER_ARCHS,
     base_arch,
     build_chip_info,
     catalog_summary,
@@ -51,35 +49,36 @@ _TRACKED_SPEC_FIELDS = (
 )
 
 _CORES_PER_SM_BY_ARCH = {
-    "sm_80": 64,
     "sm_86": 128,
     "sm_89": 128,
-    "sm_90": 128,
     "sm_120": 128,
     "sm_121": 128,
 }
+
+_REMOVED_DATACENTER_STUBS = (
+    "a100_40gb_pcie", "a100_40gb_sxm4", "a100_80gb_pcie", "a100_80gb_sxm4", "a30",
+    "h100_sxm5_80gb", "h100_pcie_80gb", "h100_nvl_94gb", "h200_sxm_141gb", "h200_nvl_141gb",
+    "b200_hgx", "gb200",
+    "b300_hgx", "gb300", "gb300_dgx_station",
+)
 
 
 class TestSkuCatalogIntegrityAndProvenance(unittest.TestCase):
     def test_catalog_counts_and_family_coverage(self) -> None:
         summary = catalog_summary()
-        self.assertEqual(summary["total_skus"], 126)
+        self.assertEqual(summary["total_skus"], 111)
         self.assertEqual(summary["supported_skus"], 111)
-        self.assertEqual(summary["reference_only_skus"], 15)
-        self.assertEqual(summary["supported_skus"] + summary["reference_only_skus"], summary["total_skus"])
+        self.assertNotIn("reference_only_skus", summary)
+        self.assertNotIn("reference_only_by_family", summary)
         self.assertEqual(summary["by_arch"], {
             "sm_120": 34,
             "sm_121": 1,
             "sm_89": 38,
             "sm_86": 38,
-            "sm_80": 5,
-            "sm_90": 5,
-            "sm_100": 2,
-            "sm_103": 3,
         })
         self.assertGreaterEqual(len(CATALOG_GAPS_AND_EXCLUSIONS), 5)
 
-        # Spot-check every explicitly requested SKU across Blackwell, Ada, Ampere, and reference-only
+        # Spot-check every supported SKU across Blackwell, Ada, and Ampere
         required_supported = (
             # Blackwell workstation/server RTX PRO
             "rtx_pro_6000_blackwell_workstation",
@@ -132,18 +131,16 @@ class TestSkuCatalogIntegrityAndProvenance(unittest.TestCase):
         for sku in required_supported:
             self.assertIn(sku, CHIP_PROFILES, f"Missing supported SKU: {sku}")
 
-        required_ref_only = (
-            "a100_40gb_pcie", "a100_40gb_sxm4", "a100_80gb_pcie", "a100_80gb_sxm4", "a30",
-            "h100_sxm5_80gb", "h100_pcie_80gb", "h100_nvl_94gb", "h200_sxm_141gb", "h200_nvl_141gb",
-            "b200_hgx", "gb200",
-            "b300_hgx", "gb300", "gb300_dgx_station",
-        )
-        for sku in required_ref_only:
-            self.assertIn(sku, REFERENCE_ONLY_CHIP_PROFILES, f"Missing reference-only SKU: {sku}")
-            self.assertNotIn(sku, CHIP_PROFILES)
+        # All 15 removed reference-only datacenter stubs must be completely absent from the catalog
+        for removed_sku in _REMOVED_DATACENTER_STUBS:
+            self.assertNotIn(removed_sku, CHIP_PROFILES, f"Removed stub still present: {removed_sku}")
+        for prof in CHIP_PROFILES.values():
+            self.assertEqual(prof.support_tier, "supported")
+            self.assertTrue(prof.analysis_supported)
+            self.assertIn(prof.arch, ("sm_86", "sm_89", "sm_120", "sm_121"))
 
     def test_every_sku_has_primary_provenance_unknowns_and_sm_math(self) -> None:
-        for cid, prof in ALL_CHIP_PROFILES.items():
+        for cid, prof in CHIP_PROFILES.items():
             self.assertEqual(prof.chip_id, cid)
             self.assertEqual(prof.source, "curated_reference")
             self.assertIn("https://", prof.spec_provenance, f"{cid} missing URL in spec_provenance")
@@ -253,76 +250,69 @@ class TestSkuCatalogIntegrityAndProvenance(unittest.TestCase):
         self.assertIsNone(a16.tdp_watts)
         self.assertEqual(a16.board_tdp_watts, 250)
 
-        b200 = resolve_chip_profile("b200_hgx", allow_reference_only=True)
-        self.assertEqual(b200.gpus_per_board, 8)
-        self.assertEqual(b200.memory_gb, 180.0)
-        self.assertEqual(b200.board_memory_gb, 1400.0)
-        self.assertEqual(b200.peak_dram_bw_gbs, 7700.0)
-        self.assertEqual(b200.board_peak_dram_bw_gbs, 62000.0)
-        self.assertEqual(b200.tdp_watts, 1000)
 
-        b300 = resolve_chip_profile("b300_hgx", allow_reference_only=True)
-        self.assertEqual(b300.gpus_per_board, 8)
-        self.assertEqual(b300.memory_gb, 270.0)
-        self.assertEqual(b300.board_memory_gb, 2100.0)
-        self.assertEqual(b300.peak_dram_bw_gbs, 7700.0)
-        self.assertEqual(b300.board_peak_dram_bw_gbs, 62000.0)
-        self.assertEqual(b300.tdp_watts, 1100)
-
-
-class TestReferenceOnlyArchitectureBoundary(unittest.TestCase):
-    def test_unsupported_archs_never_project_defaults(self) -> None:
+class TestUnsupportedArchitectureFailClosed(unittest.TestCase):
+    def test_unsupported_archs_fail_closed_and_never_project_defaults(self) -> None:
         self.assertEqual(TARGET_ARCHS, ("sm_86", "sm_89", "sm_120", "sm_120a", "sm_121", "sm_121a"))
-        self.assertEqual(REFERENCE_ONLY_ARCHS, ("sm_80", "sm_90", "sm_100", "sm_103"))
-        for ref_arch in ("sm_80", "sm_90", "sm_90a", "sm_100", "sm_100a", "sm_103", "sm_103a"):
-            self.assertNotIn(ref_arch, ARCH_SPECS)
+        self.assertEqual(UNSUPPORTED_DATACENTER_ARCHS, ("sm_80", "sm_90", "sm_100", "sm_103"))
+        for unsupp_arch in ("sm_80", "sm_90", "sm_90a", "sm_100", "sm_100a", "sm_103", "sm_103a"):
+            self.assertNotIn(unsupp_arch, ARCH_SPECS)
             with self.assertRaises(ValueError) as ctx:
-                normalize_arch(ref_arch)
-            self.assertIn("reference-only", str(ctx.exception))
+                normalize_arch(unsupp_arch)
+            msg = str(ctx.exception)
+            self.assertIn("v0.1.0", msg)
+            self.assertIn("sm_86", msg)
+            self.assertIn("sm_121", msg)
             with self.assertRaises(ValueError):
-                base_arch(ref_arch)
+                base_arch(unsupp_arch)
             with self.assertRaises(ValueError):
-                get_arch_spec(ref_arch)
+                get_arch_spec(unsupp_arch)
             with self.assertRaises(ValueError):
-                compute_occupancy(ref_arch, registers=32, block_threads=256)
+                compute_occupancy(unsupp_arch, registers=32, block_threads=256)
+            with self.assertRaises(ValueError):
+                build_chip_info(arch=unsupp_arch, live=False)
 
-    def test_reference_only_skus_rejected_for_analysis_and_isolated_in_chip_info(self) -> None:
-        for ref_sku in ("a100_80gb_sxm4", "a30", "h100_sxm5_80gb", "h200_sxm_141gb", "b200_hgx", "gb200", "b300_hgx", "gb300"):
+    def test_unsupported_datacenter_cards_fail_closed_everywhere(self) -> None:
+        unsupported_queries = (
+            *_REMOVED_DATACENTER_STUBS,
+            "a100", "h100", "h200", "b200", "b300",
+            "NVIDIA A100-SXM4-80GB", "NVIDIA H100 80GB HBM3", "NVIDIA H200",
+            "NVIDIA B200", "NVIDIA GB200", "NVIDIA B300 SXM6 AC", "NVIDIA GB300",
+            "sm_80", "sm_90", "sm_100", "sm_103",
+        )
+        for query in unsupported_queries:
+            with self.assertRaises(ValueError) as ctx:
+                resolve_chip_profile(query)
+            msg = str(ctx.exception)
+            self.assertIn("v0.1.0", msg, f"Expected v0.1.0 scope message for {query!r}: {msg}")
+            self.assertIn("sm_86", msg)
+            self.assertIn("sm_121", msg)
             with self.assertRaises(ValueError):
-                resolve_chip_profile(ref_sku)
+                build_chip_info(chip=query, live=False)
             with self.assertRaises(ValueError):
-                run_profile(chip=ref_sku)
+                run_profile(chip=query)
             with tempfile.TemporaryDirectory() as td:
                 with self.assertRaises(ValueError):
                     build_dossier(
                         kernel_name="k",
                         arch="sm_120a",
-                        chip=ref_sku,
+                        chip=query,
                         sol_bw_pct=50.0,
                         e2e_share_pct=10.0,
                         world_model_path=Path(td) / "wm.json",
                     )
 
-            # Read-only chip-info succeeds with architecture=None (never projects unsupported SM defaults)
-            info = build_chip_info(chip=ref_sku, live=False)
-            cur = info["curated_reference"]
-            self.assertEqual(cur["chip"]["chip_id"], ref_sku)
-            self.assertFalse(cur["chip"]["analysis_supported"])
-            self.assertEqual(cur["chip"]["support_tier"], "reference_only")
-            self.assertIsNone(cur["architecture"])
-            self.assertIn("reference_only_architecture", cur)
-            self.assertEqual(cur["reference_only_architecture"]["arch"], cur["chip"]["arch"])
-            self.assertIn("warning", cur)
-
-    def test_chip_info_list_partitions_supported_and_reference_only(self) -> None:
+    def test_chip_info_list_ships_supported_skus_only(self) -> None:
         info = build_chip_info(list_all=True, live=False)
         cur = info["curated_reference"]
         self.assertEqual(cur["supported_compile_targets"], list(TARGET_ARCHS))
-        self.assertEqual(cur["reference_only_archs"], list(REFERENCE_ONLY_ARCHS))
+        self.assertNotIn("reference_only_archs", cur)
+        self.assertNotIn("reference_only_architectures", cur)
+        self.assertNotIn("reference_only_chips", cur)
         self.assertEqual(len(cur["chips"]), 111)
-        self.assertEqual(len(cur["reference_only_chips"]), 15)
+        self.assertEqual(cur["catalog_summary"]["total_skus"], 111)
+        self.assertEqual(cur["catalog_summary"]["supported_skus"], 111)
         self.assertEqual(set(cur["architectures"].keys()), {"sm_86", "sm_89", "sm_120", "sm_121"})
-        self.assertEqual(set(cur["reference_only_architectures"].keys()), set(REFERENCE_ONLY_ARCH_METADATA.keys()))
         self.assertGreaterEqual(len(cur["documented_gaps"]), 5)
 
 
@@ -415,18 +405,30 @@ class TestConservativeLiveResolution(unittest.TestCase):
             ({"name": "NVIDIA RTX PRO 5000 Blackwell Generation Laptop GPU", "compute_capability": "12.0", "memory_total_mib": 24576.0}, "matched", "rtx_pro_5000_blackwell_laptop"),
             # GB10 unified memory (DGX Spark ~120 GiB usable out of 128 GB)
             ({"name": "NVIDIA GB10", "compute_capability": "12.1", "memory_total_mib": 122880.0, "sm_count": 48}, "matched", "gb10"),
-            # Reference-only datacenter matches
-            ({"name": "NVIDIA A100-SXM4-80GB", "compute_capability": "8.0", "memory_total_mib": 81920.0}, "reference_only_matched", "a100_80gb_sxm4"),
-            ({"name": "NVIDIA H100 80GB HBM3", "compute_capability": "9.0", "memory_total_mib": 81559.0}, "reference_only_matched", "h100_sxm5_80gb"),
-            ({"name": "NVIDIA H200", "compute_capability": "9.0", "memory_total_mib": 143771.0}, "reference_only_matched", "h200_sxm_141gb"),
-            ({"name": "NVIDIA B200", "compute_capability": "10.0", "memory_total_mib": 183359.0}, "reference_only_matched", "b200_hgx"),
         ]
         for dev, exp_status, exp_cid in cases:
             res = resolve_live_device_profile(dev)
             self.assertEqual(res["status"], exp_status, f"Failed for {dev}: {res}")
             self.assertEqual(res["chip_id"], exp_cid, f"Failed for {dev}: {res}")
             self.assertTrue(res["matched"])
-            self.assertEqual(res["analysis_supported"], exp_status == "matched")
+            self.assertTrue(res["analysis_supported"])
+
+        # Unsupported datacenter GPUs stay unlisted with analysis_supported=False (zero projected specs)
+        unsupported_live_dc = [
+            {"name": "NVIDIA A100-SXM4-80GB", "compute_capability": "8.0", "memory_total_mib": 81920.0},
+            {"name": "NVIDIA H100 80GB HBM3", "compute_capability": "9.0", "memory_total_mib": 81559.0},
+            {"name": "NVIDIA H200", "compute_capability": "9.0", "memory_total_mib": 143771.0},
+            {"name": "NVIDIA B200", "compute_capability": "10.0", "memory_total_mib": 183359.0},
+            {"name": "NVIDIA B300 SXM6 AC", "compute_capability": "10.3", "memory_total_mib": 276480.0},
+            {"name": "NVIDIA GB300", "compute_capability": "10.3", "memory_total_mib": 252.0 * 1024.0},
+        ]
+        for dev in unsupported_live_dc:
+            res = resolve_live_device_profile(dev)
+            self.assertEqual(res["status"], "unlisted", f"Expected unlisted for {dev}: {res}")
+            self.assertFalse(res["matched"])
+            self.assertFalse(res["analysis_supported"])
+            self.assertIsNone(res["chip_id"])
+            self.assertIn("v0.1.0", res["reason"])
 
     def test_ambiguous_devices_never_guess(self) -> None:
         ambiguous_cases = [
@@ -563,15 +565,16 @@ class TestConservativeLiveResolution(unittest.TestCase):
         self.assertEqual(smi_devs[0]["profile_resolution"]["status"], "unlisted")
         self.assertNotIn("peak_dram_bw_gbs", smi_devs[0])
         self.assertNotIn("sm_count", smi_devs[0])
-        # Device 1: reference-only H100 matched read-only, analysis_supported=False
-        self.assertEqual(smi_devs[1]["profile_resolution"]["status"], "reference_only_matched")
-        self.assertEqual(smi_devs[1]["profile_resolution"]["chip_id"], "h100_sxm5_80gb")
+        # Device 1: unsupported sm_90 H100 marked unlisted, analysis_supported=False (zero projected specs)
+        self.assertEqual(smi_devs[1]["profile_resolution"]["status"], "unlisted")
+        self.assertIsNone(smi_devs[1]["profile_resolution"]["chip_id"])
         self.assertFalse(smi_devs[1]["profile_resolution"]["analysis_supported"])
+        self.assertFalse(smi_devs[1]["analysis_supported"])
         # Device 2: RTX PRO 5000 72 GB ECC disambiguated by VRAM
         self.assertEqual(smi_devs[2]["profile_resolution"]["status"], "matched")
         self.assertEqual(smi_devs[2]["profile_resolution"]["chip_id"], "rtx_pro_5000_blackwell_72gb")
 
-        # CUDA query preserves OEM 164 SMs & H100 sm_90 cleanly
+        # CUDA query preserves OEM 164 SMs & unsupported H100 sm_90 cleanly
         self.assertTrue(live["cuda_query"]["available"])
         c_devs = live["cuda_query"]["devices"]
         self.assertEqual(c_devs[0]["sm_count"], 164)
@@ -579,7 +582,7 @@ class TestConservativeLiveResolution(unittest.TestCase):
         self.assertTrue(c_devs[0]["analysis_supported"])
         self.assertEqual(c_devs[1]["sm_arch"], "sm_90")
         self.assertFalse(c_devs[1]["analysis_supported"])
-        self.assertEqual(c_devs[1]["profile_resolution"]["status"], "reference_only_matched")
+        self.assertEqual(c_devs[1]["profile_resolution"]["status"], "unlisted")
 
         # Target consistency check detects live sm_90 mismatch against expected sm_120
         ci = build_chip_info(
@@ -705,7 +708,7 @@ class TestConservativeLiveResolution(unittest.TestCase):
             self.assertFalse(tc["consistent"], f"target_consistency must be False for bad_cc={bad_cc!r}")
             self.assertEqual(len(tc["mismatched_devices"]), 1)
 
-    def test_official_driver_aliases_gb10_memory_type_and_gb300_ambiguity(self) -> None:
+    def test_official_driver_aliases_and_gb10_memory_type(self) -> None:
         # Official Linux 610.43.02 driver aliases work in both CLI and live lookup
         self.assertEqual(
             resolve_chip_profile("NVIDIA RTX PRO 5000 72GB Blackwell").chip_id,
@@ -723,10 +726,6 @@ class TestConservativeLiveResolution(unittest.TestCase):
             resolve_chip_profile("NVIDIA GeForce RTX 3050 6GB Laptop GPU").chip_id,
             "rtx_3050_laptop_6gb",
         )
-        self.assertEqual(
-            resolve_chip_profile("NVIDIA B300 SXM6 AC", allow_reference_only=True).chip_id,
-            "b300_hgx",
-        )
 
         driver_live_cases = [
             ({"name": "NVIDIA RTX PRO 5000 72GB Blackwell", "compute_capability": "12.0", "memory_total_mib": 73728.0}, "matched", "rtx_pro_5000_blackwell_72gb"),
@@ -734,7 +733,6 @@ class TestConservativeLiveResolution(unittest.TestCase):
             ({"name": "NVIDIA GeForce RTX 3050Ti Laptop GPU", "compute_capability": "8.6", "memory_total_mib": 4096.0}, "matched", "rtx_3050_ti_laptop"),
             ({"name": "NVIDIA GeForce RTX 3050 4GB Laptop GPU", "compute_capability": "8.6", "memory_total_mib": 4096.0}, "matched", "rtx_3050_laptop_4gb"),
             ({"name": "NVIDIA GeForce RTX 3050 6GB Laptop GPU", "compute_capability": "8.6", "memory_total_mib": 6144.0}, "matched", "rtx_3050_laptop_6gb"),
-            ({"name": "NVIDIA B300 SXM6 AC", "compute_capability": "10.3", "memory_total_mib": 276480.0}, "reference_only_matched", "b300_hgx"),
             # GB10 with LPDDR5x memory_type normalizes cleanly (no stray '()' from 'LPDDR5x (unified)')
             ({"name": "NVIDIA GB10", "compute_capability": "12.1", "memory_total_mib": 122880.0, "memory_type": "LPDDR5x", "sm_count": 48}, "matched", "gb10"),
         ]
@@ -743,36 +741,9 @@ class TestConservativeLiveResolution(unittest.TestCase):
             self.assertEqual(res["status"], exp_status, f"Failed for {dev}: {res}")
             self.assertEqual(res["chip_id"], exp_cid, f"Failed for {dev}: {res}")
 
-        # GB300 ambiguity & DGX Station 748 GB coherent memory
-        for bare_gb300 in (
-            {"name": "NVIDIA GB300", "compute_capability": "10.3"},
-            {"name": "NVIDIA GB300", "compute_capability": "10.3", "memory_total_mib": 252.0 * 1024.0},
-            {"name": "NVIDIA GB300", "compute_capability": "10.3", "memory_total_mib": 279.0 * 1024.0},
-        ):
-            res = resolve_live_device_profile(bare_gb300)
-            self.assertEqual(res["status"], "ambiguous", f"Bare GB300 must stay ambiguous: {bare_gb300} -> {res}")
-            self.assertFalse(res["matched"])
-            self.assertEqual(set(res["candidate_chip_ids"]), {"gb300", "gb300_dgx_station"})
-
-        with self.assertRaises(ValueError):
-            resolve_chip_profile("NVIDIA GB300", allow_reference_only=True)
-
-        # Explicit GB300 editions resolve read-only as reference_only_matched
-        res_nvl72 = resolve_live_device_profile({"name": "NVIDIA GB300 NVL72", "compute_capability": "10.3", "memory_total_mib": 279.0 * 1024.0})
-        self.assertEqual((res_nvl72["status"], res_nvl72["chip_id"], res_nvl72["analysis_supported"]), ("reference_only_matched", "gb300", False))
-
-        res_dgx = resolve_live_device_profile({"name": "NVIDIA GB300 (DGX Station)", "compute_capability": "10.3", "memory_total_mib": 252.0 * 1024.0})
-        self.assertEqual((res_dgx["status"], res_dgx["chip_id"], res_dgx["analysis_supported"]), ("reference_only_matched", "gb300_dgx_station", False))
-
-        dgx_prof = resolve_chip_profile("gb300_dgx_station", allow_reference_only=True)
-        self.assertIn("748 GB", dgx_prof.notes)
-        self.assertNotIn("784 GB", dgx_prof.notes)
-        self.assertTrue(dgx_prof.memory_ecc)
-        self.assertIn("memory_ecc", dgx_prof.field_provenance)
-
     def test_python39_ast_compatibility_docs_and_explicit_ecc_policy(self) -> None:
         # 1. Never infer memory_ecc=False from silence
-        for cid, prof in ALL_CHIP_PROFILES.items():
+        for cid, prof in CHIP_PROFILES.items():
             self.assertIsNot(prof.memory_ecc, False, f"{cid}: never infer memory_ecc=False from silence")
 
         # 2. Verify Python 3.9 compatibility across src/cuda_xray/*.py (no runtime PEP 604 `|` unions)
@@ -788,16 +759,23 @@ class TestConservativeLiveResolution(unittest.TestCase):
                             if isinstance(sub.right, ast.Constant) and sub.right.value is None:
                                 self.fail(f"Python 3.10 runtime `| None` union in {py_path}:{sub.lineno}")
 
-        # 3. Verify README distinguishes CUDA 12.8+ (sm_120*) vs 12.9+ (sm_121*) and SKILL.md emits dossier.json
+        # 3. Verify README distinguishes CUDA 12.8+ (sm_120*) vs 12.9+ (sm_121*), embeds banner,
+        #    states honest verification framing, and SKILL.md emits dossier.json
         readme_text = (repo_root / "README.md").read_text(encoding="utf-8")
+        self.assertIn("docs/assets/cuda-xray-banner.png", readme_text)
         self.assertIn("CUDA 12.8+", readme_text)
         self.assertIn("CUDA 12.9+", readme_text)
+        self.assertIn("RTX PRO 6000 Blackwell", readme_text)
+        self.assertNotIn("Reference-Only Datacenter Boundary", readme_text)
+        self.assertNotIn("126 curated SKUs", readme_text)
         skill_text = (repo_root / "skills" / "cuda-xray" / "SKILL.md").read_text(encoding="utf-8")
         self.assertIn("--json-out dossier.json", skill_text)
+        self.assertIn("RTX PRO 6000 Blackwell", skill_text)
+        self.assertNotIn("Reference-only boundary", skill_text)
 
     def test_requires_memory_type_single_survivor_and_policy_enum_regressions(self) -> None:
         allowed_policies = {"exact", "requires_vram", "requires_memory_type", "requires_sm_and_vram", "requires_edition"}
-        for cid, prof in ALL_CHIP_PROFILES.items():
+        for cid, prof in CHIP_PROFILES.items():
             self.assertIn(prof.live_match_policy, allowed_policies, f"{cid}: unknown policy {prof.live_match_policy!r}")
 
         # Single-survivor RTX 4070 (24 MiB L2 eliminates GDDR6X's 36 MiB L2) MUST stay ambiguous without memory_type
@@ -1134,8 +1112,8 @@ class TestConservativeLiveResolution(unittest.TestCase):
         self.assertFalse(q_smi_mix_conf["nvidia_smi"]["devices"][1]["analysis_supported"])
         self.assertFalse(q_smi_mix_conf["target_consistency"]["consistent"])
 
-    def test_l4_and_h100_ecc_and_verified_primary_source_content_regressions(self) -> None:
-        # Finding 3: L4 and H100 SXM5 / PCIe ECC true with NVIDIA citations + 90% ECC VRAM matching fixtures
+    def test_l4_ecc_and_verified_primary_source_content_regressions(self) -> None:
+        # L4 ECC true with NVIDIA citations + 90% ECC VRAM matching fixture
         l4 = resolve_chip_profile("l4")
         self.assertTrue(l4.memory_ecc)
         self.assertIn("PB-11316-001_v01.pdf", l4.field_provenance["memory_ecc"])
@@ -1145,19 +1123,7 @@ class TestConservativeLiveResolution(unittest.TestCase):
         l4_res = resolve_live_device_profile({"name": "NVIDIA L4", "compute_capability": "8.9", "memory_total_mib": 22528.0})
         self.assertEqual((l4_res["status"], l4_res["chip_id"], l4_res["matched"]), ("matched", "l4", True))
 
-        h100_sxm = resolve_chip_profile("h100_sxm5_80gb", allow_reference_only=True)
-        h100_pcie = resolve_chip_profile("h100_pcie_80gb", allow_reference_only=True)
-        self.assertTrue(h100_sxm.memory_ecc)
-        self.assertTrue(h100_pcie.memory_ecc)
-        self.assertIn("p. 38", h100_sxm.field_provenance["memory_ecc"])
-        self.assertIn("PB-11133-001_v01.pdf", h100_pcie.field_provenance["memory_ecc"])
-        self.assertIn("PB-11133-001_v01.pdf", h100_pcie.field_provenance["peak_dram_bw_gbs"])
-        # Synthetic H100 SXM5 & PCIe at ~91.5% ECC VRAM (74,957 MiB) match read-only
-        for nm, exp_cid in (("NVIDIA H100 80GB HBM3", "h100_sxm5_80gb"), ("NVIDIA H100 PCIe", "h100_pcie_80gb")):
-            r = resolve_live_device_profile({"name": nm, "compute_capability": "9.0", "memory_total_mib": 74957.0})
-            self.assertEqual((r["status"], r["chip_id"], r["analysis_supported"]), ("reference_only_matched", exp_cid, False))
-
-        # Finding 4: GB10 cites DGX Spark Hardware Guide for 256-bit & 273 GB/s
+        # GB10 cites DGX Spark Hardware Guide for 256-bit & 273 GB/s
         gb10 = resolve_chip_profile("gb10")
         self.assertIn("docs.nvidia.com/dgx/dgx-spark/hardware.html", gb10.field_provenance["memory_bus_bits"])
         self.assertIn("docs.nvidia.com/dgx/dgx-spark/hardware.html", gb10.field_provenance["peak_dram_bw_gbs"])
@@ -1198,7 +1164,9 @@ class TestCliOfflineExamplesAndFlags(unittest.TestCase):
         rc, out, _ = self._run_cli(["chip-info", "--list"])
         self.assertEqual(rc, 0)
         obj = json.loads(out)
-        self.assertEqual(obj["curated_reference"]["catalog_summary"]["total_skus"], 126)
+        self.assertEqual(obj["curated_reference"]["catalog_summary"]["total_skus"], 111)
+        self.assertEqual(obj["curated_reference"]["catalog_summary"]["supported_skus"], 111)
+        self.assertNotIn("reference_only_chips", obj["curated_reference"])
         self.assertFalse(obj["live_query"]["queried"])
 
         rc, out, _ = self._run_cli(["chip-info", "--chip", "rtx_pro_5000_blackwell_72gb"])
@@ -1207,11 +1175,24 @@ class TestCliOfflineExamplesAndFlags(unittest.TestCase):
         self.assertEqual(obj["curated_reference"]["chip"]["memory_gb"], 72.0)
         self.assertEqual(obj["curated_reference"]["chip"]["peak_dram_bw_gbs"], 1344.0)
 
-        rc, out, _ = self._run_cli(["chip-info", "--chip", "a100_80gb_sxm4"])
-        self.assertEqual(rc, 0)
-        obj = json.loads(out)
-        self.assertIsNone(obj["curated_reference"]["architecture"])
-        self.assertFalse(obj["curated_reference"]["chip"]["analysis_supported"])
+        # Unsupported datacenter cards fail closed via CLI with exit code 2
+        for bad_chip in ("a100", "a100_80gb_sxm4", "h100", "b200", "gb200", "b300", "gb300"):
+            rc, _, err = self._run_cli(["chip-info", "--chip", bad_chip])
+            self.assertEqual(rc, 2, f"Expected exit 2 for --chip {bad_chip}")
+            err_obj = json.loads(err)
+            self.assertFalse(err_obj["ok"])
+            self.assertIn("v0.1.0", err_obj["error"])
+            self.assertIn("sm_86", err_obj["error"])
+            self.assertIn("sm_121", err_obj["error"])
+
+        # Unsupported --arch targets fail closed via CLI argparse with SystemExit(2)
+        for bad_arch in ("sm_80", "sm_90", "sm_100", "sm_103"):
+            for cmd in (["chip-info", "--arch", bad_arch], ["toolchain", "--arch", bad_arch]):
+                buf_err = io.StringIO()
+                with contextlib.redirect_stderr(buf_err):
+                    with self.assertRaises(SystemExit) as sysex:
+                        cli_main(cmd)
+                self.assertEqual(sysex.exception.code, 2, f"Expected exit 2 for {cmd}")
 
         rc, out, _ = self._run_cli(["chip-info", "--arch", "sm_120a"])
         self.assertEqual(rc, 0)

@@ -4,17 +4,15 @@ Curated reference specs are strictly separated from live `nvidia-smi` and CUDA r
 queries so offline analysis and tests never invoke a GPU or mix unverified live telemetry into
 curated hardware ceilings.
 
-Supported analysis target SMs:
-  - sm_86  (Ampere consumer/workstation/datacenter GA10x)
-  - sm_89  (Ada Lovelace consumer/workstation/datacenter/laptop AD10x)
+Supported analysis target SMs (v0.1.0):
+  - sm_86  (Ampere consumer/workstation/PCIe GA10x)
+  - sm_89  (Ada Lovelace consumer/workstation/PCIe/laptop AD10x)
   - sm_120 / sm_120a (Blackwell consumer/workstation/server/laptop GB20x)
   - sm_121 / sm_121a (Blackwell GB10 unified memory)
 
-Reference-only datacenter architectures (strictly excluded from SM analysis defaults):
-  - sm_80  (Ampere A100/A30)
-  - sm_90  (Hopper H100/H200)
-  - sm_100 (Blackwell Datacenter B200/GB200)
-  - sm_103 (Blackwell Ultra Datacenter B300/GB300)
+Unsupported architectures (e.g. sm_80, sm_90, sm_100, sm_103) and datacenter-only
+cards (A100, A30, H100, H200, B200, GB200, B300, GB300) are not included in v0.1.0
+and fail closed so unsupported SM defaults are never projected.
 """
 from __future__ import annotations
 
@@ -27,18 +25,15 @@ import subprocess
 from typing import Any, Callable, Mapping, Sequence
 
 from .sku_catalog import (
-    ALL_CHIP_PROFILES,
     CATALOG_GAPS_AND_EXCLUSIONS,
     CHIP_PROFILES,
-    REFERENCE_ONLY_ARCHS,
-    REFERENCE_ONLY_ARCH_METADATA,
-    REFERENCE_ONLY_CHIP_PROFILES,
     ChipProfile,
     catalog_summary,
 )
 
 TARGET_ARCHS: tuple[str, ...] = ("sm_86", "sm_89", "sm_120", "sm_120a", "sm_121", "sm_121a")
 BASE_ARCHS: tuple[str, ...] = ("sm_86", "sm_89", "sm_120", "sm_121")
+UNSUPPORTED_DATACENTER_ARCHS: tuple[str, ...] = ("sm_80", "sm_90", "sm_100", "sm_103")
 
 RunnerFn = Callable[[list[str]], "tuple[int, str, str]"]
 
@@ -297,7 +292,7 @@ def _build_name_indexes() -> tuple[dict[str, list[str]], dict[str, list[str]]]:
         if cid not in bucket:
             bucket.append(cid)
 
-    for cid, prof in ALL_CHIP_PROFILES.items():
+    for cid, prof in CHIP_PROFILES.items():
         # CLI lookup accepts canonical display_name and live_match_names (with optional vendor prefix)
         cli_names = list(prof.live_match_names) + [prof.display_name]
         for raw_name in cli_names:
@@ -330,13 +325,9 @@ def _build_name_indexes() -> tuple[dict[str, list[str]], dict[str, list[str]]]:
         "rtx5090": "rtx_5090",
         "5080": "rtx_5080",
         "rtx5080": "rtx_5080",
-        "b200": "b200_hgx",
-        "hgx b200": "b200_hgx",
-        "b300": "b300_hgx",
-        "hgx b300": "b300_hgx",
     }
     for alias, cid in unambiguous_aliases.items():
-        if cid in ALL_CHIP_PROFILES:
+        if cid in CHIP_PROFILES:
             _add(cli_index, _norm_profile_name(alias), cid)
 
     return cli_index, live_index
@@ -399,18 +390,27 @@ _AMBIGUOUS_FAMILY_CANDIDATES: dict[str, tuple[str, ...]] = {
     "rtx 3080 laptop gpu": ("rtx_3080_laptop_16gb", "rtx_3080_laptop_8gb"),
     "rtx 3050 laptop gpu": ("rtx_3050_laptop_4gb", "rtx_3050_laptop_6gb"),
     "rtx 5070 laptop gpu": ("rtx_5070_laptop_12gb", "rtx_5070_laptop_8gb"),
-    "a100": ("a100_80gb_sxm4", "a100_80gb_pcie", "a100_40gb_sxm4", "a100_40gb_pcie"),
-    "nvidia a100": ("a100_80gb_sxm4", "a100_80gb_pcie", "a100_40gb_sxm4", "a100_40gb_pcie"),
-    "h100": ("h100_sxm5_80gb", "h100_pcie_80gb", "h100_nvl_94gb"),
-    "nvidia h100": ("h100_sxm5_80gb", "h100_pcie_80gb", "h100_nvl_94gb"),
-    "h200": ("h200_sxm_141gb", "h200_nvl_141gb"),
-    "nvidia h200": ("h200_sxm_141gb", "h200_nvl_141gb"),
-    "nvidia gb300": ("gb300", "gb300_dgx_station"),
 }
+
+# Patterns used ONLY to emit clear fail-closed error messages for unsupported datacenter GPUs
+# (zero catalog entries, zero projected specs).
+_UNSUPPORTED_DATACENTER_SKU_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r"\b(?:a100|a30|a800)\b"), "sm_80"),
+    (re.compile(r"\b(?:h100|h200|h800|h20|gh200)\b"), "sm_90"),
+    (re.compile(r"\b(?:b100|b200|gb200)\b"), "sm_100"),
+    (re.compile(r"\b(?:b300|gb300)\b"), "sm_103"),
+)
+
+
+def _detect_unsupported_datacenter_arch(norm_name: str) -> str | None:
+    for pat, arch_name in _UNSUPPORTED_DATACENTER_SKU_PATTERNS:
+        if pat.search(norm_name):
+            return arch_name
+    return None
 
 
 def _normalize_any_sm_arch(raw: str) -> str:
-    """Normalize any syntactically valid SM target string (including reference-only/other CCs)."""
+    """Normalize any syntactically valid SM target string (including unsupported CCs)."""
     s = str(raw or "").strip().lower().replace("-", "_")
     s = re.sub(r"^(?:compute|lto)_", "sm_", s)
     if re.fullmatch(r"\d{2,3}a?", s):
@@ -428,16 +428,21 @@ def normalize_arch(raw: str) -> str:
         s = _normalize_any_sm_arch(raw)
     except ValueError as exc:
         raise ValueError(
-            f"Unsupported SM target {raw!r}; expected one of {', '.join(TARGET_ARCHS)}"
+            f"Unsupported SM target {raw!r}; cuda-xray v0.1.0 supports "
+            f"sm_86, sm_89, sm_120/120a, and sm_121/121a only ({', '.join(TARGET_ARCHS)})."
         ) from exc
     if s not in TARGET_ARCHS:
         base = s[:-1] if s.endswith("a") else s
-        if base in REFERENCE_ONLY_ARCHS:
+        if base in UNSUPPORTED_DATACENTER_ARCHS:
             raise ValueError(
-                f"Unsupported SM target {raw!r}: {base} is cataloged as reference-only and is not "
-                f"supported for SM occupancy/SASS/dossier/pick analysis; supported targets: {', '.join(TARGET_ARCHS)}"
+                f"Unsupported SM target {raw!r}: {base} is not supported in cuda-xray v0.1.0; "
+                f"v0.1.0 supports sm_86, sm_89, sm_120/120a, and sm_121/121a only "
+                f"({', '.join(TARGET_ARCHS)})."
             )
-        raise ValueError(f"Unsupported SM target {raw!r}; expected one of {', '.join(TARGET_ARCHS)}")
+        raise ValueError(
+            f"Unsupported SM target {raw!r}; cuda-xray v0.1.0 supports "
+            f"sm_86, sm_89, sm_120/120a, and sm_121/121a only ({', '.join(TARGET_ARCHS)})."
+        )
     return s
 
 
@@ -452,38 +457,34 @@ def get_arch_spec(arch: str) -> ArchSpec:
     return ARCH_SPECS[base_arch(arch)]
 
 
-def resolve_chip_profile(name: str, *, allow_reference_only: bool = False) -> ChipProfile:
+def resolve_chip_profile(name: str) -> ChipProfile:
     """Resolve an exact curated GPU SKU key or unambiguous display name.
 
     Rejects bare ``sm_XX`` targets, ambiguous multi-variant names (e.g. ``RTX PRO 5000 Blackwell``
-    or ``RTX 5060 Ti`` without capacity), unlisted/OEM names, and reference-only SKUs unless
-    ``allow_reference_only=True`` (used only by read-only ``chip-info``).
+    or ``RTX 5060 Ti`` without capacity), unlisted/OEM names, and unsupported datacenter GPUs
+    (``sm_80``, ``sm_90``, ``sm_100``, ``sm_103``) fail-closed.
     """
     raw = str(name or "").strip().lower()
     if not raw:
         raise ValueError("Empty chip profile name")
     # Reject bare architecture strings explicitly so callers use --arch instead of guessing a SKU
     if re.fullmatch(r"(?:sm_?|compute_?|lto_?)\d{2,3}a?", raw):
+        norm_sm = _normalize_any_sm_arch(raw)
+        if norm_sm not in TARGET_ARCHS:
+            raise ValueError(
+                f"Unsupported SM target {name!r}: cuda-xray v0.1.0 supports "
+                f"sm_86, sm_89, sm_120/120a, and sm_121/121a only ({', '.join(TARGET_ARCHS)})."
+            )
         raise ValueError(
             f"{name!r} is an SM architecture, not a specific GPU SKU; pass --arch {raw} instead of --chip."
         )
 
-    def _return_checked(prof: ChipProfile) -> ChipProfile:
-        if not prof.analysis_supported and not allow_reference_only:
-            raise ValueError(
-                f"Chip profile {prof.chip_id!r} ({prof.arch}, {prof.family}) is cataloged as "
-                f"reference-only and cannot be used for SM analysis/dossier/pick; supported "
-                f"architectures are {', '.join(TARGET_ARCHS)}. Inspect read-only via "
-                f"`cuda-xray chip-info --chip {prof.chip_id}`."
-            )
-        return prof
-
     # 1. Exact canonical SKU key match
-    if raw in ALL_CHIP_PROFILES:
-        return _return_checked(ALL_CHIP_PROFILES[raw])
+    if raw in CHIP_PROFILES:
+        return CHIP_PROFILES[raw]
     norm_key = re.sub(r"[\s\-]+", "_", raw)
-    if norm_key in ALL_CHIP_PROFILES:
-        return _return_checked(ALL_CHIP_PROFILES[norm_key])
+    if norm_key in CHIP_PROFILES:
+        return CHIP_PROFILES[norm_key]
 
     # 2. Explicit ambiguity check on bare multi-variant product names
     norm_name = _norm_profile_name(raw)
@@ -498,16 +499,26 @@ def resolve_chip_profile(name: str, *, allow_reference_only: bool = False) -> Ch
     matches = _CLI_NAME_INDEX.get(norm_name)
     if matches:
         if len(matches) == 1:
-            return _return_checked(ALL_CHIP_PROFILES[matches[0]])
+            return CHIP_PROFILES[matches[0]]
         cands = ", ".join(matches)
         raise ValueError(
             f"Ambiguous chip profile {name!r}: matches multiple curated SKUs ({cands}). "
             f"Specify an explicit SKU key."
         )
 
+    # 4. Fail closed clearly on unsupported datacenter GPUs (zero projected specs)
+    unsupp_arch = _detect_unsupported_datacenter_arch(norm_name)
+    if unsupp_arch is not None:
+        raise ValueError(
+            f"Unsupported GPU {name!r} ({unsupp_arch}): cuda-xray v0.1.0 supports "
+            f"sm_86, sm_89, sm_120/120a, and sm_121/121a only ({', '.join(TARGET_ARCHS)}). "
+            f"Datacenter architectures (sm_80, sm_90, sm_100, sm_103) are not included in v0.1.0."
+        )
+
     raise ValueError(
-        f"Unknown or ambiguous chip profile {name!r}; run `cuda-xray chip-info --list` "
-        f"to see all {len(CHIP_PROFILES)} supported and {len(REFERENCE_ONLY_CHIP_PROFILES)} reference-only SKU keys."
+        f"Unknown or unsupported chip profile {name!r}; cuda-xray v0.1.0 supports "
+        f"sm_86, sm_89, sm_120/120a, and sm_121/121a only. Run `cuda-xray chip-info --list` "
+        f"to see all {len(CHIP_PROFILES)} supported SKU keys."
     )
 
 
@@ -962,13 +973,24 @@ def resolve_live_device_profile(device: Mapping[str, Any]) -> dict[str, Any]:
     if name_candidates:
         seg_filtered: list[str] = []
         for cid in name_candidates:
-            p = ALL_CHIP_PROFILES[cid]
+            p = CHIP_PROFILES[cid]
             cand_is_laptop = p.segment in ("laptop_geforce", "laptop_workstation")
             if live_is_laptop == cand_is_laptop:
                 seg_filtered.append(cid)
         name_candidates = seg_filtered
 
     if not name_candidates:
+        if live_base_arch is not None and live_base_arch not in BASE_ARCHS:
+            unlisted_reason = (
+                f"Live device {raw_name!r} ({live_base_arch}) is outside cuda-xray v0.1.0 supported "
+                f"architectures (sm_86, sm_89, sm_120/120a, sm_121/121a only); "
+                f"preserving generic live properties without projecting specs."
+            )
+        else:
+            unlisted_reason = (
+                f"Live device {raw_name!r} does not match any curated SKU name; "
+                f"preserving generic live properties without forcing a nearest profile."
+            )
         return {
             "status": "unlisted",
             "matched": False,
@@ -979,10 +1001,7 @@ def resolve_live_device_profile(device: Mapping[str, Any]) -> dict[str, Any]:
             "candidate_chip_ids": [],
             "evidence_used": evidence_used,
             "conflicts": [],
-            "reason": (
-                f"Live device {raw_name!r} does not match any curated SKU name; "
-                f"preserving generic live properties without forcing a nearest profile."
-            ),
+            "reason": unlisted_reason,
         }
 
     # Filter candidates strictly against every present live property
@@ -990,7 +1009,7 @@ def resolve_live_device_profile(device: Mapping[str, Any]) -> dict[str, Any]:
     conflicts: list[str] = []
 
     for cid in name_candidates:
-        prof = ALL_CHIP_PROFILES[cid]
+        prof = CHIP_PROFILES[cid]
         cand_conflicts: list[str] = []
 
         if live_base_arch is not None and live_base_arch != prof.arch:
@@ -1131,9 +1150,8 @@ def resolve_live_device_profile(device: Mapping[str, Any]) -> dict[str, Any]:
             ),
         }
 
-    status = "matched" if chosen.analysis_supported else "reference_only_matched"
     return {
-        "status": status,
+        "status": "matched",
         "matched": True,
         "analysis_supported": chosen.analysis_supported,
         "chip_id": chosen.chip_id,
@@ -1824,35 +1842,19 @@ def build_chip_info(
         curated: dict[str, Any] = {
             "source": "curated_reference",
             "supported_compile_targets": list(TARGET_ARCHS),
-            "reference_only_archs": list(REFERENCE_ONLY_ARCHS),
             "catalog_summary": catalog_summary(),
             "architectures": {k: v.to_dict() for k, v in ARCH_SPECS.items()},
-            "reference_only_architectures": dict(REFERENCE_ONLY_ARCH_METADATA),
             "chips": {k: v.to_dict() for k, v in CHIP_PROFILES.items()},
-            "reference_only_chips": {k: v.to_dict() for k, v in REFERENCE_ONLY_CHIP_PROFILES.items()},
             "documented_gaps": list(CATALOG_GAPS_AND_EXCLUSIONS),
         }
     elif chip is not None:
-        resolved_prof = resolve_chip_profile(chip, allow_reference_only=True)
-        if resolved_prof.analysis_supported:
-            spec = ARCH_SPECS[resolved_prof.arch]
-            curated = {
-                "source": "curated_reference",
-                "chip": resolved_prof.to_dict(),
-                "architecture": spec.to_dict(),
-            }
-        else:
-            curated = {
-                "source": "curated_reference",
-                "chip": resolved_prof.to_dict(),
-                "architecture": None,
-                "reference_only_architecture": dict(REFERENCE_ONLY_ARCH_METADATA[resolved_prof.arch]),
-                "warning": (
-                    f"{resolved_prof.chip_id} ({resolved_prof.arch}, {resolved_prof.family}) is cataloged as "
-                    f"reference-only; SM occupancy, SASS/PTX analysis, dossier gating, and ABBA picking "
-                    f"are supported only on {', '.join(TARGET_ARCHS)}."
-                ),
-            }
+        resolved_prof = resolve_chip_profile(chip)
+        spec = ARCH_SPECS[resolved_prof.arch]
+        curated = {
+            "source": "curated_reference",
+            "chip": resolved_prof.to_dict(),
+            "architecture": spec.to_dict(),
+        }
     else:
         assert arch is not None
         norm = normalize_arch(arch)
@@ -1869,7 +1871,7 @@ def build_chip_info(
     if resolved_prof is not None:
         expected_base = resolved_prof.arch
     elif chip is not None:
-        expected_base = resolve_chip_profile(chip, allow_reference_only=True).arch
+        expected_base = resolve_chip_profile(chip).arch
     elif arch is not None:
         expected_base = base_arch(arch)
     if live and expected_base is not None:

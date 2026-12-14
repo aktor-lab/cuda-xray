@@ -364,17 +364,17 @@ def build_parser() -> argparse.ArgumentParser:
     p_ci.add_argument(
         "--chip",
         default=None,
-        help="Exact curated SKU key or unambiguous display name (e.g. rtx_5090, rtx_pro_5000_blackwell_72gb, gb10, a100_80gb_sxm4)",
+        help="Exact curated SKU key or unambiguous display name (e.g. rtx_5090, rtx_pro_5000_blackwell_72gb, rtx_pro_6000_blackwell_workstation, gb10)",
     )
-    p_ci.add_argument("--arch", default=None, choices=TARGET_ARCHS, help="Target SM architecture")
-    p_ci.add_argument("--list", action="store_true", dest="list_all", help="List all curated architectures and chips")
+    p_ci.add_argument("--arch", default=None, choices=TARGET_ARCHS, help="Target SM architecture (v0.1.0 supports sm_86, sm_89, sm_120/120a, sm_121/121a only)")
+    p_ci.add_argument("--list", action="store_true", dest="list_all", help="List all supported curated architectures and chips")
     p_ci.add_argument("--live", action="store_true", help="Also run separate live nvidia-smi / CUDA device query")
     p_ci.add_argument("--cuda-query-bin", default=None, help="Optional compiled cuda_xray_runner binary for live CUDA query")
     p_ci.set_defaults(func=_cmd_chip_info)
 
     # toolchain
     p_tc = sub.add_parser("toolchain", help="Inspect discovered CUDA/Nsight tools or compare A/B toolchains")
-    p_tc.add_argument("--arch", default=None)
+    p_tc.add_argument("--arch", default=None, choices=TARGET_ARCHS, help="Target SM architecture (v0.1.0 supports sm_86, sm_89, sm_120/120a, sm_121/121a only)")
     p_tc.add_argument("--compare-parent", default=None)
     p_tc.add_argument("--compare-candidate", default=None)
     p_tc.add_argument("--allow-mismatch", action="store_true")
