@@ -427,7 +427,67 @@ def _validate_world_model_obj(data: Any, path: Path) -> dict[str, Any]:
         if key in seen_ids:
             raise ValueError(f"Malformed world-model {path}: duplicate attempt id {aid!r} for target {exp_ct!r}")
         seen_ids.add(key)
+    pmap = data.get("proven_alias_map")
+    if pmap is not None:
+        if not isinstance(pmap, dict):
+            raise ValueError(f"Malformed world-model {path}: 'proven_alias_map' must be an object")
+        for ak, av in pmap.items():
+            if not isinstance(ak, str) or not ak.strip() or not isinstance(av, list) or not all(isinstance(x, str) and x.strip() for x in av):
+                raise ValueError(f"Malformed world-model {path}: invalid proven_alias_map entry {ak!r}: {av!r}")
     return data
+
+
+def _merge_proven_alias_map(wm: dict[str, Any], target_id: str, aliases: Sequence[str] | set[str]) -> bool:
+    """Persist validated `alias -> [target_id, ...]` mappings inside `wm['proven_alias_map']`. Returns True if modified."""
+    if not target_id or not aliases:
+        return False
+    pmap = wm.setdefault("proven_alias_map", {})
+    changed = False
+    for al in aliases:
+        s_al = str(al or "").strip()
+        if not s_al or not _is_valid_proven_alias(target_id, s_al):
+            continue
+        cal = canonical_kernel_id(s_al)
+        if not cal or cal == target_id:
+            continue
+        cur = list(pmap.get(cal) or [])
+        if target_id not in cur:
+            cur.append(target_id)
+            pmap[cal] = sorted(set(cur))
+            changed = True
+    return changed
+
+
+def _collect_persisted_aliases(wm: dict[str, Any], target_id: str) -> tuple[str, set[str], bool, str]:
+    """Resolve `target_id` through persisted `wm['proven_alias_map']` in both directions.
+
+    Returns `(resolved_target_id, related_aliases, is_ambiguous, conflict_note)`.
+    """
+    pmap = wm.get("proven_alias_map")
+    if not isinstance(pmap, dict) or not pmap or not target_id:
+        return target_id, set(), False, ""
+
+    eff_target = target_id
+    related: set[str] = set()
+
+    # Direction 1: `target_id` is itself a persisted alias key
+    if target_id in pmap:
+        mapped = sorted(set(str(x) for x in pmap[target_id] if str(x).strip()))
+        if len(mapped) > 1:
+            return target_id, set(), True, f"Persisted proven alias {target_id!r} maps ambiguously to multiple targets {mapped}"
+        if len(mapped) == 1:
+            eff_target = mapped[0]
+            related.add(target_id)
+
+    # Direction 2: find all persisted aliases pointing to `eff_target`
+    for ak, av in pmap.items():
+        mapped = sorted(set(str(x) for x in (av or []) if str(x).strip()))
+        if eff_target in mapped:
+            if len(mapped) > 1:
+                return eff_target, set(), True, f"Persisted proven alias {ak!r} maps ambiguously to multiple targets {mapped}"
+            related.add(ak)
+
+    return eff_target, related, False, ""
 
 
 def load_world_model(
@@ -452,6 +512,7 @@ def load_world_model(
         "target": target,
         "canonical_target": canonical_kernel_id(target),
         "arch": arch,
+        "proven_alias_map": {},
         "attempts": [],
     }
 
@@ -484,11 +545,24 @@ def _resolve_target_from_sources(
         dk = str(dossier.get("canonical_kernel") or dossier.get("kernel") or "").strip()
         if dk:
             dcid = canonical_kernel_id(dk)
-            # Verify requested target matches dossier kernel (exact, canonical, or bare head)
             rcid = canonical_kernel_id(raw_t)
             d_head = _strip_param_list(dcid)
-            if rcid == dcid or (_is_bare_unqualified_name(raw_t) and _is_bare_unqualified_name(d_head) and d_head == raw_t):
+            d_req_k = str(dossier.get("kernel") or "").strip()
+            d_aliases = {
+                canonical_kernel_id(str(al))
+                for al in (dossier.get("proven_aliases") or [])
+                if _is_valid_proven_alias(dcid, str(al))
+            }
+            if d_req_k and _is_valid_proven_alias(dcid, d_req_k) and canonical_kernel_id(d_req_k) != dcid:
+                d_aliases.add(canonical_kernel_id(d_req_k))
+            if (
+                rcid == dcid
+                or rcid in d_aliases
+                or (d_req_k and raw_t == d_req_k)
+                or (_is_bare_unqualified_name(raw_t) and _is_bare_unqualified_name(d_head) and d_head == raw_t)
+            ):
                 found_ids["dossier"] = dcid
+                aliases.update(d_aliases)
             else:
                 raise ValueError(f"Requested target {raw_t!r} does not match dossier canonical_kernel {dcid!r}")
 
@@ -532,6 +606,10 @@ def _resolve_target_from_sources(
     distinct = sorted(set(v for v in found_ids.values() if v))
     if len(distinct) > 1:
         raise ValueError(f"Cross-source kernel identity conflict for {raw_t!r}: {found_ids}")
+    if any(x is not None for x in (analysis, profile, dossier)) and not distinct:
+        raise ValueError(
+            f"Requested target {raw_t!r} did not match any kernel in the supplied analysis/profile/dossier source(s)."
+        )
     resolved = distinct[0] if len(distinct) == 1 else canonical_kernel_id(raw_t)
     return resolved, aliases
 
@@ -567,42 +645,57 @@ def record_attempt(
     if not resolved_id:
         raise ValueError("target kernel name must be non-empty")
 
+    has_explicit_source = any(x is not None for x in (analysis, profile, dossier))
     p = Path(path)
     with _locked_world_model(p):
         existed = p.exists()
         wm = load_world_model(p, target=resolved_id, arch=arch, allow_create=True)
 
-        # If target was bare and no external sources disambiguated it, check existing world-model targets!
         eff_id = resolved_id
-        if existed and _is_bare_unqualified_name(target) and eff_id == target:
-            wm_targets = {
-                canonical_kernel_id(str(a.get("canonical_target") or a.get("target") or wm.get("target") or ""))
-                for a in wm.get("attempts") or []
-                if str(a.get("canonical_target") or a.get("target") or wm.get("target") or "").strip()
-            }
-            if wm.get("canonical_target"):
-                wm_targets.add(canonical_kernel_id(str(wm["canonical_target"])))
-            elif wm.get("target"):
-                wm_targets.add(canonical_kernel_id(str(wm["target"])))
-            overloads = sorted({
-                wt for wt in wm_targets
-                if wt != target and _is_bare_unqualified_name(_strip_param_list(wt)) and _strip_param_list(wt) == target
-            })
-            if len(overloads) == 1:
-                eff_id = overloads[0]
-            elif len(overloads) > 1:
+        persisted_related: set[str] = set()
+        if not has_explicit_source and existed:
+            # 1. Check persisted proven_alias_map first (handles stable alias -> full target cleanly!)
+            mapped_id, pers_al, pers_amb, pers_note = _collect_persisted_aliases(wm, eff_id)
+            if pers_amb:
                 raise ValueError(
-                    f"Ambiguous bare target {target!r} for world-model containing multiple overloads {overloads}; "
-                    "specify the exact full overload signature or pass --profile-json / --dossier-json."
+                    f"{pers_note}; pass the exact full overload signature or supply --profile-json / --dossier-json."
                 )
+            if mapped_id != eff_id:
+                eff_id = mapped_id
+                persisted_related.update(pers_al)
+            elif _split_trailing_param_list(eff_id)[1] is None:
+                # 2. NEVER silently guess an earlier overload root for a parameterless target when overload-qualified targets exist!
+                wm_targets: set[str] = {
+                    canonical_kernel_id(str(a.get("canonical_target") or a.get("target") or wm.get("target") or ""))
+                    for a in wm.get("attempts") or []
+                    if str(a.get("canonical_target") or a.get("target") or wm.get("target") or "").strip()
+                }
+                if wm.get("canonical_target"):
+                    wm_targets.add(canonical_kernel_id(str(wm["canonical_target"])))
+                elif wm.get("target"):
+                    wm_targets.add(canonical_kernel_id(str(wm["target"])))
+                for mapped_list in (wm.get("proven_alias_map") or {}).values():
+                    for mt in mapped_list or []:
+                        wm_targets.add(canonical_kernel_id(str(mt)))
+                overloads = sorted({
+                    wt for wt in wm_targets
+                    if wt != eff_id and _strip_param_list(wt) == eff_id
+                })
+                if overloads:
+                    raise ValueError(
+                        f"Uncertain parameterless target {target!r}: world-model already tracks overload-qualified kernel(s) {overloads}. "
+                        "Pass the exact full overload signature (e.g. --target 'foo(float*)') or supply "
+                        "--profile-json / --dossier-json / --analysis-json to bind this attempt to the current resolved kernel."
+                    )
 
         eff_aliases = sorted(
             {
                 canonical_kernel_id(str(al))
-                for al in (list(src_aliases) + list(proven_aliases or []))
+                for al in (list(src_aliases) + list(persisted_related) + list(proven_aliases or []))
                 if _is_valid_proven_alias(eff_id, str(al)) and canonical_kernel_id(str(al)) != eff_id
             }
         )
+        _merge_proven_alias_map(wm, eff_id, eff_aliases)
 
         for existing in wm["attempts"]:
             ex_t = canonical_kernel_id(str(existing.get("canonical_target") or existing.get("target") or wm.get("target") or ""))
@@ -1054,45 +1147,8 @@ def build_dossier(
             "markdown": f"# CUDA X-Ray Kernel Dossier: `{kernel_name}`\n\n- **Status:** `BLOCK_MISSING_WORLD_MODEL` — {gate['reason']}\n",
         }
 
-    wm_path = Path(world_model_path)
-    try:
-        with _locked_world_model(wm_path):
-            existed = wm_path.exists()
-            wm = load_world_model(wm_path, target=kernel_name, arch=norm_arch, allow_create=True)
-            if not existed:
-                _atomic_write_world_model(wm_path, wm)
-    except ValueError as exc:
-        gate = {
-            "passed": False,
-            "status": "BLOCK_INVALID_WORLD_MODEL",
-            "reason": str(exc),
-            "max_sol_pct": None,
-            "sol_headroom_pct": None,
-            "e2e_share_pct": None,
-            "failed_structural_attempts": None,
-            "max_failed_attempts": HARD_MAX_FAILED_STRUCTURAL_ATTEMPTS,
-            "warnings": [],
-        }
-        return {
-            "schema": SCHEMA,
-            "ok": False,
-            "authorized": False,
-            "kernel": kernel_name,
-            "arch": norm_arch,
-            "chip": chip_prof.chip_id if chip_prof else None,
-            "gate": gate,
-            "transform_hints": [],
-            "missing_metrics": [],
-            "world_model_attempts": 0,
-            "failed_structural_attempts": None,
-            "dossier_bytes": 0,
-            "max_bytes": eff_max_bytes,
-            "within_budget": True,
-            "markdown": f"# CUDA X-Ray Kernel Dossier: `{kernel_name}`\n\n- **Status:** `BLOCK_INVALID_WORLD_MODEL` — {gate['reason']}\n",
-        }
-
-    # 2. Match target kernel across static analysis, Nsight Compute, and Nsight Systems FIRST,
-    #    then resolve ONE single lossless full canonical kernel identity across ALL sources and attempt history!
+    # 2. Match target kernel across static analysis, Nsight Compute, and Nsight Systems FIRST (pure read-only),
+    #    BEFORE acquiring the single world-model lock so concurrent appends can NEVER be lost!
     k_analysis: dict[str, Any] | None = None
     analysis_match_status = "none"
     if analysis and analysis.get("ok") is not False and isinstance(analysis.get("kernels"), list):
@@ -1160,19 +1216,6 @@ def build_dossier(
     cross_source_conflict = len(distinct_source_ids) > 1
     resolved_canonical_kernel = distinct_source_ids[0] if len(distinct_source_ids) == 1 else canonical_kernel_id(kernel_name)
 
-    # Bind freshly initialized empty world-model to the full resolved canonical identity!
-    if (
-        not existed
-        and not cross_source_conflict
-        and resolved_canonical_kernel
-        and not wm.get("attempts")
-        and wm.get("canonical_target") != resolved_canonical_kernel
-    ):
-        with _locked_world_model(wm_path):
-            wm["target"] = resolved_canonical_kernel
-            wm["canonical_target"] = resolved_canonical_kernel
-            _atomic_write_world_model(wm_path, wm)
-
     # Collect validated proven aliases from all matched source entries
     valid_source_aliases: set[str] = set()
     for ent in matched_entries:
@@ -1180,80 +1223,140 @@ def build_dossier(
             if _is_valid_proven_alias(resolved_canonical_kernel, str(al)):
                 valid_source_aliases.add(canonical_kernel_id(str(al)))
 
-    # Symmetric attempt history reconciliation (handles bare<->full, alias<->full, mixed histories, and blocks ambiguous history!)
+    # 3. Single transactional world-model lock: load latest state, persist initial file / new proven aliases,
+    #    reconcile history symmetrically, and count attempts from the EXACT same locked snapshot!
+    wm_path = Path(world_model_path)
     wm_ambiguous = False
     wm_conflict_note = ""
     include_bare_head = False
-    if not cross_source_conflict:
-        wm_attempt_targets = sorted({
-            canonical_kernel_id(str(a.get("canonical_target") or a.get("target") or wm.get("target") or ""))
-            for a in (wm.get("attempts") or [])
-            if str(a.get("canonical_target") or a.get("target") or wm.get("target") or "").strip()
-        })
-        resolved_head = _strip_param_list(resolved_canonical_kernel)
-        is_global_head = _is_bare_unqualified_name(resolved_head)
+    all_valid_aliases: set[str] = set(valid_source_aliases)
+    try:
+        with _locked_world_model(wm_path):
+            existed = wm_path.exists()
+            wm = load_world_model(wm_path, target=resolved_canonical_kernel, arch=norm_arch, allow_create=True)
+            dirty = not existed
 
-        if is_global_head:
-            # Collect ALL distinct overloads sharing `resolved_head` across ALL entries of attached sources + world-model!
-            all_source_entries: list[dict[str, Any]] = []
-            if analysis and analysis.get("ok") is not False and isinstance(analysis.get("kernels"), list):
-                all_source_entries.extend(analysis["kernels"])
-            if isinstance(km_root, dict) and km_root.get("ok") is not False:
-                if isinstance(km_root.get("kernels"), list):
-                    all_source_entries.extend(km_root["kernels"])
-                elif km_root.get("kernel"):
-                    all_source_entries.append(km_root)
-            if isinstance(tl, dict) and tl.get("ok") is not False and isinstance(tl.get("top_kernels"), list):
-                all_source_entries.extend(tl["top_kernels"])
+            if not cross_source_conflict and valid_source_aliases:
+                if _merge_proven_alias_map(wm, resolved_canonical_kernel, valid_source_aliases):
+                    dirty = True
 
-            source_head_overloads = {
-                _entry_canonical_id(e)
-                for e in all_source_entries
-                if _is_bare_unqualified_name(_strip_param_list(_entry_canonical_id(e)))
-                and _strip_param_list(_entry_canonical_id(e)) == resolved_head
-                and _entry_canonical_id(e) != resolved_head
-            }
-            wm_head_overloads = {
-                wt for wt in wm_attempt_targets
-                if _is_bare_unqualified_name(_strip_param_list(wt))
-                and _strip_param_list(wt) == resolved_head
-                and wt != resolved_head
-            }
-            wm_has_bare_head = resolved_head in wm_attempt_targets
+            if dirty:
+                _atomic_write_world_model(wm_path, wm)
 
-            # If no sources matched a bare target, disambiguate against unique overload in wm (or block if multiple!)
-            if len(distinct_source_ids) == 0 and _is_bare_unqualified_name(kernel_name):
-                if len(wm_head_overloads) == 1:
-                    resolved_canonical_kernel = next(iter(wm_head_overloads))
-                elif len(wm_head_overloads) > 1:
+            if not cross_source_conflict:
+                # Reconcile persisted proven_alias_map in BOTH directions (even if current profile dropped aliases!)
+                mapped_id, pers_aliases, pers_amb, pers_note = _collect_persisted_aliases(wm, resolved_canonical_kernel)
+                if pers_amb:
                     wm_ambiguous = True
-                    wm_conflict_note = (
-                        f"world-model contains multiple overloads for bare target {kernel_name!r}: {sorted(wm_head_overloads)}"
-                    )
-
-            # Whenever historical bare-head entries exist, check whether they could belong to multiple overloads!
-            if not wm_ambiguous and wm_has_bare_head:
-                known_overloads = (
-                    source_head_overloads
-                    | wm_head_overloads
-                    | ({resolved_canonical_kernel} if resolved_canonical_kernel != resolved_head else set())
-                )
-                if len(known_overloads) > 1:
-                    wm_ambiguous = True
-                    wm_conflict_note = (
-                        f"Ambiguous attempt history: bare {resolved_head!r} attempts cannot be attributed uniquely "
-                        f"across multiple overloads {sorted(known_overloads)}"
-                    )
+                    wm_conflict_note = pers_note
                 else:
-                    # Only ONE overload exists (or bare only) -> symmetrically reconcile historical bare attempts regardless of query spelling!
-                    include_bare_head = True
+                    resolved_canonical_kernel = mapped_id
+                    all_valid_aliases.update(pers_aliases)
 
-    failed_attempts = count_failed_structural_attempts(
-        wm,
-        target=resolved_canonical_kernel,
-        proven_aliases=sorted(valid_source_aliases),
-        include_bare_head=include_bare_head,
-    )
+                wm_attempt_targets = sorted({
+                    canonical_kernel_id(str(a.get("canonical_target") or a.get("target") or wm.get("target") or ""))
+                    for a in (wm.get("attempts") or [])
+                    if str(a.get("canonical_target") or a.get("target") or wm.get("target") or "").strip()
+                })
+                resolved_head = _strip_param_list(resolved_canonical_kernel)
+                is_global_head = _is_bare_unqualified_name(resolved_head)
+
+                if not wm_ambiguous and is_global_head:
+                    all_source_entries: list[dict[str, Any]] = []
+                    if analysis and analysis.get("ok") is not False and isinstance(analysis.get("kernels"), list):
+                        all_source_entries.extend(analysis["kernels"])
+                    if isinstance(km_root, dict) and km_root.get("ok") is not False:
+                        if isinstance(km_root.get("kernels"), list):
+                            all_source_entries.extend(km_root["kernels"])
+                        elif km_root.get("kernel"):
+                            all_source_entries.append(km_root)
+                    if isinstance(tl, dict) and tl.get("ok") is not False and isinstance(tl.get("top_kernels"), list):
+                        all_source_entries.extend(tl["top_kernels"])
+
+                    source_head_overloads = {
+                        _entry_canonical_id(e)
+                        for e in all_source_entries
+                        if _is_bare_unqualified_name(_strip_param_list(_entry_canonical_id(e)))
+                        and _strip_param_list(_entry_canonical_id(e)) == resolved_head
+                        and _entry_canonical_id(e) != resolved_head
+                    }
+                    wm_head_overloads = {
+                        wt for wt in wm_attempt_targets
+                        if _is_bare_unqualified_name(_strip_param_list(wt))
+                        and _strip_param_list(wt) == resolved_head
+                        and wt != resolved_head
+                    }
+                    wm_has_bare_head = resolved_head in wm_attempt_targets
+
+                    # Handle bare-only profile OR no-profile bare target against overload history in world-model!
+                    if resolved_canonical_kernel == resolved_head:
+                        if len(wm_head_overloads) == 1:
+                            resolved_canonical_kernel = next(iter(wm_head_overloads))
+                            include_bare_head = True
+                            # Also pull any persisted aliases for that newly resolved full overload!
+                            _, p_al2, p_amb2, p_note2 = _collect_persisted_aliases(wm, resolved_canonical_kernel)
+                            if p_amb2:
+                                wm_ambiguous = True
+                                wm_conflict_note = p_note2
+                            else:
+                                all_valid_aliases.update(p_al2)
+                        elif len(wm_head_overloads) > 1:
+                            wm_ambiguous = True
+                            wm_conflict_note = (
+                                f"world-model contains multiple overloads for bare target {kernel_name!r}: {sorted(wm_head_overloads)}"
+                            )
+
+                    # Whenever historical bare-head entries exist, check whether they could belong to multiple overloads!
+                    if not wm_ambiguous and wm_has_bare_head:
+                        known_overloads = (
+                            source_head_overloads
+                            | wm_head_overloads
+                            | ({resolved_canonical_kernel} if resolved_canonical_kernel != resolved_head else set())
+                        )
+                        if len(known_overloads) > 1:
+                            wm_ambiguous = True
+                            wm_conflict_note = (
+                                f"Ambiguous attempt history: bare {resolved_head!r} attempts cannot be attributed uniquely "
+                                f"across multiple overloads {sorted(known_overloads)}"
+                            )
+                        else:
+                            include_bare_head = True
+
+            failed_attempts = count_failed_structural_attempts(
+                wm,
+                target=resolved_canonical_kernel,
+                proven_aliases=sorted(all_valid_aliases),
+                include_bare_head=include_bare_head,
+            )
+    except ValueError as exc:
+        gate = {
+            "passed": False,
+            "status": "BLOCK_INVALID_WORLD_MODEL",
+            "reason": str(exc),
+            "max_sol_pct": None,
+            "sol_headroom_pct": None,
+            "e2e_share_pct": None,
+            "failed_structural_attempts": None,
+            "max_failed_attempts": HARD_MAX_FAILED_STRUCTURAL_ATTEMPTS,
+            "warnings": [],
+        }
+        return {
+            "schema": SCHEMA,
+            "ok": False,
+            "authorized": False,
+            "kernel": kernel_name,
+            "arch": norm_arch,
+            "chip": chip_prof.chip_id if chip_prof else None,
+            "gate": gate,
+            "transform_hints": [],
+            "missing_metrics": [],
+            "world_model_attempts": 0,
+            "failed_structural_attempts": None,
+            "dossier_bytes": 0,
+            "max_bytes": eff_max_bytes,
+            "within_budget": True,
+            "markdown": f"# CUDA X-Ray Kernel Dossier: `{kernel_name}`\n\n- **Status:** `BLOCK_INVALID_WORLD_MODEL` — {gate['reason']}\n",
+        }
 
     eff_sol_bw = sol_bw_pct if sol_bw_pct is not None else (matched_km.get("sol_bw_pct") if matched_km else None)
     eff_sol_sm = sol_compute_pct if sol_compute_pct is not None else (matched_km.get("sol_compute_pct") if matched_km else None)
@@ -1480,6 +1583,7 @@ def build_dossier(
         "dossier_digest": dossier_digest,
         "kernel": kernel_name,
         "canonical_kernel": resolved_canonical_kernel,
+        "proven_aliases": sorted(all_valid_aliases),
         "arch": norm_arch,
         "chip": chip_prof.chip_id if chip_prof else None,
         "gate": gate,

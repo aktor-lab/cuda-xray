@@ -20,6 +20,7 @@ from datetime import datetime, timezone
 import hashlib
 import io
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -83,7 +84,7 @@ def _require_explicit_dim3(raw: Any, field: str) -> list[int]:
 
 def _reconcile_dynamic_smem(raw: dict[str, Any]) -> int:
     """Require at least one explicit exact-integer dynamic SMEM field and reconcile ALL present aliases."""
-    present = [(k, raw[k]) for k in DYNAMIC_SMEM_KEYS if k in raw and raw[k] is not None]
+    present = [(k, raw[k]) for k in DYNAMIC_SMEM_KEYS if k in raw]
     if not present:
         raise ValueError(
             "capture record missing required explicit dynamic shared memory bytes (e.g. 'shared_mem_bytes')"
@@ -147,16 +148,14 @@ def normalize_launch_record(raw: dict[str, Any]) -> dict[str, Any]:
     kernel = raw_k.strip()
 
     grid = _require_explicit_dim3(raw.get("grid"), "grid")
-    if "block" in raw and raw["block"] is not None:
-        block = _require_explicit_dim3(raw["block"], "block")
-        if "threads" in raw and raw["threads"] is not None:
-            thr_b = _require_explicit_dim3(raw["threads"], "threads")
-            if thr_b != block:
-                raise ValueError(f"capture record conflicting block={block} vs threads={thr_b}")
-    elif "threads" in raw and raw["threads"] is not None:
-        block = _require_explicit_dim3(raw["threads"], "threads")
-    else:
+    block_present = [(bk, raw[bk]) for bk in ("block", "threads") if bk in raw]
+    if not block_present:
         raise ValueError("capture record missing required explicit 3-axis 'block' geometry")
+    parsed_blocks = [(bk, _require_explicit_dim3(bv, bk)) for bk, bv in block_present]
+    block = parsed_blocks[0][1]
+    for bk, bv in parsed_blocks[1:]:
+        if bv != block:
+            raise ValueError(f"capture record conflicting {parsed_blocks[0][0]}={block} vs {bk}={bv}")
 
     smem = _reconcile_dynamic_smem(raw)
     raw_shapes = raw.get("shapes")
@@ -214,8 +213,22 @@ def parse_capture_jsonl(text: str, *, kernel_filter: str | None = None) -> list[
     return records
 
 
+_CSV_SMEM_UNITS: tuple[tuple[str, float, str], ...] = (
+    ("(mb)", 1_000_000.0, "MB"),
+    ("(mib)", 1024.0 * 1024.0, "MiB"),
+    ("(kb)", 1_000.0, "KB"),
+    ("(kib)", 1024.0, "KiB"),
+    ("(b)", 1.0, "B"),
+    ("(bytes)", 1.0, "B"),
+)
+
+
 def parse_nsys_capture_csv(text: str, *, kernel_filter: str | None = None) -> list[dict[str, Any]]:
-    """Strictly ingest `nsys stats --report cuda_gpu_trace --format csv` rows without inventing missing dimensions."""
+    """Strictly ingest `nsys stats --report cuda_gpu_trace --format csv` rows without inventing missing dimensions.
+
+    Uses `csv.reader` (never overwriting duplicate headers) and reconciles EVERY recognized launch dimension
+    and dynamic/static SMEM column across all supported unit suffixes after unit conversion.
+    """
     lines = [ln for ln in (text or "").splitlines() if ln.strip() and not ln.strip().startswith("#")]
     start_idx: int | None = None
     for idx, ln in enumerate(lines):
@@ -224,91 +237,161 @@ def parse_nsys_capture_csv(text: str, *, kernel_filter: str | None = None) -> li
             break
     if start_idx is None:
         return []
-    reader = csv.DictReader(io.StringIO("\n".join(lines[start_idx:])))
-    low_map = {k.strip().lower(): k for k in (reader.fieldnames or []) if k}
+    rows_iter = csv.reader(io.StringIO("\n".join(lines[start_idx:])))
+    try:
+        raw_headers = next(rows_iter)
+    except StopIteration:
+        return []
+    headers = [h.strip() for h in raw_headers]
+    col_indices: dict[str, list[int]] = {}
+    for c_idx, h in enumerate(headers):
+        if h:
+            col_indices.setdefault(re.sub(r"\s+", " ", h.lower()), []).append(c_idx)
 
     req_dim_cols = ("grdx", "grdy", "grdz", "blkx", "blky", "blkz")
-    missing_cols = [c for c in req_dim_cols if c not in low_map]
+    missing_cols = [c for c in req_dim_cols if c not in col_indices]
     if missing_cols:
         raise ValueError(
             f"Nsight Systems CSV missing required explicit launch geometry columns: {', '.join(missing_cols)}"
         )
 
+    def _find_smem_columns(prefixes: Sequence[str]) -> list[tuple[int, str, float, str]]:
+        matched: list[tuple[int, str, float, str]] = []
+        for c_idx, h in enumerate(headers):
+            low = re.sub(r"\s+", " ", h.lower()).strip()
+            if not low:
+                continue
+            for prefix in prefixes:
+                if low == prefix or low.startswith(prefix + " ") or low.startswith(prefix + "("):
+                    found_unit = False
+                    for suffix, scale, unit_lbl in _CSV_SMEM_UNITS:
+                        if low == f"{prefix} {suffix}" or low == f"{prefix}{suffix}":
+                            matched.append((c_idx, h, scale, unit_lbl))
+                            found_unit = True
+                            break
+                    if not found_unit:
+                        raise ValueError(f"Nsight Systems CSV unrecognized SMEM unit column {h!r}")
+                    break
+        return matched
+
+    stc_cols = _find_smem_columns(("stcsmem",))
+    dyn_cols = _find_smem_columns(("dymsmem", "dynsmem"))
+
     rx = re.compile(kernel_filter, re.IGNORECASE) if kernel_filter else None
     records: list[dict[str, Any]] = []
 
-    def _strict_csv_pos_int(row: dict[str, Any], key: str, row_no: int) -> int:
-        col = low_map[key]
-        raw = str(row.get(col) or "").strip()
-        if not re.fullmatch(r"\d+", raw):
-            raise ValueError(
-                f"Nsight Systems CSV row {row_no}: column {col!r} must be an exact positive integer (got {raw!r})"
-            )
-        val = int(raw)
-        if val < 1:
-            raise ValueError(f"Nsight Systems CSV row {row_no}: column {col!r}={val} must be >= 1")
-        return val
+    def _cell(row: Sequence[str], idx: int) -> str:
+        return row[idx].strip() if idx < len(row) else ""
 
-    def _float(row: dict[str, Any], key: str) -> float | None:
-        col = low_map.get(key)
-        if not col:
-            return None
-        raw = str(row.get(col) or "").strip()
+    def _first_nonempty(row: Sequence[str], key: str) -> str:
+        for idx in col_indices.get(key, []):
+            v = _cell(row, idx)
+            if v:
+                return v
+        return ""
+
+    def _strict_csv_pos_int(row: Sequence[str], key: str, row_no: int) -> int:
+        idxs = col_indices[key]
+        vals: list[tuple[str, int]] = []
+        for idx in idxs:
+            col = headers[idx]
+            raw = _cell(row, idx)
+            if not re.fullmatch(r"\d+", raw):
+                raise ValueError(
+                    f"Nsight Systems CSV row {row_no}: column {col!r} must be an exact positive integer (got {raw!r})"
+                )
+            val = int(raw)
+            if val < 1:
+                raise ValueError(f"Nsight Systems CSV row {row_no}: column {col!r}={val} must be >= 1")
+            vals.append((col, val))
+        first_col, first_val = vals[0]
+        for col, val in vals[1:]:
+            if val != first_val:
+                raise ValueError(
+                    f"Nsight Systems CSV row {row_no}: conflicting values for dimension column {key!r}: "
+                    f"{first_col}={first_val} vs {col}={val}"
+                )
+        return first_val
+
+    def _float(row: Sequence[str], key: str) -> float | None:
+        raw = _first_nonempty(row, key)
         if not raw:
             return None
         try:
-            return float(raw)
+            v = float(raw)
+            return v if math.isfinite(v) else None
         except ValueError:
             return None
 
-    def _smem_bytes_and_raw(row: dict[str, Any], prefixes: Sequence[str], *, required: bool, row_no: int) -> tuple[int | None, dict[str, Any] | None]:
-        # Nsight Systems uses SI MB (1e6), KB (1e3), or explicit MiB (1048576) / KiB (1024) / B (1)
-        for prefix in prefixes:
-            for suffix, scale, unit_lbl in (
-                ("(mb)", 1_000_000.0, "MB"),
-                ("(mib)", 1024.0 * 1024.0, "MiB"),
-                ("(kb)", 1_000.0, "KB"),
-                ("(kib)", 1024.0, "KiB"),
-                ("(b)", 1.0, "B"),
-                ("(bytes)", 1.0, "B"),
-            ):
-                col_key = f"{prefix} {suffix}"
-                if col_key in low_map:
-                    raw_s = str(row.get(low_map[col_key]) or "").strip()
-                    if not raw_s:
-                        if required:
-                            raise ValueError(f"Nsight Systems CSV row {row_no}: empty required column {low_map[col_key]!r}")
-                        return None, None
-                    try:
-                        val = float(raw_s)
-                    except ValueError as exc:
-                        raise ValueError(
-                            f"Nsight Systems CSV row {row_no}: invalid numeric value {raw_s!r} in {low_map[col_key]!r}"
-                        ) from exc
-                    if val < 0.0:
-                        raise ValueError(f"Nsight Systems CSV row {row_no}: negative SMEM {val} in {low_map[col_key]!r}")
-                    scaled = val * scale
-                    if abs(scaled - round(scaled)) > 1e-6:
-                        raise ValueError(
-                            f"Nsight Systems CSV row {row_no}: fractional SMEM byte count {scaled} from {raw_s} {unit_lbl}"
-                        )
-                    return int(round(scaled)), {"value": val, "unit": unit_lbl}
-        if required:
+    def _reconcile_csv_smem(
+        row: Sequence[str],
+        cols: Sequence[tuple[int, str, float, str]],
+        *,
+        required: bool,
+        kind_label: str,
+        row_no: int,
+    ) -> tuple[int | None, dict[str, Any] | None]:
+        if not cols:
+            if required:
+                raise ValueError(
+                    f"Nsight Systems CSV row {row_no}: missing required dynamic shared memory column (DymSMem/DynSMem)"
+                )
+            return None, None
+        parsed: list[tuple[str, int, float, str, str]] = []
+        empty_cols: list[str] = []
+        for c_idx, col_name, scale, unit_lbl in cols:
+            raw_s = _cell(row, c_idx)
+            if not raw_s:
+                if required:
+                    raise ValueError(f"Nsight Systems CSV row {row_no}: empty required column {col_name!r}")
+                empty_cols.append(col_name)
+                continue
+            try:
+                val = float(raw_s)
+            except ValueError as exc:
+                raise ValueError(
+                    f"Nsight Systems CSV row {row_no}: invalid numeric value {raw_s!r} in {col_name!r}"
+                ) from exc
+            if not math.isfinite(val) or val < 0.0:
+                raise ValueError(f"Nsight Systems CSV row {row_no}: negative or non-finite SMEM {val!r} in {col_name!r}")
+            scaled = val * scale
+            if abs(scaled - round(scaled)) > 1e-6:
+                raise ValueError(
+                    f"Nsight Systems CSV row {row_no}: fractional SMEM byte count {scaled} from {raw_s} {unit_lbl} in {col_name!r}"
+                )
+            parsed.append((col_name, int(round(scaled)), val, unit_lbl, raw_s))
+        if not parsed:
+            return None, None
+        if empty_cols:
             raise ValueError(
-                f"Nsight Systems CSV row {row_no}: missing required dynamic shared memory column (DymSMem/DynSMem)"
+                f"Nsight Systems CSV row {row_no}: conflicting {kind_label} columns "
+                f"({parsed[0][0]}={parsed[0][1]} B vs empty {empty_cols[0]!r})"
             )
-        return None, None
+        first_col, first_b, first_val, first_unit, first_raw = parsed[0]
+        for col_name, b_val, _, unit_lbl, raw_s in parsed[1:]:
+            if b_val != first_b:
+                raise ValueError(
+                    f"Nsight Systems CSV row {row_no}: conflicting {kind_label} columns after unit conversion: "
+                    f"{first_col}={first_b} B ({first_raw} {first_unit}) vs {col_name}={b_val} B ({raw_s} {unit_lbl})"
+                )
+        return first_b, {"value": first_val, "unit": first_unit}
 
-    for row_no, row in enumerate(reader, start=1):
-        name = str(row.get(low_map.get("name", "")) or "").strip()
+    for row_no, row in enumerate(rows_iter, start=1):
+        if not any(cell.strip() for cell in row):
+            continue
+        name = _first_nonempty(row, "name")
         if not name:
             continue
-        src_m = str(row.get(low_map.get("srcmemkd", "")) or "").strip()
-        dst_m = str(row.get(low_map.get("dstmemkd", "")) or "").strip()
+        src_m = _first_nonempty(row, "srcmemkd")
+        dst_m = _first_nonempty(row, "dstmemkd")
         if src_m or dst_m or name.lower().startswith(("[cuda memcpy", "[cuda memset")):
             continue
-        stc_bytes, stc_raw = _smem_bytes_and_raw(row, ("stcsmem",), required=False, row_no=row_no)
-        dyn_bytes, dyn_raw = _smem_bytes_and_raw(row, ("dymsmem", "dynsmem"), required=True, row_no=row_no)
+        stc_bytes, stc_raw = _reconcile_csv_smem(
+            row, stc_cols, required=False, kind_label="static SMEM", row_no=row_no
+        )
+        dyn_bytes, dyn_raw = _reconcile_csv_smem(
+            row, dyn_cols, required=True, kind_label="dynamic SMEM", row_no=row_no
+        )
         assert dyn_bytes is not None
         dur_ns = _float(row, "duration (ns)")
         rec = normalize_launch_record({
@@ -329,8 +412,8 @@ def parse_nsys_capture_csv(text: str, *, kernel_filter: str | None = None) -> li
             "dynamic_shared_mem_bytes": dyn_bytes,
             "static_shared_mem_unit_raw": stc_raw,
             "dynamic_shared_mem_unit_raw": dyn_raw,
-            "stream": str(row.get(low_map.get("strm", "")) or "").strip() or None,
-            "device": str(row.get(low_map.get("device", "")) or "").strip() or None,
+            "stream": _first_nonempty(row, "strm") or None,
+            "device": _first_nonempty(row, "device") or None,
             "duration_us": round(dur_ns / 1000.0, 3) if dur_ns is not None else None,
             "semantic_shapes_available": False,
         })
@@ -552,13 +635,21 @@ def validate_capture_manifest(manifest: Any) -> list[str]:
                 dv = ent.get(dim_k)
                 if not isinstance(dv, list) or len(dv) != 3 or any(isinstance(x, bool) or not isinstance(x, int) or x < 1 for x in dv):
                     errors.append(f"capture entry[{idx}] invalid explicit 3-axis {dim_k}={dv!r}")
+            if "threads" in ent:
+                try:
+                    thr_v = _require_explicit_dim3(ent["threads"], "threads")
+                except ValueError as exc:
+                    errors.append(f"capture entry[{idx}] {exc}")
+                else:
+                    if ent.get("block") != thr_v:
+                        errors.append(f"capture entry[{idx}] conflicting block={ent.get('block')!r} vs threads={thr_v!r}")
             smem_v = ent.get("shared_mem_bytes")
             if isinstance(smem_v, bool) or not isinstance(smem_v, int) or smem_v < 0:
                 errors.append(f"capture entry[{idx}] invalid shared_mem_bytes={smem_v!r}")
             else:
                 # Reconcile all dynamic SMEM aliases present on manifest entry
                 for dk in DYNAMIC_SMEM_KEYS:
-                    if dk in ent and ent[dk] is not None:
+                    if dk in ent:
                         av = ent[dk]
                         if isinstance(av, bool) or not isinstance(av, int) or av != smem_v:
                             errors.append(f"capture entry[{idx}] conflicting {dk}={av!r} vs shared_mem_bytes={smem_v}")
@@ -756,28 +847,27 @@ def replay_capture(
                     else:
                         sid_matched = True
 
-                # Check grid, block, and shared_mem_bytes (or smem_bytes/smem) whenever present
+                # Check grid, block/threads, and ALL dynamic SMEM aliases whenever present
                 grid_matched = False
                 block_matched = False
                 smem_matched = False
-                if identity_err is None and "grid" in parsed_json and parsed_json["grid"] is not None:
+                if identity_err is None and "grid" in parsed_json:
                     got_g = _parse_dim3_receipt(parsed_json["grid"])
                     if got_g != grid:
                         identity_err = f"replay JSON reported mismatched grid {parsed_json['grid']!r} (expected {grid})"
                     else:
                         grid_matched = True
-                if identity_err is None and "block" in parsed_json and parsed_json["block"] is not None:
-                    got_b = _parse_dim3_receipt(parsed_json["block"])
-                    if got_b != block:
-                        identity_err = f"replay JSON reported mismatched block {parsed_json['block']!r} (expected {block})"
-                    else:
+                if identity_err is None:
+                    block_keys = [(bk, parsed_json[bk]) for bk in ("block", "threads") if bk in parsed_json]
+                    for bk, bv in block_keys:
+                        got_b = _parse_dim3_receipt(bv)
+                        if got_b != block:
+                            identity_err = f"replay JSON reported mismatched {bk}={bv!r} (expected {block})"
+                            break
+                    if identity_err is None and block_keys:
                         block_matched = True
                 if identity_err is None:
-                    smem_keys = [
-                        (sk, parsed_json[sk])
-                        for sk in DYNAMIC_SMEM_KEYS
-                        if sk in parsed_json and parsed_json[sk] is not None
-                    ]
+                    smem_keys = [(sk, parsed_json[sk]) for sk in DYNAMIC_SMEM_KEYS if sk in parsed_json]
                     for sk, sv in smem_keys:
                         sv_i = _strict_int(sv)
                         if sv_i is None or sv_i < 0 or sv_i != expected_smem:

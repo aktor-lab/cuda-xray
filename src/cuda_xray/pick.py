@@ -32,6 +32,8 @@ from .chip_profiles import ChipProfile, base_arch, normalize_arch, required_l2_f
 from .diff_tester import (
     _canonical_digest,
     build_canonical_spec_manifest,
+    reconcile_device_index,
+    reconcile_device_uuid,
     require_strict_int,
     resolve_argv0_executable,
     validate_cuda_uuid,
@@ -149,17 +151,37 @@ def _validate_cache_entry(entry: Any) -> bool:
         obs_dn, obs_dn_err = validate_device_name(entry.get("observed_device_name"), "observed_device_name")
         if obs_dn_err is not None or obs_dn is None:
             return False
-    obs_uuid, obs_uuid_err = validate_cuda_uuid(
-        entry.get("observed_device_uuid") if entry.get("observed_device_uuid") is not None else dev.get("device_uuid"),
-        "observed_device_uuid",
-    )
-    if obs_uuid_err is not None or obs_uuid is None:
+        if dev_name_ok != "unknown-device" and obs_dn != dev_name_ok:
+            return False
+
+    dev_uuid, dev_uuid_err = reconcile_device_uuid(dev, keys=("device_uuid", "uuid"), required=False, prefix="device.")
+    if dev_uuid_err is not None:
         return False
-    obs_idx_raw = entry.get("observed_device_index")
-    if obs_idx_raw is None:
-        obs_idx_raw = dev.get("device_index")
-    obs_idx, obs_idx_err = require_strict_int(obs_idx_raw, "observed_device_index", min_val=0)
-    if obs_idx_err is not None or obs_idx is None:
+    obs_uuid: str | None = None
+    if "observed_device_uuid" in entry and entry["observed_device_uuid"] is not None:
+        obs_uuid, obs_uuid_err = validate_cuda_uuid(entry["observed_device_uuid"], "observed_device_uuid")
+        if obs_uuid_err is not None or obs_uuid is None:
+            return False
+        if dev_uuid is not None and obs_uuid != dev_uuid:
+            return False
+    elif dev_uuid is not None:
+        obs_uuid = dev_uuid
+    if obs_uuid is None:
+        return False
+
+    dev_idx, dev_idx_err = reconcile_device_index(dev, keys=("device_index", "index"), required=False, prefix="device.")
+    if dev_idx_err is not None:
+        return False
+    obs_idx: int | None = None
+    if "observed_device_index" in entry and entry["observed_device_index"] is not None:
+        obs_idx, obs_idx_err = require_strict_int(entry["observed_device_index"], "observed_device_index", min_val=0)
+        if obs_idx_err is not None or obs_idx is None:
+            return False
+        if dev_idx is not None and obs_idx != dev_idx:
+            return False
+    elif dev_idx is not None:
+        obs_idx = dev_idx
+    if obs_idx is None:
         return False
     tc = entry.get("toolchain")
     if not isinstance(tc, dict) or not check_ab_toolchains(tc, tc, require_known=True)["ok"]:
@@ -251,16 +273,21 @@ def read_pick(
         return None
     if spec is not None:
         sdev = (spec.get("device") or {}) if isinstance(spec, dict) else {}
-        suuid = str(sdev.get("device_uuid") or sdev.get("uuid") or "").strip()
-        if suuid and str(entry.get("observed_device_uuid") or (entry.get("device") or {}).get("device_uuid") or "").strip() != suuid:
+        suuid, suuid_err = reconcile_device_uuid(sdev, keys=("device_uuid", "uuid"), required=False, prefix="spec.device.")
+        if suuid_err is not None:
             return None
-        sidx = sdev.get("device_index", sdev.get("index"))
-        if sidx is not None:
-            eidx = entry.get("observed_device_index")
-            if eidx is None:
-                eidx = (entry.get("device") or {}).get("device_index")
-            if eidx != sidx:
-                return None
+        edev = entry.get("device") if isinstance(entry.get("device"), dict) else {}
+        edev_uuid, _ = reconcile_device_uuid(edev, keys=("device_uuid", "uuid"), required=False)
+        euuid = entry.get("observed_device_uuid") if entry.get("observed_device_uuid") is not None else edev_uuid
+        if suuid is not None and euuid != suuid:
+            return None
+        sidx, sidx_err = reconcile_device_index(sdev, keys=("device_index", "index"), required=False, prefix="spec.device.")
+        if sidx_err is not None:
+            return None
+        edev_idx, _ = reconcile_device_index(edev, keys=("device_index", "index"), required=False)
+        eidx = entry.get("observed_device_index") if entry.get("observed_device_index") is not None else edev_idx
+        if sidx is not None and eidx != sidx:
+            return None
     if eff_toolchain is not None:
         tc_chk = check_ab_toolchains(entry.get("toolchain"), eff_toolchain, require_known=True)
         if not tc_chk["ok"]:
@@ -506,10 +533,16 @@ def _validate_slot_identity(
     got_dev, dev_err = validate_device_name(res.get("device"), "device")
     if dev_err is not None or got_dev is None:
         errs.append(f"{slot}: runner invalid/missing {dev_err}")
-    got_dev_idx, idx_err = require_strict_int(res.get("device_index"), "device_index", min_val=0)
+    if "device_index" not in res:
+        got_dev_idx, idx_err = None, "device_index missing (expected non-negative exact integer)"
+    else:
+        got_dev_idx, idx_err = reconcile_device_index(res, keys=("device_index", "index"), required=True)
     if idx_err is not None or got_dev_idx is None:
         errs.append(f"{slot}: runner invalid/missing {idx_err}")
-    got_dev_uuid, uuid_err = validate_cuda_uuid(res.get("device_uuid"), "device_uuid")
+    if "device_uuid" not in res:
+        got_dev_uuid, uuid_err = None, "device_uuid missing (expected valid NVIDIA CUDA GPU/MIG UUID)"
+    else:
+        got_dev_uuid, uuid_err = reconcile_device_uuid(res, keys=("device_uuid", "uuid"), required=True)
     if uuid_err is not None or got_dev_uuid is None:
         errs.append(f"{slot}: runner invalid/missing {uuid_err}")
 
@@ -522,13 +555,19 @@ def _validate_slot_identity(
         exp_dev_name = str(expected_device.get("name") or "").strip()
         if exp_dev_name and exp_dev_name != "unknown-device" and got_dev != exp_dev_name:
             errs.append(f"{slot}: runner reported device={got_dev!r}, expected {exp_dev_name!r}")
-        exp_dev_idx = expected_device.get("device_index", expected_device.get("index"))
-        if exp_dev_idx is not None:
-            exp_idx_i, exp_idx_err = require_strict_int(exp_dev_idx, "spec.device.device_index", min_val=0)
-            if exp_idx_err is not None or got_dev_idx != exp_idx_i:
-                errs.append(f"{slot}: runner reported device_index={got_dev_idx!r}, expected {exp_dev_idx!r}")
-        exp_dev_uuid = str(expected_device.get("device_uuid") or expected_device.get("uuid") or "").strip()
-        if exp_dev_uuid and got_dev_uuid != exp_dev_uuid:
+        exp_dev_idx, exp_idx_err = reconcile_device_index(
+            expected_device, keys=("device_index", "index"), required=False, prefix="spec.device."
+        )
+        if exp_idx_err is not None:
+            errs.append(f"{slot}: spec invalid {exp_idx_err}")
+        elif exp_dev_idx is not None and got_dev_idx != exp_dev_idx:
+            errs.append(f"{slot}: runner reported device_index={got_dev_idx!r}, expected {exp_dev_idx!r}")
+        exp_dev_uuid, exp_uuid_err = reconcile_device_uuid(
+            expected_device, keys=("device_uuid", "uuid"), required=False, prefix="spec.device."
+        )
+        if exp_uuid_err is not None:
+            errs.append(f"{slot}: spec invalid {exp_uuid_err}")
+        elif exp_dev_uuid is not None and got_dev_uuid != exp_dev_uuid:
             errs.append(f"{slot}: runner reported device_uuid={got_dev_uuid!r}, expected {exp_dev_uuid!r}")
         if observed_device_sig is not None and got_dev_sig != observed_device_sig:
             errs.append(
@@ -693,12 +732,19 @@ def _validate_slot_identity(
     )
     telem_provenance_ok = False
     if has_hw_telem:
-        raw_telem_uuid = (
-            res.get("telemetry_device_uuid")
-            if res.get("telemetry_device_uuid") is not None
-            else telem_block.get("device_uuid")
+        telem_uuid_fields: dict[str, Any] = {}
+        if "telemetry_device_uuid" in res:
+            telem_uuid_fields["telemetry_device_uuid"] = res["telemetry_device_uuid"]
+        if isinstance(telem_block, dict):
+            if "device_uuid" in telem_block:
+                telem_uuid_fields["telemetry.device_uuid"] = telem_block["device_uuid"]
+            if "uuid" in telem_block:
+                telem_uuid_fields["telemetry.uuid"] = telem_block["uuid"]
+        telem_uuid, tuuid_err = reconcile_device_uuid(
+            telem_uuid_fields,
+            keys=("telemetry_device_uuid", "telemetry.device_uuid", "telemetry.uuid"),
+            required=True,
         )
-        telem_uuid, tuuid_err = validate_cuda_uuid(raw_telem_uuid, "telemetry_device_uuid")
         if tuuid_err is not None or telem_uuid is None:
             errs.append(f"{slot}: telemetry invalid/missing {tuuid_err}")
         elif got_dev_uuid and telem_uuid != got_dev_uuid:
@@ -706,9 +752,17 @@ def _validate_slot_identity(
                 f"{slot}: telemetry device_uuid={telem_uuid!r} does not match measured runner device_uuid={got_dev_uuid!r}"
             )
 
-        raw_intervals = res.get("telemetry_sample_intervals_s")
-        if raw_intervals is None:
-            raw_intervals = telem_block.get("sample_intervals_s")
+        has_top_iv = "telemetry_sample_intervals_s" in res and res["telemetry_sample_intervals_s"] is not None
+        has_blk_iv = isinstance(telem_block, dict) and "sample_intervals_s" in telem_block and telem_block["sample_intervals_s"] is not None
+        if has_top_iv and has_blk_iv and res["telemetry_sample_intervals_s"] != telem_block["sample_intervals_s"]:
+            errs.append(
+                f"{slot}: conflicting telemetry_sample_intervals_s vs telemetry.sample_intervals_s"
+            )
+        raw_intervals = (
+            res["telemetry_sample_intervals_s"]
+            if has_top_iv
+            else (telem_block.get("sample_intervals_s") if has_blk_iv else None)
+        )
         if not isinstance(raw_intervals, list) or len(raw_intervals) == 0:
             errs.append(
                 f"{slot}: telemetry omitted required 'telemetry_sample_intervals_s' "

@@ -221,13 +221,17 @@ def _cmd_world_model(args: argparse.Namespace) -> int:
             profile=profile,
             dossier=dossier_obj,
         )
-        recorded_ct = wm["attempts"][-1]["canonical_target"] if wm.get("attempts") else wm.get("canonical_target")
+        recorded_entry = wm["attempts"][-1] if wm.get("attempts") else {}
+        recorded_ct = recorded_entry.get("canonical_target") or wm.get("canonical_target")
+        rec_aliases = recorded_entry.get("proven_aliases") or []
         _emit_json({
             "file": str(args.file),
             "target": wm["target"],
             "canonical_target": recorded_ct,
             "attempts": len(wm["attempts"]),
-            "failed_structural_attempts": count_failed_structural_attempts(wm, target=recorded_ct, include_bare_head=True),
+            "failed_structural_attempts": count_failed_structural_attempts(
+                wm, target=recorded_ct, proven_aliases=rec_aliases, include_bare_head=True
+            ),
         })
         return 0
     wm = load_world_model(args.file, allow_create=False)

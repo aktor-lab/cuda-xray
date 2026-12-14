@@ -52,6 +52,7 @@ Concept and MIT license adapted from and crediting [Metal X-Ray (`jasontitus/met
 ```
 
 - `timeline.top_kernels` uses a **per-device interval sweep** for exclusive share on single-device traces (`gpu_trace_span_established: true`; note this measures GPU trace span only and sets `whole_application_e2e_established: false`, while concurrently nested kernels receive `0%` exclusive share) and separates memory copies/memsets into `memory_ops`. Summary CSVs and multi-device summed spans set `gpu_trace_span_established: false` and cannot authorize dossier gating; graph usage is reported as `null` (`available: false`) unless graph columns exist in the trace.
+- Capture ingestion (`--from-jsonl` / `--from-nsys`) requires explicit 3-axis `grid`/`block` and dynamic SMEM bytes with zero defaults or truncation, reconciles EVERY recognized Nsight Systems CSV dimension (`GrdX..BlkZ`) and SMEM (`DymSMem`/`DynSMem`/`StcSMem`) column after unit conversion (rejecting duplicate or cross-column conflicts), and reconciles `block` vs `threads` and all dynamic SMEM aliases consistently across capture, manifest validation, and replay.
 - On `ERR_NVGPUCTRPERM` (or any non-zero `ncu` exit), partial CSV counters are discarded and `profile` falls back **only** to an explicit validated `--fallback-cmd` returning JSON `{"ok": true, "duration_us": <positive>}`, listing every unmeasured counter per kernel in `missing_metrics`. Split DRAM read/write counters require both read and write to synthesize `dram_bytes` (note: specific DRAM metric availability varies across board Nsight catalogs). **Never treat missing metrics as zero.**
 
 ### 3. Run Offline Compiler / SASS / PTX Forensics (`analyze`)
@@ -80,18 +81,18 @@ Concept and MIT license adapted from and crediting [Metal X-Ray (`jasontitus/met
 ```
 
 - **Pre-Gate Rules (unrounded comparisons, fail closed with exit code 3; downstream enforcement before code edits is procedural in the caller harness):**
-  - `--world-model` is **required** (lock-protected with `fcntl.flock`, initialized/persisted on fresh paths, strictly validated on schema/enums/canonical_target, and never silently reset).
+  - `--world-model` is **required** (transactionally lock-protected with `fcntl.flock` under a single stable lock so concurrent initialization and appends never lose writes, strictly validated on schema/enums/canonical_target/`proven_alias_map`, and never silently reset).
   - Missing, failed, unnamed, or non-exclusive/multi-device profile evidence blocks (`BLOCK_MISSING_EVIDENCE`).
-  - Kernel matching resolves **one unified lossless full C++ identity** across analysis, Nsight Compute, Nsight Systems, replay, and persistent attempt history (`world_model.json`), preserving anonymous/spaced/named namespaces, templates, complete overload parameter signatures, exact case, and validated aliases only; fails closed as `BLOCK_AMBIGUOUS_KERNEL` on intra-source, cross-source, or attempt-history ambiguity.
+  - Kernel matching resolves **one unified lossless full C++ identity** across analysis, Nsight Compute, Nsight Systems, replay, and persistent attempt history (`world_model.json`), preserving anonymous/spaced/named namespaces, templates, complete overload parameter signatures, exact case, and persisted `proven_alias_map` entries (so alias accounting survives across future profiles even when an alias disappears or a later profile omits full signatures); fails closed as `BLOCK_AMBIGUOUS_KERNEL` on intra-source, cross-source, or attempt-history ambiguity.
   - Requires `>= 15%` SOL headroom **OR** `>= 2%` verified share (unrounded), explicitly keeping GPU-only trace span share (`gpu_span_share_pct`) separate from verified whole-application E2E share (`e2e_share_pct`) across gates and dossier text.
   - **88% SOL saturation veto:** `max_sol >= 88%` blocks `structural` tweaks (`BLOCK_SOL_SATURATED`); switch to `byte_volume`, `fusion`, or `algorithmic`.
   - **Persistent hard 2-attempt cap:** `failed_structural_attempts >= 2` blocks (`BLOCK_HARD_STOP_ATTEMPTS`). `--force` prints diagnostics only and still exits `3`. Variable dossier fields are budgeted separately so all 5 required sections survive within `< 15 KB`.
-- Record every completed attempt using a valid single status value (never unquoted `KEEP|REJECT`):
+- Record every completed attempt bound to its current resolved target using `--dossier-json`, `--profile-json`, `--analysis-json`, or the exact full overload signature (plain bare/parameterless targets are rejected with actionable instructions whenever overload-qualified targets exist in `world_model.json`; never use unquoted `KEEP|REJECT`):
   ```bash
-  ./scripts/cuda-xray world-model add --file world_model.json --target my_kernel --id a1 \
+  ./scripts/cuda-xray world-model add --file world_model.json --target my_kernel --dossier-json dossier.json --id a1 \
     --kind structural --hypothesis "double-buffer tile" --status KEEP --delta "+9.1%" --why "reduced long_scoreboard"
-  # Or on failure:
-  ./scripts/cuda-xray world-model add --file world_model.json --target my_kernel --id a2 \
+  # Or on failure (binding via --profile-json or exact full overload signature):
+  ./scripts/cuda-xray world-model add --file world_model.json --target my_kernel --profile-json profile.json --id a2 \
     --kind structural --hypothesis "unroll 8x" --status REJECT --delta "-1.4%" --why "register cliff 40->48"
   ```
 
@@ -118,7 +119,7 @@ Concept and MIT license adapted from and crediting [Metal X-Ray (`jasontitus/met
   --out pick_result.json
 ```
 
-- Verifies current-version `diff_receipt.json` (`cuda-xray-diff-receipt/3`, rejecting older incomplete receipts and malformed/missing CUDA UUID or ordinal **before warmup**) AND re-verifies **before cache write** using the exact POSIX `PATH`-resolved `argv[0]` executable (zero warmup/benchmark calls and zero cache writes on any mismatch).
+- Verifies current-version `diff_receipt.json` (`cuda-xray-diff-receipt/3`, rejecting older incomplete receipts, malformed/missing CUDA UUID or ordinal, and any conflicting or invalid device identity synonyms such as `device_index`/`index` or `device_uuid`/`uuid` across spec/receipt/cache **before warmup** with zero runner calls) AND re-verifies **before cache write** using the exact POSIX `PATH`-resolved `argv[0]` executable (zero warmup/benchmark calls and zero cache writes on any mismatch).
 - Requires full normalized runner identity (`mode="bench"`, `variant`, `sm_arch`, identical `(device, exact integer device_index, strict CUDA GPU/MIG device_uuid)` across diff, bench, and telemetry, `dtype`, explicit exact integer `output_elements == base_output_elements`, exact integer case-insensitive `base_shape` dims, mandatory `slot`, mandatory per-slot `run_nonce`, strictly positive non-overlapping `[measurement_start_s, measurement_end_s]` wholly contained within the controller invocation window with `+/- 5 ms` clock-precision tolerance, exact integer `warmup`, mandatory exact integer `iters == len(raw_samples_us)`, and positive finite `raw_samples_us`). All drift and statistical inference are recomputed **solely from `raw_samples_us`**; conflicting reported `median_us` is refused with zero winner and zero cache write.
 - Tied, near-tied, or inconclusive runs return explicit `NO_WINNER` (`winner_label: null`, `cache_written: false`) and NEVER create or overwrite `pick.json` (preserving any prior cached winner byte-for-byte).
 - Requires consistent exact-integer measured `l2_cache_bytes` (`l2_flushed_bytes > max(128 MiB, measured L2)`) and fresh finite hardware telemetry (`clock_sm_mhz`, `power_w`, `temp_c`) matched by strict CUDA `telemetry_device_uuid == device_uuid` (accounting for `CUDA_VISIBLE_DEVICES` mapping) with at least one complete acquisition interval `[t_req, t_ack]` in `telemetry_sample_intervals_s` wholly inside `[measurement_start_s, measurement_end_s]` on every timed slot, rejecting clock, power, thermal, within-round, or across-round baseline drift using unrounded comparisons (`REFUSED_MISSING_TELEMETRY` / `REJECTED_DRIFT`).
