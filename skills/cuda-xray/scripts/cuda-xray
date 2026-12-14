@@ -1,11 +1,85 @@
 #!/usr/bin/env bash
 set -euo pipefail
-# Resolve symlinks physically so `~/.agents/skills/cuda-xray/scripts/cuda-xray` works on a clean PATH.
-SOURCE_PATH="$(readlink -f "${BASH_SOURCE[0]}")"
-SCRIPT_DIR="$(cd -P "$(dirname "${SOURCE_PATH}")" && pwd -P)"
+
+# Symlink-safe, venv-aware launcher for cuda-xray with self-recursion protection.
+resolve_physical_path() {
+  local target="$1"
+  if command -v readlink >/dev/null 2>&1 && readlink -f "$target" >/dev/null 2>&1; then
+    readlink -f "$target"
+    return 0
+  fi
+  # Portable POSIX fallback when `readlink -f` is unavailable.
+  local dir link
+  while [[ -L "$target" ]]; do
+    dir="$(cd -P "$(dirname "$target")" && pwd -P)"
+    link="$(readlink "$target")"
+    if [[ "$link" == /* ]]; then
+      target="$link"
+    else
+      target="${dir}/${link}"
+    fi
+  done
+  dir="$(cd -P "$(dirname "$target")" && pwd -P)"
+  printf '%s/%s\n' "$dir" "$(basename "$target")"
+}
+
+INVOKED_PATH="${BASH_SOURCE[0]}"
+INVOKED_DIR="$(cd "$(dirname "$INVOKED_PATH")" 2>/dev/null && pwd -P || true)"
+SOURCE_PATH="$(resolve_physical_path "$INVOKED_PATH")"
+SCRIPT_DIR="$(cd -P "$(dirname "$SOURCE_PATH")" && pwd -P)"
 REPO_ROOT="$(cd -P "${SCRIPT_DIR}/../../.." && pwd -P)"
+
+# 1. Running from a git checkout (directly or via symlink from ~/.agents, ~/.codex, ~/.claude).
 if [[ -d "${REPO_ROOT}/src/cuda_xray" ]]; then
+  PYTHON_BIN=""
+  if [[ -x "${REPO_ROOT}/.venv/bin/python3" ]]; then
+    PYTHON_BIN="${REPO_ROOT}/.venv/bin/python3"
+  elif [[ -x "${REPO_ROOT}/venv/bin/python3" ]]; then
+    PYTHON_BIN="${REPO_ROOT}/venv/bin/python3"
+  elif command -v python3 >/dev/null 2>&1; then
+    PYTHON_BIN="$(command -v python3)"
+  else
+    echo "cuda-xray launcher error: python3 not found in repo venv or PATH." >&2
+    exit 127
+  fi
   export PYTHONPATH="${REPO_ROOT}/src${PYTHONPATH:+:${PYTHONPATH}}"
+  exec "$PYTHON_BIN" -m cuda_xray "$@"
+fi
+
+# 2. Copied outside the repository: strip SCRIPT_DIR (and INVOKED_DIR) from PATH
+#    before looking up an installed `cuda-xray` binary so we can never self-recurse.
+CLEAN_PATH=""
+IFS=':' read -r -a PATH_ENTRIES <<< "${PATH:-}"
+for entry in "${PATH_ENTRIES[@]}"; do
+  check_dir="${entry:-.}"
+  norm_dir="$(cd -P "$check_dir" 2>/dev/null && pwd -P || printf '%s' "${check_dir%/}")"
+  if [[ "$norm_dir" == "$SCRIPT_DIR" ]] || [[ -n "$INVOKED_DIR" && "$norm_dir" == "$INVOKED_DIR" ]]; then
+    continue
+  fi
+  CLEAN_PATH="${CLEAN_PATH:+${CLEAN_PATH}:}${entry}"
+done
+
+if [[ -n "$CLEAN_PATH" ]]; then
+  FOUND_BIN="$(PATH="$CLEAN_PATH" command -v cuda-xray 2>/dev/null || true)"
+  if [[ -n "$FOUND_BIN" ]]; then
+    FOUND_REAL="$(resolve_physical_path "$FOUND_BIN")"
+    if [[ "$FOUND_REAL" != "$SOURCE_PATH" ]]; then
+      exec "$FOUND_BIN" "$@"
+    fi
+  fi
+fi
+
+# 3. Fallback to an installed Python module if console script is not on PATH.
+if command -v python3 >/dev/null 2>&1 && python3 -c "import cuda_xray" >/dev/null 2>&1; then
   exec python3 -m cuda_xray "$@"
 fi
-exec cuda-xray "$@"
+
+cat >&2 <<'EOF'
+cuda-xray launcher error: could not locate the cuda-xray repository or an installed `cuda-xray` binary.
+Fix one of the following:
+  1. Symlink the skill folder directly from your clone instead of copying it:
+       ln -sfn /path/to/cuda-xray/skills/cuda-xray ~/.claude/skills/cuda-xray
+  2. Or install the package into your Python environment:
+       pip install -e /path/to/cuda-xray
+EOF
+exit 127
