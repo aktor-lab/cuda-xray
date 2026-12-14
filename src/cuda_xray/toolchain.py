@@ -15,6 +15,7 @@ from typing import Any, Callable, Sequence
 
 TOOLCHAIN_SCHEMA = "cuda-xray-toolchain/1"
 COMPARE_FIELDS = ("cuda_version", "cxx_id", "cxx_version", "sm_arch")
+REQUIRED_MATCH_FIELDS = ("sm_arch",)
 _RE_NVCC = re.compile(r"release\s+(\d+\.\d+),\s*V(\d+(?:\.\d+)+)", re.IGNORECASE)
 _RE_VER = re.compile(r"(\d+(?:\.\d+)+)")
 
@@ -22,7 +23,7 @@ RunFn = Callable[[list[str]], "tuple[int, str]"]
 
 
 class ToolchainMismatchError(RuntimeError):
-    """Raised when A/B benchmark arms were compiled with mismatched toolchains."""
+    """Raised when A/B benchmark arms were compiled with mismatched or unverified toolchains."""
 
 
 def _default_run(cmd: list[str], timeout: int = 20) -> tuple[int, str]:
@@ -64,7 +65,6 @@ def discover_cuda_bin_dirs(
         if val:
             candidates.append(Path(val) / "bin")
     candidates.append(Path("/usr/local/cuda/bin"))
-    # Versioned /usr/local/cuda-X.Y/bin fallbacks, newest first
     usr_local = Path("/usr/local")
     if usr_local.is_dir():
         cuda_vers = sorted(
@@ -93,9 +93,7 @@ def discover_cuda_tool(
     """Locate a CUDA binary (nvcc, ptxas, cuobjdump, nvdisasm) via explicit path, PATH, or /usr/local/cuda/bin."""
     if explicit:
         p = Path(explicit)
-        if _is_executable_file(p):
-            return str(p)
-        return None
+        return str(p) if _is_executable_file(p) else None
     e = os.environ if env is None else env
     if name == "nvdisasm" and e.get("NVDISASM_PATH"):
         p = Path(e["NVDISASM_PATH"])
@@ -135,7 +133,6 @@ def discover_ncu(
         if matches:
             matches.sort(key=_version_sort_key, reverse=True)
             return str(matches[0])
-    # Also check CUDA toolkit bin as last fallback
     return discover_cuda_tool("ncu", env=e)
 
 
@@ -257,18 +254,52 @@ def detect_toolchain(
     }
 
 
-def compare_toolchains(parent: dict[str, Any], candidate: dict[str, Any]) -> list[dict[str, Any]]:
-    """Return list of toolchain fields present on both sides that differ."""
+def _nonempty_str(val: Any) -> str | None:
+    if val is None or isinstance(val, bool):
+        return None
+    s = str(val).strip()
+    return s if s else None
+
+
+def compare_toolchains(parent: dict[str, Any], candidate: dict[str, Any]) -> tuple[list[dict[str, Any]], list[str]]:
+    """Return `(diffs, missing_fields)` across A/B toolchain dicts."""
     diffs: list[dict[str, Any]] = []
-    for field in COMPARE_FIELDS:
-        a, b = parent.get(field), candidate.get(field)
-        if field == "cuda_version" and (a is None or b is None):
-            field, a, b = "cuda_release", parent.get("cuda_release"), candidate.get("cuda_release")
-        if a is None or b is None:
+    missing: list[str] = []
+
+    # CUDA version (or release fallback) MUST be known on both sides to declare match
+    p_cuda = _nonempty_str(parent.get("cuda_version")) or _nonempty_str(parent.get("cuda_release"))
+    c_cuda = _nonempty_str(candidate.get("cuda_version")) or _nonempty_str(candidate.get("cuda_release"))
+    if p_cuda is None or c_cuda is None:
+        missing.append("cuda_version")
+    else:
+        p_ver = _nonempty_str(parent.get("cuda_version"))
+        c_ver = _nonempty_str(candidate.get("cuda_version"))
+        if p_ver and c_ver:
+            if p_ver != c_ver:
+                diffs.append({"field": "cuda_version", "parent": p_ver, "candidate": c_ver})
+        elif p_cuda != c_cuda:
+            diffs.append({"field": "cuda_release", "parent": p_cuda, "candidate": c_cuda})
+
+    # SM arch MUST be known on both sides
+    p_sm = _nonempty_str(parent.get("sm_arch"))
+    c_sm = _nonempty_str(candidate.get("sm_arch"))
+    if p_sm is None or c_sm is None:
+        missing.append("sm_arch")
+    elif p_sm.lower() != c_sm.lower():
+        diffs.append({"field": "sm_arch", "parent": p_sm, "candidate": c_sm})
+
+    # Host C++ fields & build flags: flag mismatch whenever present on either side, or one-sided absence
+    for field in ("cxx_id", "cxx_version", "flags"):
+        a = parent.get(field)
+        b = candidate.get(field)
+        a_norm = _nonempty_str(a) if not isinstance(a, (list, tuple)) else [str(x) for x in a]
+        b_norm = _nonempty_str(b) if not isinstance(b, (list, tuple)) else [str(x) for x in b]
+        if a_norm is None and b_norm is None:
             continue
-        if str(a) != str(b):
-            diffs.append({"field": field, "parent": a, "candidate": b})
-    return diffs
+        if a_norm != b_norm:
+            diffs.append({"field": field, "parent": a_norm, "candidate": b_norm})
+
+    return diffs, missing
 
 
 def check_ab_toolchains(
@@ -276,29 +307,49 @@ def check_ab_toolchains(
     candidate_tc: dict[str, Any] | None,
     *,
     allow_mismatch: bool = False,
+    require_known: bool = True,
 ) -> dict[str, Any]:
-    """Verify A/B arms were compiled with matching CUDA/CXX/SM toolchains."""
+    """Verify A/B arms were compiled with matching, non-empty CUDA/CXX/SM toolchains.
+
+    Never reports `status="match"` when required toolchain metadata (`cuda_version`/`cuda_release`,
+    `sm_arch`) is missing or empty on either side.
+    """
     res: dict[str, Any] = {
-        "ok": True,
+        "ok": False,
         "status": "unknown",
         "allow_mismatch": bool(allow_mismatch),
         "diffs": [],
+        "missing_fields": [],
         "message": "",
     }
-    if parent_tc is None or candidate_tc is None:
-        res["message"] = "Toolchain metadata missing on one or both arms; cannot enforce match."
+    if not isinstance(parent_tc, dict) or not isinstance(candidate_tc, dict) or not parent_tc or not candidate_tc:
+        res["missing_fields"] = ["cuda_version", "sm_arch"]
+        res["message"] = "Toolchain metadata missing or empty on one or both arms; cannot verify A/B build parity."
+        res["ok"] = not require_known
         return res
-    diffs = compare_toolchains(parent_tc, candidate_tc)
+
+    diffs, missing = compare_toolchains(parent_tc, candidate_tc)
     res["diffs"] = diffs
-    if not diffs:
-        res["status"] = "match"
-        res["message"] = "Toolchains match across A/B arms."
+    res["missing_fields"] = missing
+
+    if diffs:
+        detail = "; ".join(f"{d['field']}: parent={d['parent']} vs candidate={d['candidate']}" for d in diffs)
+        res["message"] = f"Toolchain mismatch between A/B arms ({detail})."
+        if allow_mismatch:
+            res["status"] = "mismatch_allowed"
+            res["ok"] = True
+            return res
+        res["status"] = "mismatch"
+        res["ok"] = False
         return res
-    detail = "; ".join(f"{d['field']}: parent={d['parent']} vs candidate={d['candidate']}" for d in diffs)
-    res["message"] = f"Toolchain mismatch between A/B arms ({detail})."
-    if allow_mismatch:
-        res["status"] = "mismatch_allowed"
+
+    if missing:
+        res["status"] = "unknown"
+        res["message"] = f"Incomplete toolchain metadata (missing {', '.join(missing)}); cannot declare match."
+        res["ok"] = not require_known
         return res
-    res["status"] = "mismatch"
-    res["ok"] = False
+
+    res["status"] = "match"
+    res["ok"] = True
+    res["message"] = "Toolchains match across A/B arms."
     return res

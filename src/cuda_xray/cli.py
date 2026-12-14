@@ -12,12 +12,19 @@ from .analyzer import analyze_file
 from .capture import (
     capture_from_command,
     capture_from_jsonl_file,
+    capture_from_nsys_csv,
     compile_capture_hook_so,
     replay_capture,
 )
 from .chip_profiles import TARGET_ARCHS, build_chip_info
 from .diff_tester import run_diff_test
-from .dossier import build_dossier, count_failed_structural_attempts, load_world_model, record_attempt
+from .dossier import (
+    STRICT_MAX_DOSSIER_BYTES,
+    build_dossier,
+    count_failed_structural_attempts,
+    load_world_model,
+    record_attempt,
+)
 from .pick import read_pick, run_pick
 from .profiler import run_profile
 from .toolchain import check_ab_toolchains, detect_toolchain
@@ -111,11 +118,20 @@ def _cmd_capture(args: argparse.Namespace) -> int:
         )
         _emit_json(res)
         return 0 if res["ok"] else 1
+    if args.from_nsys:
+        res = capture_from_nsys_csv(
+            args.from_nsys,
+            engine=args.engine,
+            kernel_filter=args.kernel,
+            out_path=args.out,
+        )
+        _emit_json(res)
+        return 0 if res["ok"] else 1
     cmd = list(args.cmd or [])
     if cmd and cmd[0] == "--":
         cmd = cmd[1:]
     if not cmd:
-        print("capture requires --from-jsonl, --build-hook-so, or a command after --", file=sys.stderr)
+        print("capture requires --from-jsonl, --from-nsys, --build-hook-so, or a command after --", file=sys.stderr)
         return 2
     res = capture_from_command(
         cmd,
@@ -140,6 +156,7 @@ def _cmd_replay(args: argparse.Namespace) -> int:
         replay_cmd_template=tmpl,
         kernel_filter=args.kernel,
         max_shapes=args.max_shapes,
+        require_json_verification=not args.allow_unverified,
     )
     if args.out:
         Path(args.out).parent.mkdir(parents=True, exist_ok=True)
@@ -169,17 +186,20 @@ def _cmd_dossier(args: argparse.Namespace) -> int:
         hypothesis_class=args.hypothesis_class,
         max_bytes=args.max_bytes,
     )
-    if args.out:
+    # --force may print/write diagnostics even when blocked, but NEVER authorizes exit code 0!
+    if args.out and (res["ok"] or args.force):
         Path(args.out).parent.mkdir(parents=True, exist_ok=True)
         Path(args.out).write_text(res["markdown"], encoding="utf-8")
-    if args.json_out:
+    if args.json_out and (res["ok"] or args.force):
         Path(args.json_out).parent.mkdir(parents=True, exist_ok=True)
         Path(args.json_out).write_text(json.dumps(res, indent=2) + "\n", encoding="utf-8")
     if args.as_json:
         _emit_json(res)
-    else:
+    elif res["ok"] or args.force:
         sys.stdout.write(res["markdown"])
-    return 0 if (res["ok"] or args.force) else 3
+    else:
+        _emit_json(res)
+    return 0 if res["ok"] else 3
 
 
 def _cmd_world_model(args: argparse.Namespace) -> int:
@@ -202,7 +222,7 @@ def _cmd_world_model(args: argparse.Namespace) -> int:
             "failed_structural_attempts": count_failed_structural_attempts(wm, target=args.target),
         })
         return 0
-    wm = load_world_model(args.file)
+    wm = load_world_model(args.file, allow_create=False)
     _emit_json(wm)
     return 0
 
@@ -242,8 +262,10 @@ def _cmd_read_pick(args: argparse.Namespace) -> int:
     entry = read_pick(
         spec_id=args.spec_id,
         sm_arch=args.sm,
-        shapes_digest=args.shapes_digest,
+        workload_digest=args.workload_digest,
         expected_winner_sha256=args.expected_sha256,
+        manifest_sha256=args.manifest_sha256,
+        expected_device_name=args.device_name,
         cache_path=args.cache,
     )
     _emit_json({"found": entry is not None, "entry": entry})
@@ -259,8 +281,8 @@ def build_parser() -> argparse.ArgumentParser:
     sub = ap.add_subparsers(dest="command", required=True)
 
     # chip-info
-    p_ci = sub.add_parser("chip-info", help="Show curated verified GPU specs and optional separate live query")
-    p_ci.add_argument("--chip", default=None, help="Curated chip ID or alias (e.g. rtx_5090, gb10, rtx_3090)")
+    p_ci = sub.add_parser("chip-info", help="Show curated reference GPU specs and optional separate live query")
+    p_ci.add_argument("--chip", default=None, help="Exact curated SKU ID or alias (e.g. rtx_5090, gb10, rtx_3090)")
     p_ci.add_argument("--arch", default=None, choices=TARGET_ARCHS, help="Target SM architecture")
     p_ci.add_argument("--list", action="store_true", dest="list_all", help="List all curated architectures and chips")
     p_ci.add_argument("--live", action="store_true", help="Also run separate live nvidia-smi / CUDA device query")
@@ -292,7 +314,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_an.set_defaults(func=_cmd_analyze)
 
     # profile
-    p_pr = sub.add_parser("profile", help="Profile via Nsight Compute/Systems or parse logs with ERR_NVGPUCTRPERM fallback")
+    p_pr = sub.add_parser("profile", help="Profile via Nsight Compute/Systems or parse logs with explicit ERR_NVGPUCTRPERM fallback")
     p_pr.add_argument("--ncu-csv", default=None)
     p_pr.add_argument("--nsys-csv", default=None)
     p_pr.add_argument("--kernel", default=None)
@@ -301,16 +323,17 @@ def build_parser() -> argparse.ArgumentParser:
     p_pr.add_argument("--top-n", type=int, default=10)
     p_pr.add_argument("--ncu", default=None)
     p_pr.add_argument("--nsys", default=None)
-    p_pr.add_argument("--fallback-cmd", default=None, help="CUDA-events runner command on ERR_NVGPUCTRPERM")
+    p_pr.add_argument("--fallback-cmd", default=None, help="Explicit CUDA-events timing adapter command on ERR_NVGPUCTRPERM")
     p_pr.add_argument("--out", default=None)
     p_pr.add_argument("cmd", nargs=argparse.REMAINDER, help="Command to profile (after --)")
     p_pr.set_defaults(func=_cmd_profile)
 
     # capture
-    p_cap = sub.add_parser("capture", help="Capture launch shapes from arbitrary engines or build LD_PRELOAD hook")
+    p_cap = sub.add_parser("capture", help="Capture launch shapes from arbitrary engines, JSONL, or Nsight Systems CSV")
     p_cap.add_argument("--engine", default="arbitrary")
     p_cap.add_argument("--kernel", default=None)
     p_cap.add_argument("--from-jsonl", default=None)
+    p_cap.add_argument("--from-nsys", default=None, help="Ingest nsys stats --report cuda_gpu_trace --format csv export")
     p_cap.add_argument("--ld-preload", default=None)
     p_cap.add_argument("--build-hook-so", default=None, help="Compile LD_PRELOAD capture hook shared object to path")
     p_cap.add_argument("--out", default=None)
@@ -318,16 +341,17 @@ def build_parser() -> argparse.ArgumentParser:
     p_cap.set_defaults(func=_cmd_capture)
 
     # replay
-    p_rep = sub.add_parser("replay", help="Replay captured shapes through an arbitrary engine command template")
+    p_rep = sub.add_parser("replay", help="Replay validated captured shapes through an arbitrary engine command template")
     p_rep.add_argument("capture_json", help="Path to cuda-xray-capture/1 manifest")
     p_rep.add_argument("--kernel", default=None)
     p_rep.add_argument("--max-shapes", type=int, default=None)
+    p_rep.add_argument("--allow-unverified", action="store_true", help="Treat exit-0 without JSON {\"ok\": true} as pass (still marks verified=false)")
     p_rep.add_argument("--out", default=None)
     p_rep.add_argument("replay_cmd", nargs=argparse.REMAINDER, help="Command template after --")
     p_rep.set_defaults(func=_cmd_replay)
 
     # dossier
-    p_dos = sub.add_parser("dossier", help="Build compact kernel optimization dossier with pre-gate and arch stall menu")
+    p_dos = sub.add_parser("dossier", help="Build strict <15 KB kernel optimization dossier with hard pre-gate and persistent cap")
     p_dos.add_argument("--kernel", required=True)
     p_dos.add_argument("--arch", default="sm_120a", choices=TARGET_ARCHS)
     p_dos.add_argument("--chip", default=None)
@@ -340,14 +364,14 @@ def build_parser() -> argparse.ArgumentParser:
     p_dos.add_argument("--overlap-ratio", type=float, default=None)
     p_dos.add_argument("--grid-ctas", type=int, default=None)
     p_dos.add_argument("--host-gap-pct", type=float, default=None)
-    p_dos.add_argument("--world-model", default=None)
+    p_dos.add_argument("--world-model", required=True, help="Required persistent world-model JSON path (enforces hard 2-attempt cap)")
     p_dos.add_argument("--hypothesis", default="")
     p_dos.add_argument("--hypothesis-class", default="structural", choices=("structural", "byte_volume", "algorithmic", "fusion"))
-    p_dos.add_argument("--max-bytes", type=int, default=15000)
+    p_dos.add_argument("--max-bytes", type=int, default=STRICT_MAX_DOSSIER_BYTES)
     p_dos.add_argument("--out", default=None)
     p_dos.add_argument("--json-out", default=None)
     p_dos.add_argument("--json", action="store_true", dest="as_json")
-    p_dos.add_argument("--force", action="store_true")
+    p_dos.add_argument("--force", action="store_true", help="Emit diagnostic markdown/files even when blocked (still exits 3)")
     p_dos.set_defaults(func=_cmd_dossier)
 
     # world-model
@@ -368,13 +392,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_wm.set_defaults(func=_cmd_world_model)
 
     # diff-test
-    p_dt = sub.add_parser("diff-test", help="Mandatory aligned + odd-tail differential test with dual-side canaries")
+    p_dt = sub.add_parser("diff-test", help="Mandatory deployment + aligned + odd-tail differential test with dual-side canaries")
     p_dt.add_argument("--spec", required=True, help="Path to diff-test spec JSON")
-    p_dt.add_argument("--out", default=None, help="Write signed diff receipt JSON")
+    p_dt.add_argument("--out", default=None, help="Write diff-test integrity receipt JSON (unkeyed SHA-256 manifest checksum)")
     p_dt.set_defaults(func=_cmd_diff_test)
 
     # pick
-    p_pk = sub.add_parser("pick", help="Warm palindromic ABBA variant picker with cold-L2 flush and drift guard")
+    p_pk = sub.add_parser("pick", help="Warm palindromic ABBA variant picker with cold-L2 flush, telemetry & drift guard")
     p_pk.add_argument("--spec", required=True)
     p_pk.add_argument("--diff-receipt", required=True, help="Path to verified diff-test receipt JSON")
     p_pk.add_argument("--rounds", type=int, default=3)
@@ -392,11 +416,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_pk.set_defaults(func=_cmd_pick)
 
     # read-pick
-    p_rp = sub.add_parser("read-pick", help="Query persistent per-SM pick.json winner")
+    p_rp = sub.add_parser("read-pick", help="Query persistent per-SM pick.json winner (requires workload digest and binary SHA-256)")
     p_rp.add_argument("--spec-id", required=True)
     p_rp.add_argument("--sm", required=True, choices=TARGET_ARCHS)
-    p_rp.add_argument("--shapes-digest", default=None)
-    p_rp.add_argument("--expected-sha256", default=None)
+    p_rp.add_argument("--workload-digest", required=True)
+    p_rp.add_argument("--expected-sha256", required=True)
+    p_rp.add_argument("--manifest-sha256", default=None)
+    p_rp.add_argument("--device-name", default=None)
     p_rp.add_argument("--cache", default=None)
     p_rp.set_defaults(func=_cmd_read_pick)
 

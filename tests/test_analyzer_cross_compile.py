@@ -106,9 +106,17 @@ class TestAnalyzerOfflineCrossCompile(unittest.TestCase):
                 self.assertEqual(proc_cubin.returncode, 0, proc_cubin.stderr)
                 res_cubin = analyze_file(cubin_path, arch=arch, block_threads=256)
                 self.assertTrue(res_cubin["ok"], f".cubin analysis failed on {arch}: {res_cubin}")
-                self.assertEqual(res_cubin["kernels"][0]["registers"], k["registers"])
-                if not res_cubin["sass_available"]:
+                k_cub = res_cubin["kernels"][0]
+                self.assertEqual(k_cub["registers"], k["registers"])
+                self.assertEqual(k_cub["smem_bytes"], 4096)
+                if res_cubin["sass_available"]:
+                    self.assertIn(k_cub["instructions"]["source"], ("sass", "sass+ptx"))
+                    self.assertGreater(k_cub["instructions"]["total_instructions"], 0)
+                    self.assertGreaterEqual(k_cub["bar_sync_count"], 2)
+                else:
                     self.assertTrue(any("nvdisasm" in lim.lower() or "sass" in lim.lower() for lim in res_cubin["limitations"]))
+                    self.assertIsNone(k_cub["bar_sync_count"])
+                    self.assertIn("bar_sync_count", k_cub["unavailable_fields"])
 
     def test_analyze_bundled_cuda_runner_offline(self) -> None:
         runner_cu = Path(__file__).resolve().parents[1] / "src" / "cuda_xray" / "native" / "cuda_xray_runner.cu"
@@ -138,7 +146,7 @@ class TestAnalyzerOfflineCrossCompile(unittest.TestCase):
             fake_cubin = tmp / "fake.cubin"
             fake_cubin.write_bytes(b"\x7fELF")
             sass_f = tmp / "fake.sass"
-            sass_f.write_text(FAKE_SASS_SPILL_AND_FP8, encoding="utf-8")
+            sass_f.write_text(FAKE_SASS_SPILL_AND_FP8.replace("code for sm_120a", "code for sm_86"), encoding="utf-8")
             ptxas_f = tmp / "fake.ptxas"
             ptxas_f.write_text(
                 "ptxas info : Compiling entry function 'kernel_fp8_spill' for 'sm_86'\n"

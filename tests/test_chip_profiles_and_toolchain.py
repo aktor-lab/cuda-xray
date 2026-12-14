@@ -71,24 +71,32 @@ class TestChipProfilesAndOccupancy(unittest.TestCase):
         self.assertEqual(cliff["other_constraints_blocking"], [])
 
     def test_exact_smem_byte_cliff_and_competing_constraints(self) -> None:
-        # 100 KiB = 102400 B SMEM/SM, 128 B alignment.
-        # 51328 B -> 1 block/SM; cutting to 51200 B (-128 B) unlocks 2 blocks/SM.
-        occ = compute_occupancy("sm_120", registers=32, smem_bytes=51328, block_threads=256)
+        # cuda_occupancy.h exact boundaries: 100 KiB SMEM/SM, 1024 B runtime reservation/CTA, 128 B gran.
+        # Opt-in dynamic SMEM: 50177 B -> alloc 51328 B -> 1 block/SM; cutting to 50176 B -> alloc 51200 B -> 2 blocks/SM.
+        occ = compute_occupancy("sm_120", registers=32, dynamic_smem_bytes=50177, block_threads=256)
+        self.assertTrue(occ["valid_launch"])
+        self.assertEqual(occ["allocated_smem_per_block_bytes"], 51328)
         self.assertEqual(occ["blocks_by_smem"], 1)
         self.assertEqual(occ["active_blocks_per_sm"], 1)
         scliff = occ["next_smem_cliff"]
-        self.assertEqual(scliff["target_smem_bytes"], 51200)
-        self.assertEqual(scliff["bytes_to_save"], 128)
+        self.assertEqual(scliff["target_smem_bytes"], 50176)
+        self.assertEqual(scliff["bytes_to_save"], 1)
         self.assertEqual(scliff["net_active_blocks_after"], 2)
         self.assertEqual(scliff["other_constraints_blocking"], [])
 
-        # Competing constraint: 65536 B SMEM (1 block/SM) + 64 regs (4 blocks/SM)
+        # Competing constraint: 65536 B dynamic SMEM (1 block/SM) + 64 regs (4 blocks/SM)
         # Register cliff alone CANNOT unlock another block because SMEM caps active blocks at 1!
-        occ_blocked = compute_occupancy("sm_120", registers=64, smem_bytes=65536, block_threads=256)
+        occ_blocked = compute_occupancy("sm_120", registers=64, dynamic_smem_bytes=65536, block_threads=256)
+        self.assertTrue(occ_blocked["valid_launch"])
         self.assertEqual(occ_blocked["active_blocks_per_sm"], 1)
         self.assertIn("smem", occ_blocked["next_register_cliff"]["other_constraints_blocking"])
         self.assertEqual(occ_blocked["next_register_cliff"]["occupancy_gain_pct"], 0.0)
         self.assertTrue(occ_blocked["smem_requires_opt_in"])
+
+        # Static SMEM > 48 KiB (49152 B) is invalid without dynamic opt-in
+        occ_static_over = compute_occupancy("sm_120", registers=32, smem_bytes=65536, block_threads=256)
+        self.assertFalse(occ_static_over["valid_launch"])
+        self.assertEqual(occ_static_over["active_blocks_per_sm"], 0)
 
         # sm_86 max_blocks_per_sm=16 vs sm_89 max_blocks_per_sm=24 with 64-thread blocks (2 warps/block)
         occ_86 = compute_occupancy("sm_86", registers=16, smem_bytes=0, block_threads=64)

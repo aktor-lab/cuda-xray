@@ -1,19 +1,24 @@
 """Engine-independent CUDA shape capture and replay hooks.
 
 Supports arbitrary CUDA engines via:
-  1. LD_PRELOAD interceptor (`native/cuda_xray_capture_hook.c`) capturing `cudaLaunchKernel`
-     and `cuLaunchKernel` into JSONL without engine source changes
+  1. LD_PRELOAD interceptor (`native/cuda_xray_capture_hook.c`) capturing dynamically linked
+     `cudaLaunchKernel` (`--cudart=shared`) and `cuLaunchKernel` into JSONL (note: static
+     `cudart_static` binds `cudaLaunchKernel` locally outside LD_PRELOAD, and driver handles
+     do not expose semantic tensor shapes)
   2. Header-only C++/CUDA macro (`native/cuda_xray_hook.h`) emitting semantic tensor shapes
      (`M, N, K`, dtypes, grid/block/smem) to `CUDA_XRAY_CAPTURE_OUT`
-  3. Direct ingestion of capture JSONL or Nsight Systems launch CSV into a deduplicated,
-     portable `cuda-xray-capture/1` manifest
-  4. Arbitrary-engine replay (`replay_capture`) substituting `{kernel}`, `{grid}`, `{block}`,
-     `{smem}`, `{shapes_json}`, `{M}`, `{N}`, `{K}` into any engine replay command or runner.
+  3. Direct ingestion of capture JSONL (`--from-jsonl`) OR Nsight Systems `cuda_gpu_trace` CSV
+     (`--from-nsys`) into a deduplicated, portable `cuda-xray-capture/1` manifest
+  4. Validated arbitrary-engine replay (`replay_capture`) verifying manifest schema/digest,
+     rejecting unresolved `{placeholder}` tokens before execution, and distinguishing exit-zero
+     command runs from JSON-verified replays.
 """
 from __future__ import annotations
 
+import csv
 from datetime import datetime, timezone
 import hashlib
+import io
 import json
 import os
 from pathlib import Path
@@ -29,6 +34,7 @@ CAPTURE_SCHEMA = "cuda-xray-capture/1"
 REPLAY_SCHEMA = "cuda-xray-replay/1"
 NATIVE_DIR = Path(__file__).resolve().parent / "native"
 
+_RE_PLACEHOLDER = re.compile(r"\{([A-Za-z_][A-Za-z0-9_]*)\}")
 RunnerFn = Callable[[list[str], dict[str, str] | None], "tuple[int, str, str]"]
 
 
@@ -67,6 +73,26 @@ def _shape_signature(rec: dict[str, Any]) -> str:
     return hashlib.sha256(json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()[:16]
 
 
+def compute_capture_digest(entries: Sequence[dict[str, Any]]) -> str:
+    return hashlib.sha256(
+        json.dumps(
+            [
+                {
+                    "shape_id": e.get("shape_id"),
+                    "kernel": e.get("kernel"),
+                    "grid": e.get("grid"),
+                    "block": e.get("block"),
+                    "shared_mem_bytes": e.get("shared_mem_bytes"),
+                    "shapes": e.get("shapes") or {},
+                }
+                for e in entries
+            ],
+            sort_keys=True,
+            separators=(",", ":"),
+        ).encode("utf-8")
+    ).hexdigest()
+
+
 def normalize_launch_record(raw: dict[str, Any]) -> dict[str, Any]:
     """Normalize a single captured kernel launch record."""
     kernel = str(raw.get("kernel") or raw.get("name") or raw.get("function") or "").strip()
@@ -86,7 +112,10 @@ def normalize_launch_record(raw: dict[str, Any]) -> dict[str, Any]:
         "shapes": shapes,
         "tensors": tensors,
         "stream": raw.get("stream"),
-        "in_cuda_graph": bool(raw.get("in_cuda_graph", False)),
+        "device": raw.get("device"),
+        "symbol_resolved": raw.get("symbol_resolved", True),
+        "semantic_shapes_available": bool(shapes) or bool(raw.get("semantic_shapes_available", False)),
+        "in_cuda_graph": raw.get("in_cuda_graph"),
         "duration_us": float(raw["duration_us"]) if raw.get("duration_us") is not None else None,
     }
     rec["shape_id"] = _shape_signature(rec)
@@ -114,6 +143,69 @@ def parse_capture_jsonl(text: str, *, kernel_filter: str | None = None) -> list[
     return records
 
 
+def parse_nsys_capture_csv(text: str, *, kernel_filter: str | None = None) -> list[dict[str, Any]]:
+    """Ingest `nsys stats --report cuda_gpu_trace --format csv` rows into launch capture records."""
+    lines = [ln for ln in (text or "").splitlines() if ln.strip() and not ln.strip().startswith("#")]
+    start_idx: int | None = None
+    for idx, ln in enumerate(lines):
+        if "," in ln and "start (ns)" in ln.lower() and "name" in ln.lower():
+            start_idx = idx
+            break
+    if start_idx is None:
+        return []
+    reader = csv.DictReader(io.StringIO("\n".join(lines[start_idx:])))
+    low_map = {k.strip().lower(): k for k in (reader.fieldnames or []) if k}
+    rx = re.compile(kernel_filter, re.IGNORECASE) if kernel_filter else None
+    records: list[dict[str, Any]] = []
+
+    def _int(row: dict[str, Any], key: str, default: int = 1) -> int:
+        col = low_map.get(key)
+        if not col:
+            return default
+        raw = str(row.get(col) or "").strip()
+        try:
+            return int(float(raw))
+        except ValueError:
+            return default
+
+    def _float(row: dict[str, Any], key: str) -> float | None:
+        col = low_map.get(key)
+        if not col:
+            return None
+        raw = str(row.get(col) or "").strip()
+        try:
+            return float(raw)
+        except ValueError:
+            return None
+
+    for row in reader:
+        name = str(row.get(low_map.get("name", "")) or "").strip()
+        if not name:
+            continue
+        src_m = str(row.get(low_map.get("srcmemkd", "")) or "").strip()
+        dst_m = str(row.get(low_map.get("dstmemkd", "")) or "").strip()
+        if src_m or dst_m or name.lower().startswith(("[cuda memcpy", "[cuda memset")):
+            continue
+        stc_mb = _float(row, "stcsmem (mb)") or 0.0
+        dyn_mb = _float(row, "dymsmem (mb)") or 0.0
+        smem_bytes = int(round((stc_mb + dyn_mb) * 1024.0 * 1024.0))
+        dur_ns = _float(row, "duration (ns)")
+        rec = normalize_launch_record({
+            "kernel": name,
+            "grid": [_int(row, "grdx", 1), _int(row, "grdy", 1), _int(row, "grdz", 1)],
+            "block": [_int(row, "blkx", 1), _int(row, "blky", 1), _int(row, "blkz", 1)],
+            "shared_mem_bytes": smem_bytes,
+            "stream": str(row.get(low_map.get("strm", "")) or "").strip() or None,
+            "device": str(row.get(low_map.get("device", "")) or "").strip() or None,
+            "duration_us": round(dur_ns / 1000.0, 3) if dur_ns is not None else None,
+            "semantic_shapes_available": False,
+        })
+        if rx and not (rx.search(rec["kernel"]) or rx.search(rec["short_name"])):
+            continue
+        records.append(rec)
+    return records
+
+
 def aggregate_captures(
     records: Sequence[dict[str, Any]],
     *,
@@ -134,6 +226,8 @@ def aggregate_captures(
                 "shared_mem_bytes": rec["shared_mem_bytes"],
                 "shapes": dict(rec.get("shapes") or {}),
                 "tensors": list(rec.get("tensors") or []),
+                "symbol_resolved": bool(rec.get("symbol_resolved", True)),
+                "semantic_shapes_available": bool(rec.get("semantic_shapes_available", False)),
                 "call_count": 0,
                 "graph_call_count": 0,
                 "total_duration_us": 0.0,
@@ -141,7 +235,7 @@ def aggregate_captures(
             }
         entry = grouped[sid]
         entry["call_count"] += 1
-        if rec.get("in_cuda_graph"):
+        if rec.get("in_cuda_graph") is True:
             entry["graph_call_count"] += 1
         if rec.get("duration_us") is not None:
             entry["total_duration_us"] += float(rec["duration_us"])
@@ -151,15 +245,6 @@ def aggregate_captures(
     for e in entries:
         e["total_duration_us"] = round(e["total_duration_us"], 3) if e.pop("has_duration") else None
 
-    shapes_digest = hashlib.sha256(
-        json.dumps(
-            [{"shape_id": e["shape_id"], "kernel": e["kernel"], "grid": e["grid"], "block": e["block"], "shapes": e["shapes"]}
-             for e in entries],
-            sort_keys=True,
-            separators=(",", ":"),
-        ).encode("utf-8")
-    ).hexdigest()
-
     return {
         "schema": CAPTURE_SCHEMA,
         "captured_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
@@ -167,7 +252,7 @@ def aggregate_captures(
         "source": source,
         "total_launches": len(records),
         "unique_shapes": len(entries),
-        "shapes_digest": shapes_digest,
+        "shapes_digest": compute_capture_digest(entries),
         "entries": entries,
     }
 
@@ -182,21 +267,22 @@ def capture_from_command(
     out_path: Path | str | None = None,
     runner: RunnerFn | None = None,
 ) -> dict[str, Any]:
-    """Run an arbitrary engine command with `CUDA_XRAY_CAPTURE_OUT` (and optional `LD_PRELOAD`) to capture launch shapes."""
+    """Run an arbitrary engine command with `CUDA_XRAY_CAPTURE_OUT` (and optional `LD_PRELOAD`) to capture launch shapes.
+
+    Regex filtering (`kernel_filter`) is applied once in Python rather than via literal `strstr` in C.
+    """
     run_fn = runner or _default_run
     with tempfile.TemporaryDirectory(prefix="cuda_xray_cap_") as tmpdir:
         jsonl_file = Path(capture_jsonl_path) if capture_jsonl_path else (Path(tmpdir) / "launches.jsonl")
         env = dict(os.environ)
         env["CUDA_XRAY_CAPTURE_OUT"] = str(jsonl_file)
-        if kernel_filter:
-            env["CUDA_XRAY_CAPTURE_FILTER"] = kernel_filter
+        env.pop("CUDA_XRAY_CAPTURE_FILTER", None)  # Apply regex filtering once in Python
         if ld_preload:
             prev = env.get("LD_PRELOAD", "")
             env["LD_PRELOAD"] = f"{ld_preload}:{prev}".strip(":")
 
         rc, stdout, stderr = run_fn(list(cmd), env)
         text = jsonl_file.read_text(encoding="utf-8", errors="replace") if jsonl_file.is_file() else ""
-        # Also allow commands that emit JSONL lines prefixed with CUDA_XRAY_CAPTURE: on stdout
         if not text.strip():
             extracted = [
                 ln.split("CUDA_XRAY_CAPTURE:", 1)[1].strip()
@@ -211,8 +297,16 @@ def capture_from_command(
     manifest["command"] = list(cmd)
     manifest["returncode"] = rc
     manifest["nsys_discovered"] = discover_nsys()
+    if ld_preload:
+        manifest["interposition_limitations"] = (
+            "LD_PRELOAD intercepts dynamically linked cudaLaunchKernel (--cudart=shared) and cuLaunchKernel; "
+            "static cudart_static binaries bypass dynamic interposition, and driver CUfunction handles lack semantic tensor shapes "
+            "(use native/cuda_xray_hook.h for semantic shapes)."
+        )
     if rc != 0:
         manifest["error"] = (stderr or stdout).strip()[-400:]
+    elif not records:
+        manifest["error"] = "Command succeeded but zero matching kernel launches were captured."
     if out_path is not None:
         p = Path(out_path)
         p.parent.mkdir(parents=True, exist_ok=True)
@@ -227,7 +321,6 @@ def capture_from_jsonl_file(
     kernel_filter: str | None = None,
     out_path: Path | str | None = None,
 ) -> dict[str, Any]:
-    """Ingest a pre-recorded capture JSONL file into a `cuda-xray-capture/1` manifest."""
     p = Path(jsonl_path)
     records = parse_capture_jsonl(p.read_text(encoding="utf-8", errors="replace"), kernel_filter=kernel_filter)
     manifest = aggregate_captures(records, engine=engine, source=str(p))
@@ -239,25 +332,81 @@ def capture_from_jsonl_file(
     return manifest
 
 
+def capture_from_nsys_csv(
+    nsys_csv_path: Path | str,
+    *,
+    engine: str = "arbitrary",
+    kernel_filter: str | None = None,
+    out_path: Path | str | None = None,
+) -> dict[str, Any]:
+    """Ingest an Nsight Systems `cuda_gpu_trace` CSV export into a `cuda-xray-capture/1` manifest."""
+    p = Path(nsys_csv_path)
+    records = parse_nsys_capture_csv(p.read_text(encoding="utf-8", errors="replace"), kernel_filter=kernel_filter)
+    manifest = aggregate_captures(records, engine=engine, source=f"nsys_csv:{p}")
+    manifest["ok"] = len(records) > 0
+    if not records:
+        manifest["error"] = "No matching compute kernel launches found in Nsight Systems CSV."
+    if out_path is not None:
+        op = Path(out_path)
+        op.parent.mkdir(parents=True, exist_ok=True)
+        op.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+    return manifest
+
+
+def validate_capture_manifest(manifest: Any) -> list[str]:
+    """Validate `cuda-xray-capture/1` manifest integrity before replay."""
+    errors: list[str] = []
+    if not isinstance(manifest, dict):
+        return ["capture manifest must be a JSON object"]
+    if manifest.get("schema") != CAPTURE_SCHEMA:
+        errors.append(f"invalid capture schema: expected {CAPTURE_SCHEMA!r}, got {manifest.get('schema')!r}")
+    if manifest.get("ok") is False:
+        errors.append("capture manifest has ok=false; refusing replay of failed capture")
+    entries = manifest.get("entries")
+    if not isinstance(entries, list) or not entries:
+        errors.append("capture manifest has empty or missing 'entries'")
+    else:
+        expected_digest = compute_capture_digest(entries)
+        if manifest.get("shapes_digest") != expected_digest:
+            errors.append("capture manifest shapes_digest mismatch (manifest modified or incomplete)")
+    return errors
+
+
 def replay_capture(
     capture_manifest: dict[str, Any] | Path | str,
     *,
     replay_cmd_template: Sequence[str],
     kernel_filter: str | None = None,
     max_shapes: int | None = None,
+    require_json_verification: bool = True,
     runner: RunnerFn | None = None,
 ) -> dict[str, Any]:
-    """Replay captured shapes through an arbitrary engine command template (no shell injection).
+    """Replay validated captured shapes through an arbitrary engine command template.
 
-    Each argument token in `replay_cmd_template` supports placeholders:
-      `{kernel}`, `{short_name}`, `{shape_id}`, `{grid}`, `{block}`,
-      `{gx}`, `{gy}`, `{gz}`, `{bx}`, `{by}`, `{bz}`, `{smem}`, `{shapes_json}`,
-      and any scalar key inside `entry["shapes"]` (e.g. `{M}`, `{N}`, `{K}`).
+    Refuses invalid/failed manifests, refuses unresolved `{placeholder}` tokens before spawning
+    any subprocess, and separates `command_exited_zero` from `verified` JSON replay receipts.
     """
     if isinstance(capture_manifest, (str, Path)):
         manifest = json.loads(Path(capture_manifest).read_text(encoding="utf-8"))
     else:
         manifest = dict(capture_manifest)
+
+    manifest_errors = validate_capture_manifest(manifest)
+    if manifest_errors:
+        return {
+            "schema": REPLAY_SCHEMA,
+            "ok": False,
+            "verified": False,
+            "error": "; ".join(manifest_errors),
+            "errors": manifest_errors,
+            "engine": manifest.get("engine", "arbitrary") if isinstance(manifest, dict) else "arbitrary",
+            "shapes_digest": manifest.get("shapes_digest") if isinstance(manifest, dict) else None,
+            "replayed_count": 0,
+            "passed_count": 0,
+            "verified_count": 0,
+            "results": [],
+        }
+
     entries = list(manifest.get("entries") or [])
     if kernel_filter:
         rx = re.compile(kernel_filter, re.IGNORECASE)
@@ -268,6 +417,7 @@ def replay_capture(
     run_fn = runner or _default_run
     results: list[dict[str, Any]] = []
     all_ok = bool(entries)
+    all_verified = bool(entries)
 
     for entry in entries:
         grid = _norm_dim3(entry.get("grid"))
@@ -292,11 +442,33 @@ def replay_capture(
             subs[str(sk)] = str(sv)
 
         cmd: list[str] = []
+        unresolved: list[str] = []
         for tok in replay_cmd_template:
             rendered = tok
             for k, v in subs.items():
                 rendered = rendered.replace("{" + k + "}", v)
+            for m_un in _RE_PLACEHOLDER.finditer(rendered):
+                unresolved.append(m_un.group(0))
             cmd.append(rendered)
+
+        if unresolved:
+            all_ok = False
+            all_verified = False
+            results.append({
+                "shape_id": entry.get("shape_id"),
+                "kernel": entry["kernel"],
+                "grid": grid,
+                "block": block,
+                "shapes": shapes,
+                "command": cmd,
+                "returncode": None,
+                "command_exited_zero": False,
+                "verified": False,
+                "ok": False,
+                "error": f"unresolved template placeholders: {', '.join(sorted(set(unresolved)))}",
+                "result": None,
+            })
+            continue
 
         rc, stdout, stderr = run_fn(cmd, None)
         parsed_json: dict[str, Any] | None = None
@@ -310,9 +482,14 @@ def replay_capture(
                         break
                 except ValueError:
                     continue
-        ok = rc == 0 and (parsed_json is None or bool(parsed_json.get("ok", True)))
+
+        exited_zero = rc == 0
+        verified = exited_zero and (parsed_json is not None and parsed_json.get("ok") is True)
+        ok = verified if require_json_verification else (exited_zero and (parsed_json is None or parsed_json.get("ok") is True))
         if not ok:
             all_ok = False
+        if not verified:
+            all_verified = False
         results.append({
             "shape_id": entry.get("shape_id"),
             "kernel": entry["kernel"],
@@ -321,18 +498,28 @@ def replay_capture(
             "shapes": shapes,
             "command": cmd,
             "returncode": rc,
+            "command_exited_zero": exited_zero,
+            "verified": verified,
             "ok": ok,
+            "error": (
+                None if ok else (
+                    "replay command did not emit JSON {\"ok\": true} verification receipt"
+                    if (exited_zero and require_json_verification and not verified)
+                    else ((stderr or stdout).strip()[-200:] or f"rc={rc}")
+                )
+            ),
             "result": parsed_json,
-            "stderr_tail": (stderr or "").strip()[-200:] if rc != 0 else "",
         })
 
     return {
         "schema": REPLAY_SCHEMA,
         "ok": all_ok,
+        "verified": all_verified,
         "engine": manifest.get("engine", "arbitrary"),
         "shapes_digest": manifest.get("shapes_digest"),
         "replayed_count": len(results),
         "passed_count": sum(1 for r in results if r["ok"]),
+        "verified_count": sum(1 for r in results if r["verified"]),
         "results": results,
     }
 

@@ -1,15 +1,19 @@
-// Executable CUDA X-Ray runner example with real device checks, actual L2 cache flush
-// (>128 MiB and >device L2), dual-side output poison canaries, and CUDA event timing.
+// Executable CUDA X-Ray runner example with strict input/size validation, device-side
+// read-only input integrity readback, actual L2 cache flush (>128 MiB and >device L2),
+// dual-side output poison canaries, and warm CUDA event timing.
 //
 // Build (CPU-only, no GPU required to compile):
 //   nvcc -O3 -arch=sm_120a src/cuda_xray/native/cuda_xray_runner.cu -o cuda_xray_runner
 //
+// For LD_PRELOAD interposition of cudaLaunchKernel, link libcudart dynamically:
+//   nvcc -O3 --cudart=shared -arch=sm_120a src/cuda_xray/native/cuda_xray_runner.cu -o cuda_xray_runner
+//
 // Modes:
 //   --device-info                         Emit JSON live CUDA device properties
-//   --mode diff  --variant base|vec4 ...  Run guarded output canary diff execution
+//   --mode diff  --variant base|vec4 ...  Run guarded output canary + input-readback diff
 //   --mode bench --variant base|vec4 ...  Run warm CUDA-event benchmark with cold-L2 scrub
 //
-// Adapted in spirit from Metal X-Ray (Copyright (c) 2026 Jason Titus), MIT License.
+// Concept adapted from Metal X-Ray (Copyright (c) 2026 Jason Titus), MIT License.
 
 #include <cuda_runtime.h>
 
@@ -20,6 +24,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <limits>
 #include <string>
 #include <vector>
 
@@ -36,7 +41,7 @@
 static constexpr uint32_t kLeadingCanary = 0xDEADBEEFu;
 static constexpr uint32_t kTrailingCanary = 0xCAFEBABEu;
 static constexpr uint32_t kInteriorPoisonF32 = 0x7FC0BEEFu;
-static constexpr size_t kMinFlushBytes = 129ULL * 1024ULL * 1024ULL;  // Strictly > 128 MiB
+static constexpr size_t kMinFlushBytes = static_cast<size_t>(129ULL) * 1024ULL * 1024ULL;  // Strictly > 128 MiB
 
 // Streaming global-memory scrub kernel to evict L2 cache lines between timed runs.
 __global__ void cuda_xray_l2_flush_kernel(uint32_t* __restrict__ buf, size_t n_words, uint32_t salt) {
@@ -59,7 +64,7 @@ extern "C" __global__ void example_axpy_base(
     }
 }
 
-// Vectorized float4 candidate with exact odd-tail handling
+// Vectorized float4 candidate with exact odd-tail handling (residues 1, 2, 3)
 extern "C" __global__ void example_axpy_vec4(
     const float* __restrict__ a,
     const float* __restrict__ b,
@@ -87,6 +92,10 @@ extern "C" __global__ void example_axpy_vec4(
             }
         }
     }
+}
+
+static bool is_valid_variant(const std::string& variant) {
+    return variant == "base" || variant == "vec4";
 }
 
 static bool verify_canary_region(const uint8_t* ptr, size_t nbytes, uint32_t expected_word) {
@@ -161,9 +170,12 @@ static void launch_variant(const std::string& variant, const float* d_a, const f
         int n_vec = (n + 3) / 4;
         int grid = std::max(1, (n_vec + block - 1) / block);
         example_axpy_vec4<<<grid, block, 0, stream>>>(d_a, d_b, d_out, n);
-    } else {
+    } else if (variant == "base") {
         int grid = std::max(1, (n + block - 1) / block);
         example_axpy_base<<<grid, block, 0, stream>>>(d_a, d_b, d_out, n);
+    } else {
+        std::fprintf(stderr, "{\"ok\":false,\"error\":\"unknown variant: %s\"}\n", variant.c_str());
+        std::exit(2);
     }
     CUDA_CHECK(cudaGetLastError());
 }
@@ -172,6 +184,7 @@ static bool read_file_bytes(const std::string& path, std::vector<uint8_t>& out) 
     std::ifstream ifs(path, std::ios::binary | std::ios::ate);
     if (!ifs) return false;
     std::streamsize sz = ifs.tellg();
+    if (sz < 0) return false;
     ifs.seekg(0, std::ios::beg);
     out.resize(static_cast<size_t>(sz));
     return sz == 0 || static_cast<bool>(ifs.read(reinterpret_cast<char*>(out.data()), sz));
@@ -227,11 +240,22 @@ int main(int argc, char** argv) {
             input_b_path = next_val("--input-b");
         } else if (arg == "--output-file") {
             output_file_path = next_val("--output-file");
+        } else {
+            std::fprintf(stderr, "{\"ok\":false,\"error\":\"unknown argument: %s\"}\n", arg.c_str());
+            return 2;
         }
     }
 
+    if (mode != "device-info" && mode != "diff" && mode != "bench") {
+        std::fprintf(stderr, "{\"ok\":false,\"error\":\"unsupported mode: %s\"}\n", mode.c_str());
+        return 2;
+    }
     if (mode == "device-info") {
         return cmd_device_info(device_id);
+    }
+    if (!is_valid_variant(variant)) {
+        std::fprintf(stderr, "{\"ok\":false,\"error\":\"unknown variant: %s (expected base or vec4)\"}\n", variant.c_str());
+        return 2;
     }
 
     int count = 0;
@@ -245,6 +269,10 @@ int main(int argc, char** argv) {
     CUDA_CHECK(cudaGetDeviceProperties(&prop, device_id));
 
     if (mode == "diff") {
+        if (canary_bytes < 32 || (canary_bytes % 16) != 0) {
+            std::fprintf(stderr, "{\"ok\":false,\"error\":\"canary_bytes must be >= 32 and 16-byte aligned\"}\n");
+            return 2;
+        }
         std::vector<uint8_t> h_a_bytes, h_b_bytes, h_guarded;
         if (!read_file_bytes(input_a_path, h_a_bytes) ||
             !read_file_bytes(input_b_path, h_b_bytes) ||
@@ -252,50 +280,82 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "{\"ok\":false,\"error\":\"failed to read diff input/output files\"}\n");
             return 2;
         }
+        if (h_guarded.size() <= 2 * canary_bytes) {
+            std::fprintf(stderr, "{\"ok\":false,\"error\":\"guarded output buffer smaller than 2*canary_bytes\"}\n");
+            return 2;
+        }
         size_t out_bytes = h_guarded.size() - 2 * canary_bytes;
-        int eff_n = static_cast<int>(out_bytes / sizeof(float));
+        if (out_bytes == 0 || (out_bytes % sizeof(float)) != 0) {
+            std::fprintf(stderr, "{\"ok\":false,\"error\":\"output payload bytes must be positive multiple of sizeof(float)\"}\n");
+            return 2;
+        }
+        size_t eff_n_sz = out_bytes / sizeof(float);
+        if (eff_n_sz > static_cast<size_t>(std::numeric_limits<int>::max())) {
+            std::fprintf(stderr, "{\"ok\":false,\"error\":\"element count exceeds int32 launch bound\"}\n");
+            return 2;
+        }
+        if (h_a_bytes.size() != out_bytes || h_b_bytes.size() != out_bytes) {
+            std::fprintf(
+                stderr,
+                "{\"ok\":false,\"error\":\"input buffer size mismatch: expected %zu B for both A and B, got A=%zu B, B=%zu B\"}\n",
+                out_bytes, h_a_bytes.size(), h_b_bytes.size());
+            return 2;
+        }
+        int eff_n = static_cast<int>(eff_n_sz);
 
         uint8_t *d_a = nullptr, *d_b = nullptr, *d_guarded = nullptr;
-        CUDA_CHECK(cudaMalloc(&d_a, std::max<size_t>(1, h_a_bytes.size())));
-        CUDA_CHECK(cudaMalloc(&d_b, std::max<size_t>(1, h_b_bytes.size())));
+        CUDA_CHECK(cudaMalloc(&d_a, h_a_bytes.size()));
+        CUDA_CHECK(cudaMalloc(&d_b, h_b_bytes.size()));
         CUDA_CHECK(cudaMalloc(&d_guarded, h_guarded.size()));
 
         CUDA_CHECK(cudaMemcpy(d_a, h_a_bytes.data(), h_a_bytes.size(), cudaMemcpyHostToDevice));
         CUDA_CHECK(cudaMemcpy(d_b, h_b_bytes.data(), h_b_bytes.size(), cudaMemcpyHostToDevice));
         CUDA_CHECK(cudaMemcpy(d_guarded, h_guarded.data(), h_guarded.size(), cudaMemcpyHostToDevice));
 
-        // Pass device pointer offset past leading guard canary so underflow/overflow hits canaries directly
         float* d_out_payload = reinterpret_cast<float*>(d_guarded + canary_bytes);
         launch_variant(variant, reinterpret_cast<const float*>(d_a), reinterpret_cast<const float*>(d_b), d_out_payload, eff_n, 0);
         CUDA_CHECK(cudaDeviceSynchronize());
 
+        // Copy back BOTH guarded output AND read-only device inputs to prove zero device input mutation!
+        std::vector<uint8_t> h_a_after(h_a_bytes.size()), h_b_after(h_b_bytes.size());
         CUDA_CHECK(cudaMemcpy(h_guarded.data(), d_guarded, h_guarded.size(), cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaMemcpy(h_a_after.data(), d_a, h_a_after.size(), cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaMemcpy(h_b_after.data(), d_b, h_b_after.size(), cudaMemcpyDeviceToHost));
         CUDA_CHECK(cudaFree(d_a));
         CUDA_CHECK(cudaFree(d_b));
         CUDA_CHECK(cudaFree(d_guarded));
 
-        if (!write_file_bytes(output_file_path, h_guarded)) {
-            std::fprintf(stderr, "{\"ok\":false,\"error\":\"failed to write guarded output\"}\n");
+        bool inputs_immutable = (h_a_after == h_a_bytes) && (h_b_after == h_b_bytes);
+        if (!write_file_bytes(output_file_path, h_guarded) ||
+            !write_file_bytes(input_a_path, h_a_after) ||
+            !write_file_bytes(input_b_path, h_b_after)) {
+            std::fprintf(stderr, "{\"ok\":false,\"error\":\"failed to write post-execution diff files\"}\n");
             return 2;
         }
         bool lead_ok = verify_canary_region(h_guarded.data(), canary_bytes, kLeadingCanary);
         bool trail_ok = verify_canary_region(h_guarded.data() + canary_bytes + out_bytes, canary_bytes, kTrailingCanary);
         size_t poison_left = count_interior_poison_f32(h_guarded.data() + canary_bytes, out_bytes);
+        bool ok = lead_ok && trail_ok && poison_left == 0 && inputs_immutable;
         std::printf(
-            "{\"ok\":%s,\"mode\":\"diff\",\"variant\":\"%s\",\"elements\":%d,"
+            "{\"ok\":%s,\"mode\":\"diff\",\"variant\":\"%s\",\"sm_arch\":\"sm_%d%d\",\"elements\":%d,"
             "\"canary_bytes\":%zu,\"leading_canary_ok\":%s,\"trailing_canary_ok\":%s,"
-            "\"interior_poison_remaining\":%zu}\n",
-            (lead_ok && trail_ok && poison_left == 0) ? "true" : "false",
-            variant.c_str(), eff_n, canary_bytes,
-            lead_ok ? "true" : "false", trail_ok ? "true" : "false", poison_left);
-        return (lead_ok && trail_ok && poison_left == 0) ? 0 : 2;
+            "\"interior_poison_remaining\":%zu,\"inputs_immutable\":%s}\n",
+            ok ? "true" : "false",
+            variant.c_str(), prop.major, prop.minor, eff_n, canary_bytes,
+            lead_ok ? "true" : "false", trail_ok ? "true" : "false",
+            poison_left, inputs_immutable ? "true" : "false");
+        return ok ? 0 : 2;
     }
 
-    // Benchmark mode: warm launches + real L2 cache scrub (>128 MiB and >L2) before EVERY timed run
+    // Benchmark mode: strict size checks + warm launches + real L2 cache scrub (>128 MiB and >L2)
+    if (n_elems <= 0 || warmup < 1 || iters < 1) {
+        std::fprintf(stderr, "{\"ok\":false,\"error\":\"n, warmup, and iters must all be >= 1\"}\n");
+        return 2;
+    }
     size_t bytes = static_cast<size_t>(n_elems) * sizeof(float);
     size_t flush_bytes = compute_required_flush_bytes(prop, l2_flush_mib);
 
-    std::vector<float> h_a(n_elems, 1.0f), h_b(n_elems, 0.5f);
+    std::vector<float> h_a(static_cast<size_t>(n_elems), 1.0f), h_b(static_cast<size_t>(n_elems), 0.5f);
     float *d_a = nullptr, *d_b = nullptr, *d_out = nullptr;
     uint32_t* d_flush = nullptr;
     CUDA_CHECK(cudaMalloc(&d_a, bytes));
@@ -330,8 +390,9 @@ int main(int argc, char** argv) {
         samples_us.push_back(static_cast<double>(ms) * 1000.0);
     }
 
-    std::sort(samples_us.begin(), samples_us.end());
-    double med_us = samples_us[samples_us.size() / 2];
+    std::vector<double> sorted = samples_us;
+    std::sort(sorted.begin(), sorted.end());
+    double med_us = sorted[sorted.size() / 2];
 
     CUDA_CHECK(cudaEventDestroy(ev_start));
     CUDA_CHECK(cudaEventDestroy(ev_stop));
@@ -343,9 +404,13 @@ int main(int argc, char** argv) {
 
     std::printf(
         "{\"ok\":true,\"mode\":\"bench\",\"variant\":\"%s\",\"sm_arch\":\"sm_%d%d\","
-        "\"device\":\"%s\",\"n\":%d,\"iters\":%d,\"median_us\":%.4f,"
-        "\"l2_cache_bytes\":%d,\"l2_flushed_bytes\":%zu}\n",
+        "\"device\":\"%s\",\"n\":%d,\"warmup\":%d,\"iters\":%d,\"median_us\":%.4f,"
+        "\"l2_cache_bytes\":%d,\"l2_flushed_bytes\":%zu,\"raw_samples_us\":[",
         variant.c_str(), prop.major, prop.minor, prop.name,
-        n_elems, iters, med_us, prop.l2CacheSize, flush_bytes);
+        n_elems, warmup, iters, med_us, prop.l2CacheSize, flush_bytes);
+    for (size_t i = 0; i < samples_us.size(); ++i) {
+        std::printf("%s%.4f", (i == 0 ? "" : ","), samples_us[i]);
+    }
+    std::printf("]}\n");
     return 0;
 }

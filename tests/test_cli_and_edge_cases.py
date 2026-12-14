@@ -92,7 +92,7 @@ class TestAdditionalNegativePaths(unittest.TestCase):
             spec_other_shape["base_shape"] = {"M": 128, "N": 128, "K": 64}
             ok_shp, errs_shp = verify_diff_receipt(good_rec, spec=spec_other_shape)
             self.assertFalse(ok_shp)
-            self.assertTrue(any("shapes_digest" in e for e in errs_shp))
+            self.assertTrue(any("base_shape" in e or "workload_digest" in e for e in errs_shp))
 
     def test_pick_power_thermal_timing_drift_and_3variant_palindrome(self) -> None:
         with tempfile.TemporaryDirectory() as td:

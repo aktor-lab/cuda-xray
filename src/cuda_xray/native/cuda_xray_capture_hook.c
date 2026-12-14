@@ -1,13 +1,17 @@
-/* LD_PRELOAD CUDA kernel launch interceptor for arbitrary unmodified CUDA binaries.
+/* LD_PRELOAD CUDA kernel launch interceptor for dynamically linked CUDA binaries.
  *
  * Build (CPU-only):
  *   cc -O2 -shared -fPIC cuda_xray_capture_hook.c -o libcuda_xray_capture.so -ldl -pthread
  *
- * Run:
+ * Run (target binary must link libcudart dynamically, e.g. nvcc --cudart=shared):
  *   CUDA_XRAY_CAPTURE_OUT=/tmp/launches.jsonl LD_PRELOAD=./libcuda_xray_capture.so ./my_engine ...
  *
- * Intercepts both CUDA Runtime (`cudaLaunchKernel`) and CUDA Driver (`cuLaunchKernel`)
- * via dlsym(RTLD_NEXT, ...) and appends JSONL launch shape records.
+ * Limitations (explicitly recorded per JSONL event):
+ *   - Static cudart_static binaries bind cudaLaunchKernel locally outside LD_PRELOAD.
+ *   - Driver cuLaunchKernel receives an opaque CUfunction handle whose kernel name cannot be
+ *     symbol-resolved via dladdr unless cuFuncGetName is available; semantic tensor shapes
+ *     (M/N/K) are unavailable at the launch-API boundary (use cuda_xray_hook.h for those).
+ *   - Regex kernel filtering is performed once in Python (capture.py), not via literal strstr here.
  */
 #define _GNU_SOURCE
 #include <dlfcn.h>
@@ -41,11 +45,14 @@ typedef int (*cuLaunchKernel_fn)(
     void** kernelParams,
     void** extra);
 
+typedef int (*cuFuncGetName_fn)(const char** name, void* hfunc);
+
 static pthread_mutex_t g_capture_lock = PTHREAD_MUTEX_INITIALIZER;
 
 static void log_launch(
     const char* api,
     const void* fn_ptr,
+    const char* explicit_name,
     unsigned int gx, unsigned int gy, unsigned int gz,
     unsigned int bx, unsigned int by, unsigned int bz,
     size_t smem_bytes,
@@ -54,29 +61,32 @@ static void log_launch(
     if (!out_path || !out_path[0]) {
         return;
     }
-    Dl_info info;
-    memset(&info, 0, sizeof(info));
-    const char* sym = NULL;
-    if (fn_ptr && dladdr(fn_ptr, &info) != 0 && info.dli_sname) {
-        sym = info.dli_sname;
+    const char* sym = (explicit_name && explicit_name[0]) ? explicit_name : NULL;
+    int resolved = (sym != NULL) ? 1 : 0;
+    if (!sym && fn_ptr) {
+        Dl_info info;
+        memset(&info, 0, sizeof(info));
+        if (dladdr(fn_ptr, &info) != 0 && info.dli_sname) {
+            sym = info.dli_sname;
+            resolved = 1;
+        }
     }
     char fallback_name[64];
     if (!sym) {
         snprintf(fallback_name, sizeof(fallback_name), "%s_%p", api, fn_ptr);
         sym = fallback_name;
     }
-    const char* filt = getenv("CUDA_XRAY_CAPTURE_FILTER");
-    if (filt && filt[0] && strstr(sym, filt) == NULL) {
-        return;
-    }
     pthread_mutex_lock(&g_capture_lock);
     FILE* fp = fopen(out_path, "a");
     if (fp) {
         fprintf(
             fp,
-            "{\"api\":\"%s\",\"kernel\":\"%s\",\"grid\":[%u,%u,%u],\"block\":[%u,%u,%u],"
+            "{\"api\":\"%s\",\"kernel\":\"%s\",\"symbol_resolved\":%s,"
+            "\"semantic_shapes_available\":false,"
+            "\"grid\":[%u,%u,%u],\"block\":[%u,%u,%u],"
             "\"shared_mem_bytes\":%zu,\"stream\":\"%p\",\"shapes\":{}}\n",
-            api, sym, gx, gy, gz, bx, by, bz, smem_bytes, stream);
+            api, sym, resolved ? "true" : "false",
+            gx, gy, gz, bx, by, bz, smem_bytes, stream);
         fclose(fp);
     }
     pthread_mutex_unlock(&g_capture_lock);
@@ -94,7 +104,7 @@ int cudaLaunchKernel(
         real_fn = (cudaLaunchKernel_fn)dlsym(RTLD_NEXT, "cudaLaunchKernel");
     }
     log_launch(
-        "cudaLaunchKernel", func,
+        "cudaLaunchKernel", func, NULL,
         gridDim.x, gridDim.y, gridDim.z,
         blockDim.x, blockDim.y, blockDim.z,
         sharedMem, stream);
@@ -113,11 +123,23 @@ int cuLaunchKernel(
     void** kernelParams,
     void** extra) {
     static cuLaunchKernel_fn real_fn = NULL;
+    static cuFuncGetName_fn get_name_fn = NULL;
+    static int looked_up_name = 0;
     if (!real_fn) {
         real_fn = (cuLaunchKernel_fn)dlsym(RTLD_NEXT, "cuLaunchKernel");
     }
+    if (!looked_up_name) {
+        get_name_fn = (cuFuncGetName_fn)dlsym(RTLD_NEXT, "cuFuncGetName");
+        looked_up_name = 1;
+    }
+    const char* cu_name = NULL;
+    if (get_name_fn && f) {
+        if (get_name_fn(&cu_name, f) != 0) {
+            cu_name = NULL;
+        }
+    }
     log_launch(
-        "cuLaunchKernel", f,
+        "cuLaunchKernel", f, cu_name,
         gridDimX, gridDimY, gridDimZ,
         blockDimX, blockDimY, blockDimZ,
         (size_t)sharedMemBytes, hStream);

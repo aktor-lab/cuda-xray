@@ -256,22 +256,37 @@ class TestPickABBAAndCache(unittest.TestCase):
             self.assertTrue(r_ok["cold_l2_verified"])
             self.assertTrue(r_ok["winner_stats"]["statistically_significant"])
 
-            # Verify read_pick matches sm_120a and returns None for uncached sm_86
+            # Verify read_pick matches sm_120a with exact workload_digest + binary SHA and returns None for uncached sm_86
             cached = read_pick(
                 spec_id=spec["id"],
                 sm_arch="sm_120a",
-                shapes_digest=r_ok["shapes_digest"],
+                workload_digest=r_ok["workload_digest"],
                 expected_winner_sha256=r_ok["winner_binary_sha256"],
                 cache_path=cache_file,
             )
             self.assertIsNotNone(cached)
             self.assertEqual(cached["winner_label"], "vec4")
-            self.assertIsNone(read_pick(spec_id=spec["id"], sm_arch="sm_86", cache_path=cache_file))
+            self.assertIsNone(
+                read_pick(
+                    spec_id=spec["id"],
+                    sm_arch="sm_86",
+                    workload_digest=r_ok["workload_digest"],
+                    expected_winner_sha256=r_ok["winner_binary_sha256"],
+                    cache_path=cache_file,
+                )
+            )
 
             # CLI smoke check for chip-info & read-pick (offline)
             self.assertEqual(cli_main(["chip-info", "--chip", "gb10"]), 0)
             self.assertEqual(
-                cli_main(["read-pick", "--spec-id", spec["id"], "--sm", "sm_120a", "--cache", str(cache_file)]),
+                cli_main([
+                    "read-pick",
+                    "--spec-id", spec["id"],
+                    "--sm", "sm_120a",
+                    "--workload-digest", r_ok["workload_digest"],
+                    "--expected-sha256", r_ok["winner_binary_sha256"],
+                    "--cache", str(cache_file),
+                ]),
                 0,
             )
 

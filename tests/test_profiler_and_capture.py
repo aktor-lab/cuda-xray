@@ -42,7 +42,7 @@ FAKE_NSYS_TIMELINE_CSV = '''Start (ns),End (ns),Name,Graph
 
 class TestProfilerAndFallback(unittest.TestCase):
     def test_parse_ncu_and_nsys_with_roofline_floor(self) -> None:
-        ncu = parse_ncu_csv(FAKE_NCU_CSV, peak_bw_gbs=1792.0, ideal_bytes=64 * 1024 * 1024)
+        ncu = parse_ncu_csv(FAKE_NCU_CSV, peak_bw_gbs=1792.0, ideal_bytes=64e6)
         self.assertTrue(ncu["ok"])
         self.assertEqual(ncu["sol_bw_pct"], 62.5)
         self.assertEqual(ncu["sol_compute_pct"], 34.0)
@@ -52,7 +52,7 @@ class TestProfilerAndFallback(unittest.TestCase):
         self.assertEqual(len(ncu["top_stalls"]), 5)
         self.assertEqual(ncu["top_stalls"][0]["stall"], "long_scoreboard")
         self.assertEqual(ncu["missing_metrics"], [])
-        # DRAM bytes: 80 MiB vs 64 MiB ideal -> 1.25x amplification
+        # DRAM bytes: 80 MB (SI) vs 64 MB (SI) ideal -> 1.25x amplification
         self.assertAlmostEqual(ncu["roofline"]["dram_amplification_ratio"], 1.25, places=2)
         self.assertGreater(ncu["roofline"]["roofline_gap_ratio"], 1.0)
 
@@ -166,6 +166,57 @@ class TestCaptureAndReplay(unittest.TestCase):
             )
             self.assertFalse(rep_fail["ok"])
             self.assertEqual(rep_fail["passed_count"], 0)
+
+    def test_ld_preload_hook_cpu_driver_stub_regex_and_symbol_resolution(self) -> None:
+        import shutil
+        import subprocess
+        if not shutil.which("cc"):
+            self.skipTest("C compiler `cc` not found on PATH")
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            hook_so = tmp / "hook.so"
+            comp = compile_capture_hook_so(hook_so)
+            self.assertTrue(comp["ok"], comp)
+
+            stub_lib_c = tmp / "stub_cuda.c"
+            stub_lib_c.write_text(
+                'typedef int CUresult; typedef void* CUfunction; typedef void* CUstream;\n'
+                'CUresult cuFuncGetName(const char** name, CUfunction f) { (void)f; *name = "demo_gemm_k"; return 0; }\n'
+                'CUresult cuLaunchKernel(CUfunction f, unsigned gx, unsigned gy, unsigned gz,\n'
+                '                        unsigned bx, unsigned by, unsigned bz,\n'
+                '                        unsigned smem, CUstream s, void** p, void** e) {\n'
+                '    (void)f;(void)gx;(void)gy;(void)gz;(void)bx;(void)by;(void)bz;(void)smem;(void)s;(void)p;(void)e; return 0; }\n',
+                encoding="utf-8",
+            )
+            stub_so = tmp / "libstubcuda.so"
+            self.assertEqual(subprocess.run(["cc", "-O2", "-shared", "-fPIC", str(stub_lib_c), "-o", str(stub_so)]).returncode, 0)
+            stub_main_c = tmp / "stub_main.c"
+            stub_main_c.write_text(
+                'typedef int CUresult; typedef void* CUfunction; typedef void* CUstream;\n'
+                'extern CUresult cuLaunchKernel(CUfunction f, unsigned gx, unsigned gy, unsigned gz,\n'
+                '                               unsigned bx, unsigned by, unsigned bz,\n'
+                '                               unsigned smem, CUstream s, void** p, void** e);\n'
+                'int main(void) { return cuLaunchKernel((CUfunction)0x1234, 4, 2, 1, 128, 1, 1, 2048, (CUstream)0, (void**)0, (void**)0); }\n',
+                encoding="utf-8",
+            )
+            stub_bin = tmp / "stub_bin"
+            self.assertEqual(
+                subprocess.run(["cc", "-O2", str(stub_main_c), f"-L{tmp}", "-lstubcuda", f"-Wl,-rpath,{tmp}", "-o", str(stub_bin)]).returncode,
+                0,
+            )
+            cap = capture_from_command(
+                [str(stub_bin)],
+                ld_preload=hook_so,
+                kernel_filter="^demo_gemm.*",
+                out_path=tmp / "cap.json",
+            )
+            self.assertTrue(cap["ok"], cap)
+            self.assertEqual(cap["unique_shapes"], 1)
+            ev = cap["entries"][0]
+            self.assertEqual(ev["kernel"], "demo_gemm_k")
+            self.assertTrue(ev["symbol_resolved"])
+            self.assertFalse(ev["semantic_shapes_available"])
+            self.assertIn("interposition_limitations", cap)
 
 
 if __name__ == "__main__":

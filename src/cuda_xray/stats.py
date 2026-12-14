@@ -1,9 +1,10 @@
-"""Pure-stdlib paired statistical inference for warm ABBA GPU microbenchmarks.
+"""Pure-stdlib paired statistical inference for fixed-horizon warm ABBA GPU benchmarks.
 
-Provides exact small-sample Student-t critical values (df=1..30 + Cornish-Fisher),
-Acklam normal quantile approximation, Wallace two-sided Student-t p-values,
-paired log-ratio delta CIs with drift variance inflation, anytime-valid Normal-Mixture
-SPRT confidence sequences, and palindromic ABBA pairing.
+All confidence intervals and two-sided Student-t p-values are computed consistently in
+log-ratio space and then back-transformed to percentage speedups via `expm1(...) * 100`.
+No invalid/non-positive samples are silently dropped; paired comparisons require `n >= 2`
+matched positive finite observations. Supports Holm-Bonferroni multiplicity correction
+when selecting across multiple candidate variants.
 """
 from __future__ import annotations
 
@@ -47,7 +48,7 @@ def norm_cdf(z: float) -> float:
 def norm_ppf(p: float) -> float:
     """Acklam rational approximation for standard normal inverse CDF."""
     p = float(p)
-    if p <= 0.0 or p >= 1.0:
+    if not math.isfinite(p) or p <= 0.0 or p >= 1.0:
         raise ValueError(f"p must be strictly in (0, 1), got {p}")
     a = (
         -3.969683028665376e01, 2.209460984245205e02, -2.759285104469687e02,
@@ -84,186 +85,271 @@ def norm_ppf(p: float) -> float:
     )
 
 
-def student_t_critical(df: float, alpha: float = 0.05) -> float:
-    """Two-sided Student-t critical value for degrees of freedom `df`."""
-    eff_alpha = min(max(float(alpha), 1e-6), 0.5)
-    eff_df = max(float(df), 1.0)
-    int_df = int(round(eff_df))
-    if abs(eff_df - int_df) < 1e-6 and 1 <= int_df <= 30:
-        for key_a, tbl in _T_TABLE.items():
-            if abs(eff_alpha - key_a) < 1e-6:
-                return tbl[int_df]
-    z = norm_ppf(1.0 - eff_alpha / 2.0)
-    z2 = z * z
-    g1 = (z2 * z + z) / 4.0
-    g2 = (5.0 * z2 * z2 * z + 16.0 * z2 * z + 3.0 * z) / 96.0
-    g3 = (3.0 * (z ** 7) + 19.0 * (z ** 5) + 17.0 * z2 * z - 15.0 * z) / 384.0
-    return z + g1 / eff_df + g2 / (eff_df * eff_df) + g3 / (eff_df ** 3)
+def _betacf(a: float, b: float, x: float) -> float:
+    """Lentz continued fraction for regularized incomplete beta I_x(a, b)."""
+    max_it = 200
+    eps = 3.0e-14
+    fpmin = 1.0e-300
+    qab = a + b
+    qap = a + 1.0
+    qam = a - 1.0
+    c = 1.0
+    d = 1.0 - qab * x / qap
+    if abs(d) < fpmin:
+        d = fpmin
+    d = 1.0 / d
+    h = d
+    for m in range(1, max_it + 1):
+        m2 = 2 * m
+        aa = m * (b - m) * x / ((qam + m2) * (a + m2))
+        d = 1.0 + aa * d
+        if abs(d) < fpmin:
+            d = fpmin
+        c = 1.0 + aa / c
+        if abs(c) < fpmin:
+            c = fpmin
+        d = 1.0 / d
+        h *= d * c
+        aa = -(a + m) * (qab + m) * x / ((a + m2) * (qap + m2))
+        d = 1.0 + aa * d
+        if abs(d) < fpmin:
+            d = fpmin
+        c = 1.0 + aa / c
+        if abs(c) < fpmin:
+            c = fpmin
+        d = 1.0 / d
+        delta = d * c
+        h *= delta
+        if abs(delta - 1.0) < eps:
+            break
+    return h
+
+
+def _reg_inc_beta(a: float, b: float, x: float) -> float:
+    """Exact regularized incomplete beta function I_x(a, b) using math.lgamma + Lentz CF."""
+    if x <= 0.0:
+        return 0.0
+    if x >= 1.0:
+        return 1.0
+    bt = math.exp(
+        math.lgamma(a + b) - math.lgamma(a) - math.lgamma(b) + a * math.log(x) + b * math.log(1.0 - x)
+    )
+    if x < (a + 1.0) / (a + b + 2.0):
+        return bt * _betacf(a, b, x) / a
+    return 1.0 - bt * _betacf(b, a, 1.0 - x) / b
 
 
 def student_t_two_sided_p(t_stat: float, df: float) -> float:
-    """Two-sided Student-t p-value via Wallace normal approximation."""
+    """Exact two-sided Student-t p-value via regularized incomplete beta function."""
     t = abs(float(t_stat))
     eff_df = max(float(df), 1.0)
-    if eff_df >= 100.0:
-        return min(1.0, max(0.0, 2.0 * (1.0 - norm_cdf(t))))
-    z = math.sqrt(eff_df * math.log(1.0 + (t * t) / eff_df)) * (1.0 - 1.0 / (4.0 * eff_df))
-    return min(1.0, max(0.0, 2.0 * (1.0 - norm_cdf(z))))
+    if not math.isfinite(t):
+        return 0.0
+    if t == 0.0:
+        return 1.0
+    x = eff_df / (eff_df + t * t)
+    p = _reg_inc_beta(0.5 * eff_df, 0.5, x)
+    return min(1.0, max(0.0, p))
 
 
-def mixture_sprt_ci(
-    log_ratios: Sequence[float],
-    *,
-    alpha: float = 0.05,
-    tau: float = 0.015,
-    sigma_floor: float = 0.0035,
-) -> dict[str, float]:
-    """Anytime-valid Normal-Mixture SPRT confidence sequence & p-value on log-ratios."""
-    xs = [float(x) for x in log_ratios]
-    n = len(xs)
-    if n == 0:
-        return {"mean_log": 0.0, "half_width_log": 1.0, "low_pct": -100.0, "high_pct": 100.0, "p_seq": 1.0}
-    mean_x = sum(xs) / n
-    var_x = sum((x - mean_x) ** 2 for x in xs) / (n - 1) if n >= 2 else sigma_floor * sigma_floor
-    sigma2 = max(var_x, sigma_floor * sigma_floor)
-    tau2 = max(float(tau) ** 2, 1e-8)
+def student_t_critical(df: float, alpha: float = 0.05) -> float:
+    """Exact two-sided Student-t critical value for degrees of freedom `df` via bisection."""
+    eff_alpha = float(alpha)
+    if not math.isfinite(eff_alpha) or not (0.0 < eff_alpha < 1.0):
+        raise ValueError(f"alpha must be in (0, 1), got {alpha}")
+    eff_df = max(float(df), 1.0)
+    int_df = int(round(eff_df))
+    if abs(eff_df - int_df) < 1e-9 and 1 <= int_df <= 30:
+        for key_a, tbl in _T_TABLE.items():
+            if abs(eff_alpha - key_a) < 1e-9:
+                return tbl[int_df]
+    # Exact monotonic bisection inverting student_t_two_sided_p(t, df) == alpha
+    lo = 0.0
+    hi = max(2.0, norm_ppf(1.0 - eff_alpha / 2.0) * 2.0)
+    while student_t_two_sided_p(hi, eff_df) > eff_alpha and hi < 1e9:
+        hi *= 2.0
+    for _ in range(80):
+        mid = 0.5 * (lo + hi)
+        if student_t_two_sided_p(mid, eff_df) > eff_alpha:
+            lo = mid
+        else:
+            hi = mid
+    return 0.5 * (lo + hi)
 
-    ratio = (n * tau2) / sigma2
-    prefactor = (sigma2 * (sigma2 + n * tau2)) / ((n * n) * tau2)
-    log_term = 2.0 * math.log(1.0 / max(float(alpha), 1e-9)) + math.log(1.0 + ratio)
-    hw = math.sqrt(max(0.0, prefactor * log_term))
 
-    exponent = min(((n * n) * tau2 * (mean_x * mean_x)) / (2.0 * sigma2 * (sigma2 + n * tau2)), 50.0)
-    e_val = math.sqrt(sigma2 / (sigma2 + n * tau2)) * math.exp(exponent)
-    p_seq = min(1.0, 1.0 / max(e_val, 1e-12))
-
-    return {
-        "mean_log": round(mean_x, 6),
-        "half_width_log": round(hw, 6),
-        "low_pct": round(math.expm1(mean_x - hw) * 100.0, 3),
-        "high_pct": round(math.expm1(mean_x + hw) * 100.0, 3),
-        "p_seq": round(p_seq, 6),
-    }
+def _validate_positive_finite(values: Sequence[Any], name: str) -> list[float]:
+    out: list[float] = []
+    for idx, x in enumerate(values):
+        if x is None or isinstance(x, bool):
+            raise ValueError(f"{name}[{idx}] is invalid ({x!r}); positive finite number required")
+        try:
+            f = float(x)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"{name}[{idx}] is non-numeric ({x!r})") from exc
+        if not math.isfinite(f) or f <= 0.0:
+            raise ValueError(f"{name}[{idx}] must be > 0 and finite, got {x!r}")
+        out.append(f)
+    return out
 
 
 def paired_speedup_stats(
-    baseline_us: Sequence[float],
-    candidate_us: Sequence[float],
+    baseline_vals: Sequence[float],
+    candidate_vals: Sequence[float],
     *,
     lower_is_better: bool = True,
     alpha: float = 0.05,
     drift_pct: float | None = None,
     min_noise_floor_pct: float = 0.25,
+    min_pairs: int = 2,
 ) -> dict[str, Any]:
-    """Compute paired (or Welch) speedup %, ratio, Student-t CI95, and anytime-valid CS.
+    """Compute exact log-space paired Student-t speedup %, CI, and consistent p-value.
 
-    Positive speedup_pct means candidate is BETTER than baseline (lower latency when
-    `lower_is_better=True`, or higher throughput when `lower_is_better=False`).
+    Strict invariants:
+      - Never drops invalid/zero/NaN samples silently; any invalid slot returns `ok=False`
+        and `statistically_significant=False` (or unequal paired lengths return `ok=False`).
+      - Requires at least `min_pairs` (>= 2) paired observations before declaring significance.
+      - Point estimate, adjusted SE, Student-t CI, and exact two-sided p-value are ALL computed
+        in log-ratio space; CI endpoints are back-transformed via `expm1(...) * 100`.
     """
-    b_raw = [float(x) for x in baseline_us if x is not None and math.isfinite(float(x)) and float(x) > 0]
-    c_raw = [float(x) for x in candidate_us if x is not None and math.isfinite(float(x)) and float(x) > 0]
-    if not b_raw or not c_raw:
+    if not math.isfinite(alpha) or not (0.0 < alpha < 1.0):
+        raise ValueError(f"alpha must be in (0, 1), got {alpha}")
+    if drift_pct is not None and (not math.isfinite(float(drift_pct)) or float(drift_pct) < 0.0):
+        raise ValueError(f"drift_pct must be finite and >= 0, got {drift_pct}")
+
+    def _invalid(reason: str) -> dict[str, Any]:
         return {
-            "n_base": len(b_raw),
-            "n_cand": len(c_raw),
-            "paired": False,
+            "ok": False,
+            "error": reason,
+            "n_base": len(baseline_vals),
+            "n_cand": len(candidate_vals),
+            "paired": len(baseline_vals) == len(candidate_vals),
             "baseline_median": None,
             "candidate_median": None,
             "speedup_ratio": None,
             "speedup_pct": None,
             "geom_speedup_pct": None,
-            "se_pct": None,
-            "drift_adjusted_se_pct": None,
+            "mean_log_ratio": None,
+            "se_log": None,
+            "drift_adjusted_se_log": None,
             "df": 0.0,
+            "alpha": float(alpha),
             "ci_low_pct": None,
             "ci_high_pct": None,
-            "anytime_ci_low_pct": None,
-            "anytime_ci_high_pct": None,
             "p_value": 1.0,
-            "p_seq": 1.0,
             "noise_floor_pct": float(min_noise_floor_pct),
             "statistically_significant": False,
         }
 
-    # Convert to higher-is-better rates when lower_is_better=True so log(c_rate / b_rate) > 0 means faster.
-    b_rate = [1.0 / x for x in b_raw] if lower_is_better else b_raw
-    c_rate = [1.0 / x for x in c_raw] if lower_is_better else c_raw
+    if len(baseline_vals) != len(candidate_vals):
+        return _invalid(f"unpaired sample lengths: baseline={len(baseline_vals)} vs candidate={len(candidate_vals)}")
+    try:
+        b_raw = _validate_positive_finite(baseline_vals, "baseline")
+        c_raw = _validate_positive_finite(candidate_vals, "candidate")
+    except ValueError as exc:
+        return _invalid(str(exc))
+
+    n = len(b_raw)
+    if n < max(2, int(min_pairs)):
+        b_med = statistics.median(b_raw) if b_raw else None
+        c_med = statistics.median(c_raw) if c_raw else None
+        ratio = ((b_med / c_med) if lower_is_better else (c_med / b_med)) if (b_med and c_med) else None
+        out = _invalid(f"insufficient paired observations: n={n} < required min_pairs={max(2, int(min_pairs))}")
+        out["baseline_median"] = round(b_med, 4) if b_med is not None else None
+        out["candidate_median"] = round(c_med, 4) if c_med is not None else None
+        out["speedup_ratio"] = round(ratio, 4) if ratio is not None else None
+        out["speedup_pct"] = round((ratio - 1.0) * 100.0, 3) if ratio is not None else None
+        return out
+
+    # Log-ratio > 0 means candidate is BETTER than baseline
+    log_ratios = [
+        math.log(b / c) if lower_is_better else math.log(c / b)
+        for b, c in zip(b_raw, c_raw)
+    ]
+    mean_lr = sum(log_ratios) / n
+    var_lr = sum((x - mean_lr) ** 2 for x in log_ratios) / (n - 1)
+    se_lr = math.sqrt(var_lr / n)
+    df = float(n - 1)
+
+    # All variance inflation stays in log-ratio space
+    drift_log = (math.log1p(abs(float(drift_pct)) / 100.0) / math.sqrt(2.0)) if drift_pct is not None else 0.0
+    floor_log = math.log1p(max(0.0, float(min_noise_floor_pct)) / 100.0)
+    eff_noise_log = max(floor_log, drift_log)
+    adj_se_lr = math.sqrt(se_lr * se_lr + drift_log * drift_log + (0.5 * floor_log) ** 2)
+
+    t_crit = student_t_critical(df, alpha=alpha)
+    half_width_lr = t_crit * adj_se_lr
+    ci_low_lr = mean_lr - half_width_lr
+    ci_high_lr = mean_lr + half_width_lr
+
+    if adj_se_lr > 0.0:
+        t_stat = mean_lr / adj_se_lr
+        p_val = student_t_two_sided_p(t_stat, df)
+    else:
+        t_stat = float("inf") if mean_lr != 0.0 else 0.0
+        p_val = 0.0 if mean_lr != 0.0 else 1.0
+
+    ci_low_pct = math.expm1(ci_low_lr) * 100.0
+    ci_high_pct = math.expm1(ci_high_lr) * 100.0
+    geom_speedup_pct = math.expm1(mean_lr) * 100.0
+    eff_noise_pct = math.expm1(eff_noise_log) * 100.0
 
     b_med_raw = statistics.median(b_raw)
     c_med_raw = statistics.median(c_raw)
     speedup_ratio = (b_med_raw / c_med_raw) if lower_is_better else (c_med_raw / b_med_raw)
-
-    paired = len(b_rate) == len(c_rate)
-    if paired:
-        log_ratios = [math.log(cr / br) for br, cr in zip(b_rate, c_rate)]
-        n = len(log_ratios)
-        mean_lr = sum(log_ratios) / n
-        geom_speedup_pct = math.expm1(mean_lr) * 100.0
-        if n >= 2:
-            sd_lr = math.sqrt(sum((x - mean_lr) ** 2 for x in log_ratios) / (n - 1))
-            se_lr = sd_lr / math.sqrt(n)
-            se_pct = se_lr * 100.0
-            df = float(n - 1)
-        else:
-            se_pct = max(float(min_noise_floor_pct), (abs(float(drift_pct)) / math.sqrt(2.0)) if drift_pct else float(min_noise_floor_pct))
-            se_lr = se_pct / 100.0
-            df = 1.0
-        msprt = mixture_sprt_ci(log_ratios, alpha=alpha, sigma_floor=max(0.002, float(min_noise_floor_pct) / 100.0))
-    else:
-        b_logs = [math.log(x) for x in b_rate]
-        c_logs = [math.log(x) for x in c_rate]
-        mean_b = sum(b_logs) / len(b_logs)
-        mean_c = sum(c_logs) / len(c_logs)
-        mean_lr = mean_c - mean_b
-        geom_speedup_pct = math.expm1(mean_lr) * 100.0
-        var_b = (sum((x - mean_b) ** 2 for x in b_logs) / (len(b_logs) - 1)) if len(b_logs) >= 2 else (min_noise_floor_pct / 100.0) ** 2
-        var_c = (sum((x - mean_c) ** 2 for x in c_logs) / (len(c_logs) - 1)) if len(c_logs) >= 2 else (min_noise_floor_pct / 100.0) ** 2
-        vb = var_b / len(b_logs)
-        vc = var_c / len(c_logs)
-        se_lr = math.sqrt(vb + vc)
-        se_pct = se_lr * 100.0
-        if (vb + vc) > 0 and len(b_logs) >= 2 and len(c_logs) >= 2:
-            df = ((vb + vc) ** 2) / ((vb * vb) / (len(b_logs) - 1) + (vc * vc) / (len(c_logs) - 1))
-        else:
-            df = float(max(1, min(len(b_logs), len(c_logs))))
-        synth_logs = [mean_lr] * min(len(b_logs), len(c_logs))
-        msprt = mixture_sprt_ci(synth_logs, alpha=alpha, sigma_floor=max(0.002, se_lr))
-
     speedup_pct = (speedup_ratio - 1.0) * 100.0
-    drift_sigma = (abs(float(drift_pct)) / math.sqrt(2.0)) if drift_pct is not None else 0.0
-    eff_noise_floor = max(float(min_noise_floor_pct), drift_sigma)
-    drift_adj_se = math.sqrt(se_pct * se_pct + drift_sigma * drift_sigma + (min_noise_floor_pct * 0.5) ** 2)
 
-    t_crit = student_t_critical(df, alpha=alpha)
-    half_width = t_crit * drift_adj_se
-    ci_low = geom_speedup_pct - half_width
-    ci_high = geom_speedup_pct + half_width
-
-    t_stat = geom_speedup_pct / max(drift_adj_se, 1e-6)
-    p_val = student_t_two_sided_p(t_stat, df)
-    significant = (ci_low > 0.0 or ci_high < 0.0) and abs(geom_speedup_pct) > eff_noise_floor
+    # Strict consistency: CI excludes 0 in log space <=> p_val < alpha, AND magnitude clears noise floor
+    significant = (ci_low_lr > 0.0 or ci_high_lr < 0.0) and (p_val < alpha) and (abs(mean_lr) > eff_noise_log)
 
     return {
-        "n_base": len(b_raw),
-        "n_cand": len(c_raw),
-        "paired": paired,
+        "ok": True,
+        "error": None,
+        "n_base": n,
+        "n_cand": n,
+        "paired": True,
         "baseline_median": round(b_med_raw, 4),
         "candidate_median": round(c_med_raw, 4),
         "speedup_ratio": round(speedup_ratio, 4),
         "speedup_pct": round(speedup_pct, 3),
         "geom_speedup_pct": round(geom_speedup_pct, 3),
-        "se_pct": round(se_pct, 3),
-        "drift_adjusted_se_pct": round(drift_adj_se, 3),
+        "mean_log_ratio": round(mean_lr, 6),
+        "se_log": round(se_lr, 6),
+        "drift_adjusted_se_log": round(adj_se_lr, 6),
         "df": round(df, 2),
-        "ci_low_pct": round(ci_low, 3),
-        "ci_high_pct": round(ci_high, 3),
-        "anytime_ci_low_pct": msprt["low_pct"],
-        "anytime_ci_high_pct": msprt["high_pct"],
+        "alpha": float(alpha),
+        "t_stat": round(t_stat, 4) if math.isfinite(t_stat) else None,
+        "ci_low_pct": round(ci_low_pct, 3),
+        "ci_high_pct": round(ci_high_pct, 3),
         "p_value": round(p_val, 6),
-        "p_seq": msprt["p_seq"],
-        "noise_floor_pct": round(eff_noise_floor, 3),
+        "noise_floor_pct": round(eff_noise_pct, 3),
         "statistically_significant": bool(significant),
     }
+
+
+def holm_bonferroni_adjust(p_values: dict[str, float], *, alpha: float = 0.05) -> dict[str, dict[str, Any]]:
+    """Apply Holm-Bonferroni step-down multiplicity correction across candidate p-values."""
+    m = len(p_values)
+    if m == 0:
+        return {}
+    ordered = sorted(p_values.items(), key=lambda kv: float(kv[1]))
+    out: dict[str, dict[str, Any]] = {}
+    running_max = 0.0
+    still_rejecting = True
+    for rank, (label, p) in enumerate(ordered):
+        factor = m - rank
+        p_adj = min(1.0, max(running_max, float(p) * factor))
+        running_max = p_adj
+        threshold = float(alpha) / factor
+        rejected = still_rejecting and (float(p) < threshold)
+        if not rejected:
+            still_rejecting = False
+        out[label] = {
+            "raw_p_value": round(float(p), 6),
+            "holm_adjusted_p_value": round(p_adj, 6),
+            "holm_alpha_threshold": round(threshold, 6),
+            "holm_significant": bool(rejected),
+        }
+    return out
 
 
 def required_reps_for_mde(
@@ -272,7 +358,7 @@ def required_reps_for_mde(
     *,
     alpha: float = 0.05,
     power: float = 0.80,
-    min_reps: int = 2,
+    min_reps: int = 3,
     max_reps: int = 20,
 ) -> int:
     """Minimum paired repetitions required to detect `mde_pct` at given power."""

@@ -1,4 +1,4 @@
-"""Curated NVIDIA GPU architectural profiles, exact occupancy/cliff math, and separate live queries.
+"""Curated NVIDIA GPU architectural profiles, exact `cuda_occupancy.h`-aligned cliff math, and separate live queries.
 
 Curated reference specs are strictly separated from live `nvidia-smi` and CUDA runtime/driver
 queries so offline analysis and tests never invoke a GPU or mix unverified live telemetry into
@@ -29,27 +29,33 @@ RunnerFn = Callable[[list[str]], "tuple[int, str, str]"]
 
 @dataclass(frozen=True)
 class ArchSpec:
-    arch: str                      # Canonical base arch: sm_86, sm_89, sm_120, sm_121
-    family: str                    # Ampere, Ada Lovelace, Blackwell, Blackwell (GB10)
-    compute_capability: str        # "8.6", "8.9", "12.0", "12.1"
+    arch: str                       # Canonical base arch: sm_86, sm_89, sm_120, sm_121
+    family: str                     # Ampere, Ada Lovelace, Blackwell, Blackwell (GB10)
+    compute_capability: str         # "8.6", "8.9", "12.0", "12.1"
+    compute_major: int
+    compute_minor: int
     supports_arch_accel_suffix: bool
     warp_size: int
-    sm_subpartitions: int          # Warp schedulers / register file sub-partitions per SM
+    sm_subpartitions: int           # Warp schedulers / register file sub-partitions per SM
     regs_per_sm: int
     max_regs_per_block: int
     max_regs_per_thread: int
-    reg_alloc_unit_per_warp: int   # Register allocation granularity per warp (32-bit regs)
-    warp_alloc_granularity: int    # Warps allocated per SM step (matches sub-partitions)
+    reg_alloc_unit_per_warp: int    # Register allocation granularity per warp (32-bit regs)
+    warp_alloc_granularity: int     # Warps allocated per SM step (matches sub-partitions)
     max_warps_per_sm: int
     max_threads_per_sm: int
     max_blocks_per_sm: int
     max_threads_per_block: int
-    smem_per_sm_bytes: int         # Max configurable SMEM per SM
-    max_smem_per_block_bytes: int  # Opt-in max SMEM per block (cudaFuncAttributeMaxDynamicSharedMemorySize)
-    default_static_smem_bytes: int # Default static SMEM limit without opt-in (48 KiB)
-    smem_alloc_unit_bytes: int     # Shared memory allocation granularity per CTA (128 B)
-    l1_smem_unified_bytes: int     # Total L1 + SMEM SRAM per SM
+    smem_per_sm_bytes: int          # Max configurable SMEM per SM (100 KiB = 102400 B)
+    reserved_smem_per_block_bytes: int  # Runtime reserved SMEM per CTA (1024 B on sm_86/89/120/121)
+    max_smem_per_block_bytes: int   # Opt-in max user SMEM per block (99 KiB = 101376 B)
+    default_static_smem_bytes: int  # Default static SMEM limit without opt-in (48 KiB = 49152 B)
+    smem_alloc_unit_bytes: int      # Shared memory allocation granularity per CTA (128 B)
+    cubin_shared_includes_reserved: bool  # True on sm_120*/sm_121* (cuobjdump SHARED includes 1024 B)
+    l1_smem_unified_bytes: int      # Total L1 + SMEM SRAM per SM (128 KiB)
     max_barriers_per_block: int
+    barriers_limit_occupancy: bool  # True for computeMajor >= 9 per cuda_occupancy.h:1840
+    barriers_per_sm: int            # Available barriers/SM per cuda_occupancy.h:1652 (ctaLimitBlocks on CC 12.x)
     has_cp_async: bool
     has_tma: bool
     has_pdl: bool
@@ -57,6 +63,7 @@ class ArchSpec:
     has_native_nvfp4_mma: bool
     has_wgmma: bool
     has_tcgen05_tmem: bool
+    arch_source: str                # Verified CUDA header/occupancy reference provenance
     isa_notes: tuple[str, ...]
 
     def to_dict(self) -> dict[str, Any]:
@@ -69,24 +76,39 @@ class ArchSpec:
 class ChipProfile:
     chip_id: str
     display_name: str
-    arch: str                      # sm_86, sm_89, sm_120, sm_121
-    recommended_compile_arch: str  # sm_86, sm_89, sm_120a, sm_121a
+    arch: str                       # sm_86, sm_89, sm_120, sm_121
+    recommended_compile_arch: str   # sm_86, sm_89, sm_120a, sm_121a
+    sku_edition: str                # Exact board edition/memory tier for disambiguation
     sm_count: int
     memory_gb: float
     memory_type: str
     unified_memory: bool
     peak_dram_bw_gbs: float
     l2_cache_mib: float
-    default_l2_flush_mib: int      # Strictly > 128 MiB AND strictly > l2_cache_mib
+    default_l2_flush_mib: int       # Strictly > 128 MiB AND strictly > l2_cache_mib
     fp16_tensor_tflops_dense: float | None
     fp8_tensor_tflops_dense: float | None
     nvfp4_tensor_tflops_dense: float | None
     tdp_watts: int | None
     source: str = "curated_reference"
+    spec_provenance: str = ""
+    provenance_date: str = "2026-04"
+    datasheet_estimate_fields: tuple[str, ...] = (
+        "sm_count",
+        "memory_gb",
+        "peak_dram_bw_gbs",
+        "l2_cache_mib",
+        "fp16_tensor_tflops_dense",
+        "fp8_tensor_tflops_dense",
+        "nvfp4_tensor_tflops_dense",
+        "tdp_watts",
+    )
     notes: str = ""
 
     def to_dict(self) -> dict[str, Any]:
-        return asdict(self)
+        d = asdict(self)
+        d["datasheet_estimate_fields"] = list(self.datasheet_estimate_fields)
+        return d
 
 
 ARCH_SPECS: dict[str, ArchSpec] = {
@@ -94,6 +116,8 @@ ARCH_SPECS: dict[str, ArchSpec] = {
         arch="sm_86",
         family="Ampere",
         compute_capability="8.6",
+        compute_major=8,
+        compute_minor=6,
         supports_arch_accel_suffix=False,
         warp_size=32,
         sm_subpartitions=4,
@@ -106,12 +130,16 @@ ARCH_SPECS: dict[str, ArchSpec] = {
         max_threads_per_sm=1536,
         max_blocks_per_sm=16,
         max_threads_per_block=1024,
-        smem_per_sm_bytes=102400,      # 100 KiB
-        max_smem_per_block_bytes=101376,  # 99 KiB opt-in
-        default_static_smem_bytes=49152,  # 48 KiB
+        smem_per_sm_bytes=102400,
+        reserved_smem_per_block_bytes=1024,
+        max_smem_per_block_bytes=101376,
+        default_static_smem_bytes=49152,
         smem_alloc_unit_bytes=128,
-        l1_smem_unified_bytes=131072,  # 128 KiB
+        cubin_shared_includes_reserved=False,
+        l1_smem_unified_bytes=131072,
         max_barriers_per_block=16,
+        barriers_limit_occupancy=False,
+        barriers_per_sm=16,
         has_cp_async=True,
         has_tma=False,
         has_pdl=False,
@@ -119,8 +147,9 @@ ARCH_SPECS: dict[str, ArchSpec] = {
         has_native_nvfp4_mma=False,
         has_wgmma=False,
         has_tcgen05_tmem=False,
+        arch_source="CUDA 13.1 cuda_occupancy.h & Nsight Compute occupancy table (CC 8.6)",
         isa_notes=(
-            "Ampere GA10x (sm_86): 48 warps/SM, 16 blocks/SM, 64K regs/SM (256-reg/warp gran, 4 SMSPs), 100 KiB SMEM/SM (99 KiB/block opt-in).",
+            "Ampere GA10x (sm_86): 48 warps/SM, 16 blocks/SM, 64K regs/SM (256-reg/warp gran, 4 SMSPs), 100 KiB SMEM/SM (1024 B runtime reservation/CTA; 99 KiB opt-in user SMEM/block).",
             "Tensor Core: warp-level mma.sync (FP16/BF16/TF32/INT8/INT4). No native FP8 or NVFP4 Tensor Core MMA; dequantize to FP16/BF16 in registers.",
             "Async copy: cp.async (LDGSTS) supported; no TMA (cp.async.bulk), no PDL (griddepcontrol), no wgmma, no tcgen05/TMEM.",
         ),
@@ -129,6 +158,8 @@ ARCH_SPECS: dict[str, ArchSpec] = {
         arch="sm_89",
         family="Ada Lovelace",
         compute_capability="8.9",
+        compute_major=8,
+        compute_minor=9,
         supports_arch_accel_suffix=False,
         warp_size=32,
         sm_subpartitions=4,
@@ -141,12 +172,16 @@ ARCH_SPECS: dict[str, ArchSpec] = {
         max_threads_per_sm=1536,
         max_blocks_per_sm=24,
         max_threads_per_block=1024,
-        smem_per_sm_bytes=102400,      # 100 KiB
-        max_smem_per_block_bytes=101376,  # 99 KiB opt-in
-        default_static_smem_bytes=49152,  # 48 KiB
+        smem_per_sm_bytes=102400,
+        reserved_smem_per_block_bytes=1024,
+        max_smem_per_block_bytes=101376,
+        default_static_smem_bytes=49152,
         smem_alloc_unit_bytes=128,
-        l1_smem_unified_bytes=131072,  # 128 KiB
+        cubin_shared_includes_reserved=False,
+        l1_smem_unified_bytes=131072,
         max_barriers_per_block=16,
+        barriers_limit_occupancy=False,
+        barriers_per_sm=24,
         has_cp_async=True,
         has_tma=False,
         has_pdl=False,
@@ -154,8 +189,9 @@ ARCH_SPECS: dict[str, ArchSpec] = {
         has_native_nvfp4_mma=False,
         has_wgmma=False,
         has_tcgen05_tmem=False,
+        arch_source="CUDA 13.1 cuda_occupancy.h & Nsight Compute occupancy table (CC 8.9)",
         isa_notes=(
-            "Ada Lovelace (sm_89): 48 warps/SM, 24 blocks/SM, 64K regs/SM, 100 KiB SMEM/SM (99 KiB/block opt-in), large L2 caches (up to 96 MiB).",
+            "Ada Lovelace (sm_89): 48 warps/SM, 24 blocks/SM, 64K regs/SM, 100 KiB SMEM/SM (1024 B runtime reservation/CTA; 99 KiB opt-in user SMEM/block), large L2 caches (up to 96 MiB).",
             "Native FP8 (e4m3/e5m2) Tensor Core MMA via mma.sync.aligned.m16n8k32 (QMMA). No native NVFP4 block-scaled MMA.",
             "Async copy: cp.async (LDGSTS) supported; no TMA (cp.async.bulk), no PDL (griddepcontrol), no wgmma, no tcgen05/TMEM.",
         ),
@@ -164,6 +200,8 @@ ARCH_SPECS: dict[str, ArchSpec] = {
         arch="sm_120",
         family="Blackwell",
         compute_capability="12.0",
+        compute_major=12,
+        compute_minor=0,
         supports_arch_accel_suffix=True,
         warp_size=32,
         sm_subpartitions=4,
@@ -176,12 +214,16 @@ ARCH_SPECS: dict[str, ArchSpec] = {
         max_threads_per_sm=1536,
         max_blocks_per_sm=24,
         max_threads_per_block=1024,
-        smem_per_sm_bytes=102400,      # 100 KiB
-        max_smem_per_block_bytes=101376,  # 99 KiB opt-in (1 KiB system reserved)
-        default_static_smem_bytes=49152,  # 48 KiB
+        smem_per_sm_bytes=102400,
+        reserved_smem_per_block_bytes=1024,
+        max_smem_per_block_bytes=101376,
+        default_static_smem_bytes=49152,
         smem_alloc_unit_bytes=128,
-        l1_smem_unified_bytes=131072,  # 128 KiB
+        cubin_shared_includes_reserved=True,
+        l1_smem_unified_bytes=131072,
         max_barriers_per_block=16,
+        barriers_limit_occupancy=True,
+        barriers_per_sm=24,
         has_cp_async=True,
         has_tma=True,
         has_pdl=True,
@@ -189,16 +231,19 @@ ARCH_SPECS: dict[str, ArchSpec] = {
         has_native_nvfp4_mma=True,
         has_wgmma=False,
         has_tcgen05_tmem=False,
+        arch_source="CUDA 13.1 cuda_occupancy.h & Nsight Compute occupancy table (CC 12.0)",
         isa_notes=(
-            "Blackwell workstation/consumer (sm_120/sm_120a): 48 warps/SM, 24 blocks/SM, 64K regs/SM, 100 KiB SMEM/SM (99 KiB/block opt-in).",
-            "Native FP8 (e4m3/e5m2) mma.sync k32 AND native NVFP4 (e2m1 block-scaled) mma.sync k64; architecture-accelerated block-scaled FP4/TMA PTX requires sm_120a.",
-            "Supports TMA (cp.async.bulk) and PDL (griddepcontrol). Does NOT have Hopper wgmma or datacenter Blackwell (sm_100) tcgen05/TMEM.",
+            "Blackwell workstation/consumer (sm_120/sm_120a): 48 warps/SM, 24 blocks/SM, 24 barriers/SM (barrier count limits active CTAs on CC >= 9), 64K regs/SM, 100 KiB SMEM/SM (1024 B runtime reservation/CTA; 99 KiB opt-in user SMEM/block).",
+            "Native FP8 (e4m3/e5m2) mma.sync k32 assembles on base sm_120 and sm_120a; block-scaled NVFP4 (mma.sync.aligned.m16n8k64 kind::mxf4nvf4) requires sm_120a.",
+            "Basic 1D TMA (cp.async.bulk.tensor) assembles on base sm_120 and sm_120a; PDL (griddepcontrol) supported. Does NOT have Hopper wgmma or datacenter Blackwell (sm_100) tcgen05/TMEM.",
         ),
     ),
     "sm_121": ArchSpec(
         arch="sm_121",
         family="Blackwell (GB10)",
         compute_capability="12.1",
+        compute_major=12,
+        compute_minor=1,
         supports_arch_accel_suffix=True,
         warp_size=32,
         sm_subpartitions=4,
@@ -211,12 +256,16 @@ ARCH_SPECS: dict[str, ArchSpec] = {
         max_threads_per_sm=1536,
         max_blocks_per_sm=24,
         max_threads_per_block=1024,
-        smem_per_sm_bytes=102400,      # 100 KiB
-        max_smem_per_block_bytes=101376,  # 99 KiB opt-in
-        default_static_smem_bytes=49152,  # 48 KiB
+        smem_per_sm_bytes=102400,
+        reserved_smem_per_block_bytes=1024,
+        max_smem_per_block_bytes=101376,
+        default_static_smem_bytes=49152,
         smem_alloc_unit_bytes=128,
-        l1_smem_unified_bytes=131072,  # 128 KiB
+        cubin_shared_includes_reserved=True,
+        l1_smem_unified_bytes=131072,
         max_barriers_per_block=16,
+        barriers_limit_occupancy=True,
+        barriers_per_sm=24,
         has_cp_async=True,
         has_tma=True,
         has_pdl=True,
@@ -224,22 +273,23 @@ ARCH_SPECS: dict[str, ArchSpec] = {
         has_native_nvfp4_mma=True,
         has_wgmma=False,
         has_tcgen05_tmem=False,
+        arch_source="CUDA 13.1 cuda_occupancy.h & Nsight Compute occupancy table (CC 12.1)",
         isa_notes=(
-            "Blackwell GB10 (sm_121/sm_121a): 48 warps/SM, 24 blocks/SM, 64K regs/SM, 99 KiB/block SMEM; unified LPDDR5X (~273 GB/s) makes decode aggressively bandwidth-bound.",
-            "Native FP8 (e4m3/e5m2) mma.sync k32 AND native NVFP4 (e2m1 block-scaled) mma.sync k64; architecture-accelerated block-scaled FP4/TMA PTX requires sm_121a.",
-            "Supports TMA (cp.async.bulk) and PDL (griddepcontrol). Does NOT have Hopper wgmma or datacenter Blackwell (sm_100) tcgen05/TMEM.",
+            "Blackwell GB10 (sm_121/sm_121a): 48 warps/SM, 24 blocks/SM, 24 barriers/SM, 64K regs/SM, 99 KiB opt-in user SMEM/block (+1024 B reserved); unified LPDDR5X (~273 GB/s) makes decode bandwidth-bound.",
+            "Native FP8 (e4m3/e5m2) mma.sync k32 assembles on base sm_121 and sm_121a; block-scaled NVFP4 (mma.sync.aligned.m16n8k64 kind::mxf4nvf4) requires sm_121a.",
+            "Basic 1D TMA (cp.async.bulk.tensor) assembles on base sm_121 and sm_121a; PDL (griddepcontrol) supported. Does NOT have Hopper wgmma or datacenter Blackwell (sm_100) tcgen05/TMEM.",
         ),
     ),
 }
 
 
 CHIP_PROFILES: dict[str, ChipProfile] = {
-    # sm_86 — Ampere consumer/workstation
     "rtx_3090": ChipProfile(
         chip_id="rtx_3090",
         display_name="NVIDIA GeForce RTX 3090",
         arch="sm_86",
         recommended_compile_arch="sm_86",
+        sku_edition="Founders / Reference 24 GB GDDR6X (GA102-300)",
         sm_count=82,
         memory_gb=24.0,
         memory_type="GDDR6X",
@@ -251,13 +301,15 @@ CHIP_PROFILES: dict[str, ChipProfile] = {
         fp8_tensor_tflops_dense=None,
         nvfp4_tensor_tflops_dense=None,
         tdp_watts=350,
-        notes="GA102 consumer flagship; 6 MiB L2, no native FP8/NVFP4.",
+        spec_provenance="NVIDIA Ampere GA102 Architecture Whitepaper v2.1 (boost clock dense FP16-accum-FP16 TFLOP/s; confirm live SM/L2 via --live)",
+        notes="GA102 24 GB; 6 MiB L2, no native FP8/NVFP4.",
     ),
     "rtx_3080": ChipProfile(
         chip_id="rtx_3080",
         display_name="NVIDIA GeForce RTX 3080 (10 GB)",
         arch="sm_86",
         recommended_compile_arch="sm_86",
+        sku_edition="Reference 10 GB GDDR6X (GA102-200)",
         sm_count=68,
         memory_gb=10.0,
         memory_type="GDDR6X",
@@ -269,14 +321,15 @@ CHIP_PROFILES: dict[str, ChipProfile] = {
         fp8_tensor_tflops_dense=None,
         nvfp4_tensor_tflops_dense=None,
         tdp_watts=320,
+        spec_provenance="NVIDIA Ampere GA102 Architecture Whitepaper v2.1 (10 GB edition; confirm live SM/L2 via --live)",
         notes="GA102 10 GB; 5 MiB L2, no native FP8/NVFP4.",
     ),
-    # sm_89 — Ada Lovelace
     "rtx_4090": ChipProfile(
         chip_id="rtx_4090",
         display_name="NVIDIA GeForce RTX 4090",
         arch="sm_89",
         recommended_compile_arch="sm_89",
+        sku_edition="Reference 24 GB GDDR6X (AD102-300)",
         sm_count=128,
         memory_gb=24.0,
         memory_type="GDDR6X",
@@ -288,13 +341,15 @@ CHIP_PROFILES: dict[str, ChipProfile] = {
         fp8_tensor_tflops_dense=660.6,
         nvfp4_tensor_tflops_dense=None,
         tdp_watts=450,
-        notes="AD102 consumer flagship; 72 MiB L2, native FP8 mma.sync k32.",
+        spec_provenance="NVIDIA Ada GPU Architecture Whitepaper v2.02 (boost clock dense FP16/FP8 TFLOP/s; confirm live SM/L2 via --live)",
+        notes="AD102 24 GB; 72 MiB L2, native FP8 mma.sync k32.",
     ),
     "rtx_4080": ChipProfile(
         chip_id="rtx_4080",
         display_name="NVIDIA GeForce RTX 4080",
         arch="sm_89",
         recommended_compile_arch="sm_89",
+        sku_edition="Reference 16 GB GDDR6X (AD103-300)",
         sm_count=76,
         memory_gb=16.0,
         memory_type="GDDR6X",
@@ -306,13 +361,15 @@ CHIP_PROFILES: dict[str, ChipProfile] = {
         fp8_tensor_tflops_dense=389.9,
         nvfp4_tensor_tflops_dense=None,
         tdp_watts=320,
-        notes="AD103; 64 MiB L2, native FP8 mma.sync k32.",
+        spec_provenance="NVIDIA Ada GPU Architecture Whitepaper v2.02 (16 GB non-SUPER; confirm live SM/L2 via --live)",
+        notes="AD103 16 GB; 64 MiB L2, native FP8 mma.sync k32.",
     ),
     "rtx_6000_ada": ChipProfile(
         chip_id="rtx_6000_ada",
         display_name="NVIDIA RTX 6000 Ada Generation",
         arch="sm_89",
         recommended_compile_arch="sm_89",
+        sku_edition="Workstation 48 GB GDDR6 ECC (AD102)",
         sm_count=142,
         memory_gb=48.0,
         memory_type="GDDR6 ECC",
@@ -324,14 +381,15 @@ CHIP_PROFILES: dict[str, ChipProfile] = {
         fp8_tensor_tflops_dense=728.5,
         nvfp4_tensor_tflops_dense=None,
         tdp_watts=300,
+        spec_provenance="NVIDIA RTX 6000 Ada Generation Datasheet (dense FP16/FP8 at boost clock; confirm live SM/L2 via --live)",
         notes="AD102 workstation; 96 MiB L2, 48 GB ECC, native FP8 mma.sync k32.",
     ),
-    # sm_120 / sm_120a — Blackwell consumer/workstation
     "rtx_5090": ChipProfile(
         chip_id="rtx_5090",
         display_name="NVIDIA GeForce RTX 5090",
         arch="sm_120",
         recommended_compile_arch="sm_120a",
+        sku_edition="Reference 32 GB GDDR7 (GB202-300)",
         sm_count=170,
         memory_gb=32.0,
         memory_type="GDDR7",
@@ -343,6 +401,7 @@ CHIP_PROFILES: dict[str, ChipProfile] = {
         fp8_tensor_tflops_dense=838.0,
         nvfp4_tensor_tflops_dense=1676.0,
         tdp_watts=575,
+        spec_provenance="NVIDIA RTX Blackwell GPU Architecture Whitepaper v1.01 (dense boost-clock estimates; confirm live SM/L2 via --live)",
         notes="GB202 consumer flagship; 170 SMs, 96 MiB L2, native FP8 k32 + NVFP4 k64 (sm_120a).",
     ),
     "rtx_pro_6000_blackwell": ChipProfile(
@@ -350,6 +409,7 @@ CHIP_PROFILES: dict[str, ChipProfile] = {
         display_name="NVIDIA RTX PRO 6000 Blackwell",
         arch="sm_120",
         recommended_compile_arch="sm_120a",
+        sku_edition="Workstation Edition 96 GB GDDR7 ECC (GB202)",
         sm_count=188,
         memory_gb=96.0,
         memory_type="GDDR7 ECC",
@@ -357,10 +417,11 @@ CHIP_PROFILES: dict[str, ChipProfile] = {
         peak_dram_bw_gbs=1792.0,
         l2_cache_mib=128.0,
         default_l2_flush_mib=256,
-        fp16_tensor_tflops_dense=504.0,
-        fp8_tensor_tflops_dense=1008.0,
-        nvfp4_tensor_tflops_dense=2016.0,
+        fp16_tensor_tflops_dense=None,
+        fp8_tensor_tflops_dense=None,
+        nvfp4_tensor_tflops_dense=None,
         tdp_watts=600,
+        spec_provenance="NVIDIA RTX PRO 6000 Blackwell Workstation Datasheet (board TFLOP/s left null pending live clock/spec verification; confirm SM/L2 via --live)",
         notes="GB202 workstation; 188 SMs, 128 MiB L2 (flush MUST exceed 128 MiB -> 256 MiB default), 96 GB ECC.",
     ),
     "rtx_pro_4500_blackwell": ChipProfile(
@@ -368,6 +429,7 @@ CHIP_PROFILES: dict[str, ChipProfile] = {
         display_name="NVIDIA RTX PRO 4500 Blackwell",
         arch="sm_120",
         recommended_compile_arch="sm_120a",
+        sku_edition="Workstation Edition 32 GB GDDR7 ECC (GB203)",
         sm_count=82,
         memory_gb=32.0,
         memory_type="GDDR7 ECC",
@@ -375,10 +437,11 @@ CHIP_PROFILES: dict[str, ChipProfile] = {
         peak_dram_bw_gbs=896.0,
         l2_cache_mib=64.0,
         default_l2_flush_mib=160,
-        fp16_tensor_tflops_dense=210.0,
-        fp8_tensor_tflops_dense=420.0,
-        nvfp4_tensor_tflops_dense=840.0,
+        fp16_tensor_tflops_dense=None,
+        fp8_tensor_tflops_dense=None,
+        nvfp4_tensor_tflops_dense=None,
         tdp_watts=200,
+        spec_provenance="NVIDIA RTX PRO 4500 Blackwell Workstation Datasheet (board TFLOP/s left null pending live clock verification; confirm SM/L2 via --live)",
         notes="GB203 workstation; 82 SMs, 64 MiB L2, 32 GB ECC, native FP8 + NVFP4 (sm_120a).",
     ),
     "rtx_5060_ti": ChipProfile(
@@ -386,6 +449,7 @@ CHIP_PROFILES: dict[str, ChipProfile] = {
         display_name="NVIDIA GeForce RTX 5060 Ti (16 GB)",
         arch="sm_120",
         recommended_compile_arch="sm_120a",
+        sku_edition="Reference 16 GB GDDR7 (GB206)",
         sm_count=36,
         memory_gb=16.0,
         memory_type="GDDR7",
@@ -393,18 +457,19 @@ CHIP_PROFILES: dict[str, ChipProfile] = {
         peak_dram_bw_gbs=448.0,
         l2_cache_mib=32.0,
         default_l2_flush_mib=160,
-        fp16_tensor_tflops_dense=95.0,
-        fp8_tensor_tflops_dense=190.0,
-        nvfp4_tensor_tflops_dense=380.0,
+        fp16_tensor_tflops_dense=None,
+        fp8_tensor_tflops_dense=None,
+        nvfp4_tensor_tflops_dense=None,
         tdp_watts=180,
+        spec_provenance="NVIDIA GeForce RTX 5060 Ti 16 GB Datasheet (board TFLOP/s left null pending live clock verification; confirm SM/L2 via --live)",
         notes="GB206 16 GB; 36 SMs, 32 MiB L2, native FP8 + NVFP4 (sm_120a).",
     ),
-    # sm_121 / sm_121a — GB10 unified memory
     "gb10": ChipProfile(
         chip_id="gb10",
         display_name="NVIDIA GB10 (Blackwell Unified Memory)",
         arch="sm_121",
         recommended_compile_arch="sm_121a",
+        sku_edition="GB10 SoC 128 GB Unified LPDDR5X",
         sm_count=48,
         memory_gb=128.0,
         memory_type="Unified LPDDR5X",
@@ -412,51 +477,65 @@ CHIP_PROFILES: dict[str, ChipProfile] = {
         peak_dram_bw_gbs=273.0,
         l2_cache_mib=24.0,
         default_l2_flush_mib=160,
-        fp16_tensor_tflops_dense=125.0,
-        fp8_tensor_tflops_dense=250.0,
-        nvfp4_tensor_tflops_dense=500.0,
+        fp16_tensor_tflops_dense=None,
+        fp8_tensor_tflops_dense=None,
+        nvfp4_tensor_tflops_dense=None,
         tdp_watts=None,
+        spec_provenance="NVIDIA DGX Spark / GB10 Product Brief (~273 GB/s unified LPDDR5X; dense TFLOP/s & exact L2 require --live confirmation)",
         notes="GB10 SoC (sm_121/sm_121a); 48 SMs, 128 GB unified LPDDR5X (~273 GB/s shared with CPU). Byte-volume & cache reuse dominate.",
     ),
 }
 
+# Exact, unambiguous aliases only (NO substring fallback, NO silent sm_XX -> specific SKU mapping!)
 _CHIP_ALIASES: dict[str, str] = {
     "3090": "rtx_3090",
     "rtx3090": "rtx_3090",
+    "rtx 3090": "rtx_3090",
     "geforce rtx 3090": "rtx_3090",
+    "nvidia geforce rtx 3090": "rtx_3090",
     "3080": "rtx_3080",
     "rtx3080": "rtx_3080",
+    "rtx 3080": "rtx_3080",
     "geforce rtx 3080": "rtx_3080",
+    "nvidia geforce rtx 3080": "rtx_3080",
+    "nvidia geforce rtx 3080 (10 gb)": "rtx_3080",
     "4090": "rtx_4090",
     "rtx4090": "rtx_4090",
+    "rtx 4090": "rtx_4090",
     "geforce rtx 4090": "rtx_4090",
+    "nvidia geforce rtx 4090": "rtx_4090",
     "4080": "rtx_4080",
     "rtx4080": "rtx_4080",
+    "rtx 4080": "rtx_4080",
     "geforce rtx 4080": "rtx_4080",
+    "nvidia geforce rtx 4080": "rtx_4080",
     "6000 ada": "rtx_6000_ada",
     "rtx 6000 ada": "rtx_6000_ada",
     "rtx 6000 ada generation": "rtx_6000_ada",
+    "nvidia rtx 6000 ada generation": "rtx_6000_ada",
     "5090": "rtx_5090",
     "rtx5090": "rtx_5090",
+    "rtx 5090": "rtx_5090",
     "geforce rtx 5090": "rtx_5090",
+    "nvidia geforce rtx 5090": "rtx_5090",
     "pro 6000": "rtx_pro_6000_blackwell",
     "rtx pro 6000": "rtx_pro_6000_blackwell",
     "rtx pro 6000 blackwell": "rtx_pro_6000_blackwell",
+    "nvidia rtx pro 6000 blackwell": "rtx_pro_6000_blackwell",
     "pro 4500": "rtx_pro_4500_blackwell",
     "rtx pro 4500": "rtx_pro_4500_blackwell",
     "rtx pro 4500 blackwell": "rtx_pro_4500_blackwell",
+    "nvidia rtx pro 4500 blackwell": "rtx_pro_4500_blackwell",
     "5060 ti": "rtx_5060_ti",
     "5060ti": "rtx_5060_ti",
     "rtx5060ti": "rtx_5060_ti",
+    "rtx 5060 ti": "rtx_5060_ti",
     "geforce rtx 5060 ti": "rtx_5060_ti",
+    "nvidia geforce rtx 5060 ti": "rtx_5060_ti",
+    "nvidia geforce rtx 5060 ti (16 gb)": "rtx_5060_ti",
     "dgx spark": "gb10",
     "nvidia gb10": "gb10",
-    "sm_86": "rtx_3090",
-    "sm_89": "rtx_4090",
-    "sm_120": "rtx_5090",
-    "sm_120a": "rtx_5090",
-    "sm_121": "gb10",
-    "sm_121a": "gb10",
+    "nvidia gb10 (blackwell unified memory)": "gb10",
 }
 
 
@@ -485,8 +564,15 @@ def get_arch_spec(arch: str) -> ArchSpec:
 
 
 def resolve_chip_profile(name: str) -> ChipProfile:
-    """Resolve a curated GPU SKU or alias (or SM arch) to its curated ChipProfile."""
+    """Resolve an exact curated GPU SKU or exact alias (rejects ambiguous strings and bare sm_XX targets)."""
     raw = str(name or "").strip().lower()
+    if not raw:
+        raise ValueError("Empty chip profile name")
+    # Reject bare architecture strings explicitly so callers use --arch instead of guessing a SKU
+    if re.fullmatch(r"(?:sm_?|compute_?)\d{2,3}a?", raw):
+        raise ValueError(
+            f"{name!r} is an SM architecture, not a specific GPU SKU; pass --arch {raw} instead of --chip."
+        )
     if raw in CHIP_PROFILES:
         return CHIP_PROFILES[raw]
     norm_key = re.sub(r"[\s\-]+", "_", raw)
@@ -496,12 +582,8 @@ def resolve_chip_profile(name: str) -> ChipProfile:
     for key in (raw, clean_space, norm_key):
         if key in _CHIP_ALIASES:
             return CHIP_PROFILES[_CHIP_ALIASES[key]]
-    # Substring fallback on display names for nvidia-smi GPU product strings
-    for cid, prof in CHIP_PROFILES.items():
-        if prof.display_name.lower() in raw or raw in prof.display_name.lower():
-            return prof
     raise ValueError(
-        f"Unknown chip profile {name!r}; known curated profiles: {', '.join(sorted(CHIP_PROFILES))}"
+        f"Unknown or ambiguous chip profile {name!r}; exact curated SKUs: {', '.join(sorted(CHIP_PROFILES))}"
     )
 
 
@@ -513,7 +595,6 @@ def required_l2_flush_mib(
 ) -> int:
     """Compute minimum cold-L2 flush size strictly > 128 MiB AND strictly > device L2 cache."""
     l2_mib = device_l2_mib if device_l2_mib is not None else (chip.l2_cache_mib if chip else 128.0)
-    # Strictly greater than 128 MiB and strictly greater than L2 (at least 1.25x L2 or L2 + 32 MiB)
     floor_mib = max(129, int(math.ceil(l2_mib)) + 1, int(math.ceil(l2_mib * 1.25)))
     if requested_mib is not None:
         return int(requested_mib)
@@ -522,40 +603,56 @@ def required_l2_flush_mib(
     return max(160, floor_mib)
 
 
-# --------------------------------------------------------------------------- Exact Occupancy & Cliff Math
+# --------------------------------------------------------------------------- Exact `cuda_occupancy.h` Math
 
 def _blocks_by_registers(spec: ArchSpec, registers: int, warps_per_block: int) -> int:
     if registers <= 0:
         return spec.max_blocks_per_sm
     if registers > spec.max_regs_per_thread:
         return 0
-    # Register allocation granularity per warp: ceil(regs * warp_size / 256) * 256
     unit = spec.reg_alloc_unit_per_warp
     regs_per_warp = ((int(registers) * spec.warp_size + unit - 1) // unit) * unit
     if regs_per_warp * warps_per_block > spec.max_regs_per_block:
         return 0
-    # Hardware register file is partitioned across sm_subpartitions (4 SMSPs).
-    # Warps cannot span sub-partitions, so max warps/SM = 4 * floor((regs_per_sm/4) / regs_per_warp).
     regs_per_subp = spec.regs_per_sm // spec.sm_subpartitions
     warps_per_subp = regs_per_subp // regs_per_warp
     max_warps_from_regs = warps_per_subp * spec.sm_subpartitions
     return max_warps_from_regs // warps_per_block
 
 
-def _align_smem(spec: ArchSpec, total_smem_bytes: int) -> int:
-    if total_smem_bytes <= 0:
-        return 0
+def _allocated_smem_per_block(spec: ArchSpec, static_smem_bytes: int, dynamic_smem_bytes: int) -> int:
+    """Match cuda_occupancy.h:1414-1416: roundUp(static + reserved + dynamic, 128)."""
+    total_with_reserved = int(static_smem_bytes) + spec.reserved_smem_per_block_bytes + int(dynamic_smem_bytes)
     unit = spec.smem_alloc_unit_bytes
-    return ((int(total_smem_bytes) + unit - 1) // unit) * unit
+    return ((total_with_reserved + unit - 1) // unit) * unit
 
 
-def _blocks_by_smem(spec: ArchSpec, total_smem_bytes: int) -> int:
-    if total_smem_bytes <= 0:
-        return spec.max_blocks_per_sm
-    if total_smem_bytes > spec.max_smem_per_block_bytes:
+def _blocks_by_smem(
+    spec: ArchSpec,
+    static_smem_bytes: int,
+    dynamic_smem_bytes: int,
+    *,
+    allow_opt_in: bool = True,
+) -> tuple[int, int, bool, bool]:
+    """Return `(blocks_by_smem, allocated_smem_per_block, static_exceeded, total_exceeded)`."""
+    static_exceeded = int(static_smem_bytes) > spec.default_static_smem_bytes
+    max_user_smem = spec.max_smem_per_block_bytes if allow_opt_in else spec.default_static_smem_bytes
+    user_total = int(static_smem_bytes) + int(dynamic_smem_bytes)
+    alloc = _allocated_smem_per_block(spec, static_smem_bytes, dynamic_smem_bytes)
+    total_exceeded = (user_total > max_user_smem) or (alloc > spec.smem_per_sm_bytes)
+    if static_exceeded or total_exceeded:
+        return 0, alloc, static_exceeded, total_exceeded
+    return spec.smem_per_sm_bytes // alloc, alloc, False, False
+
+
+def _blocks_by_barriers(spec: ArchSpec, barriers: int) -> int:
+    """Match cuda_occupancy.h:1652-1663 & 1840: barrier-limited CTAs/SM for CC >= 9."""
+    b = max(0, int(barriers))
+    if b > spec.max_barriers_per_block:
         return 0
-    aligned = _align_smem(spec, total_smem_bytes)
-    return spec.smem_per_sm_bytes // aligned
+    if spec.barriers_limit_occupancy and b > 0:
+        return spec.barriers_per_sm // b
+    return spec.max_blocks_per_sm
 
 
 def compute_occupancy(
@@ -565,19 +662,25 @@ def compute_occupancy(
     smem_bytes: int = 0,
     block_threads: int = 256,
     dynamic_smem_bytes: int = 0,
+    barriers: int = 0,
+    allow_opt_in_smem: bool = True,
 ) -> dict[str, Any]:
-    """Compute exact theoretical occupancy and exact next register & SMEM byte cliffs.
+    """Compute exact `cuda_occupancy.h`-aligned theoretical occupancy and exact register/SMEM cliffs.
 
-    Accounts for warp register allocation granularity (256 regs/warp across 4 SMSPs),
-    SMEM allocation granularity (128 B), max blocks/SM, max warps/SM, and other
-    simultaneously binding constraints.
+    Accounts for:
+      - Warp register allocation granularity (256 regs/warp across 4 SMSPs) & max_regs_per_block
+      - Runtime SMEM reservation (1024 B/CTA) + 128 B allocation granularity + 48 KiB static vs 99 KiB opt-in limits
+      - Block barrier occupancy cap on CC >= 9 (`sm_120`/`sm_121`: 24 barriers/SM)
+      - Max warps/SM (48) & max blocks/SM (16 on sm_86, 24 on sm_89/120/121)
+      - Strict `valid_launch` (requires active_blocks_per_sm >= 1 and all resource bounds satisfied)
     """
     spec = get_arch_spec(arch)
     regs = max(0, int(registers))
     static_smem = max(0, int(smem_bytes))
     dyn_smem = max(0, int(dynamic_smem_bytes))
-    total_smem = static_smem + dyn_smem
+    user_smem = static_smem + dyn_smem
     threads = max(1, int(block_threads))
+    n_barriers = max(0, int(barriers))
 
     if threads > spec.max_threads_per_block:
         return {
@@ -594,10 +697,13 @@ def compute_occupancy(
     warps_per_block = (threads + spec.warp_size - 1) // spec.warp_size
     blocks_by_warps = spec.max_warps_per_sm // warps_per_block
     blocks_by_regs = _blocks_by_registers(spec, regs, warps_per_block)
-    blocks_by_smem = _blocks_by_smem(spec, total_smem)
+    blocks_by_smem, allocated_smem, static_smem_exceeded, smem_exceeded = _blocks_by_smem(
+        spec, static_smem, dyn_smem, allow_opt_in=allow_opt_in_smem
+    )
+    blocks_by_barriers = _blocks_by_barriers(spec, n_barriers)
     blocks_by_max = spec.max_blocks_per_sm
 
-    active_blocks = max(0, min(blocks_by_max, blocks_by_warps, blocks_by_regs, blocks_by_smem))
+    active_blocks = max(0, min(blocks_by_max, blocks_by_warps, blocks_by_regs, blocks_by_smem, blocks_by_barriers))
     active_warps = active_blocks * warps_per_block
     occ_pct = round(100.0 * active_warps / float(spec.max_warps_per_sm), 2)
 
@@ -605,19 +711,46 @@ def compute_occupancy(
         "registers": blocks_by_regs,
         "smem": blocks_by_smem,
         "warps": blocks_by_warps,
+        "barriers": blocks_by_barriers,
         "max_blocks": blocks_by_max,
     }
     limiting_factors = [k for k, v in limits.items() if v == active_blocks]
 
-    # Effective allocated register & SMEM footprints after hardware granularity rounding
     unit_r = spec.reg_alloc_unit_per_warp
     regs_per_warp_alloc = ((regs * spec.warp_size + unit_r - 1) // unit_r) * unit_r if regs > 0 else 0
     effective_regs_per_thread = regs_per_warp_alloc // spec.warp_size if regs > 0 else 0
-    aligned_smem = _align_smem(spec, total_smem)
 
-    # Exact next register cliff (upward occupancy cliff: fewest regs to save to increase blocks_by_regs)
-    next_reg_cliff: dict[str, Any]
-    max_possible_blocks_without_regs = min(blocks_by_max, blocks_by_warps, blocks_by_smem)
+    invalid_reasons: list[str] = []
+    if regs > spec.max_regs_per_thread:
+        invalid_reasons.append(f"registers={regs} > max_regs_per_thread={spec.max_regs_per_thread}")
+    if regs_per_warp_alloc * warps_per_block > spec.max_regs_per_block:
+        invalid_reasons.append(
+            f"regs_per_block={regs_per_warp_alloc * warps_per_block} > max_regs_per_block={spec.max_regs_per_block}"
+        )
+    if static_smem_exceeded:
+        invalid_reasons.append(
+            f"static_smem_bytes={static_smem} > default_static_smem_bytes={spec.default_static_smem_bytes}"
+        )
+    if smem_exceeded:
+        invalid_reasons.append(
+            f"user_smem_bytes={user_smem} (allocated={allocated_smem}B incl. {spec.reserved_smem_per_block_bytes}B reserved) "
+            f"exceeds per-block limit"
+        )
+    if n_barriers > spec.max_barriers_per_block:
+        invalid_reasons.append(f"barriers={n_barriers} > max_barriers_per_block={spec.max_barriers_per_block}")
+    if active_blocks == 0 and not invalid_reasons:
+        invalid_reasons.append("active_blocks_per_sm == 0")
+
+    valid_launch = len(invalid_reasons) == 0 and active_blocks > 0
+
+    # Exact next register cliff (fewest regs to save to increase blocks_by_regs)
+    other_caps_no_regs = {
+        "smem": blocks_by_smem,
+        "warps": blocks_by_warps,
+        "barriers": blocks_by_barriers,
+        "max_blocks": blocks_by_max,
+    }
+    max_possible_without_regs = min(other_caps_no_regs.values())
     if regs > 0:
         found_r: int | None = None
         for r in range(min(regs - 1, spec.max_regs_per_thread), 0, -1):
@@ -626,11 +759,8 @@ def compute_occupancy(
                 break
         if found_r is not None:
             new_b_regs = _blocks_by_registers(spec, found_r, warps_per_block)
-            new_active = min(max_possible_blocks_without_regs, new_b_regs)
-            other_blockers = [
-                k for k, v in (("smem", blocks_by_smem), ("warps", blocks_by_warps), ("max_blocks", blocks_by_max))
-                if v < new_b_regs and v <= active_blocks
-            ]
+            new_active = min(max_possible_without_regs, new_b_regs)
+            other_blockers = [k for k, v in other_caps_no_regs.items() if v < new_b_regs and v <= active_blocks]
             next_reg_cliff = {
                 "target_registers": found_r,
                 "registers_to_save": regs - found_r,
@@ -656,7 +786,6 @@ def compute_occupancy(
                 "other_constraints_blocking": [k for k in limiting_factors if k != "registers"],
                 "note": "Registers are already at or below the highest-occupancy register tier.",
             }
-        # Downward register cliff (max regs before losing a register-limited block)
         drop_r: int | None = None
         for r in range(regs + 1, spec.max_regs_per_thread + 1):
             if _blocks_by_registers(spec, r, warps_per_block) < blocks_by_regs:
@@ -677,47 +806,40 @@ def compute_occupancy(
         drop_r = None
         reg_headroom = None
 
-    # Exact next SMEM byte cliff (upward occupancy cliff: largest SMEM <= total_smem that gains +1 block)
-    max_possible_blocks_without_smem = min(blocks_by_max, blocks_by_warps, blocks_by_regs)
-    next_smem_cliff: dict[str, Any]
-    if total_smem > 0:
-        target_b = blocks_by_smem + 1
-        if target_b <= spec.max_blocks_per_sm:
-            # Largest 128-byte-aligned size that fits target_b blocks in smem_per_sm_bytes and <= max_smem_per_block_bytes
-            raw_max = min(spec.smem_per_sm_bytes // target_b, spec.max_smem_per_block_bytes)
-            target_smem = (raw_max // spec.smem_alloc_unit_bytes) * spec.smem_alloc_unit_bytes
-            if target_smem < total_smem and target_smem >= 0:
-                new_b_smem = _blocks_by_smem(spec, target_smem)
-                new_active = min(max_possible_blocks_without_smem, new_b_smem)
-                other_blockers = [
-                    k for k, v in (("registers", blocks_by_regs), ("warps", blocks_by_warps), ("max_blocks", blocks_by_max))
-                    if v < new_b_smem and v <= active_blocks
-                ]
-                next_smem_cliff = {
-                    "target_smem_bytes": target_smem,
-                    "bytes_to_save": total_smem - target_smem,
-                    "blocks_by_smem_after": new_b_smem,
-                    "net_active_blocks_after": new_active,
-                    "net_occupancy_after_pct": round(100.0 * (new_active * warps_per_block) / float(spec.max_warps_per_sm), 2),
-                    "occupancy_gain_pct": round(100.0 * ((new_active - active_blocks) * warps_per_block) / float(spec.max_warps_per_sm), 2),
-                    "other_constraints_blocking": other_blockers,
-                    "note": (
-                        f"Cutting SMEM {total_smem}B->{target_smem}B (-{total_smem - target_smem}B, 128B gran) raises smem-limited blocks {blocks_by_smem}->{new_b_smem}"
-                        + (f", BUT net occupancy is capped at {new_active} blocks/SM by {', '.join(other_blockers)}."
-                           if other_blockers else f", raising occupancy {occ_pct}%->{round(100.0 * new_active * warps_per_block / spec.max_warps_per_sm, 2)}%.")
-                    ),
-                }
-            else:
-                next_smem_cliff = {
-                    "target_smem_bytes": None,
-                    "bytes_to_save": 0,
-                    "blocks_by_smem_after": blocks_by_smem,
-                    "net_active_blocks_after": active_blocks,
-                    "net_occupancy_after_pct": occ_pct,
-                    "occupancy_gain_pct": 0.0,
-                    "other_constraints_blocking": [k for k in limiting_factors if k != "smem"],
-                    "note": "SMEM already supports max_blocks_per_sm.",
-                }
+    # Exact next user SMEM byte cliff (accounting for 1024 B runtime reservation + 128 B alignment!)
+    other_caps_no_smem = {
+        "registers": blocks_by_regs,
+        "warps": blocks_by_warps,
+        "barriers": blocks_by_barriers,
+        "max_blocks": blocks_by_max,
+    }
+    max_possible_without_smem = min(other_caps_no_smem.values())
+    target_b = blocks_by_smem + 1
+    if user_smem > 0 and target_b <= spec.max_blocks_per_sm:
+        max_alloc_for_target = (spec.smem_per_sm_bytes // target_b // spec.smem_alloc_unit_bytes) * spec.smem_alloc_unit_bytes
+        max_user_for_target = min(
+            max_alloc_for_target - spec.reserved_smem_per_block_bytes,
+            spec.max_smem_per_block_bytes if allow_opt_in_smem else spec.default_static_smem_bytes,
+        )
+        if max_user_for_target >= 0 and max_user_for_target < user_smem:
+            new_b_smem, _, _, _ = _blocks_by_smem(spec, 0, max_user_for_target, allow_opt_in=allow_opt_in_smem)
+            new_active = min(max_possible_without_smem, new_b_smem)
+            other_blockers = [k for k, v in other_caps_no_smem.items() if v < new_b_smem and v <= active_blocks]
+            next_smem_cliff = {
+                "target_smem_bytes": max_user_for_target,
+                "bytes_to_save": user_smem - max_user_for_target,
+                "blocks_by_smem_after": new_b_smem,
+                "net_active_blocks_after": new_active,
+                "net_occupancy_after_pct": round(100.0 * (new_active * warps_per_block) / float(spec.max_warps_per_sm), 2),
+                "occupancy_gain_pct": round(100.0 * ((new_active - active_blocks) * warps_per_block) / float(spec.max_warps_per_sm), 2),
+                "other_constraints_blocking": other_blockers,
+                "note": (
+                    f"Cutting user SMEM {user_smem}B->{max_user_for_target}B (-{user_smem - max_user_for_target}B, "
+                    f"incl. {spec.reserved_smem_per_block_bytes}B reserved & 128B gran) raises smem-limited blocks {blocks_by_smem}->{new_b_smem}"
+                    + (f", BUT net occupancy is capped at {new_active} blocks/SM by {', '.join(other_blockers)}."
+                       if other_blockers else f", raising occupancy {occ_pct}%->{round(100.0 * new_active * warps_per_block / spec.max_warps_per_sm, 2)}%.")
+                ),
+            }
         else:
             next_smem_cliff = {
                 "target_smem_bytes": None,
@@ -729,19 +851,7 @@ def compute_occupancy(
                 "other_constraints_blocking": [k for k in limiting_factors if k != "smem"],
                 "note": "SMEM already supports max_blocks_per_sm.",
             }
-        # Downward SMEM cliff (max SMEM bytes before dropping below current blocks_by_smem)
-        if blocks_by_smem > 0:
-            max_stay = min(
-                (spec.smem_per_sm_bytes // blocks_by_smem // spec.smem_alloc_unit_bytes) * spec.smem_alloc_unit_bytes,
-                spec.max_smem_per_block_bytes,
-            )
-            smem_headroom_before_drop = max(0, max_stay - total_smem)
-            smem_drop_at_bytes = max_stay + 1
-        else:
-            smem_headroom_before_drop = 0
-            smem_drop_at_bytes = total_smem
     else:
-        max_for_max_blocks = (spec.smem_per_sm_bytes // spec.max_blocks_per_sm // spec.smem_alloc_unit_bytes) * spec.smem_alloc_unit_bytes
         next_smem_cliff = {
             "target_smem_bytes": None,
             "bytes_to_save": 0,
@@ -750,15 +860,28 @@ def compute_occupancy(
             "net_occupancy_after_pct": occ_pct,
             "occupancy_gain_pct": 0.0,
             "other_constraints_blocking": [k for k in limiting_factors if k != "smem"],
-            "note": "0 B SMEM used; not SMEM-limited.",
+            "note": "0 B user SMEM or already at max_blocks_per_sm.",
         }
-        smem_headroom_before_drop = max_for_max_blocks
-        smem_drop_at_bytes = max_for_max_blocks + 1
+
+    # Downward SMEM cliff (exact max user SMEM bytes before dropping below current blocks_by_smem)
+    if blocks_by_smem > 0:
+        eff_blocks = min(blocks_by_smem, spec.max_blocks_per_sm)
+        max_alloc_stay = (spec.smem_per_sm_bytes // eff_blocks // spec.smem_alloc_unit_bytes) * spec.smem_alloc_unit_bytes
+        max_user_stay = min(
+            max_alloc_stay - spec.reserved_smem_per_block_bytes,
+            spec.max_smem_per_block_bytes if allow_opt_in_smem else spec.default_static_smem_bytes,
+        )
+        smem_headroom = max(0, max_user_stay - user_smem)
+        smem_drop_at = max_user_stay + 1
+    else:
+        smem_headroom = 0
+        smem_drop_at = user_smem
 
     return {
         "arch": normalize_arch(arch),
         "base_arch": spec.arch,
-        "valid_launch": total_smem <= spec.max_smem_per_block_bytes and regs <= spec.max_regs_per_thread,
+        "valid_launch": valid_launch,
+        "invalid_reasons": invalid_reasons,
         "block_threads": threads,
         "warps_per_block": warps_per_block,
         "registers_per_thread": regs,
@@ -768,14 +891,20 @@ def compute_occupancy(
         "sm_subpartitions": spec.sm_subpartitions,
         "static_smem_bytes": static_smem,
         "dynamic_smem_bytes": dyn_smem,
-        "total_smem_bytes": total_smem,
-        "aligned_smem_bytes": aligned_smem,
+        "total_smem_bytes": user_smem,
+        "reserved_smem_per_block_bytes": spec.reserved_smem_per_block_bytes,
+        "allocated_smem_per_block_bytes": allocated_smem,
+        "aligned_smem_bytes": allocated_smem,
         "smem_alloc_unit_bytes": spec.smem_alloc_unit_bytes,
-        "smem_requires_opt_in": total_smem > spec.default_static_smem_bytes,
-        "smem_exceeds_limit": total_smem > spec.max_smem_per_block_bytes,
+        "smem_requires_opt_in": user_smem > spec.default_static_smem_bytes,
+        "static_smem_exceeds_default": static_smem_exceeded,
+        "smem_exceeds_limit": smem_exceeded or static_smem_exceeded,
+        "barriers": n_barriers,
+        "barriers_limit_occupancy": spec.barriers_limit_occupancy,
         "blocks_by_warps": blocks_by_warps,
         "blocks_by_regs": blocks_by_regs,
         "blocks_by_smem": blocks_by_smem,
+        "blocks_by_barriers": blocks_by_barriers,
         "max_blocks_per_sm": spec.max_blocks_per_sm,
         "active_blocks_per_sm": active_blocks,
         "active_warps_per_sm": active_warps,
@@ -789,8 +918,8 @@ def compute_occupancy(
         },
         "next_smem_cliff": next_smem_cliff,
         "smem_drop_cliff": {
-            "drop_at_bytes": smem_drop_at_bytes,
-            "headroom_bytes": smem_headroom_before_drop,
+            "drop_at_bytes": smem_drop_at,
+            "headroom_bytes": smem_headroom,
         },
     }
 
@@ -823,7 +952,8 @@ def parse_nvidia_smi_csv(text: str) -> list[dict[str, Any]]:
             if not v or v.lower() in ("n/a", "[n/a]", "[not supported]", "unknown"):
                 return None
             try:
-                return float(v)
+                val = float(v)
+                return val if math.isfinite(val) else None
             except ValueError:
                 return None
 
@@ -854,10 +984,7 @@ def query_live_devices(
     cuda_query_cmd: Sequence[str] | None = None,
     runner: RunnerFn | None = None,
 ) -> dict[str, Any]:
-    """Query live `nvidia-smi` and optional CUDA runtime device query, kept strictly separate from curated specs.
-
-    When `enable_live=False` (default), performs ZERO GPU or driver calls.
-    """
+    """Query live `nvidia-smi` and optional CUDA runtime device query, strictly separated from curated specs."""
     if not enable_live:
         return {
             "queried": False,
@@ -879,8 +1006,12 @@ def query_live_devices(
         smi_block["command"] = cmd
         rc, stdout, stderr = run_fn(cmd)
         if rc == 0:
-            smi_block["available"] = True
-            smi_block["devices"] = parse_nvidia_smi_csv(stdout)
+            devs = parse_nvidia_smi_csv(stdout)
+            if devs:
+                smi_block["available"] = True
+                smi_block["devices"] = devs
+            else:
+                smi_block["error"] = "nvidia-smi returned no parseable GPU rows"
         else:
             smi_block["error"] = (stderr or stdout).strip() or f"nvidia-smi exited with code {rc}"
     else:
@@ -894,8 +1025,15 @@ def query_live_devices(
         if rc == 0:
             try:
                 parsed = json.loads(stdout)
-                cuda_block["available"] = True
-                cuda_block["devices"] = parsed.get("devices", [parsed]) if isinstance(parsed, dict) else parsed
+                if isinstance(parsed, dict) and parsed.get("ok") is False:
+                    cuda_block["error"] = str(parsed.get("error") or parsed.get("cuda_error") or "CUDA query helper reported ok=false")
+                else:
+                    devs = parsed.get("devices") if isinstance(parsed, dict) else parsed
+                    if isinstance(devs, list) and devs and all(isinstance(d, dict) for d in devs):
+                        cuda_block["available"] = True
+                        cuda_block["devices"] = devs
+                    else:
+                        cuda_block["error"] = "CUDA query helper returned empty or invalid devices list"
             except ValueError as exc:
                 cuda_block["error"] = f"invalid JSON from CUDA query helper: {exc}"
         else:
