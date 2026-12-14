@@ -34,7 +34,12 @@ from cuda_xray.profiler import (
     verify_app_wall_receipt,
 )
 
-V4_DIR = Path(os.environ.get("CUDA_XRAY_TEST_V4_DIR", "/home/lasse/orca/workspaces/cuda-xray/phase2-qualified-prep-v4"))
+def _env_path(name: str) -> Path | None:
+    val = os.environ.get(name)
+    return Path(val) if val else None
+
+
+V4_DIR: Path | None = _env_path("CUDA_XRAY_TEST_V4_DIR")
 GPU0_UUID = "GPU-8990478f-91ee-1f6c-881d-9a42e95fe4c6"
 GPU1_UUID = "GPU-79cc115e-9e78-7d28-ef83-ea91389a769d"
 MANGLED_40 = (
@@ -536,6 +541,8 @@ class TestPreflightV4_ExternalV4WorkspaceOrchestrationAndControls(unittest.TestC
     """External v4 workspace integration: reproduces ALL Astra v3-audit controls with launch counters + valid full mock orchestration."""
 
     def test_v4_wrapper_manifest_ncu_parity_loop_and_visibility_controls(self) -> None:
+        if V4_DIR is None:
+            self.skipTest("CUDA_XRAY_TEST_V4_DIR not set; external v4 workspace unavailable")
         orig_script = V4_DIR / "run_qualified_phase2_gpu0_v4.sh"
         wrapper = V4_DIR / "scripts" / "run_profiled_workload_v4.py"
         loop_script = V4_DIR / "scripts" / "run_synthetic_loop_v4.py"

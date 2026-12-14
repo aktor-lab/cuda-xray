@@ -50,12 +50,12 @@ from cuda_xray.pick import _compute_cache_entry_sha256
 from cuda_xray.profiler import classify_ncu_probe_output
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
-V7_DIR = Path(
-    os.environ.get(
-        "CUDA_XRAY_TEST_V7_DIR",
-        "/home/lasse/orca/workspaces/cuda-xray/phase2-qualified-prep-v7",
-    )
-)
+def _env_path(name: str) -> Path | None:
+    val = os.environ.get(name)
+    return Path(val) if val else None
+
+
+V7_DIR: Path | None = _env_path("CUDA_XRAY_TEST_V7_DIR")
 MANGLED_40 = "_ZN6basalt7kernels46_GLOBAL__N__58495016_13_iq_kernels_cu_ff8f9ae917mmvq_multi_kernelILi40ELi8ELb0EEEvPKhmPK10block_q8_1Pfiii"
 DEMANGLED_40 = "void basalt::kernels::<unnamed>::mmvq_multi_kernel<(int)40, (int)8, (bool)0>(const unsigned char *, unsigned long, const block_q8_1 *, float *, int, int, int)"
 GPU0_UUID = "GPU-8990478f-91ee-1f6c-881d-9a42e95fe4c6"
@@ -165,6 +165,8 @@ class TestPreflightV7_ExternalV7WorkspaceContractsAndControls(unittest.TestCase)
     """Full offline contract verification & adversarial controls against frozen phase2-qualified-prep-v7."""
 
     def test_v7_compiled_binary_contracts_and_all_four_audit_controls(self) -> None:
+        if V7_DIR is None:
+            self.skipTest("CUDA_XRAY_TEST_V7_DIR not set; external v7 workspace not present")
         if not (V7_DIR / "run_qualified_phase2_gpu0_v7.sh").is_file():
             self.skipTest(f"External v7 workspace not present at {V7_DIR}")
 

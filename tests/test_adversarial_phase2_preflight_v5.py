@@ -32,7 +32,12 @@ from cuda_xray.profiler import (
     run_profile,
 )
 
-V5_DIR = Path(os.environ.get("CUDA_XRAY_TEST_V5_DIR", "/home/lasse/orca/workspaces/cuda-xray/phase2-qualified-prep-v5"))
+def _env_path(name: str) -> Path | None:
+    val = os.environ.get(name)
+    return Path(val) if val else None
+
+
+V5_DIR: Path | None = _env_path("CUDA_XRAY_TEST_V5_DIR")
 GPU0_UUID = "GPU-8990478f-91ee-1f6c-881d-9a42e95fe4c6"
 GPU1_UUID = "GPU-79cc115e-9e78-7d28-ef83-ea91389a769d"
 MANGLED_40 = (
@@ -300,6 +305,8 @@ class TestPreflightV5_ExternalV5WorkspaceAllControls(unittest.TestCase):
     """External v5 workspace integration: reproduces ALL named v4-audit controls + automated parity matrix + honest tie + full mock."""
 
     def test_v5_all_named_controls_ties_and_positive_mock_orchestration(self) -> None:
+        if V5_DIR is None:
+            self.skipTest("CUDA_XRAY_TEST_V5_DIR not set; external v5 workspace unavailable")
         orig_script = V5_DIR / "run_qualified_phase2_gpu0_v5.sh"
         loop_script = V5_DIR / "scripts" / "run_synthetic_loop_v5.py"
         verifier = V5_DIR / "scripts" / "verify_phase2_evidence_v5.py"

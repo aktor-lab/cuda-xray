@@ -48,8 +48,13 @@ from cuda_xray.dossier import build_dossier, canonical_kernel_id
 from cuda_xray.pick import run_pick
 from cuda_xray.profiler import compute_app_wall_receipt_sha256, parse_nsys_sqlite, run_profile
 
-V3_DIR = Path(os.environ.get("CUDA_XRAY_TEST_V3_DIR", "/home/lasse/orca/workspaces/cuda-xray/phase2-qualified-prep-v3"))
-EP219_REAL = Path(os.environ.get("CUDA_XRAY_TEST_EP219_DIR", "/home/lasse/orca/workspaces/cuda-xray/phase2-evidence-epoch219/real_workload"))
+def _env_path(name: str) -> Path | None:
+    val = os.environ.get(name)
+    return Path(val) if val else None
+
+
+V3_DIR: Path | None = _env_path("CUDA_XRAY_TEST_V3_DIR")
+EP219_REAL: Path | None = _env_path("CUDA_XRAY_TEST_EP219_DIR")
 MANGLED_40 = (
     "_ZN6basalt7kernels46_GLOBAL__N__58495016_13_iq_kernels_cu_ff8f9ae9"
     "17mmvq_multi_kernelILi40ELi8ELb0EEEvPKhmPK10block_q8_1Pfiii"
@@ -120,6 +125,8 @@ class TestPreflightV3_P0_1_And_P0_2_WallTimeReceiptAndExclusiveGeometryGate(unit
     """P0-2: Reject impossible wall denominators, GPU fallback, manual override, and overlapping geometries."""
 
     def test_archived_sqlite_runtime_span_rejection_no_gpu_fallback_and_receipt_provenance(self) -> None:
+        if EP219_REAL is None:
+            self.skipTest("CUDA_XRAY_TEST_EP219_DIR not set; external epoch 219 SQLite archive unavailable")
         probe_db = EP219_REAL / "baseline_probe_nsys.sqlite"
         dense_db = EP219_REAL / "basalt_dense_window.sqlite"
         if not (probe_db.is_file() and dense_db.is_file()):
@@ -394,6 +401,8 @@ class TestPreflightV3_P0_4_LegacyLedgerMigrationAndSeedHistory(unittest.TestCase
                 self.assertEqual(obj_s["failed_structural_attempts"], 0)
 
     def test_v3_seed_world_model_external_integration(self) -> None:
+        if V3_DIR is None:
+            self.skipTest("CUDA_XRAY_TEST_V3_DIR not set; external v3 seed world model unavailable")
         seed_wm = V3_DIR / "specs" / "world_model_v3_seed.json"
         if not seed_wm.is_file():
             self.skipTest(f"External v3 seed world model unavailable: {seed_wm}")
@@ -585,6 +594,8 @@ class TestPreflightV3_FullOfflineMockOrchestrationAndWrapperControls(unittest.Te
     """P0-1, P0-3, P1-2: External wrapper, pre-launch loop verifier, and full offline mock orchestration."""
 
     def test_external_workload_wrapper_positive_and_negative_controls(self) -> None:
+        if V3_DIR is None:
+            self.skipTest("CUDA_XRAY_TEST_V3_DIR not set; external v3 workload wrapper unavailable")
         wrapper = V3_DIR / "scripts" / "run_profiled_workload_v3.py"
         if not wrapper.is_file():
             self.skipTest(f"External v3 workload wrapper unavailable: {wrapper}")
@@ -648,6 +659,8 @@ class TestPreflightV3_FullOfflineMockOrchestrationAndWrapperControls(unittest.Te
             self.assertGreaterEqual(rec["external_wall_ms"], rec["child_internal_wall_ms"])
 
     def test_full_offline_mock_orchestration_positive_and_ncu_sol_veto_archival(self) -> None:
+        if V3_DIR is None:
+            self.skipTest("CUDA_XRAY_TEST_V3_DIR not set; external v3 orchestration script unavailable")
         orig_script = V3_DIR / "run_qualified_phase2_gpu0_v3.sh"
         if not orig_script.is_file():
             self.skipTest(f"External v3 orchestration script unavailable: {orig_script}")
