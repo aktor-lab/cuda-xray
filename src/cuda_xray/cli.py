@@ -23,6 +23,7 @@ from .dossier import (
     build_dossier,
     count_failed_structural_attempts,
     load_world_model,
+    reconcile_world_model_target,
     record_attempt,
 )
 from .pick import read_pick, run_pick
@@ -222,15 +223,22 @@ def _cmd_world_model(args: argparse.Namespace) -> int:
             dossier=dossier_obj,
         )
         recorded_entry = wm["attempts"][-1] if wm.get("attempts") else {}
-        recorded_ct = recorded_entry.get("canonical_target") or wm.get("canonical_target")
+        recorded_ct = str(recorded_entry.get("canonical_target") or wm.get("canonical_target") or "")
         rec_aliases = recorded_entry.get("proven_aliases") or []
+        eff_ct, eff_al, inc_head, is_amb, _ = reconcile_world_model_target(
+            wm, recorded_ct, source_aliases=rec_aliases
+        )
         _emit_json({
             "file": str(args.file),
             "target": wm["target"],
             "canonical_target": recorded_ct,
             "attempts": len(wm["attempts"]),
-            "failed_structural_attempts": count_failed_structural_attempts(
-                wm, target=recorded_ct, proven_aliases=rec_aliases, include_bare_head=True
+            "failed_structural_attempts": (
+                None
+                if is_amb
+                else count_failed_structural_attempts(
+                    wm, target=eff_ct, proven_aliases=sorted(eff_al), include_bare_head=inc_head
+                )
             ),
         })
         return 0

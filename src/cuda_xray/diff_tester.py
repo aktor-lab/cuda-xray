@@ -1598,6 +1598,55 @@ def verify_diff_receipt(
             f"diff receipt canonical manifest mismatch (changed fields: {', '.join(diff_keys) or 'digest'})"
         )
 
+    # Reconcile ALL redundant top-level receipt fields & digests against canonical_manifest BEFORE any calls!
+    expected_dev = current_manifest["device"]
+    if receipt.get("device") != expected_dev:
+        errors.append("diff receipt top-level 'device' does not match canonical_manifest['device']")
+    if receipt.get("device_digest") != _canonical_digest(expected_dev):
+        errors.append("diff receipt 'device_digest' does not match canonical_manifest['device'] digest")
+    if isinstance(receipt.get("device"), dict):
+        _, rdev_idx_err = reconcile_device_index(
+            receipt["device"], keys=("device_index", "index"), required=False, prefix="receipt.device."
+        )
+        if rdev_idx_err is not None:
+            errors.append(f"diff receipt invalid {rdev_idx_err}")
+        _, rdev_uuid_err = reconcile_device_uuid(
+            receipt["device"], keys=("device_uuid", "uuid"), required=False, prefix="receipt.device."
+        )
+        if rdev_uuid_err is not None:
+            errors.append(f"diff receipt invalid {rdev_uuid_err}")
+
+    if receipt.get("spec_id") != current_manifest["spec_id"]:
+        errors.append(
+            f"diff receipt spec_id={receipt.get('spec_id')!r} conflicts with manifest {current_manifest['spec_id']!r}"
+        )
+    if receipt.get("workload_digest") != current_manifest["workload_digest"]:
+        errors.append("diff receipt workload_digest does not match canonical_manifest['workload_digest']")
+    if receipt.get("cases_tested") != current_manifest["cases"]:
+        errors.append("diff receipt cases_tested does not match canonical_manifest['cases']")
+    if receipt.get("shapes_digest") != _canonical_digest(current_manifest["cases"]):
+        errors.append("diff receipt shapes_digest does not match canonical_manifest['cases'] digest")
+    if receipt.get("parity_mode") != current_manifest["parity_mode"]:
+        errors.append(
+            f"diff receipt parity_mode={receipt.get('parity_mode')!r} conflicts with manifest {current_manifest['parity_mode']!r}"
+        )
+    if receipt.get("tolerance") != current_manifest["tolerance"]:
+        errors.append("diff receipt tolerance does not match canonical_manifest['tolerance']")
+    if receipt.get("canary_bytes_each_side") != current_manifest["canary_bytes"]:
+        errors.append("diff receipt canary_bytes_each_side does not match canonical_manifest['canary_bytes']")
+    expected_binaries_map = {
+        v["label"]: {
+            "label": v["label"],
+            "role": v["role"],
+            "binary": v["binary_path"],
+            "function_name": v["function_name"],
+            "binary_sha256": v["binary_sha256"],
+        }
+        for v in current_manifest["variants"]
+    }
+    if receipt.get("binaries") != expected_binaries_map:
+        errors.append("diff receipt top-level 'binaries' does not match canonical_manifest['variants']")
+
     # Reconcile ALL observed device fields against EVERY explicit field (and synonym) in current_manifest["device"] BEFORE warmup!
     if require_pick_eligible:
         m_dev = current_manifest.get("device") or {}
