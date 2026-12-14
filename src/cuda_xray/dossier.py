@@ -485,66 +485,80 @@ def _world_model_known_targets(wm: dict[str, Any]) -> tuple[set[str], set[str]]:
     return attempt_targets, all_targets
 
 
-def _collect_persisted_aliases(
+def _build_effective_alias_graph(
     wm: dict[str, Any],
-    target_id: str,
     *,
-    attempt_targets: set[str] | None = None,
-    all_targets: set[str] | None = None,
-) -> tuple[str, set[str], bool, str]:
-    """Resolve `target_id` through persisted `wm['proven_alias_map']` in both directions.
+    all_targets: set[str],
+    source_entries: Sequence[dict[str, Any]] = (),
+    extra_target: str = "",
+    extra_aliases: Sequence[str] | set[str] = (),
+) -> tuple[dict[str, set[str]], dict[str, set[str]]]:
+    """Build combined explicit alias graph from `wm['proven_alias_map']`, attempt aliases, and current source entries.
 
-    - Direct query on an ambiguous alias key fails closed (`is_ambiguous=True`).
-    - Reverse lookup for an exact target skips ambiguous persisted aliases unless historical attempts
-      were actually recorded under that ambiguous alias (keeping exact overloads independent while
-      handling previous ambiguous records conservatively).
-    - Parameterless heads of tracked overloads are never redirected via `proven_alias_map`.
-    Returns `(resolved_target_id, related_aliases, is_ambiguous, conflict_note)`.
+    Returns `(raw_targets_by_alias, resolved_targets_by_alias)`:
+      - Parameterless heads (`ak == _strip_param_list(target)`) and self-aliases are never treated as explicit aliases.
+      - Each raw target `t` that is a parameterless head `H` expands to `overloads_of_head(H)`:
+          * 1 overload -> uniquely attributable to that single overload
+          * >1 overloads -> expands to all of them (marking the alias ambiguous across all overloads of `H`)
+          * 0 overloads -> stays `H`.
     """
+    raw_by_alias: dict[str, set[str]] = {}
+
+    def _add_link(alias_raw: str, target_raw: str) -> None:
+        ct = canonical_kernel_id(str(target_raw or "").strip())
+        sa = str(alias_raw or "").strip()
+        if not ct or not sa or not _is_valid_proven_alias(ct, sa):
+            return
+        ca = canonical_kernel_id(sa)
+        if not ca or ca == ct or ca == _strip_param_list(ct):
+            return
+        raw_by_alias.setdefault(ca, set()).add(ct)
+
     pmap = wm.get("proven_alias_map")
-    if not isinstance(pmap, dict) or not pmap or not target_id:
-        return target_id, set(), False, ""
+    if isinstance(pmap, dict):
+        for ak, av in pmap.items():
+            for mt in (av or []):
+                _add_link(str(ak), str(mt))
 
-    if attempt_targets is None or all_targets is None:
-        attempt_targets, all_targets = _world_model_known_targets(wm)
+    for a in (wm.get("attempts") or []):
+        rt = str(a.get("canonical_target") or a.get("target") or wm.get("target") or "").strip()
+        for al in (a.get("proven_aliases") or []):
+            _add_link(str(al), rt)
 
-    eff_target = target_id
-    related: set[str] = set()
+    for e in source_entries:
+        ecid = _entry_canonical_id(e)
+        for al in (e.get("proven_aliases") or []):
+            _add_link(str(al), ecid)
 
-    # Never treat a parameterless head of any tracked overload as a permanent alias!
-    is_paramless_overload_head = (
-        _split_trailing_param_list(target_id)[1] is None
-        and any(wt != target_id and _strip_param_list(wt) == target_id for wt in all_targets)
-    )
+    if extra_target:
+        for al in extra_aliases:
+            _add_link(str(al), extra_target)
 
-    # Direction 1: `target_id` is itself a persisted alias key (only for non-head explicit aliases)
-    if not is_paramless_overload_head and target_id in pmap:
-        mapped = sorted(set(str(x) for x in pmap[target_id] if str(x).strip()))
-        if len(mapped) > 1:
-            return target_id, set(), True, f"Persisted proven alias {target_id!r} maps ambiguously to multiple targets {mapped}"
-        if len(mapped) == 1:
-            eff_target = mapped[0]
-            related.add(target_id)
-
-    # Direction 2: find persisted explicit aliases pointing to `eff_target`
-    eff_head = _strip_param_list(eff_target)
-    for ak, av in pmap.items():
-        if ak == eff_head:
+    # Index overloads by complete head across ALL known targets
+    overloads_by_head: dict[str, set[str]] = {}
+    for wt in all_targets:
+        if not wt:
             continue
-        mapped = sorted(set(str(x) for x in (av or []) if str(x).strip()))
-        if eff_target in mapped:
-            if len(mapped) > 1:
-                if ak in attempt_targets:
-                    return (
-                        eff_target,
-                        set(),
-                        True,
-                        f"Ambiguous historical attempts under persisted alias {ak!r} cannot be attributed uniquely across {mapped}",
-                    )
-                continue
-            related.add(ak)
+        wh = _strip_param_list(wt)
+        if wh and wt != wh:
+            overloads_by_head.setdefault(wh, set()).add(wt)
 
-    return eff_target, related, False, ""
+    resolved_by_alias: dict[str, set[str]] = {}
+    for ak, raw_ts in raw_by_alias.items():
+        res_ts: set[str] = set()
+        for t in raw_ts:
+            th = _strip_param_list(t)
+            if t != th:
+                res_ts.add(t)
+            else:
+                ovs = overloads_by_head.get(th)
+                if ovs:
+                    res_ts.update(ovs)
+                else:
+                    res_ts.add(t)
+        resolved_by_alias[ak] = res_ts
+
+    return raw_by_alias, resolved_by_alias
 
 
 def reconcile_world_model_target(
@@ -556,88 +570,108 @@ def reconcile_world_model_target(
 ) -> tuple[str, set[str], bool, bool, str]:
     """Single consistent kernel identity reconciliation model across dossier, record, and history.
 
-    Reconciles:
-      1. Explicitly proven aliases (`source_aliases` + persisted `proven_alias_map`) in both directions,
-         keeping exact overloads independent unless historical attempts exist under an ambiguous alias.
-      2. Complete parameterless heads (global `foo`, namespace `one::foo`, anonymous namespace, template
-         `foo<float>`, qualified template `ns::foo<float>`) in BOTH directions when unique, failing closed
-         on unresolved overload ambiguity.
-    Returns `(resolved_target, all_valid_aliases, include_head_match, is_ambiguous, conflict_note)`.
+    Resolves one target using ALL current source rows AND `world_model.json` history:
+      1. Keeps exact overload signatures distinct (never transfers evidence or failures between exact overloads).
+      2. Groups uniquely attributable complete parameterless heads (global `foo`, namespace `one::foo`,
+         anonymous namespace, template `foo<float>`, qualified template `ns::foo<float>`) AND explicitly
+         proven aliases (including aliases linked to a uniquely attributable head) in BOTH directions.
+      3. Blocks unresolved shorthand/head/alias ambiguity; excludes ambiguous aliases from exact-overload
+         comparisons when no historical attempt was recorded under the alias, and fails closed conservatively
+         whenever historical attempts exist under an ambiguous head or alias.
+    Returns `(resolved_target, group_aliases, include_head_match, is_ambiguous, conflict_note)`.
     """
     eff_target = canonical_kernel_id(target_id)
-    valid_aliases: set[str] = {
-        canonical_kernel_id(str(al))
-        for al in source_aliases
-        if str(al).strip() and _is_valid_proven_alias(eff_target, str(al))
-        and canonical_kernel_id(str(al)) not in ("", eff_target, _strip_param_list(eff_target))
-    }
     if not eff_target:
-        return "", valid_aliases, False, False, ""
+        return "", set(), False, False, ""
 
-    attempt_targets, all_targets = _world_model_known_targets(wm)
-    mapped_id, pers_aliases, pers_amb, pers_note = _collect_persisted_aliases(
-        wm, eff_target, attempt_targets=attempt_targets, all_targets=all_targets
+    attempt_targets, wm_all_targets = _world_model_known_targets(wm)
+    source_targets = {_entry_canonical_id(e) for e in source_entries if _entry_canonical_id(e)}
+    all_targets = wm_all_targets | source_targets | {eff_target}
+    all_targets.discard("")
+
+    def _overloads_of_head(head: str) -> set[str]:
+        return {wt for wt in all_targets if wt and wt != head and _strip_param_list(wt) == head}
+
+    raw_by_alias, resolved_by_alias = _build_effective_alias_graph(
+        wm,
+        all_targets=all_targets,
+        source_entries=source_entries,
+        extra_target=eff_target,
+        extra_aliases=source_aliases,
     )
-    if pers_amb:
-        return eff_target, valid_aliases, False, True, pers_note
-    eff_target = mapped_id
-    valid_aliases.update(pers_aliases)
+
+    # Step 1: Resolve queried target `eff_target` if it is a parameterless head OR an explicit alias
+    is_paramless = _split_trailing_param_list(eff_target)[1] is None
+    direct_head_ovs = _overloads_of_head(eff_target) if is_paramless else set()
+    if is_paramless and direct_head_ovs:
+        if len(direct_head_ovs) > 1:
+            return (
+                eff_target,
+                set(),
+                False,
+                True,
+                f"Multiple overloads share parameterless target {target_id!r}: {sorted(direct_head_ovs)}",
+            )
+        eff_target = next(iter(direct_head_ovs))
+    elif eff_target in resolved_by_alias:
+        mapped = sorted(resolved_by_alias[eff_target])
+        if len(mapped) > 1:
+            return (
+                eff_target,
+                set(),
+                False,
+                True,
+                f"Ambiguous proven alias {eff_target!r} maps to multiple targets {mapped}",
+            )
+        if len(mapped) == 1:
+            eff_target = mapped[0]
+
+    # Step 2: Determine attributable head & alias equivalence group for `eff_target`
+    resolved_head = _strip_param_list(eff_target)
+    head_ovs = _overloads_of_head(resolved_head) if resolved_head else set()
+    if resolved_head and eff_target != resolved_head:
+        head_ovs = head_ovs | {eff_target}
 
     include_head_match = False
-    resolved_head = _strip_param_list(eff_target)
-    if resolved_head:
-        source_head_overloads = {
-            _entry_canonical_id(e)
-            for e in source_entries
-            if _entry_canonical_id(e)
-            and _entry_canonical_id(e) != resolved_head
-            and _strip_param_list(_entry_canonical_id(e)) == resolved_head
+    if resolved_head and eff_target != resolved_head:
+        head_linked_aliases_with_attempts = {
+            ak for ak, raw_ts in raw_by_alias.items()
+            if resolved_head in raw_ts and ak in attempt_targets
         }
-        wm_head_overloads = {
-            wt for wt in all_targets
-            if wt != resolved_head and _strip_param_list(wt) == resolved_head
-        }
-        wm_has_paramless_head = resolved_head in attempt_targets
-
-        # Direction A: parameterless query/profile (`foo`, `one::foo`, `foo<float>`, etc.) against overload history
-        if eff_target == resolved_head:
-            if len(wm_head_overloads) == 1:
-                eff_target = next(iter(wm_head_overloads))
-                include_head_match = True
-                _, p_al2, p_amb2, p_note2 = _collect_persisted_aliases(
-                    wm, eff_target, attempt_targets=attempt_targets, all_targets=all_targets
-                )
-                if p_amb2:
-                    return eff_target, valid_aliases, False, True, p_note2
-                valid_aliases.update(p_al2)
-            elif len(wm_head_overloads) > 1:
-                return (
-                    eff_target,
-                    valid_aliases,
-                    False,
-                    True,
-                    f"world-model contains multiple overloads for parameterless target {target_id!r}: {sorted(wm_head_overloads)}",
-                )
-
-        # Direction B: historical parameterless attempts exist for `resolved_head`
-        if wm_has_paramless_head:
-            known_overloads = (
-                source_head_overloads
-                | wm_head_overloads
-                | ({eff_target} if eff_target != resolved_head else set())
-            )
-            if len(known_overloads) > 1:
-                return (
-                    eff_target,
-                    valid_aliases,
-                    False,
-                    True,
-                    f"Ambiguous attempt history: parameterless {resolved_head!r} attempts cannot be attributed uniquely "
-                    f"across multiple overloads {sorted(known_overloads)}",
-                )
+        if len(head_ovs) == 1:
             include_head_match = True
+        elif len(head_ovs) > 1:
+            if resolved_head in attempt_targets or head_linked_aliases_with_attempts:
+                return (
+                    eff_target,
+                    set(),
+                    False,
+                    True,
+                    f"Ambiguous attempt history: parameterless {resolved_head!r} (or alias linked to it) "
+                    f"cannot be attributed uniquely across multiple overloads {sorted(head_ovs)}",
+                )
 
-    return eff_target, valid_aliases, include_head_match, False, ""
+    # Step 3: Collect uniquely attributable explicit aliases for `eff_target`; exclude ambiguous aliases
+    #         unless historical attempts were recorded under that ambiguous alias (conservative fail-closed).
+    group_aliases: set[str] = set()
+    for ak, res_ts in resolved_by_alias.items():
+        if ak == eff_target or ak == resolved_head:
+            continue
+        if eff_target not in res_ts:
+            continue
+        if len(res_ts) > 1:
+            if ak in attempt_targets:
+                return (
+                    eff_target,
+                    set(),
+                    False,
+                    True,
+                    f"Ambiguous historical attempts under proven alias {ak!r} cannot be attributed uniquely across {sorted(res_ts)}",
+                )
+            continue
+        group_aliases.add(ak)
+
+    return eff_target, group_aliases, include_head_match, False, ""
 
 
 def load_world_model(
@@ -804,8 +838,9 @@ def record_attempt(
         eff_id = resolved_id
         persisted_related: set[str] = set()
         if not has_explicit_source and existed:
-            attempt_targets, all_targets = _world_model_known_targets(wm)
-            # 1. NEVER silently guess an earlier overload root for a parameterless target when overload-qualified targets exist!
+            _, all_targets = _world_model_known_targets(wm)
+            # Only parameterless targets need overload-uncertainty checks or alias resolution;
+            # exact full overload signatures (`foo(float*)`, `one::foo(float*)`) are already exact!
             if _split_trailing_param_list(eff_id)[1] is None:
                 overloads = sorted({
                     wt for wt in all_targets
@@ -817,17 +852,14 @@ def record_attempt(
                         "Pass the exact full overload signature (e.g. --target 'foo(float*)') or supply "
                         "--profile-json / --dossier-json / --analysis-json to bind this attempt to the current resolved kernel."
                     )
-            # 2. Resolve explicitly persisted aliases (non-head aliases only)
-            mapped_id, pers_al, pers_amb, pers_note = _collect_persisted_aliases(
-                wm, eff_id, attempt_targets=attempt_targets, all_targets=all_targets
-            )
-            if pers_amb:
-                raise ValueError(
-                    f"{pers_note}; pass the exact full overload signature or supply --profile-json / --dossier-json."
-                )
-            if mapped_id != eff_id:
-                eff_id = mapped_id
-                persisted_related.update(pers_al)
+                rec_id, rec_al, _, rec_amb, rec_note = reconcile_world_model_target(wm, eff_id)
+                if rec_amb:
+                    raise ValueError(
+                        f"{rec_note}; pass the exact full overload signature or supply --profile-json / --dossier-json."
+                    )
+                if rec_id != eff_id:
+                    eff_id = rec_id
+                    persisted_related.update(rec_al)
 
         eff_head = _strip_param_list(eff_id)
         eff_aliases = sorted(
@@ -883,6 +915,7 @@ def count_failed_structural_attempts(
         if str(al).strip() and (not ctarget or _is_valid_proven_alias(ctarget, str(al)))
     }
     head = _strip_param_list(ctarget) if ctarget else ""
+    target_has_params = bool(ctarget and _split_trailing_param_list(ctarget)[1] is not None)
     allow_head = bool(include_bare_head and ctarget and head and head != ctarget)
 
     cnt = 0
@@ -894,6 +927,10 @@ def count_failed_structural_attempts(
         rec_t = canonical_kernel_id(str(a.get("canonical_target") or a.get("target") or wm.get("target") or ""))
         if not ctarget:
             cnt += 1
+            continue
+        rec_has_params = _split_trailing_param_list(rec_t)[1] is not None
+        # NEVER transfer attempts between two distinct concrete full-signature overloads!
+        if target_has_params and rec_has_params and rec_t != ctarget:
             continue
         rec_head = _strip_param_list(rec_t)
         rec_aliases = {
@@ -1130,18 +1167,39 @@ def _match_kernel_entry(entries: Sequence[dict[str, Any]], kernel_name: str) -> 
         return False
 
     exact = [e for e in entries if _has_exact_or_alias(e)]
-    if len(exact) == 1:
-        return exact[0], "matched"
     if len(exact) > 1:
         return None, "ambiguous"
+    if len(exact) == 1:
+        # If target is parameterless (e.g. `foo`, `one::foo`, `foo<float>`) and ANY other row in the
+        # same source is an overload sharing that exact head, fail closed as ambiguous so a bare row
+        # can NEVER shadow or authorize a saturated overload!
+        if _split_trailing_param_list(ctarget)[1] is None:
+            other_head_overloads = [
+                other for other in entries
+                if other is not exact[0]
+                and _entry_canonical_id(other) != ctarget
+                and _strip_param_list(_entry_canonical_id(other)) == ctarget
+            ]
+            if other_head_overloads:
+                return None, "ambiguous"
+        return exact[0], "matched"
 
     # Pass 2: lossless complete C++ overload signature match (proven mangled<->demangled equivalence via c++filt,
     # preserving anonymous/named namespaces, template args, parameter types, and exact case)
     canon = [e for e in entries if _entry_canonical_id(e) == ctarget]
-    if len(canon) == 1:
-        return canon[0], "matched"
     if len(canon) > 1:
         return None, "ambiguous"
+    if len(canon) == 1:
+        if _split_trailing_param_list(ctarget)[1] is None:
+            other_head_overloads = [
+                other for other in entries
+                if other is not canon[0]
+                and _entry_canonical_id(other) != ctarget
+                and _strip_param_list(_entry_canonical_id(other)) == ctarget
+            ]
+            if other_head_overloads:
+                return None, "ambiguous"
+        return canon[0], "matched"
 
     # Pass 3: ONLY when target is a bare unqualified identifier (no `::`, `<`, `(`, not `_Z...`),
     # allow matching a SINGLE unambiguous global unqualified kernel with that exact case-sensitive name.
@@ -1375,21 +1433,26 @@ def build_dossier(
     wm_ambiguous = False
     wm_conflict_note = ""
     include_bare_head = False
-    all_valid_aliases: set[str] = set(valid_source_aliases)
+    all_valid_aliases: set[str] = set()
+    any_source_ambiguous = (
+        ncu_match_status == "ambiguous"
+        or tl_match_status == "ambiguous"
+        or analysis_match_status == "ambiguous"
+    )
     try:
         with _locked_world_model(wm_path):
             existed = wm_path.exists()
             wm = load_world_model(wm_path, target=resolved_canonical_kernel, arch=norm_arch, allow_create=True)
             dirty = not existed
 
-            if not cross_source_conflict and valid_source_aliases:
+            if not cross_source_conflict and not any_source_ambiguous and valid_source_aliases:
                 if _merge_proven_alias_map(wm, resolved_canonical_kernel, valid_source_aliases):
                     dirty = True
 
             if dirty:
                 _atomic_write_world_model(wm_path, wm)
 
-            if not cross_source_conflict:
+            if not cross_source_conflict and not any_source_ambiguous:
                 all_source_entries: list[dict[str, Any]] = []
                 if analysis and analysis.get("ok") is not False and isinstance(analysis.get("kernels"), list):
                     all_source_entries.extend(analysis["kernels"])

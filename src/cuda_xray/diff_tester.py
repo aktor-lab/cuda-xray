@@ -35,6 +35,7 @@ SCHEMA = "cuda-xray-diff-receipt/3"
 _RE_CUDA_UUID = re.compile(
     r"^(?:GPU|MIG)-[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
 )
+_RE_SHA256_HEX = re.compile(r"^[0-9a-f]{64}$")
 
 DEFAULT_CANARY_BYTES = 256
 LEADING_CANARY_WORD = b"\xef\xbe\xad\xde"   # 0xDEADBEEF little-endian
@@ -1648,7 +1649,13 @@ def verify_diff_receipt(
         errors.append("diff receipt top-level 'binaries' does not match canonical_manifest['variants']")
 
     # Reconcile ALL observed device fields against EVERY explicit field (and synonym) in current_manifest["device"] BEFORE warmup!
+    has_complete_device_id = False
     if require_pick_eligible:
+        has_complete_device_id = bool(
+            r_dname is not None and r_dname != "unknown-device"
+            and r_didx is not None
+            and r_duuid is not None
+        )
         m_dev = current_manifest.get("device") or {}
         m_name = m_dev.get("name")
         if isinstance(m_name, str) and m_name.strip() and m_name.strip() != "unknown-device":
@@ -1669,6 +1676,210 @@ def verify_diff_receipt(
         elif m_uuid is not None and r_duuid is not None and r_duuid != m_uuid:
             errors.append(
                 f"diff receipt observed_device_uuid={r_duuid!r} conflicts with manifest device_uuid={m_uuid!r}"
+            )
+
+    # Validate FULL variant & case evidence against current_manifest and derive eligibility from case results BEFORE any runner calls!
+    manifest_variants = current_manifest["variants"]
+    manifest_cases = current_manifest["cases"]
+    expected_baseline_label = manifest_variants[0]["label"]
+    expected_cand_labels = [v["label"] for v in manifest_variants[1:]]
+    expected_dtype = current_manifest["output_dtype"]
+    expected_esize, _ = DTYPE_INFO[expected_dtype]
+    expected_canary_bytes = current_manifest["canary_bytes"]
+    expected_input_names = {inp["name"] for inp in current_manifest["inputs"]}
+    expected_output_expr = current_manifest["output_elements"]
+    manifest_allow_nonfinite = bool((current_manifest.get("tolerance") or {}).get("allow_nonfinite", False))
+
+    derived_has_aligned = any(c["kind"] == "aligned" for c in manifest_cases)
+    derived_has_odd_tail = any(c["kind"] == "odd_tail" for c in manifest_cases)
+    if receipt.get("has_aligned_case") is not derived_has_aligned or not derived_has_aligned:
+        errors.append("diff receipt has_aligned_case inconsistent with manifest cases")
+    if receipt.get("has_odd_tail_case") is not derived_has_odd_tail or not derived_has_odd_tail:
+        errors.append("diff receipt has_odd_tail_case inconsistent with manifest cases")
+
+    rec_variants = receipt.get("variants")
+    derived_overall_ok = False
+    derived_all_bitwise = True
+    derived_any_nonfinite = False
+    case_input_hashes_ref: dict[int, dict[str, str]] = {}
+
+    if not isinstance(rec_variants, list) or len(rec_variants) != len(expected_cand_labels):
+        errors.append(
+            f"diff receipt 'variants' must contain exactly {len(expected_cand_labels)} candidate report(s), "
+            f"got {len(rec_variants) if isinstance(rec_variants, list) else type(rec_variants).__name__}"
+        )
+    else:
+        all_v_ok = True
+        for v_idx, (exp_cand, vr) in enumerate(zip(expected_cand_labels, rec_variants)):
+            vtag = f"variants[{v_idx}]({exp_cand})"
+            if not isinstance(vr, dict):
+                errors.append(f"diff receipt {vtag} must be an object")
+                all_v_ok = False
+                continue
+            if vr.get("baseline_label") != expected_baseline_label:
+                errors.append(
+                    f"diff receipt {vtag} baseline_label={vr.get('baseline_label')!r} != expected {expected_baseline_label!r}"
+                )
+                all_v_ok = False
+            if vr.get("candidate_label") != exp_cand:
+                errors.append(
+                    f"diff receipt {vtag} candidate_label={vr.get('candidate_label')!r} != expected {exp_cand!r}"
+                )
+                all_v_ok = False
+
+            vr_cases = vr.get("cases")
+            if not isinstance(vr_cases, list) or len(vr_cases) != len(manifest_cases):
+                errors.append(
+                    f"diff receipt {vtag} cases count mismatch: expected {len(manifest_cases)}, "
+                    f"got {len(vr_cases) if isinstance(vr_cases, list) else type(vr_cases).__name__}"
+                )
+                all_v_ok = False
+                continue
+
+            v_cases_ok = True
+            v_aligned_ok = True
+            v_odd_ok = True
+            for c_idx, (mc, rc) in enumerate(zip(manifest_cases, vr_cases)):
+                ctag = f"{vtag}.cases[{c_idx}]({mc['label']})"
+                if not isinstance(rc, dict):
+                    errors.append(f"diff receipt {ctag} must be an object")
+                    v_cases_ok = False
+                    continue
+                c_ok = True
+                if rc.get("label") != mc["label"] or rc.get("kind") != mc["kind"] or rc.get("shape") != mc["shape"]:
+                    errors.append(
+                        f"diff receipt {ctag} shape/label/kind mismatch: got "
+                        f"({rc.get('label')!r}, {rc.get('kind')!r}, {rc.get('shape')!r}) != "
+                        f"({mc['label']!r}, {mc['kind']!r}, {mc['shape']!r})"
+                    )
+                    c_ok = False
+                if rc.get("ok") is not True or rc.get("error_code") != "NONE":
+                    errors.append(f"diff receipt {ctag} did not pass (ok={rc.get('ok')!r}, error_code={rc.get('error_code')!r})")
+                    c_ok = False
+                if rc.get("inputs_immutable") is not True:
+                    errors.append(f"diff receipt {ctag} inputs_immutable is not true ({rc.get('inputs_immutable')!r})")
+                    c_ok = False
+
+                in_h = rc.get("input_hashes")
+                if not isinstance(in_h, dict) or set(in_h.keys()) != expected_input_names:
+                    errors.append(f"diff receipt {ctag} input_hashes keys mismatch (expected {sorted(expected_input_names)})")
+                    c_ok = False
+                else:
+                    bad_in_h = [k for k, hv in in_h.items() if not isinstance(hv, str) or not _RE_SHA256_HEX.match(hv)]
+                    if bad_in_h:
+                        errors.append(f"diff receipt {ctag} invalid SHA-256 in input_hashes for {sorted(bad_in_h)}")
+                        c_ok = False
+                    elif c_idx in case_input_hashes_ref and case_input_hashes_ref[c_idx] != in_h:
+                        errors.append(f"diff receipt {ctag} input_hashes inconsistent across candidates")
+                        c_ok = False
+                    else:
+                        case_input_hashes_ref.setdefault(c_idx, dict(in_h))
+
+                if rc.get("canary_bytes_each_side") != expected_canary_bytes:
+                    errors.append(
+                        f"diff receipt {ctag} canary_bytes_each_side={rc.get('canary_bytes_each_side')!r} != {expected_canary_bytes}"
+                    )
+                    c_ok = False
+                for side_k in ("baseline_canaries", "candidate_canaries"):
+                    side_c = rc.get(side_k)
+                    if not isinstance(side_c, dict) or side_c.get("leading_ok") is not True or side_c.get("trailing_ok") is not True:
+                        errors.append(f"diff receipt {ctag} {side_k} failed or incomplete ({side_c!r})")
+                        c_ok = False
+
+                comp = rc.get("comparison")
+                if not isinstance(comp, dict):
+                    errors.append(f"diff receipt {ctag} missing comparison object")
+                    c_ok = False
+                    derived_all_bitwise = False
+                else:
+                    if comp.get("ok") is not True or comp.get("error_code") != "NONE" or comp.get("first_mismatch") is not None:
+                        errors.append(
+                            f"diff receipt {ctag} comparison failed (ok={comp.get('ok')!r}, error_code={comp.get('error_code')!r}, first_mismatch={comp.get('first_mismatch')!r})"
+                        )
+                        c_ok = False
+                    exp_elems = _eval_element_expr(expected_output_expr, mc["shape"])
+                    if comp.get("dtype") != expected_dtype:
+                        errors.append(f"diff receipt {ctag} comparison dtype={comp.get('dtype')!r} != {expected_dtype!r}")
+                        c_ok = False
+                    if comp.get("elements") != exp_elems or comp.get("output_bytes") != exp_elems * expected_esize:
+                        errors.append(
+                            f"diff receipt {ctag} comparison elements/output_bytes mismatch "
+                            f"(got {comp.get('elements')!r}/{comp.get('output_bytes')!r}, expected {exp_elems}/{exp_elems * expected_esize})"
+                        )
+                        c_ok = False
+                    for zk in ("poison_untouched_baseline", "poison_untouched_candidate", "mismatched_elements"):
+                        zv, zerr = require_strict_int(comp.get(zk), f"{ctag}.comparison.{zk}", min_val=0)
+                        if zerr is not None or zv != 0:
+                            errors.append(f"diff receipt {ctag} comparison {zk}={comp.get(zk)!r} must be 0")
+                            c_ok = False
+                    for nfk in ("nan_count_baseline", "nan_count_candidate", "inf_count_baseline", "inf_count_candidate"):
+                        nfv, nferr = require_strict_int(comp.get(nfk), f"{ctag}.comparison.{nfk}", min_val=0)
+                        if nferr is not None or nfv is None:
+                            errors.append(f"diff receipt {ctag} comparison invalid {nfk}={comp.get(nfk)!r}")
+                            c_ok = False
+                        elif nfv > 0:
+                            derived_any_nonfinite = True
+                    b_sha = comp.get("baseline_output_sha256")
+                    c_sha = comp.get("candidate_output_sha256")
+                    if not (isinstance(b_sha, str) and _RE_SHA256_HEX.match(b_sha) and isinstance(c_sha, str) and _RE_SHA256_HEX.match(c_sha)):
+                        errors.append(f"diff receipt {ctag} comparison missing valid output SHA-256 hashes")
+                        c_ok = False
+                        derived_all_bitwise = False
+                    else:
+                        hashes_eq = b_sha == c_sha
+                        if comp.get("bitwise_equal") is not hashes_eq:
+                            errors.append(
+                                f"diff receipt {ctag} comparison bitwise_equal={comp.get('bitwise_equal')!r} conflicts with output SHA-256 hashes"
+                            )
+                            c_ok = False
+                        if not hashes_eq:
+                            derived_all_bitwise = False
+
+                if not c_ok:
+                    v_cases_ok = False
+                    if mc["kind"] == "aligned":
+                        v_aligned_ok = False
+                    else:
+                        v_odd_ok = False
+
+            if vr.get("ok") is not True or not v_cases_ok:
+                errors.append(f"diff receipt {vtag} ok={vr.get('ok')!r} inconsistent with case results (derived={v_cases_ok})")
+                all_v_ok = False
+            if vr.get("aligned_ok") is not v_aligned_ok or not v_aligned_ok:
+                errors.append(f"diff receipt {vtag} aligned_ok={vr.get('aligned_ok')!r} inconsistent with derived={v_aligned_ok}")
+                all_v_ok = False
+            if vr.get("odd_tail_ok") is not v_odd_ok or not v_odd_ok:
+                errors.append(f"diff receipt {vtag} odd_tail_ok={vr.get('odd_tail_ok')!r} inconsistent with derived={v_odd_ok}")
+                all_v_ok = False
+            if vr.get("bug_category") != "NONE":
+                errors.append(f"diff receipt {vtag} bug_category={vr.get('bug_category')!r} must be 'NONE'")
+                all_v_ok = False
+
+        derived_overall_ok = all_v_ok and len(rec_variants) > 0
+
+    if receipt.get("bug_category") != "NONE":
+        errors.append(f"diff receipt bug_category={receipt.get('bug_category')!r} must be 'NONE'")
+    if receipt.get("all_bitwise_equal") is not derived_all_bitwise:
+        errors.append(
+            f"diff receipt all_bitwise_equal={receipt.get('all_bitwise_equal')!r} conflicts with case evidence (derived={derived_all_bitwise})"
+        )
+    if receipt.get("ok") is not derived_overall_ok or receipt.get("parity_passed") is not derived_overall_ok:
+        errors.append(
+            f"diff receipt ok/parity_passed conflicts with validated variant/case evidence (derived_ok={derived_overall_ok})"
+        )
+    if require_pick_eligible:
+        derived_eligible = bool(
+            derived_overall_ok
+            and (not manifest_allow_nonfinite)
+            and (not derived_any_nonfinite)
+            and derived_all_bitwise
+            and has_complete_device_id
+        )
+        if not derived_eligible or receipt.get("eligible_for_pick") is not True:
+            errors.append(
+                f"diff receipt derived pick eligibility is False (derived_ok={derived_overall_ok}, "
+                f"derived_all_bitwise={derived_all_bitwise}, any_nonfinite={derived_any_nonfinite}, "
+                f"allow_nonfinite={manifest_allow_nonfinite}, complete_device={has_complete_device_id})"
             )
 
     return len(errors) == 0, errors
