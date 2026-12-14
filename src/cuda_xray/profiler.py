@@ -2151,14 +2151,15 @@ def classify_ncu_probe_output(
         r"(?i)(?:unknown option|unrecognized option|invalid option|invalid argument|"
         r"usage:\s*ncu|command not found|no such file or directory|failed to launch|"
         r"segmentation fault|aborted|error parsing|unknown metric|invalid metric|"
-        r"cuda error|err_nvgpuctr(?!perm)\w*)"
+        r"cuda error|err_nvgpuctr(?!perm)\w*|"
+        r"the application returned an error code|"
+        r"uuid mismatch|aborting before dispatch|cuda_check|hash mismatch)"
     )
+    plain_child_error_re = re.compile(r"^\s*ERROR\s*:")
     benign_perm_trailer_re = re.compile(
         r"(?i)^\s*==ERROR==\s*(?:"
         r"failed to profile|"
-        r"the user does not have permission to access nvidia gpu performance counters|"
-        r"returned:|"
-        r"the application returned an error code"
+        r"the user does not have permission to access nvidia gpu performance counters"
         r")"
     )
     specific_perm_error_re = re.compile(r"^\s*==ERROR==[^\n]*\bERR_NVGPUCTRPERM\b")
@@ -2170,6 +2171,37 @@ def classify_ncu_probe_output(
         ln = raw_ln.strip()
         if not ln:
             continue
+        # Detect failed child JSON payloads on either stream (e.g., ok:false, canary/poison/immutability failures)!
+        if ln.startswith("{") and ln.endswith("}"):
+            try:
+                jobj = json.loads(ln)
+            except ValueError:
+                jobj = None
+            if isinstance(jobj, dict):
+                child_json_fails: list[str] = []
+                if jobj.get("ok") is False:
+                    child_json_fails.append("ok=false")
+                if jobj.get("error"):
+                    child_json_fails.append(f"error={str(jobj.get('error'))[:80]}")
+                for gkey in (
+                    "leading_canary_ok",
+                    "trailing_canary_ok",
+                    "lead_canary_ok",
+                    "trail_canary_ok",
+                    "inputs_immutable",
+                    "weights_immutable",
+                    "prequant_x_immutable",
+                    "quantized_xq_immutable",
+                ):
+                    if jobj.get(gkey) is False:
+                        child_json_fails.append(f"{gkey}=false")
+                for pkey in ("interior_poison_remaining", "poison_remaining"):
+                    pv = jobj.get(pkey)
+                    if not isinstance(pv, bool) and isinstance(pv, int) and pv > 0:
+                        child_json_fails.append(f"{pkey}={pv}")
+                if child_json_fails:
+                    competing_errors.append(f"Child JSON reported failure ({', '.join(child_json_fails)})")
+                    continue
         if "==ERROR==" in ln:
             error_lines.append(ln)
             if specific_perm_error_re.match(ln) and not competing_token_re.search(ln):
@@ -2178,7 +2210,7 @@ def classify_ncu_probe_output(
                 pass
             else:
                 competing_errors.append(ln)
-        elif competing_token_re.search(ln):
+        elif plain_child_error_re.match(ln) or competing_token_re.search(ln):
             competing_errors.append(ln)
 
     has_specific_perm_error = len(specific_perm_error_lines) > 0
