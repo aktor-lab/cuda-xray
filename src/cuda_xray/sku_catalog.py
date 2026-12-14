@@ -4150,10 +4150,10 @@ REFERENCE_ONLY_CHIP_PROFILES: dict[str, ChipProfile] = {
         notes=(
             "Reference-only sm_90 PCIe SKU (114 SMs, 80 GB HBM2e ECC, 5,120-bit, 2,000 GB/s, "
             "50 MB L2, 350 W TDP). Final memory, bus, ECC, bandwidth, and TDP confirmed in "
-            "NVIDIA H100 PCIe Product Brief PB-11133-001_v01. Not a supported cuda-xray analysis target."
+            "NVIDIA H100 PCIe Product Brief PB-11133-001_v02 (Nov 2022). Not a supported cuda-xray analysis target."
         ),
         spec_provenance=(
-            f"{SRC_H100_PCIE_PB} (PB-11133-001_v01 Tables 1-3: 80 GB HBM2e, 5,120-bit, 2,000 GB/s, "
+            f"{SRC_H100_PCIE_PB} (PB-11133-001_v02, Nov 2022, Tables 1-3: 80 GB HBM2e, 5,120-bit, 2,000 GB/s, "
             f"350 W, ECC Enabled); {SRC_H100_WP} (p. 18: 114 SMs, 14592 FP32 cores, 50 MB L2; "
             f"p. 38: sideband ECC on HBM2e); {SRC_CUDA_GPUS} (row 9.0)"
         ),
@@ -4161,16 +4161,16 @@ REFERENCE_ONLY_CHIP_PROFILES: dict[str, ChipProfile] = {
             cc_src=f"{SRC_CUDA_GPUS} (table row 9.0)",
             cores_src=f"Derived from {SRC_H100_WP} p. 18 (114 SMs * 128 FP32 CUDA Cores/SM = 14,592)",
             sm_src=f"{SRC_H100_WP} (p. 18: 114 SMs)",
-            mem_gb_src=f"{SRC_H100_PCIE_PB} (PB-11133-001_v01 Table 2: 80 GB HBM2e)",
-            mem_bus_src=f"{SRC_H100_PCIE_PB} (PB-11133-001_v01 Table 2: 5,120 bits)",
-            mem_type_src=f"{SRC_H100_PCIE_PB} (PB-11133-001_v01 Table 2: HBM2e)",
+            mem_gb_src=f"{SRC_H100_PCIE_PB} (PB-11133-001_v02 Table 2: 80 GB HBM2e)",
+            mem_bus_src=f"{SRC_H100_PCIE_PB} (PB-11133-001_v02 Table 2: 5,120 bits)",
+            mem_type_src=f"{SRC_H100_PCIE_PB} (PB-11133-001_v02 Table 2: HBM2e)",
             ecc_src=(
-                f"{SRC_H100_PCIE_PB} (PB-11133-001_v01 Table 3: ECC support Enabled) "
+                f"{SRC_H100_PCIE_PB} (PB-11133-001_v02 Table 3: ECC support Enabled) "
                 f"& {SRC_H100_WP} (p. 38: sideband ECC on HBM2e)"
             ),
-            bw_src=f"{SRC_H100_PCIE_PB} (PB-11133-001_v01 Table 2: Peak memory bandwidth 2,000 GB/s)",
+            bw_src=f"{SRC_H100_PCIE_PB} (PB-11133-001_v02 Table 2: Peak memory bandwidth 2,000 GB/s)",
             l2_src=f"{SRC_H100_WP} (p. 18: 50 MB L2 Cache)",
-            tdp_src=f"{SRC_H100_PCIE_PB} (PB-11133-001_v01 Table 1: 350 W TDP)",
+            tdp_src=f"{SRC_H100_PCIE_PB} (PB-11133-001_v02 Table 1: 350 W TDP)",
         ),
         live_match_names=("NVIDIA H100 PCIe", "NVIDIA H100 80GB PCIe"),
     ),

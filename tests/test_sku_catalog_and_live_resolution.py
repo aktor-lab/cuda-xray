@@ -693,7 +693,11 @@ class TestConservativeLiveResolution(unittest.TestCase):
                 cuda_query_cmd=["/fake/cuda_xray_runner", "--device-info"],
                 runner=_mock_runner,
             )
-            c_dev = ci["live_query"]["cuda_query"]["devices"][0]
+            c_blk = ci["live_query"]["cuda_query"]
+            self.assertFalse(c_blk["available"])
+            self.assertEqual(c_blk["devices"], [])
+            self.assertEqual(len(c_blk["invalid_devices"]), 1)
+            c_dev = c_blk["invalid_devices"][0]
             self.assertEqual(c_dev["profile_resolution"]["status"], "conflict")
             self.assertFalse(c_dev["analysis_supported"])
             tc = ci["live_query"]["target_consistency"]
@@ -870,7 +874,11 @@ class TestConservativeLiveResolution(unittest.TestCase):
                 cuda_query_cmd=["/fake/cuda_xray_runner", "--device-info"],
                 runner=_helper_runner,
             )
-            c_dev = ci["live_query"]["cuda_query"]["devices"][0]
+            c_blk = ci["live_query"]["cuda_query"]
+            self.assertFalse(c_blk["available"])
+            self.assertEqual(c_blk["devices"], [])
+            self.assertEqual(len(c_blk["invalid_devices"]), 1)
+            c_dev = c_blk["invalid_devices"][0]
             self.assertEqual(c_dev["profile_resolution"]["status"], "conflict")
             self.assertFalse(c_dev["analysis_supported"])
             self.assertFalse(ci["live_query"]["target_consistency"]["consistent"])
@@ -948,6 +956,183 @@ class TestConservativeLiveResolution(unittest.TestCase):
         self.assertFalse(c_blk["available"])
         self.assertEqual(len(c_blk["invalid_devices"]), 1)
         self.assertFalse(ci_bad_helper["live_query"]["target_consistency"]["consistent"])
+
+    def test_independent_native_field_mutations_csv_width_and_mixed_device_controls(self) -> None:
+        base_dev = {
+            "index": 0,
+            "name": "NVIDIA GeForce RTX 5090",
+            "uuid": "GPU-11111111-2222-3333-4444-555555555555",
+            "sm_arch": "sm_120",
+            "compute_capability": "12.0",
+            "sm_count": 170,
+            "l2_cache_bytes": 96 * 1024 * 1024,
+            "l2_cache_mib": 96.0,
+            "total_global_mem_bytes": 32 * 1024**3,
+            "regs_per_multiprocessor": 65536,
+            "max_threads_per_sm": 1536,
+            "shared_mem_per_block_bytes": 49152,
+            "shared_mem_per_block_optin_bytes": 101376,
+            "shared_mem_per_sm_bytes": 102400,
+            "integrated_unified": False,
+            "driver_version": 13010,
+            "runtime_version": 13010,
+        }
+
+        def _probe_helper(devs: list[dict], chip: str = "rtx_5090") -> dict:
+            payload = json.dumps({"ok": True, "devices": devs})
+            return build_chip_info(
+                chip=chip,
+                live=True,
+                nvidia_smi_path="/fake/nvidia-smi",
+                cuda_query_cmd=["/fake/cuda_xray_runner", "--device-info"],
+                runner=lambda cmd: (1, "", "no smi") if "nvidia-smi" in cmd[0] else (0, payload, ""),
+            )["live_query"]
+
+        # Positive baseline with all native fields valid
+        q_ok = _probe_helper([dict(base_dev)])
+        self.assertTrue(q_ok["cuda_query"]["available"])
+        self.assertEqual(q_ok["cuda_query"]["invalid_devices"], [])
+        self.assertEqual(q_ok["cuda_query"]["devices"][0]["profile_resolution"]["status"], "matched")
+        self.assertEqual(q_ok["cuda_query"]["devices"][0]["profile_resolution"]["chip_id"], "rtx_5090")
+        self.assertTrue(q_ok["cuda_query"]["devices"][0]["analysis_supported"])
+        self.assertTrue(q_ok["target_consistency"]["consistent"])
+
+        # Independent single-field mutations covering EVERY native property, fractions, booleans,
+        # negatives, unavailable names, OEM/future names with corrupted fields, and 401-digit overflow
+        bad_patches = [
+            {"index": -1},
+            {"index": True},
+            {"index": 0.5},
+            {"name": "N/A"},
+            {"name": "[Not Supported]"},
+            {"uuid": "N/A"},
+            {"uuid": 123},
+            {"l2_cache_bytes": 100663296.5},
+            {"l2_cache_bytes": True},
+            {"l2_cache_bytes": 10**400},
+            {"total_global_mem_bytes": 34359738368.25},
+            {"total_global_mem_bytes": False},
+            {"total_global_mem_bytes": 10**400},
+            {"max_threads_per_sm": "broken"},
+            {"max_threads_per_sm": 0},
+            {"max_threads_per_sm": True},
+            {"shared_mem_per_sm_bytes": -1},
+            {"shared_mem_per_block_bytes": 0},
+            {"shared_mem_per_block_optin_bytes": 101376.5},
+            {"regs_per_multiprocessor": False},
+            {"regs_per_multiprocessor": -65536},
+            {"integrated_unified": "false"},
+            {"driver_version": -1},
+            {"driver_version": "N/A"},
+            {"runtime_version": "13.1"},
+            {"sm_count": "broken"},
+            {"sm_count": 0},
+            {"sm_count": True},
+            {"memory_total_mib": 10240},  # contradicts total_global_mem_bytes=32 GiB
+            {"compute_capability": "1.20"},
+            {"power_draw_w": "broken"},
+            {"clock_sm_mhz": -100},
+            {"temperature_c": float("nan")},
+            {"name": "NVIDIA Future GPU", "sm_count": "broken"},
+            {"name": "NVIDIA GeForce RTX 5090 OEM", "sm_count": 0},
+        ]
+        for patch in bad_patches:
+            mutated = dict(base_dev, **patch)
+            # Direct resolver rejects without raising OverflowError
+            res_direct = resolve_live_device_profile(mutated)
+            self.assertEqual(res_direct["status"], "conflict", f"Direct resolver failed for {patch}: {res_direct}")
+            self.assertFalse(res_direct["matched"])
+
+            # Mock helper rejects into invalid_devices, analysis_supported=False, consistent=False
+            # Note: NaN is non-standard JSON for json.dumps(allow_nan=False), skip json serialization for nan
+            if isinstance(patch.get("temperature_c"), float) and patch["temperature_c"] != patch["temperature_c"]:
+                continue
+            q = _probe_helper([mutated])
+            blk = q["cuda_query"]
+            self.assertFalse(blk["available"], f"Helper must reject {patch}")
+            self.assertEqual(blk["devices"], [], f"Helper must not emit valid devices for {patch}")
+            self.assertEqual(len(blk["invalid_devices"]), 1, f"Helper must retain raw diagnostic for {patch}")
+            inv = blk["invalid_devices"][0]
+            self.assertEqual(inv["profile_resolution"]["status"], "conflict")
+            self.assertFalse(inv["analysis_supported"])
+            self.assertFalse(q["target_consistency"]["consistent"], f"Consistency must be False for {patch}")
+
+        # Valid unlisted / OEM device stays available, unlisted, analysis_supported=True, consistent=True
+        valid_unlisted = dict(base_dev, name="NVIDIA Future GPU", sm_count=164)
+        q_unl = _probe_helper([valid_unlisted])
+        self.assertTrue(q_unl["cuda_query"]["available"])
+        self.assertEqual(q_unl["cuda_query"]["invalid_devices"], [])
+        self.assertEqual(q_unl["cuda_query"]["devices"][0]["profile_resolution"]["status"], "unlisted")
+        self.assertTrue(q_unl["cuda_query"]["devices"][0]["analysis_supported"])
+        self.assertTrue(q_unl["target_consistency"]["consistent"])
+
+        # Mixed-device helper: 1 valid 5090 + 1 corrupted device -> whole scrape unavailable, consistent=False
+        q_mix_bad = _probe_helper([dict(base_dev), dict(base_dev, index=1, max_threads_per_sm="broken")])
+        self.assertFalse(q_mix_bad["cuda_query"]["available"])
+        self.assertEqual(len(q_mix_bad["cuda_query"]["invalid_devices"]), 1)
+        self.assertFalse(q_mix_bad["target_consistency"]["consistent"])
+
+        # Mixed-device helper: 1 valid 5090 + 1 valid unlisted sm_120 GPU -> available=True, consistent=True
+        q_mix_ok = _probe_helper([dict(base_dev), dict(base_dev, index=1, name="NVIDIA Future GPU", sm_count=164)])
+        self.assertTrue(q_mix_ok["cuda_query"]["available"])
+        self.assertEqual(len(q_mix_ok["cuda_query"]["devices"]), 2)
+        self.assertEqual(q_mix_ok["cuda_query"]["devices"][0]["profile_resolution"]["status"], "matched")
+        self.assertEqual(q_mix_ok["cuda_query"]["devices"][1]["profile_resolution"]["status"], "unlisted")
+        self.assertTrue(q_mix_ok["target_consistency"]["consistent"])
+
+        # SMI schema width, strict numeric token, conflict propagation, and shorter 5-col format controls
+        def _probe_smi(csv_text: str, chip: str = "rtx_5090") -> dict:
+            return build_chip_info(
+                chip=chip,
+                live=True,
+                nvidia_smi_path="/fake/nvidia-smi",
+                runner=lambda cmd: (0, csv_text, ""),
+            )["live_query"]
+
+        # Valid 9-col row with 8 GiB VRAM conflicts with 32 GiB 5090 AND propagates to analysis_supported=False & consistent=False
+        q_smi_conf = _probe_smi("0, NVIDIA GeForce RTX 5090, 12.0, 610.43.02, 8192, 2100, 14000, 50.2, 45\n")
+        self.assertTrue(q_smi_conf["nvidia_smi"]["available"])
+        self.assertEqual(q_smi_conf["nvidia_smi"]["devices"][0]["profile_resolution"]["status"], "conflict")
+        self.assertFalse(q_smi_conf["nvidia_smi"]["devices"][0]["analysis_supported"])
+        self.assertFalse(q_smi_conf["target_consistency"]["consistent"])
+
+        # Excess/shifted columns (10 cols), blank column (, ,), underscore literal (32_768), trailing broken col
+        malformed_smi_rows = [
+            "0, NVIDIA GeForce RTX 5090, 12.0, 610.43.02, , 8192, 2100, 14000, 50.2, 45\n",
+            "0, NVIDIA GeForce RTX 5090, 12.0, 610.43.02, , 2100, 14000, 50.2, 45\n",
+            "0, NVIDIA GeForce RTX 5090, 12.0, 610.43.02, 32_768, 2100, 14000, 50.2, 45\n",
+            "0, NVIDIA GeForce RTX 5090, 12.0, 610.43.02, 32768, 2100, 14000, 50.2, 45, broken\n",
+            "0, NVIDIA GeForce RTX 5090, 12.0, 610.43.02\n",  # truncated 4 cols
+        ]
+        for row_csv in malformed_smi_rows:
+            q_bad = _probe_smi(row_csv)
+            self.assertFalse(q_bad["nvidia_smi"]["available"], f"SMI must reject {row_csv!r}")
+            self.assertEqual(q_bad["nvidia_smi"]["devices"], [])
+            self.assertEqual(len(q_bad["nvidia_smi"]["invalid_devices"]), 1)
+            inv = q_bad["nvidia_smi"]["invalid_devices"][0]
+            self.assertEqual(inv["raw_row"], row_csv.strip())
+            self.assertEqual(inv["profile_resolution"]["status"], "conflict")
+            self.assertFalse(inv["analysis_supported"])
+            self.assertFalse(q_bad["target_consistency"]["consistent"])
+
+        # Deliberately supported shorter 5-column SMI format still works cleanly
+        q_short = _probe_smi("0, NVIDIA GeForce RTX 5090, 12.0, 610.43.02, 32607\n")
+        self.assertTrue(q_short["nvidia_smi"]["available"])
+        self.assertEqual(q_short["nvidia_smi"]["devices"][0]["profile_resolution"]["status"], "matched")
+        self.assertEqual(q_short["nvidia_smi"]["devices"][0]["profile_resolution"]["chip_id"], "rtx_5090")
+        self.assertTrue(q_short["nvidia_smi"]["devices"][0]["analysis_supported"])
+        self.assertTrue(q_short["target_consistency"]["consistent"])
+
+        # Mixed SMI: 1 valid 5090 + 1 valid 8192 MiB conflicting 5090 -> available=True, consistent=False
+        q_smi_mix_conf = _probe_smi(
+            "0, NVIDIA GeForce RTX 5090, 12.0, 610.43.02, 32768, 2100, 14000, 50.2, 45\n"
+            "1, NVIDIA GeForce RTX 5090, 12.0, 610.43.02, 8192, 2100, 14000, 50.2, 45\n"
+        )
+        self.assertTrue(q_smi_mix_conf["nvidia_smi"]["available"])
+        self.assertEqual(q_smi_mix_conf["nvidia_smi"]["devices"][0]["profile_resolution"]["status"], "matched")
+        self.assertEqual(q_smi_mix_conf["nvidia_smi"]["devices"][1]["profile_resolution"]["status"], "conflict")
+        self.assertFalse(q_smi_mix_conf["nvidia_smi"]["devices"][1]["analysis_supported"])
+        self.assertFalse(q_smi_mix_conf["target_consistency"]["consistent"])
 
     def test_l4_and_h100_ecc_and_verified_primary_source_content_regressions(self) -> None:
         # Finding 3: L4 and H100 SXM5 / PCIe ECC true with NVIDIA citations + 90% ECC VRAM matching fixtures

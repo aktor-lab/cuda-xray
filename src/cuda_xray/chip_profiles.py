@@ -553,6 +553,28 @@ _UNLISTED_LIVE_PATTERNS: tuple[re.Pattern[str], ...] = (
 )
 
 
+_SMI_UNAVAILABLE_MARKERS: frozenset[str] = frozenset({
+    "n/a",
+    "[n/a]",
+    "[not supported]",
+    "not supported",
+    "[unknown error]",
+})
+
+_STRICT_NUM_RE: re.Pattern[str] = re.compile(
+    r"^[+-]?(?:\d+(?:\.\d+)?|\.\d+)(?:[eE][+-]?\d+)?$"
+)
+
+_NATIVE_POS_INT_FIELDS: tuple[str, ...] = (
+    "regs_per_multiprocessor",
+    "max_threads_per_sm",
+    "shared_mem_per_block_bytes",
+    "shared_mem_per_block_optin_bytes",
+    "shared_mem_per_sm_bytes",
+    "runtime_version",
+)
+
+
 def _norm_mem_type(raw: Any) -> str | None:
     if not isinstance(raw, str) or not raw.strip():
         return None
@@ -562,27 +584,100 @@ def _norm_mem_type(raw: Any) -> str | None:
     return s or None
 
 
-def _is_valid_pos_num(v: Any) -> bool:
-    return isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(float(v)) and float(v) > 0
+def _safe_finite_float(v: Any) -> float | None:
+    if isinstance(v, bool) or not isinstance(v, (int, float)):
+        return None
+    try:
+        f = float(v)
+    except (OverflowError, ValueError):
+        return None
+    return f if math.isfinite(f) else None
+
+
+def _is_strict_pos_int(v: Any) -> bool:
+    return isinstance(v, int) and not isinstance(v, bool) and v > 0 and _safe_finite_float(v) is not None
+
+
+def _is_strict_nonneg_int(v: Any) -> bool:
+    return isinstance(v, int) and not isinstance(v, bool) and v >= 0 and _safe_finite_float(v) is not None
+
+
+def _validate_native_device_fields(device: Mapping[str, Any]) -> list[str]:
+    """Validate all supplied native CUDA / NVML device field types and domains."""
+    errors: list[str] = []
+
+    if "index" in device and device.get("index") is not None:
+        raw_idx = device.get("index")
+        if not _is_strict_nonneg_int(raw_idx):
+            errors.append(f"invalid live GPU ordinal index={raw_idx!r}")
+
+    for key in _NATIVE_POS_INT_FIELDS:
+        v = device.get(key)
+        if v is not None and not _is_strict_pos_int(v):
+            errors.append(f"invalid live native field {key}={v!r}")
+
+    raw_unified = device.get("integrated_unified")
+    if raw_unified is not None and not isinstance(raw_unified, bool):
+        errors.append(f"invalid live native field integrated_unified={raw_unified!r}")
+
+    raw_drv = device.get("driver_version")
+    if raw_drv is not None:
+        if isinstance(raw_drv, str):
+            if not raw_drv.strip() or raw_drv.strip().lower() in _SMI_UNAVAILABLE_MARKERS:
+                errors.append(f"invalid live driver_version={raw_drv!r}")
+        elif not _is_strict_pos_int(raw_drv):
+            errors.append(f"invalid live driver_version={raw_drv!r}")
+
+    raw_uuid = device.get("uuid")
+    if raw_uuid is not None:
+        if not isinstance(raw_uuid, str) or not raw_uuid.strip() or raw_uuid.strip().lower() in _SMI_UNAVAILABLE_MARKERS:
+            errors.append(f"invalid live uuid={raw_uuid!r}")
+
+    raw_mt = device.get("memory_type")
+    if raw_mt is not None and not isinstance(raw_mt, str):
+        errors.append(f"invalid live memory_type={raw_mt!r}")
+
+    for opt_num_key, non_neg in (
+        ("clock_sm_mhz", True),
+        ("clock_mem_mhz", True),
+        ("power_draw_w", True),
+        ("temperature_c", False),
+    ):
+        opt_val = device.get(opt_num_key)
+        if opt_val is not None:
+            fval = _safe_finite_float(opt_val)
+            if fval is None or (non_neg and fval < 0):
+                errors.append(f"invalid live telemetry field {opt_num_key}={opt_val!r}")
+
+    return errors
 
 
 def _extract_live_vram_mib(device: Mapping[str, Any]) -> tuple[float | None, str | None]:
     """Reconcile all supplied live VRAM aliases before matching."""
-    key_scales: tuple[tuple[str, float], ...] = (
-        ("memory_total_mib", 1.0),
-        ("vram_mib", 1.0),
-        ("total_mem_mib", 1.0),
-        ("total_global_mem_bytes", 1.0 / (1024.0 * 1024.0)),
-        ("memory_gb", 1024.0),
+    key_specs: tuple[tuple[str, float, bool], ...] = (
+        ("memory_total_mib", 1.0, False),
+        ("vram_mib", 1.0, False),
+        ("total_mem_mib", 1.0, False),
+        ("total_global_mem_bytes", 1.0 / (1024.0 * 1024.0), True),
+        ("memory_gb", 1024.0, False),
     )
     vals: list[tuple[str, float]] = []
-    for key, scale in key_scales:
+    for key, scale, strict_int in key_specs:
         v = device.get(key)
         if v is None:
             continue
-        if not _is_valid_pos_num(v):
+        if strict_int:
+            if not _is_strict_pos_int(v):
+                return None, f"invalid live VRAM field {key}={v!r}"
+            fval = _safe_finite_float(v)
+        else:
+            fval = _safe_finite_float(v)
+        if fval is None or fval <= 0:
             return None, f"invalid live VRAM field {key}={v!r}"
-        vals.append((key, float(v) * scale))
+        scaled = fval * scale
+        if not math.isfinite(scaled) or scaled <= 0:
+            return None, f"invalid live VRAM field {key}={v!r}"
+        vals.append((key, scaled))
     if not vals:
         return None, None
     lo = min(x for _, x in vals)
@@ -596,18 +691,27 @@ def _extract_live_vram_mib(device: Mapping[str, Any]) -> tuple[float | None, str
 
 def _extract_live_l2_mib(device: Mapping[str, Any]) -> tuple[float | None, str | None]:
     """Reconcile all supplied live L2 cache aliases before matching."""
-    key_scales: tuple[tuple[str, float], ...] = (
-        ("l2_cache_mib", 1.0),
-        ("l2_cache_bytes", 1.0 / (1024.0 * 1024.0)),
+    key_specs: tuple[tuple[str, float, bool], ...] = (
+        ("l2_cache_mib", 1.0, False),
+        ("l2_cache_bytes", 1.0 / (1024.0 * 1024.0), True),
     )
     vals: list[tuple[str, float]] = []
-    for key, scale in key_scales:
+    for key, scale, strict_int in key_specs:
         v = device.get(key)
         if v is None:
             continue
-        if not _is_valid_pos_num(v):
+        if strict_int:
+            if not _is_strict_pos_int(v):
+                return None, f"invalid live L2 cache field {key}={v!r}"
+            fval = _safe_finite_float(v)
+        else:
+            fval = _safe_finite_float(v)
+        if fval is None or fval <= 0:
             return None, f"invalid live L2 cache field {key}={v!r}"
-        vals.append((key, float(v) * scale))
+        scaled = fval * scale
+        if not math.isfinite(scaled) or scaled <= 0:
+            return None, f"invalid live L2 cache field {key}={v!r}"
+        vals.append((key, scaled))
     if not vals:
         return None, None
     lo = min(x for _, x in vals)
@@ -630,7 +734,7 @@ def _extract_live_pos_int_aliases(
         v = device.get(key)
         if v is None:
             continue
-        if not isinstance(v, int) or isinstance(v, bool) or v <= 0:
+        if not _is_strict_pos_int(v):
             return None, f"invalid live {label} field {key}={v!r}"
         vals.append((key, int(v)))
     if not vals:
@@ -725,24 +829,82 @@ def resolve_live_device_profile(device: Mapping[str, Any]) -> dict[str, Any]:
         if isinstance(raw_parse_errors, (list, tuple))
         else []
     )
+
+    # Validate & reconcile ALL supplied native/hardware fields BEFORE name/unlisted lookup
+    evidence_used: list[str] = []
+    internal_conflicts: list[str] = list(parse_errors)
+    internal_conflicts.extend(_validate_native_device_fields(device))
+
     raw_name = device.get("name")
-    if not isinstance(raw_name, str) or not raw_name.strip():
-        if parse_errors:
-            return {
-                "status": "conflict",
-                "matched": False,
-                "analysis_supported": False,
-                "chip_id": None,
-                "display_name": None,
-                "support_tier": None,
-                "candidate_chip_ids": [],
-                "evidence_used": [],
-                "conflicts": parse_errors,
-                "reason": (
-                    f"Malformed live device record ({'; '.join(parse_errors)}); "
-                    f"preserving raw live record for diagnostics."
-                ),
-            }
+    name_is_valid = isinstance(raw_name, str) and bool(raw_name.strip())
+    if name_is_valid and raw_name.strip().lower() in _SMI_UNAVAILABLE_MARKERS:
+        internal_conflicts.append(f"unavailable or malformed live GPU name={raw_name!r}")
+        name_is_valid = False
+
+    if name_is_valid:
+        evidence_used.append("name")
+
+    live_base_arch, arch_err = _extract_live_base_arch(device)
+    if arch_err:
+        evidence_used.append("compute_capability")
+        internal_conflicts.append(arch_err)
+    elif live_base_arch:
+        evidence_used.append("compute_capability")
+
+    live_vram_mib, vram_err = _extract_live_vram_mib(device)
+    if vram_err:
+        evidence_used.append("vram_mib")
+        internal_conflicts.append(vram_err)
+    elif live_vram_mib is not None:
+        evidence_used.append("vram_mib")
+
+    live_bus_bits, bus_err = _extract_live_pos_int_aliases(
+        device, ("memory_bus_bits", "memory_bus_width_bits"), "memory bus width"
+    )
+    if bus_err:
+        evidence_used.append("memory_bus_bits")
+        internal_conflicts.append(bus_err)
+    elif live_bus_bits is not None:
+        evidence_used.append("memory_bus_bits")
+
+    live_mem_type = _norm_mem_type(device.get("memory_type")) if isinstance(device.get("memory_type"), str) else None
+    if live_mem_type is not None:
+        evidence_used.append("memory_type")
+
+    live_sm_count, sm_err = _extract_live_pos_int_aliases(
+        device, ("sm_count", "multi_processor_count"), "SM count"
+    )
+    if sm_err:
+        evidence_used.append("sm_count")
+        internal_conflicts.append(sm_err)
+    elif live_sm_count is not None:
+        evidence_used.append("sm_count")
+
+    live_l2_mib, l2_err = _extract_live_l2_mib(device)
+    if l2_err:
+        evidence_used.append("l2_cache_mib")
+        internal_conflicts.append(l2_err)
+    elif live_l2_mib is not None:
+        evidence_used.append("l2_cache_mib")
+
+    if internal_conflicts:
+        return {
+            "status": "conflict",
+            "matched": False,
+            "analysis_supported": False,
+            "chip_id": None,
+            "display_name": None,
+            "support_tier": None,
+            "candidate_chip_ids": [],
+            "evidence_used": evidence_used,
+            "conflicts": internal_conflicts,
+            "reason": (
+                f"Live device {raw_name!r} has contradictory or invalid live metadata: "
+                f"{'; '.join(internal_conflicts)}; preserving raw live properties only."
+            ),
+        }
+
+    if not name_is_valid:
         return {
             "status": "unlisted",
             "matched": False,
@@ -751,11 +913,12 @@ def resolve_live_device_profile(device: Mapping[str, Any]) -> dict[str, Any]:
             "display_name": None,
             "support_tier": None,
             "candidate_chip_ids": [],
-            "evidence_used": [],
+            "evidence_used": evidence_used,
             "conflicts": ["missing live device name"],
             "reason": "Live device record has no GPU name; preserving raw live properties only.",
         }
 
+    assert isinstance(raw_name, str)
     norm_name = _norm_profile_name(raw_name)
     for pat in _UNLISTED_LIVE_PATTERNS:
         if pat.search(norm_name):
@@ -767,7 +930,7 @@ def resolve_live_device_profile(device: Mapping[str, Any]) -> dict[str, Any]:
                 "display_name": None,
                 "support_tier": None,
                 "candidate_chip_ids": [],
-                "evidence_used": ["name"],
+                "evidence_used": evidence_used,
                 "conflicts": [],
                 "reason": f"Live device {raw_name!r} matches OEM/ES/virtualized/unlisted marker; not mapped to any curated SKU.",
             }
@@ -787,7 +950,7 @@ def resolve_live_device_profile(device: Mapping[str, Any]) -> dict[str, Any]:
             "display_name": None,
             "support_tier": None,
             "candidate_chip_ids": amb_cands,
-            "evidence_used": ["name"],
+            "evidence_used": evidence_used,
             "conflicts": [],
             "reason": (
                 f"Live device name {raw_name!r} is an ambiguous multi-edition family name "
@@ -814,102 +977,11 @@ def resolve_live_device_profile(device: Mapping[str, Any]) -> dict[str, Any]:
             "display_name": None,
             "support_tier": None,
             "candidate_chip_ids": [],
-            "evidence_used": ["name"],
+            "evidence_used": evidence_used,
             "conflicts": [],
             "reason": (
                 f"Live device {raw_name!r} does not match any curated SKU name; "
                 f"preserving generic live properties without forcing a nearest profile."
-            ),
-        }
-
-    # Gather and reconcile ALL available live hardware evidence before candidate matching
-    evidence_used: list[str] = ["name"]
-    internal_conflicts: list[str] = list(parse_errors)
-
-    if "index" in device and device.get("index") is not None:
-        raw_idx = device.get("index")
-        if not isinstance(raw_idx, int) or isinstance(raw_idx, bool) or raw_idx < 0:
-            internal_conflicts.append(f"invalid live GPU ordinal index={raw_idx!r}")
-
-    for opt_num_key, non_neg in (
-        ("clock_sm_mhz", True),
-        ("clock_mem_mhz", True),
-        ("power_draw_w", True),
-        ("temperature_c", False),
-    ):
-        opt_val = device.get(opt_num_key)
-        if opt_val is not None:
-            if (
-                not isinstance(opt_val, (int, float))
-                or isinstance(opt_val, bool)
-                or not math.isfinite(float(opt_val))
-                or (non_neg and float(opt_val) < 0)
-            ):
-                internal_conflicts.append(f"invalid live telemetry field {opt_num_key}={opt_val!r}")
-
-    live_base_arch, arch_err = _extract_live_base_arch(device)
-    if arch_err:
-        evidence_used.append("compute_capability")
-        internal_conflicts.append(arch_err)
-    elif live_base_arch:
-        evidence_used.append("compute_capability")
-
-    live_vram_mib, vram_err = _extract_live_vram_mib(device)
-    if vram_err:
-        evidence_used.append("vram_mib")
-        internal_conflicts.append(vram_err)
-    elif live_vram_mib is not None:
-        evidence_used.append("vram_mib")
-
-    live_bus_bits, bus_err = _extract_live_pos_int_aliases(
-        device, ("memory_bus_bits", "memory_bus_width_bits"), "memory bus width"
-    )
-    if bus_err:
-        evidence_used.append("memory_bus_bits")
-        internal_conflicts.append(bus_err)
-    elif live_bus_bits is not None:
-        evidence_used.append("memory_bus_bits")
-
-    raw_mt = device.get("memory_type")
-    if raw_mt is not None and not isinstance(raw_mt, str):
-        evidence_used.append("memory_type")
-        internal_conflicts.append(f"invalid live memory_type={raw_mt!r}")
-        live_mem_type = None
-    else:
-        live_mem_type = _norm_mem_type(raw_mt)
-        if live_mem_type is not None:
-            evidence_used.append("memory_type")
-
-    live_sm_count, sm_err = _extract_live_pos_int_aliases(
-        device, ("sm_count", "multi_processor_count"), "SM count"
-    )
-    if sm_err:
-        evidence_used.append("sm_count")
-        internal_conflicts.append(sm_err)
-    elif live_sm_count is not None:
-        evidence_used.append("sm_count")
-
-    live_l2_mib, l2_err = _extract_live_l2_mib(device)
-    if l2_err:
-        evidence_used.append("l2_cache_mib")
-        internal_conflicts.append(l2_err)
-    elif live_l2_mib is not None:
-        evidence_used.append("l2_cache_mib")
-
-    if internal_conflicts:
-        return {
-            "status": "conflict",
-            "matched": False,
-            "analysis_supported": False,
-            "chip_id": None,
-            "display_name": None,
-            "support_tier": None,
-            "candidate_chip_ids": name_candidates,
-            "evidence_used": evidence_used,
-            "conflicts": internal_conflicts,
-            "reason": (
-                f"Live device {raw_name!r} has contradictory or invalid live metadata: "
-                f"{'; '.join(internal_conflicts)}; preserving raw live properties only."
             ),
         }
 
@@ -1408,21 +1480,19 @@ def _default_subproc(cmd: list[str]) -> tuple[int, str, str]:
         return 127, "", str(exc)
 
 
-_SMI_UNAVAILABLE_MARKERS: frozenset[str] = frozenset({
-    "n/a",
-    "[n/a]",
-    "[not supported]",
-    "not supported",
-    "[unknown error]",
-})
-
-
-def parse_nvidia_smi_csv(text: str) -> list[dict[str, Any]]:
+def parse_nvidia_smi_csv(
+    text: str,
+    *,
+    max_columns: int = 9,
+    expected_columns: int | None = None,
+) -> list[dict[str, Any]]:
     """Parse `nvidia-smi --query-gpu=... --format=csv,noheader,nounits` output.
 
-    Distinguishes documented NVML unavailable markers (``N/A``, ``[N/A]``, ``[Not Supported]``,
-    ``[Unknown Error]``) from malformed ordinals, names, compute capabilities, or numeric fields.
-    Never invents GPU ordinals; retains ``raw_row`` and ``parse_errors`` for diagnostics.
+    Enforces schema width (5..``max_columns`` or exact ``expected_columns``), rejects shifted/excess
+    columns and non-decimal numeric literals (such as ``32_768``), distinguishes documented NVML
+    unavailable markers (``N/A``, ``[N/A]``, ``[Not Supported]``, ``[Unknown Error]``) from
+    malformed/empty fields, never invents GPU ordinals, and retains ``raw_row`` and
+    ``parse_errors`` for diagnostics.
     """
     devices: list[dict[str, Any]] = []
     for line in (text or "").splitlines():
@@ -1431,7 +1501,13 @@ def parse_nvidia_smi_csv(text: str) -> list[dict[str, Any]]:
             continue
         cols = [c.strip() for c in s.split(",")]
         parse_errors: list[str] = []
-        if len(cols) < 5:
+        width_bad = (
+            (expected_columns is not None and len(cols) != expected_columns)
+            or len(cols) < 5
+            or len(cols) > max_columns
+        )
+        if width_bad:
+            exp_desc = str(expected_columns) if expected_columns is not None else f"5..{max_columns}"
             devices.append({
                 "index": None,
                 "name": cols[1] if len(cols) > 1 and cols[1] else None,
@@ -1444,7 +1520,7 @@ def parse_nvidia_smi_csv(text: str) -> list[dict[str, Any]]:
                 "power_draw_w": None,
                 "temperature_c": None,
                 "raw_row": s,
-                "parse_errors": [f"expected at least 5 CSV columns, got {len(cols)}"],
+                "parse_errors": [f"expected {exp_desc} CSV columns, got {len(cols)}"],
             })
             continue
 
@@ -1468,8 +1544,10 @@ def parse_nvidia_smi_csv(text: str) -> list[dict[str, Any]]:
         raw_cc = cols[2]
         parsed_cc: str | None = None
         sm_arch: str | None = None
-        if not raw_cc or raw_cc.lower() in _SMI_UNAVAILABLE_MARKERS:
+        if raw_cc.lower() in _SMI_UNAVAILABLE_MARKERS:
             parsed_cc = None
+        elif not raw_cc:
+            parse_errors.append("malformed empty compute_capability")
         else:
             m_cc = re.fullmatch(r"(\d+)\.(\d)", raw_cc)
             if m_cc:
@@ -1481,17 +1559,29 @@ def parse_nvidia_smi_csv(text: str) -> list[dict[str, Any]]:
 
         # 3: driver version
         raw_drv = cols[3]
-        parsed_drv = None if (not raw_drv or raw_drv.lower() in _SMI_UNAVAILABLE_MARKERS) else raw_drv
+        if raw_drv.lower() in _SMI_UNAVAILABLE_MARKERS:
+            parsed_drv = None
+        elif not raw_drv:
+            parsed_drv = None
+            parse_errors.append("malformed empty driver_version")
+        else:
+            parsed_drv = raw_drv
 
         def _parse_num(idx: int, field_name: str, *, require_positive: bool = False, require_non_negative: bool = False) -> float | None:
             if idx >= len(cols):
                 return None
             v = cols[idx]
-            if not v or v.lower() in _SMI_UNAVAILABLE_MARKERS:
+            if v.lower() in _SMI_UNAVAILABLE_MARKERS:
+                return None
+            if not v:
+                parse_errors.append(f"malformed empty {field_name}")
+                return None
+            if not _STRICT_NUM_RE.fullmatch(v):
+                parse_errors.append(f"malformed {field_name}={v!r}")
                 return None
             try:
                 val = float(v)
-            except ValueError:
+            except (ValueError, OverflowError):
                 parse_errors.append(f"malformed {field_name}={v!r}")
                 return None
             if not math.isfinite(val):
@@ -1557,7 +1647,7 @@ def query_live_devices(
         smi_block["command"] = cmd
         rc, stdout, stderr = run_fn(cmd)
         if rc == 0:
-            devs = parse_nvidia_smi_csv(stdout)
+            devs = parse_nvidia_smi_csv(stdout, max_columns=9)
             if devs:
                 valid_smi: list[dict[str, Any]] = []
                 invalid_smi: list[dict[str, Any]] = []
@@ -1566,11 +1656,18 @@ def query_live_devices(
                     row = dict(dev)
                     row["profile_resolution"] = resolve_live_device_profile(row)
                     if row.get("parse_errors"):
+                        row["analysis_supported"] = False
                         invalid_smi.append(row)
                         smi_bad_reasons.append(
                             f"row[{row_idx}]: {'; '.join(row['parse_errors'])}"
                         )
                     else:
+                        live_base, arch_err = _extract_live_base_arch(row)
+                        row["analysis_supported"] = (
+                            arch_err is None
+                            and live_base in BASE_ARCHS
+                            and row["profile_resolution"]["status"] != "conflict"
+                        )
                         valid_smi.append(row)
                 if valid_smi and not invalid_smi:
                     smi_block["available"] = True
@@ -1614,15 +1711,19 @@ def query_live_devices(
                             if not isinstance(d, dict):
                                 err = f"devices[{d_idx}] is not an object"
                                 bad_reasons.append(err)
-                                invalid_devs.append({"raw_device": d, "errors": [err]})
+                                invalid_devs.append({"raw_device": d, "analysis_supported": False, "errors": [err]})
                                 continue
                             d_errors: list[str] = []
                             d_name = d.get("name")
                             d_sm = d.get("sm_arch")
                             d_idx_val = d.get("index")
                             d_l2 = d.get("l2_cache_bytes")
-                            if not isinstance(d_name, str) or not d_name.strip():
-                                d_errors.append(f"devices[{d_idx}] missing non-empty 'name'")
+                            if (
+                                not isinstance(d_name, str)
+                                or not d_name.strip()
+                                or d_name.strip().lower() in _SMI_UNAVAILABLE_MARKERS
+                            ):
+                                d_errors.append(f"devices[{d_idx}] missing or unavailable 'name' ({d_name!r})")
                             norm_d_sm: str | None = None
                             if not isinstance(d_sm, str) or not d_sm.strip():
                                 d_errors.append(f"devices[{d_idx}] missing 'sm_arch'")
@@ -1631,25 +1732,50 @@ def query_live_devices(
                                     norm_d_sm = _normalize_any_sm_arch(d_sm)
                                 except ValueError as exc:
                                     d_errors.append(f"devices[{d_idx}] invalid sm_arch: {exc}")
-                            if not isinstance(d_idx_val, int) or isinstance(d_idx_val, bool) or d_idx_val < 0:
+                            if not _is_strict_nonneg_int(d_idx_val):
                                 d_errors.append(f"devices[{d_idx}] missing valid non-negative integer 'index'")
-                            if not isinstance(d_l2, (int, float)) or isinstance(d_l2, bool) or not math.isfinite(float(d_l2)) or float(d_l2) <= 0:
-                                d_errors.append(f"devices[{d_idx}] missing positive finite 'l2_cache_bytes'")
+                            if not _is_strict_pos_int(d_l2):
+                                d_errors.append(f"devices[{d_idx}] missing positive integer 'l2_cache_bytes' ({d_l2!r})")
+
+                            # Validate ALL supplied native/hardware fields and redundant aliases before matching
+                            for nf_err in _validate_native_device_fields(d):
+                                d_errors.append(f"devices[{d_idx}] {nf_err}")
+                            live_base, arch_err = _extract_live_base_arch(d)
+                            if arch_err:
+                                d_errors.append(f"devices[{d_idx}] {arch_err}")
+                            _, vram_err = _extract_live_vram_mib(d)
+                            if vram_err:
+                                d_errors.append(f"devices[{d_idx}] {vram_err}")
+                            _, bus_err = _extract_live_pos_int_aliases(
+                                d, ("memory_bus_bits", "memory_bus_width_bits"), "memory bus width"
+                            )
+                            if bus_err:
+                                d_errors.append(f"devices[{d_idx}] {bus_err}")
+                            _, sm_err = _extract_live_pos_int_aliases(
+                                d, ("sm_count", "multi_processor_count"), "SM count"
+                            )
+                            if sm_err:
+                                d_errors.append(f"devices[{d_idx}] {sm_err}")
+                            _, l2_err = _extract_live_l2_mib(d)
+                            if l2_err:
+                                d_errors.append(f"devices[{d_idx}] {l2_err}")
+
                             if d_errors:
                                 bad_reasons.extend(d_errors)
                                 raw_diag = dict(d)
                                 raw_diag["parse_errors"] = list(d_errors)
+                                raw_diag["analysis_supported"] = False
                                 raw_diag["profile_resolution"] = resolve_live_device_profile(raw_diag)
                                 invalid_devs.append(raw_diag)
                                 continue
                             assert norm_d_sm is not None
                             norm_dev = dict(d)
                             norm_dev["sm_arch"] = norm_d_sm
-                            live_base, arch_err = _extract_live_base_arch(norm_dev)
-                            norm_dev["analysis_supported"] = (
-                                arch_err is None and live_base in BASE_ARCHS
-                            )
                             norm_dev["profile_resolution"] = resolve_live_device_profile(norm_dev)
+                            norm_dev["analysis_supported"] = (
+                                live_base in BASE_ARCHS
+                                and norm_dev["profile_resolution"]["status"] != "conflict"
+                            )
                             valid_devs.append(norm_dev)
                     if valid_devs and not bad_reasons:
                         cuda_block["available"] = True
@@ -1754,6 +1880,7 @@ def build_chip_info(
             if blk.get("available"):
                 for d in blk.get("devices") or []:
                     live_base, arch_err = _extract_live_base_arch(d)
+                    res = d.get("profile_resolution") or {}
                     if arch_err is not None:
                         observed_count += 1
                         mismatched.append({
@@ -1762,6 +1889,16 @@ def build_chip_info(
                             "sm_arch": d.get("sm_arch"),
                             "compute_capability": d.get("compute_capability"),
                             "reason": arch_err,
+                        })
+                    elif res.get("status") == "conflict":
+                        observed_count += 1
+                        c_list = res.get("conflicts") or [res.get("reason") or "live profile conflict"]
+                        mismatched.append({
+                            "source": src_key,
+                            "device": d.get("name"),
+                            "sm_arch": d.get("sm_arch"),
+                            "compute_capability": d.get("compute_capability"),
+                            "reason": "; ".join(str(x) for x in c_list),
                         })
                     elif live_base is not None:
                         observed_count += 1
