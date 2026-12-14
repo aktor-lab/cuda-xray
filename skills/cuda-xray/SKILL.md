@@ -19,7 +19,7 @@ Supported: **Ampere (`sm_86`)**, **Ada (`sm_89`)**, **Blackwell (`sm_120`/`120a`
 > **Read references on demand:**
 > - [`references/WORKFLOWS.md`](./references/WORKFLOWS.md) -- End-to-end loops (`llama.cpp`, `vLLM`, `SGLang`, PyTorch/Triton, custom CUDA).
 > - [`references/PLAYBOOK.md`](./references/PLAYBOOK.md) -- Occupancy cliffs, stall-to-transform menu, 88% SOL pivots, Linux `ERR_NVGPUCTRPERM`, capture caveats.
-> - [`references/RUNNER_CONTRACT.md`](./references/RUNNER_CONTRACT.md) -- `spec.json`, `cuda_generic_runner.cu`, `cuda-xray-app-wall-receipt/1`, runner JSON, telemetry, exit codes.
+> - [`references/RUNNER_CONTRACT.md`](./references/RUNNER_CONTRACT.md) -- `runner_spec.json`, `diff_spec.json`, `cuda_generic_runner.cu`, `cuda-xray-app-wall-receipt/1`, runner JSON, telemetry, exit codes.
 
 ## Role Split: Optimizing Agent vs. Independent Verification
 
@@ -135,10 +135,10 @@ CUDA_VISIBLE_DEVICES="" ./scripts/cuda-xray analyze path/to/kernel.cu --arch sm_
 
 ### 5. Mandatory Differential Test Before Timing (`diff-test`)
 
-Use the bundled generic CUDA Driver API runner (`src/cuda_xray/native/cuda_generic_runner.cu`, `--spec spec.json --mode diff|bench --device-info`) or a custom runner adhering to `references/RUNNER_CONTRACT.md`:
+Use the bundled generic CUDA Driver API runner (`src/cuda_xray/native/cuda_generic_runner.cu`, taking per-variant `--spec runner_spec.json` with `--validate-spec`, `--mode diff|bench`, `--device-info`) invoked from your experiment comparison `diff_spec.json` (see `references/RUNNER_CONTRACT.md`):
 
 ```bash
-./scripts/cuda-xray diff-test --spec spec.json --out diff_receipt.json
+./scripts/cuda-xray diff-test --spec diff_spec.json --out diff_receipt.json
 ```
 
 - Tests exact `base_shape`, warp-aligned (`% 32 == 0`), and every missing mod-4 residue `{1, 2, 3}` with dual guard canaries, interior poison, and read-only input readback.
@@ -149,7 +149,7 @@ Use the bundled generic CUDA Driver API runner (`src/cuda_xray/native/cuda_gener
 ```bash
 # Warm palindromic ABBA with built-in NVML/nvidia-smi telemetry and rotated schedules
 ./scripts/cuda-xray pick \
-  --spec spec.json \
+  --spec diff_spec.json \
   --diff-receipt diff_receipt.json \
   --auto-telemetry \
   --rotate-schedule \
@@ -160,7 +160,7 @@ Use the bundled generic CUDA Driver API runner (`src/cuda_xray/native/cuda_gener
 
 # Verified engine-side lookup of the cached winner
 ./scripts/cuda-xray read-pick --spec-id my_kernel.n1048576 --sm sm_120a \
-  --spec spec.json --workload-digest "<workload_digest>" --expected-sha256 "<winner_binary_sha256>" \
+  --spec diff_spec.json --workload-digest "<workload_digest>" --expected-sha256 "<winner_binary_sha256>" \
   --cache ~/.cuda-xray/pick.json
 
 # End-to-end served-engine ABBA verification (OpenAI HTTP /v1/chat/completions or CLI e.g. llama-bench)

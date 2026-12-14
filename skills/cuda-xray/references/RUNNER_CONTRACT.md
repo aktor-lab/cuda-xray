@@ -13,28 +13,65 @@ The generic runner loads arbitrary compiled `.cubin` or `.ptx` modules via the C
 ### Build (CPU-only, no GPU required to compile)
 
 ```bash
-nice -n 10 ionice -c 2 -n 7 nvcc -O3 -arch=sm_120a \
+nice -n 10 ionice -c 2 -n 7 nvcc -std=c++17 -O3 -arch=sm_120a \
   src/cuda_xray/native/cuda_generic_runner.cu -lcuda -o ./cuda_generic_runner
 ```
 
-### Modes & Flags
+### Modes & CLI Flags
 
 ```bash
 # Enumerate all visible CUDA GPUs (device name, index, UUID, sm_arch, L2 size)
 ./cuda_generic_runner --device-info
 
+# CPU-only dry-run spec & dynamic shape/file validation (zero CUDA/cuInit calls)
+CUDA_VISIBLE_DEVICES="" ./cuda_generic_runner --validate-spec --spec runner_spec.json \
+  --mode diff --n 1027 --input-a a.bin --input-b b.bin --output-file out.bin
+
 # Differential correctness check (dual canaries + interior poison + input readback)
-./cuda_generic_runner --spec spec.json --mode diff --variant base ...
+./cuda_generic_runner --spec runner_spec.json --mode diff --variant base \
+  --n 1048576 --input-a a.bin --input-b b.bin --output-file out.bin --canary-bytes 256
 
 # Warm CUDA-event benchmark with cold-L2 scrub (> max(128 MiB, device L2))
-./cuda_generic_runner --spec spec.json --mode bench --variant base ...
+./cuda_generic_runner --spec runner_spec.json --mode bench --variant base \
+  --n 1048576 --warmup 2 --iters 40 --l2-flush-mib 192 --slot r1_s0_base --run-nonce <nonce>
+```
+
+Supported CLI overrides on `cuda_generic_runner`:
+- `--spec <runner_spec.json>` (required for `diff`, `bench`, and `--validate-spec`)
+- `--validate-spec` (CPU-only dry-run: resolves `--n`, `--grid`, `--block`, `--smem`, `--set-arg`, and input file sizes without calling `cuInit`)
+- `--n <int>` (scales buffers/scalars with `"scale_with_n": true` or default 1D `"elements"` / `n` scalar, and auto-computes `grid.x = ceil(n / block.x)` when `"grid_mode": "auto_1d"` or `"grid": "auto"`)
+- `--grid gx,gy,gz`, `--block bx,by,bz`, `--smem <bytes>`, `--set-arg name=value`
+- `--input name=path`, `--input-a <path>`, `--input-b <path>`, `--output-file <path>` (aliases `--output`, `--out`)
+- `--device <idx>`, `--variant <label>`, `--canary-bytes <bytes>`, `--warmup <n>`, `--iters <n>`, `--l2-flush-mib <mib>`, `--l2-flush-bytes <bytes>`, `--slot <id>`, `--run-nonce <nonce>`
+
+### Per-Variant `runner_spec.json` Schema (Passed to `cuda_generic_runner --spec`)
+
+Each variant gets its own per-kernel `runner_spec.json` (e.g., `runner_base.json`, `runner_vec4.json`) describing the `.cubin`/`.ptx` module, kernel symbol, launch policy, and typed arguments:
+
+```json
+{
+  "module_path": "./kernels/base.cubin",
+  "kernel": "kernel_base",
+  "variant": "base",
+  "grid_mode": "auto_1d",
+  "block": [256, 1, 1],
+  "shared_mem_bytes": 0,
+  "warmup_iters": 2,
+  "iters": 40,
+  "args": [
+    {"name": "a", "kind": "buffer", "role": "input", "dtype": "f32", "elements": 1048576, "scale_with_n": true},
+    {"name": "b", "kind": "buffer", "role": "input", "dtype": "f32", "elements": 1048576, "scale_with_n": true},
+    {"name": "out", "kind": "buffer", "role": "output", "dtype": "f32", "elements": 1048576, "scale_with_n": true},
+    {"name": "n", "kind": "scalar", "dtype": "i32", "value": 1048576, "scale_with_n": true}
+  ]
+}
 ```
 
 ---
 
-## 2. `spec.json` Schema (`diff-test` & `pick`)
+## 2. `diff_spec.json` Schema (`cuda-xray diff-test` & `cuda-xray pick`)
 
-Every variant specifies both `diff_cmd` and `bench_cmd` plus its on-disk `binary` (hashed into `canonical_manifest`).
+The experiment comparison spec (`diff_spec.json`) is passed to `cuda-xray diff-test --spec diff_spec.json` and `cuda-xray pick --spec diff_spec.json`. Each variant references its own per-variant `runner_spec.json` (`runner_base.json`, `runner_vec4.json`) and its on-disk `binary` (hashed into `canonical_manifest`):
 
 ```json
 {
@@ -69,13 +106,13 @@ Every variant specifies both `diff_cmd` and `bench_cmd` plus its on-disk `binary
       "binary": "./kernels/base.cubin",
       "function_name": "kernel_base",
       "diff_cmd": [
-        "./cuda_generic_runner", "--spec", "spec.json", "--mode", "diff",
+        "./cuda_generic_runner", "--spec", "runner_base.json", "--mode", "diff",
         "--device", "0", "--variant", "base",
         "--n", "{N}", "--input-a", "{input_a}", "--input-b", "{input_b}",
         "--output-file", "{output_file}", "--canary-bytes", "{canary_bytes}"
       ],
       "bench_cmd": [
-        "./cuda_generic_runner", "--spec", "spec.json", "--mode", "bench",
+        "./cuda_generic_runner", "--spec", "runner_base.json", "--mode", "bench",
         "--device", "0", "--variant", "base",
         "--n", "{N}", "--warmup", "{warmup}", "--l2-flush-mib", "{l2_flush_mib}",
         "--slot", "{slot}", "--run-nonce", "{run_nonce}"
@@ -86,13 +123,13 @@ Every variant specifies both `diff_cmd` and `bench_cmd` plus its on-disk `binary
       "binary": "./kernels/vec4.cubin",
       "function_name": "kernel_vec4",
       "diff_cmd": [
-        "./cuda_generic_runner", "--spec", "spec.json", "--mode", "diff",
+        "./cuda_generic_runner", "--spec", "runner_vec4.json", "--mode", "diff",
         "--device", "0", "--variant", "vec4",
         "--n", "{N}", "--input-a", "{input_a}", "--input-b", "{input_b}",
         "--output-file", "{output_file}", "--canary-bytes", "{canary_bytes}"
       ],
       "bench_cmd": [
-        "./cuda_generic_runner", "--spec", "spec.json", "--mode", "bench",
+        "./cuda_generic_runner", "--spec", "runner_vec4.json", "--mode", "bench",
         "--device", "0", "--variant", "vec4",
         "--n", "{N}", "--warmup", "{warmup}", "--l2-flush-mib", "{l2_flush_mib}",
         "--slot", "{slot}", "--run-nonce", "{run_nonce}"

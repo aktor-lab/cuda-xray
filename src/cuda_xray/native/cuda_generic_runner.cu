@@ -12,9 +12,10 @@
 //   nvcc -std=c++17 -O3 src/cuda_xray/native/cuda_generic_runner.cu -o cuda_generic_runner
 //
 // Modes:
-//   --device-info                              Enumerate all visible CUDA GPUs as JSON
-//   --mode diff  --spec spec.json [overrides]  Run guarded diff execution + canary/hash checks
-//   --mode bench --spec spec.json [overrides]  Run warm cold-L2 CUDA-event benchmark
+//   --device-info                                    Enumerate all visible CUDA GPUs as JSON
+//   --validate-spec --spec runner_spec.json [flags]  CPU-only dry-run spec & shape validation (no cuInit)
+//   --mode diff     --spec runner_spec.json [flags]  Run guarded diff execution + canary/hash checks
+//   --mode bench    --spec runner_spec.json [flags]  Run warm cold-L2 CUDA-event benchmark
 
 #include <cuda.h>
 #include <cuda_runtime.h>
@@ -316,11 +317,15 @@ struct JsonVal {
         const JsonVal* v = get(k);
         return (v && v->is_number()) ? v->nval : def;
     }
+    bool get_bool(const std::string& k, bool def = false) const {
+        const JsonVal* v = get(k);
+        return (v && v->type == Type::Bool) ? v->bval : def;
+    }
 };
 
 class JsonParser {
 public:
-    explicit JsonParser(const std::string& src) : s_(src) {}
+    explicit JsonParser(std::string src) : s_(std::move(src)) {}
 
     bool parse(JsonVal& out, std::string& err) {
         skip_ws();
@@ -471,7 +476,7 @@ private:
         return false;
     }
 
-    const std::string& s_;
+    std::string s_;
     size_t pos_ = 0;
 };
 
@@ -691,10 +696,13 @@ struct KernelArg {
     std::string dtype;
     std::string init;   // "prng" | "zeros" | "file" | "poison"
     std::string file_path;
+    bool file_exists = false;
+    size_t file_size_bytes = 0;
     uint64_t elements = 0;
     size_t payload_bytes = 0;
     size_t canary_bytes = 0;
     uint64_t seed = 1337;
+    bool scaled_with_n = false;
 
     // Device & host backing storage
     uint8_t* d_alloc = nullptr;
@@ -702,9 +710,68 @@ struct KernelArg {
     std::vector<uint8_t> h_initial;
     std::vector<uint8_t> h_after;
 
-    // Scalar storage (8-byte aligned union)
+    // Scalar storage (8-byte aligned union) & display metadata
     alignas(8) uint8_t scalar_bytes[8]{};
+    bool scalar_is_int = false;
+    int64_t scalar_ival = 0;
+    double scalar_nval = 0.0;
 };
+
+static bool parse_strict_i64(const std::string& raw, int64_t& out) {
+    if (raw.empty()) return false;
+    char* endp = nullptr;
+    errno = 0;
+    long long v = std::strtoll(raw.c_str(), &endp, 10);
+    if (errno != 0 || endp != raw.c_str() + raw.size()) return false;
+    out = static_cast<int64_t>(v);
+    return true;
+}
+
+static bool parse_numeric_str(const std::string& raw, JsonVal& out) {
+    if (raw.empty()) return false;
+    int64_t iv = 0;
+    if (parse_strict_i64(raw, iv)) {
+        out.type = JsonVal::Type::Number;
+        out.is_int = true;
+        out.ival = iv;
+        out.nval = static_cast<double>(iv);
+        return true;
+    }
+    char* endp = nullptr;
+    errno = 0;
+    double dv = std::strtod(raw.c_str(), &endp);
+    if (errno != 0 || endp != raw.c_str() + raw.size() || !std::isfinite(dv)) return false;
+    out.type = JsonVal::Type::Number;
+    out.is_int = false;
+    out.nval = dv;
+    return true;
+}
+
+static bool parse_dim3_str(const std::string& raw, unsigned int out[3]) {
+    out[0] = 1; out[1] = 1; out[2] = 1;
+    if (raw.empty()) return false;
+    char sep = (raw.find(',') != std::string::npos) ? ',' : ((raw.find('x') != std::string::npos) ? 'x' : ',');
+    std::vector<std::string> parts;
+    size_t start = 0;
+    while (start <= raw.size()) {
+        size_t pos = raw.find(sep, start);
+        if (pos == std::string::npos) {
+            parts.push_back(raw.substr(start));
+            break;
+        }
+        parts.push_back(raw.substr(start, pos - start));
+        start = pos + 1;
+    }
+    if (parts.empty() || parts.size() > 3) return false;
+    for (size_t i = 0; i < parts.size(); ++i) {
+        int64_t v = 0;
+        if (!parse_strict_i64(parts[i], v) || v <= 0 || v > static_cast<int64_t>(std::numeric_limits<unsigned int>::max())) {
+            return false;
+        }
+        out[i] = static_cast<unsigned int>(v);
+    }
+    return true;
+}
 
 static bool parse_dim3(const JsonVal* arr, unsigned int out[3]) {
     out[0] = 1; out[1] = 1; out[2] = 1;
@@ -720,36 +787,67 @@ static bool parse_dim3(const JsonVal* arr, unsigned int out[3]) {
 
 static bool pack_scalar(KernelArg& ka, const JsonVal& v, std::string& err) {
     if (!v.is_number()) { err = "scalar value must be numeric for arg " + ka.name; return false; }
+    ka.scalar_is_int = v.is_int;
+    ka.scalar_ival = v.is_int ? v.ival : static_cast<int64_t>(v.nval);
+    ka.scalar_nval = v.nval;
     const std::string& dt = ka.dtype;
     if (dt == "i32" || dt == "int32") {
         int32_t x = static_cast<int32_t>(v.is_int ? v.ival : static_cast<int64_t>(v.nval));
+        ka.scalar_is_int = true;
+        ka.scalar_ival = x;
+        ka.scalar_nval = static_cast<double>(x);
         std::memcpy(ka.scalar_bytes, &x, sizeof(x));
     } else if (dt == "u32" || dt == "uint32") {
         uint32_t x = static_cast<uint32_t>(v.is_int ? v.ival : static_cast<int64_t>(v.nval));
+        ka.scalar_is_int = true;
+        ka.scalar_ival = static_cast<int64_t>(x);
+        ka.scalar_nval = static_cast<double>(x);
         std::memcpy(ka.scalar_bytes, &x, sizeof(x));
     } else if (dt == "i64" || dt == "int64") {
         int64_t x = v.is_int ? v.ival : static_cast<int64_t>(v.nval);
+        ka.scalar_is_int = true;
+        ka.scalar_ival = x;
+        ka.scalar_nval = static_cast<double>(x);
         std::memcpy(ka.scalar_bytes, &x, sizeof(x));
     } else if (dt == "u64" || dt == "uint64" || dt == "size_t") {
         uint64_t x = static_cast<uint64_t>(v.is_int ? v.ival : static_cast<int64_t>(v.nval));
+        ka.scalar_is_int = true;
+        ka.scalar_ival = static_cast<int64_t>(x);
+        ka.scalar_nval = static_cast<double>(x);
         std::memcpy(ka.scalar_bytes, &x, sizeof(x));
     } else if (dt == "f32" || dt == "float32") {
         float x = static_cast<float>(v.nval);
+        ka.scalar_is_int = false;
+        ka.scalar_nval = static_cast<double>(x);
         std::memcpy(ka.scalar_bytes, &x, sizeof(x));
     } else if (dt == "f64" || dt == "float64") {
         double x = v.nval;
+        ka.scalar_is_int = false;
+        ka.scalar_nval = x;
         std::memcpy(ka.scalar_bytes, &x, sizeof(x));
     } else if (dt == "i16" || dt == "int16") {
         int16_t x = static_cast<int16_t>(v.is_int ? v.ival : static_cast<int64_t>(v.nval));
+        ka.scalar_is_int = true;
+        ka.scalar_ival = x;
+        ka.scalar_nval = static_cast<double>(x);
         std::memcpy(ka.scalar_bytes, &x, sizeof(x));
     } else if (dt == "u16" || dt == "uint16") {
         uint16_t x = static_cast<uint16_t>(v.is_int ? v.ival : static_cast<int64_t>(v.nval));
+        ka.scalar_is_int = true;
+        ka.scalar_ival = x;
+        ka.scalar_nval = static_cast<double>(x);
         std::memcpy(ka.scalar_bytes, &x, sizeof(x));
     } else if (dt == "i8" || dt == "int8") {
         int8_t x = static_cast<int8_t>(v.is_int ? v.ival : static_cast<int64_t>(v.nval));
+        ka.scalar_is_int = true;
+        ka.scalar_ival = x;
+        ka.scalar_nval = static_cast<double>(x);
         std::memcpy(ka.scalar_bytes, &x, sizeof(x));
     } else if (dt == "u8" || dt == "uint8") {
         uint8_t x = static_cast<uint8_t>(v.is_int ? v.ival : static_cast<int64_t>(v.nval));
+        ka.scalar_is_int = true;
+        ka.scalar_ival = x;
+        ka.scalar_nval = static_cast<double>(x);
         std::memcpy(ka.scalar_bytes, &x, sizeof(x));
     } else {
         err = "unsupported scalar dtype: " + dt;
@@ -760,17 +858,29 @@ static bool pack_scalar(KernelArg& ka, const JsonVal& v, std::string& err) {
 
 int main(int argc, char** argv) {
     std::string mode = "bench";
+    bool validate_spec_only = false;
     std::string spec_path;
     std::string variant_override;
     std::string slot_id;
     std::string run_nonce;
     std::string output_file_override;
+    std::string input_a_override;
+    std::string input_b_override;
     std::map<std::string, std::string> input_overrides;
+    std::map<std::string, JsonVal> scalar_overrides;
     int device_override = -1;
     int64_t warmup_override = -1;
     int64_t iters_override = -1;
     int64_t l2_flush_bytes_override = -1;
     int64_t canary_bytes_override = -1;
+    bool has_n_override = false;
+    uint64_t n_override = 0;
+    bool has_grid_override = false;
+    unsigned int grid_override[3] = {1, 1, 1};
+    bool has_block_override = false;
+    unsigned int block_override[3] = {1, 1, 1};
+    bool has_smem_override = false;
+    unsigned int smem_override = 0;
 
     for (int i = 1; i < argc; ++i) {
         std::string arg = argv[i];
@@ -783,6 +893,8 @@ int main(int argc, char** argv) {
         };
         if (arg == "--device-info") {
             mode = "device-info";
+        } else if (arg == "--validate-spec") {
+            validate_spec_only = true;
         } else if (arg == "--mode") {
             mode = next_val("--mode");
         } else if (arg == "--spec") {
@@ -805,8 +917,57 @@ int main(int argc, char** argv) {
             l2_flush_bytes_override = std::atoll(next_val("--l2-flush-bytes").c_str());
         } else if (arg == "--canary-bytes") {
             canary_bytes_override = std::atoll(next_val("--canary-bytes").c_str());
-        } else if (arg == "--output-file") {
-            output_file_override = next_val("--output-file");
+        } else if (arg == "--n") {
+            std::string raw_n = next_val("--n");
+            int64_t nv = 0;
+            if (!parse_strict_i64(raw_n, nv) || nv <= 0) {
+                std::fprintf(stderr, "{\"ok\":false,\"error\":\"--n must be a positive integer, got: %s\"}\n", json_escape(raw_n).c_str());
+                return 2;
+            }
+            has_n_override = true;
+            n_override = static_cast<uint64_t>(nv);
+        } else if (arg == "--grid") {
+            std::string raw_g = next_val("--grid");
+            if (!parse_dim3_str(raw_g, grid_override)) {
+                std::fprintf(stderr, "{\"ok\":false,\"error\":\"--grid must be positive gx[,gy[,gz]], got: %s\"}\n", json_escape(raw_g).c_str());
+                return 2;
+            }
+            has_grid_override = true;
+        } else if (arg == "--block") {
+            std::string raw_b = next_val("--block");
+            if (!parse_dim3_str(raw_b, block_override)) {
+                std::fprintf(stderr, "{\"ok\":false,\"error\":\"--block must be positive bx[,by[,bz]], got: %s\"}\n", json_escape(raw_b).c_str());
+                return 2;
+            }
+            has_block_override = true;
+        } else if (arg == "--smem") {
+            std::string raw_s = next_val("--smem");
+            int64_t sv = 0;
+            if (!parse_strict_i64(raw_s, sv) || sv < 0 || sv > static_cast<int64_t>(std::numeric_limits<unsigned int>::max())) {
+                std::fprintf(stderr, "{\"ok\":false,\"error\":\"--smem must be a non-negative integer, got: %s\"}\n", json_escape(raw_s).c_str());
+                return 2;
+            }
+            has_smem_override = true;
+            smem_override = static_cast<unsigned int>(sv);
+        } else if (arg == "--set-arg") {
+            std::string kv = next_val("--set-arg");
+            size_t eq = kv.find('=');
+            if (eq == std::string::npos || eq == 0 || eq + 1 >= kv.size()) {
+                std::fprintf(stderr, "{\"ok\":false,\"error\":\"--set-arg must be name=value\"}\n");
+                return 2;
+            }
+            JsonVal parsed_num;
+            if (!parse_numeric_str(kv.substr(eq + 1), parsed_num)) {
+                std::fprintf(stderr, "{\"ok\":false,\"error\":\"--set-arg value must be numeric: %s\"}\n", json_escape(kv).c_str());
+                return 2;
+            }
+            scalar_overrides[kv.substr(0, eq)] = parsed_num;
+        } else if (arg == "--output-file" || arg == "--output" || arg == "--out") {
+            output_file_override = next_val(arg.c_str());
+        } else if (arg == "--input-a") {
+            input_a_override = next_val("--input-a");
+        } else if (arg == "--input-b") {
+            input_b_override = next_val("--input-b");
         } else if (arg == "--input") {
             std::string kv = next_val("--input");
             size_t eq = kv.find('=');
@@ -830,7 +991,7 @@ int main(int argc, char** argv) {
         return 2;
     }
     if (spec_path.empty()) {
-        std::fprintf(stderr, "{\"ok\":false,\"error\":\"--spec <spec.json> is required\"}\n");
+        std::fprintf(stderr, "{\"ok\":false,\"error\":\"--spec <runner_spec.json> is required\"}\n");
         return 2;
     }
 
@@ -839,9 +1000,10 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "{\"ok\":false,\"error\":\"failed to read spec file: %s\"}\n", json_escape(spec_path).c_str());
         return 2;
     }
+    std::string spec_text(reinterpret_cast<const char*>(spec_raw.data()), spec_raw.size());
     JsonVal spec;
     std::string perr;
-    JsonParser parser(std::string(reinterpret_cast<const char*>(spec_raw.data()), spec_raw.size()));
+    JsonParser parser(spec_text);
     if (!parser.parse(spec, perr) || !spec.is_object()) {
         std::fprintf(stderr, "{\"ok\":false,\"error\":\"invalid spec JSON: %s\"}\n", json_escape(perr).c_str());
         return 2;
@@ -855,12 +1017,17 @@ int main(int argc, char** argv) {
         return 2;
     }
 
-    unsigned int grid[3] = {1, 1, 1}, block[3] = {1, 1, 1};
-    if (!parse_dim3(spec.get("grid"), grid) || !parse_dim3(spec.get("block"), block)) {
-        std::fprintf(stderr, "{\"ok\":false,\"error\":\"spec requires valid positive 'grid' and 'block' arrays\"}\n");
+    unsigned int block[3] = {1, 1, 1};
+    if (has_block_override) {
+        block[0] = block_override[0]; block[1] = block_override[1]; block[2] = block_override[2];
+    } else if (!parse_dim3(spec.get("block"), block)) {
+        std::fprintf(stderr, "{\"ok\":false,\"error\":\"spec requires valid positive 'block' array (or --block override)\"}\n");
         return 2;
     }
-    unsigned int shared_mem_bytes = static_cast<unsigned int>(spec.get_u64("shared_mem_bytes", 0));
+
+    unsigned int shared_mem_bytes = has_smem_override
+                                        ? smem_override
+                                        : static_cast<unsigned int>(spec.get_u64("shared_mem_bytes", 0));
     int device_id = device_override >= 0 ? device_override : static_cast<int>(spec.get_i64("device", 0));
     uint64_t warmup_iters = warmup_override > 0 ? static_cast<uint64_t>(warmup_override)
                                                 : std::max<uint64_t>(1, spec.get_u64("warmup_iters", 5));
@@ -882,6 +1049,294 @@ int main(int argc, char** argv) {
     }
     if (run_nonce.empty()) {
         if (const char* en = std::getenv("CUDA_XRAY_RUN_NONCE")) run_nonce = en;
+    }
+
+    // Parse & resolve typed kernel args BEFORE touching CUDA so --validate-spec is 100% CPU-only
+    const JsonVal* args_json = spec.get("args");
+    if (!args_json || !args_json->is_array()) {
+        std::fprintf(stderr, "{\"ok\":false,\"error\":\"spec requires 'args' array\"}\n");
+        return 2;
+    }
+
+    // Resolve convenience --input-a / --input-b mappings cleanly against input buffers
+    std::vector<std::string> input_buf_names;
+    for (size_t i = 0; i < args_json->arr.size(); ++i) {
+        const JsonVal& aj = args_json->arr[i];
+        if (!aj.is_object()) continue;
+        std::string kind = aj.get_string("kind", "buffer");
+        std::string role = aj.get_string("role", "input");
+        if ((kind == "buffer" || kind == "tensor") && role != "output") {
+            input_buf_names.push_back(aj.get_string("name", "arg_" + std::to_string(i)));
+        }
+    }
+    auto bind_convenience_input = [&](const std::string& path, const char* pref_lower, const char* pref_upper, size_t fallback_idx, const char* flag_name) -> bool {
+        if (path.empty()) return true;
+        std::string target;
+        for (const auto& nm : input_buf_names) {
+            if (nm == pref_lower || nm == pref_upper) {
+                target = nm;
+                break;
+            }
+        }
+        if (target.empty() && fallback_idx < input_buf_names.size()) {
+            target = input_buf_names[fallback_idx];
+        }
+        if (target.empty()) {
+            std::fprintf(stderr, "{\"ok\":false,\"error\":\"%s provided but spec has no matching input buffer\"}\n", flag_name);
+            return false;
+        }
+        if (!input_overrides.count(target)) {
+            input_overrides[target] = path;
+        }
+        return true;
+    };
+    if (!bind_convenience_input(input_a_override, "a", "A", 0, "--input-a")) return 2;
+    if (!bind_convenience_input(input_b_override, "b", "B", 1, "--input-b")) return 2;
+
+    std::vector<KernelArg> kargs;
+    kargs.reserve(args_json->arr.size());
+    int primary_output_idx = -1;
+    std::map<std::string, bool> matched_input_overrides;
+    std::map<std::string, bool> matched_scalar_overrides;
+    uint64_t inferred_n = has_n_override ? n_override : spec.get_u64("n", 0);
+
+    for (size_t i = 0; i < args_json->arr.size(); ++i) {
+        const JsonVal& aj = args_json->arr[i];
+        if (!aj.is_object()) {
+            std::fprintf(stderr, "{\"ok\":false,\"error\":\"args[%zu] must be an object\"}\n", i);
+            return 2;
+        }
+        KernelArg ka;
+        ka.name = aj.get_string("name", "arg_" + std::to_string(i));
+        std::string kind = aj.get_string("kind", "buffer");
+        ka.dtype = aj.get_string("dtype", "f32");
+        if (kind == "scalar") {
+            ka.is_buffer = false;
+            JsonVal eff_val;
+            bool have_val = false;
+            if (scalar_overrides.count(ka.name)) {
+                eff_val = scalar_overrides[ka.name];
+                matched_scalar_overrides[ka.name] = true;
+                have_val = true;
+            } else {
+                const JsonVal* scale_field = aj.get("scale_with_n");
+                bool scale_scalar = (scale_field && scale_field->type == JsonVal::Type::Bool)
+                                        ? scale_field->bval
+                                        : (ka.name == "n" || ka.name == "N");
+                if (has_n_override && scale_scalar) {
+                    eff_val.type = JsonVal::Type::Number;
+                    eff_val.is_int = true;
+                    eff_val.ival = static_cast<int64_t>(n_override);
+                    eff_val.nval = static_cast<double>(n_override);
+                    ka.scaled_with_n = true;
+                    have_val = true;
+                } else if (const JsonVal* vv = aj.get("value")) {
+                    eff_val = *vv;
+                    have_val = true;
+                }
+            }
+            std::string serr;
+            if (!have_val || !pack_scalar(ka, eff_val, serr)) {
+                std::fprintf(stderr, "{\"ok\":false,\"error\":\"%s\"}\n",
+                             json_escape(have_val ? serr : ("missing scalar value for arg " + ka.name)).c_str());
+                return 2;
+            }
+        } else if (kind == "buffer" || kind == "tensor") {
+            ka.is_buffer = true;
+            ka.role = aj.get_string("role", "input");
+            ka.init = aj.get_string("init", ka.role == "output" ? "poison" : "prng");
+            ka.file_path = aj.get_string("path", aj.get_string("output_file", ""));
+            ka.seed = aj.get_u64("seed", 1337ULL + static_cast<uint64_t>(i) * 17ULL);
+            if (input_overrides.count(ka.name)) {
+                ka.file_path = input_overrides[ka.name];
+                ka.init = "file";
+                matched_input_overrides[ka.name] = true;
+            }
+            if (ka.role == "output" && !output_file_override.empty() && primary_output_idx < 0) {
+                ka.file_path = output_file_override;
+            }
+            size_t es = dtype_size_bytes(ka.dtype);
+            if (es == 0) {
+                std::fprintf(stderr, "{\"ok\":false,\"error\":\"unsupported dtype '%s' on arg '%s'\"}\n",
+                             json_escape(ka.dtype).c_str(), json_escape(ka.name).c_str());
+                return 2;
+            }
+            const JsonVal* scale_field = aj.get("scale_with_n");
+            bool has_explicit_bytes = (aj.get("bytes") != nullptr);
+            bool has_elements_field = (aj.get("elements") != nullptr);
+            bool scale_buf = (scale_field && scale_field->type == JsonVal::Type::Bool)
+                                 ? scale_field->bval
+                                 : (has_elements_field && !has_explicit_bytes);
+            uint64_t mult = std::max<uint64_t>(1, aj.get_u64("scale_multiplier", 1));
+            uint64_t elems = aj.get_u64("elements", 0);
+            uint64_t nbytes = 0;
+            if (has_n_override && scale_buf) {
+                elems = n_override * mult;
+                nbytes = elems * static_cast<uint64_t>(es);
+                ka.scaled_with_n = true;
+            } else {
+                nbytes = aj.get_u64("bytes", elems * static_cast<uint64_t>(es));
+                elems = elems > 0 ? elems : (nbytes / es);
+            }
+            if (nbytes == 0) {
+                std::fprintf(stderr, "{\"ok\":false,\"error\":\"buffer arg '%s' must have positive elements/bytes\"}\n",
+                             json_escape(ka.name).c_str());
+                return 2;
+            }
+            ka.payload_bytes = static_cast<size_t>(nbytes);
+            ka.elements = elems;
+            if (inferred_n == 0 && (ka.role == "output" || scale_buf)) {
+                inferred_n = elems;
+            }
+            bool guarded = (ka.role == "output");
+            ka.canary_bytes = guarded ? static_cast<size_t>(aj.get_u64("canary_bytes", default_canary)) : 0;
+            size_t total_bytes = ka.payload_bytes + 2 * ka.canary_bytes;
+
+            ka.h_initial.assign(total_bytes, 0);
+            if (guarded) {
+                bool loaded_guarded = false;
+                if (!ka.file_path.empty()) {
+                    std::vector<uint8_t> existing;
+                    if (read_file_bytes(ka.file_path, existing)) {
+                        ka.file_exists = true;
+                        ka.file_size_bytes = existing.size();
+                        if (mode == "diff" && existing.size() == total_bytes) {
+                            ka.h_initial = std::move(existing);
+                            loaded_guarded = true;
+                        }
+                    }
+                }
+                if (!loaded_guarded) {
+                    fill_canary_words(ka.h_initial.data(), ka.canary_bytes, kLeadingCanary);
+                    fill_canary_words(ka.h_initial.data() + ka.canary_bytes + ka.payload_bytes, ka.canary_bytes, kTrailingCanary);
+                    if (ka.init == "zeros") {
+                        std::memset(ka.h_initial.data() + ka.canary_bytes, 0, ka.payload_bytes);
+                    } else {
+                        fill_poison_payload(ka.h_initial.data() + ka.canary_bytes, ka.payload_bytes, ka.dtype);
+                    }
+                }
+                if (primary_output_idx < 0) primary_output_idx = static_cast<int>(i);
+            } else {
+                if (ka.init == "file" && !ka.file_path.empty()) {
+                    std::vector<uint8_t> fb;
+                    if (!read_file_bytes(ka.file_path, fb)) {
+                        std::fprintf(stderr, "{\"ok\":false,\"error\":\"failed reading input file for '%s': %s\"}\n",
+                                     json_escape(ka.name).c_str(), json_escape(ka.file_path).c_str());
+                        return 2;
+                    }
+                    ka.file_exists = true;
+                    ka.file_size_bytes = fb.size();
+                    if (fb.size() != ka.payload_bytes) {
+                        std::fprintf(stderr,
+                                     "{\"ok\":false,\"error\":\"input file size mismatch for '%s': got %zu bytes, expected %zu bytes\"}\n",
+                                     json_escape(ka.name).c_str(), fb.size(), ka.payload_bytes);
+                        return 2;
+                    }
+                    ka.h_initial = std::move(fb);
+                } else if (ka.init == "zeros") {
+                    std::fill(ka.h_initial.begin(), ka.h_initial.end(), 0);
+                } else {
+                    fill_deterministic_prng(ka.h_initial, ka.dtype, ka.seed);
+                }
+            }
+        } else {
+            std::fprintf(stderr, "{\"ok\":false,\"error\":\"unknown arg kind '%s'\"}\n", json_escape(kind).c_str());
+            return 2;
+        }
+        kargs.push_back(std::move(ka));
+    }
+
+    for (const auto& kv : input_overrides) {
+        if (!matched_input_overrides.count(kv.first)) {
+            std::fprintf(stderr, "{\"ok\":false,\"error\":\"--input target '%s' did not match any buffer arg in spec\"}\n",
+                         json_escape(kv.first).c_str());
+            return 2;
+        }
+    }
+    for (const auto& kv : scalar_overrides) {
+        if (!matched_scalar_overrides.count(kv.first)) {
+            std::fprintf(stderr, "{\"ok\":false,\"error\":\"--set-arg target '%s' did not match any scalar arg in spec\"}\n",
+                         json_escape(kv.first).c_str());
+            return 2;
+        }
+    }
+
+    // Resolve launch grid (supports explicit --grid, "grid_mode": "auto_1d", "grid": "auto", or fixed [gx, gy, gz])
+    unsigned int grid[3] = {1, 1, 1};
+    const JsonVal* grid_val = spec.get("grid");
+    std::string grid_mode = spec.get_string("grid_mode", "");
+    bool auto_1d = (grid_mode == "auto_1d") ||
+                   (grid_val && grid_val->type == JsonVal::Type::String &&
+                    (grid_val->sval == "auto" || grid_val->sval == "auto_1d"));
+    if (has_grid_override) {
+        grid[0] = grid_override[0]; grid[1] = grid_override[1]; grid[2] = grid_override[2];
+    } else if (auto_1d) {
+        uint64_t eff_n = inferred_n;
+        if (eff_n == 0 && primary_output_idx >= 0) {
+            eff_n = kargs[static_cast<size_t>(primary_output_idx)].elements;
+        }
+        if (eff_n == 0) {
+            std::fprintf(stderr, "{\"ok\":false,\"error\":\"auto_1d grid requires positive --n or buffer elements\"}\n");
+            return 2;
+        }
+        uint64_t gx = (eff_n + static_cast<uint64_t>(block[0]) - 1ULL) / static_cast<uint64_t>(block[0]);
+        if (gx == 0 || gx > static_cast<uint64_t>(std::numeric_limits<unsigned int>::max())) {
+            std::fprintf(stderr, "{\"ok\":false,\"error\":\"computed auto_1d grid.x out of range\"}\n");
+            return 2;
+        }
+        grid[0] = static_cast<unsigned int>(gx);
+        grid[1] = 1;
+        grid[2] = 1;
+    } else if (!parse_dim3(grid_val, grid)) {
+        std::fprintf(stderr, "{\"ok\":false,\"error\":\"spec requires valid positive 'grid' array, 'grid': 'auto', or 'grid_mode': 'auto_1d'\"}\n");
+        return 2;
+    }
+
+    // CPU-only --validate-spec dry-run exits cleanly BEFORE touching CUDA driver/runtime!
+    if (validate_spec_only) {
+        std::vector<uint8_t> probe_mod;
+        bool mod_exists = read_file_bytes(module_path, probe_mod) && !probe_mod.empty();
+        std::string mod_sha = mod_exists ? sha256_bytes_hex(probe_mod.data(), probe_mod.size()) : "";
+        std::printf(
+            "{\"ok\":true,\"mode\":\"validate-spec\",\"requested_mode\":\"%s\",\"spec_path\":\"%s\","
+            "\"variant\":\"%s\",\"kernel\":\"%s\",\"module_path\":\"%s\",\"module_exists\":%s,"
+            "\"module_sha256\":\"%s\",\"device\":%d,\"n\":%llu,"
+            "\"grid\":[%u,%u,%u],\"block\":[%u,%u,%u],\"shared_mem_bytes\":%u,"
+            "\"warmup_iters\":%llu,\"iters\":%llu,\"l2_flush_bytes\":%llu,\"canary_bytes\":%zu,\"args\":[",
+            json_escape(mode).c_str(), json_escape(spec_path).c_str(),
+            json_escape(variant_lbl).c_str(), json_escape(kernel_name).c_str(),
+            json_escape(module_path).c_str(), mod_exists ? "true" : "false",
+            mod_sha.c_str(), device_id, static_cast<unsigned long long>(inferred_n),
+            grid[0], grid[1], grid[2], block[0], block[1], block[2], shared_mem_bytes,
+            static_cast<unsigned long long>(warmup_iters), static_cast<unsigned long long>(iters),
+            static_cast<unsigned long long>(req_l2_bytes), default_canary);
+        for (size_t i = 0; i < kargs.size(); ++i) {
+            const auto& ka = kargs[i];
+            if (i > 0) std::printf(",");
+            if (ka.is_buffer) {
+                std::printf(
+                    "{\"name\":\"%s\",\"kind\":\"buffer\",\"role\":\"%s\",\"dtype\":\"%s\","
+                    "\"elements\":%llu,\"payload_bytes\":%zu,\"canary_bytes\":%zu,\"total_bytes\":%zu,"
+                    "\"scaled_with_n\":%s,\"init\":\"%s\",\"file_path\":\"%s\",\"file_exists\":%s,\"file_size_bytes\":%zu}",
+                    json_escape(ka.name).c_str(), json_escape(ka.role).c_str(), json_escape(ka.dtype).c_str(),
+                    static_cast<unsigned long long>(ka.elements), ka.payload_bytes, ka.canary_bytes,
+                    ka.payload_bytes + 2 * ka.canary_bytes, ka.scaled_with_n ? "true" : "false",
+                    json_escape(ka.init).c_str(), json_escape(ka.file_path).c_str(),
+                    ka.file_exists ? "true" : "false", ka.file_size_bytes);
+            } else {
+                std::printf(
+                    "{\"name\":\"%s\",\"kind\":\"scalar\",\"dtype\":\"%s\",\"scaled_with_n\":%s,\"value\":",
+                    json_escape(ka.name).c_str(), json_escape(ka.dtype).c_str(),
+                    ka.scaled_with_n ? "true" : "false");
+                if (ka.scalar_is_int) {
+                    std::printf("%lld}", static_cast<long long>(ka.scalar_ival));
+                } else {
+                    std::printf("%.17g}", ka.scalar_nval);
+                }
+            }
+        }
+        std::printf("]}\n");
+        return 0;
     }
 
     // Load module bytes (.cubin or .ptx) and compute binary_sha256
@@ -937,118 +1392,13 @@ int main(int argc, char** argv) {
         return 2;
     }
 
-    // Parse & prepare typed kernel args
-    const JsonVal* args_json = spec.get("args");
-    if (!args_json || !args_json->is_array()) {
-        drv.cuModuleUnload(cu_mod);
-        std::fprintf(stderr, "{\"ok\":false,\"error\":\"spec requires 'args' array\"}\n");
-        return 2;
-    }
-
-    std::vector<KernelArg> kargs;
-    kargs.reserve(args_json->arr.size());
-    int primary_output_idx = -1;
-
-    for (size_t i = 0; i < args_json->arr.size(); ++i) {
-        const JsonVal& aj = args_json->arr[i];
-        if (!aj.is_object()) {
-            drv.cuModuleUnload(cu_mod);
-            std::fprintf(stderr, "{\"ok\":false,\"error\":\"args[%zu] must be an object\"}\n", i);
-            return 2;
-        }
-        KernelArg ka;
-        ka.name = aj.get_string("name", "arg_" + std::to_string(i));
-        std::string kind = aj.get_string("kind", "buffer");
-        ka.dtype = aj.get_string("dtype", "f32");
-        if (kind == "scalar") {
-            ka.is_buffer = false;
-            const JsonVal* vv = aj.get("value");
-            std::string serr;
-            if (!vv || !pack_scalar(ka, *vv, serr)) {
-                drv.cuModuleUnload(cu_mod);
-                std::fprintf(stderr, "{\"ok\":false,\"error\":\"%s\"}\n", json_escape(serr).c_str());
-                return 2;
-            }
-        } else if (kind == "buffer" || kind == "tensor") {
-            ka.is_buffer = true;
-            ka.role = aj.get_string("role", "input");
-            ka.init = aj.get_string("init", ka.role == "output" ? "poison" : "prng");
-            ka.file_path = aj.get_string("path", aj.get_string("output_file", ""));
-            ka.seed = aj.get_u64("seed", 1337ULL + static_cast<uint64_t>(i) * 17ULL);
-            if (input_overrides.count(ka.name)) {
-                ka.file_path = input_overrides[ka.name];
-                ka.init = "file";
-            }
-            if (ka.role == "output" && !output_file_override.empty() && primary_output_idx < 0) {
-                ka.file_path = output_file_override;
-            }
-            size_t es = dtype_size_bytes(ka.dtype);
-            if (es == 0) {
-                drv.cuModuleUnload(cu_mod);
-                std::fprintf(stderr, "{\"ok\":false,\"error\":\"unsupported dtype '%s' on arg '%s'\"}\n",
-                             json_escape(ka.dtype).c_str(), json_escape(ka.name).c_str());
-                return 2;
-            }
-            uint64_t elems = aj.get_u64("elements", 0);
-            uint64_t nbytes = aj.get_u64("bytes", elems * static_cast<uint64_t>(es));
-            if (nbytes == 0) {
-                drv.cuModuleUnload(cu_mod);
-                std::fprintf(stderr, "{\"ok\":false,\"error\":\"buffer arg '%s' must have positive elements/bytes\"}\n",
-                             json_escape(ka.name).c_str());
-                return 2;
-            }
-            ka.payload_bytes = static_cast<size_t>(nbytes);
-            ka.elements = elems > 0 ? elems : (nbytes / es);
-            bool guarded = (ka.role == "output");
-            ka.canary_bytes = guarded ? static_cast<size_t>(aj.get_u64("canary_bytes", default_canary)) : 0;
-            size_t total_bytes = ka.payload_bytes + 2 * ka.canary_bytes;
-
-            ka.h_initial.assign(total_bytes, 0);
-            if (guarded) {
-                bool loaded_guarded = false;
-                if (mode == "diff" && !ka.file_path.empty()) {
-                    std::vector<uint8_t> existing;
-                    if (read_file_bytes(ka.file_path, existing) && existing.size() == total_bytes) {
-                        ka.h_initial = std::move(existing);
-                        loaded_guarded = true;
-                    }
-                }
-                if (!loaded_guarded) {
-                    fill_canary_words(ka.h_initial.data(), ka.canary_bytes, kLeadingCanary);
-                    fill_canary_words(ka.h_initial.data() + ka.canary_bytes + ka.payload_bytes, ka.canary_bytes, kTrailingCanary);
-                    if (ka.init == "zeros") {
-                        std::memset(ka.h_initial.data() + ka.canary_bytes, 0, ka.payload_bytes);
-                    } else {
-                        fill_poison_payload(ka.h_initial.data() + ka.canary_bytes, ka.payload_bytes, ka.dtype);
-                    }
-                }
-                if (primary_output_idx < 0) primary_output_idx = static_cast<int>(i);
-            } else {
-                if (ka.init == "file" && !ka.file_path.empty()) {
-                    std::vector<uint8_t> fb;
-                    if (!read_file_bytes(ka.file_path, fb) || fb.size() != ka.payload_bytes) {
-                        drv.cuModuleUnload(cu_mod);
-                        std::fprintf(stderr, "{\"ok\":false,\"error\":\"failed reading input file for '%s'\"}\n",
-                                     json_escape(ka.name).c_str());
-                        return 2;
-                    }
-                    ka.h_initial = std::move(fb);
-                } else if (ka.init == "zeros") {
-                    std::fill(ka.h_initial.begin(), ka.h_initial.end(), 0);
-                } else {
-                    fill_deterministic_prng(ka.h_initial, ka.dtype, ka.seed);
-                }
-            }
-
-            CUDA_RT_CHECK(cudaMalloc(&ka.d_alloc, total_bytes));
-            CUDA_RT_CHECK(cudaMemcpy(ka.d_alloc, ka.h_initial.data(), total_bytes, cudaMemcpyHostToDevice));
-            ka.d_payload_ptr = static_cast<void*>(ka.d_alloc + ka.canary_bytes);
-        } else {
-            drv.cuModuleUnload(cu_mod);
-            std::fprintf(stderr, "{\"ok\":false,\"error\":\"unknown arg kind '%s'\"}\n", json_escape(kind).c_str());
-            return 2;
-        }
-        kargs.push_back(std::move(ka));
+    // Allocate & upload prepared host buffers to GPU device memory
+    for (auto& ka : kargs) {
+        if (!ka.is_buffer) continue;
+        size_t total_bytes = ka.h_initial.size();
+        CUDA_RT_CHECK(cudaMalloc(&ka.d_alloc, total_bytes));
+        CUDA_RT_CHECK(cudaMemcpy(ka.d_alloc, ka.h_initial.data(), total_bytes, cudaMemcpyHostToDevice));
+        ka.d_payload_ptr = static_cast<void*>(ka.d_alloc + ka.canary_bytes);
     }
 
     std::vector<void*> launch_params;

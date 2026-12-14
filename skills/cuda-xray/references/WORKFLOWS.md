@@ -92,21 +92,21 @@ Inspect register count, spill bytes, static/dynamic SMEM (with the 1,024 B CUDA 
 Build the generic CUDA Driver API runner once (CPU-only build; use `nice`/`ionice` on shared hosts):
 
 ```bash
-nice -n 10 ionice -c 2 -n 7 nvcc -O3 -arch=sm_120a \
+nice -n 10 ionice -c 2 -n 7 nvcc -std=c++17 -O3 -arch=sm_120a \
   src/cuda_xray/native/cuda_generic_runner.cu -lcuda -o ./cuda_generic_runner
 ```
 
-Run mandatory differential verification (deployment shape + warp-aligned + mod-4 `{1, 2, 3}` odd tails + dual canaries + read-only input readback):
+Run mandatory differential verification using your experiment comparison `artifacts/diff_spec.json` (each variant invoking `./cuda_generic_runner --spec artifacts/runner_<variant>.json`):
 
 ```bash
-./scripts/cuda-xray diff-test --spec artifacts/spec.json --out artifacts/diff_receipt.json
+./scripts/cuda-xray diff-test --spec artifacts/diff_spec.json --out artifacts/diff_receipt.json
 ```
 
 ### Step 6: Cold-L2 ABBA Selection (`pick`) & Engine Lookup (`read-pick`)
 
 ```bash
 ./scripts/cuda-xray pick \
-  --spec artifacts/spec.json \
+  --spec artifacts/diff_spec.json \
   --diff-receipt artifacts/diff_receipt.json \
   --auto-telemetry \
   --rotate-schedule \
@@ -139,7 +139,7 @@ Query the verified per-SM winner from your engine build or dispatcher:
 ./scripts/cuda-xray read-pick \
   --spec-id rmsnorm_f16.n1048576 \
   --sm sm_120a \
-  --spec artifacts/spec.json \
+  --spec artifacts/diff_spec.json \
   --workload-digest "<workload_digest>" \
   --expected-sha256 "<winner_binary_sha256>" \
   --cache ~/.cuda-xray/pick.json

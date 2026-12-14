@@ -116,16 +116,16 @@ cuda-xray dossier \
 Compile your baseline and candidate `.cubin` (or `.ptx`) kernels and build the bundled generic CUDA Driver API runner once:
 
 ```bash
-nice -n 10 ionice -c 2 -n 7 nvcc -O3 -arch=sm_120a \
+nice -n 10 ionice -c 2 -n 7 nvcc -std=c++17 -O3 -arch=sm_120a \
   src/cuda_xray/native/cuda_generic_runner.cu -lcuda -o ./cuda_generic_runner
 ```
 
-Create `work/spec.json` declaring your input/output tensors, `base_shape`, device/toolchain metadata, and `base` vs. `candidate` variants invoking `./cuda_generic_runner --spec work/spec.json --mode diff|bench` (see complete schema in [`skills/cuda-xray/references/RUNNER_CONTRACT.md`](../skills/cuda-xray/references/RUNNER_CONTRACT.md)).
+Create a per-variant `work/runner_base.json` / `work/runner_cand.json` (each passed to `./cuda_generic_runner --spec work/runner_*.json --mode diff|bench`, dry-run verifiable offline with `--validate-spec`) and an experiment comparison `work/diff_spec.json` declaring `base_shape`, input/output tensors, device/toolchain metadata, and variant commands (see both schemas in [`skills/cuda-xray/references/RUNNER_CONTRACT.md`](../skills/cuda-xray/references/RUNNER_CONTRACT.md)).
 
 ### 5a. Mandatory Differential Test (Before Any Timing)
 
 ```bash
-cuda-xray diff-test --spec work/spec.json --out work/diff_receipt.json
+cuda-xray diff-test --spec work/diff_spec.json --out work/diff_receipt.json
 ```
 
 `diff-test` automatically tests:
@@ -140,7 +140,7 @@ A passing run (`exit 0`) emits `work/diff_receipt.json` (`cuda-xray-diff-receipt
 
 ```bash
 cuda-xray pick \
-  --spec work/spec.json \
+  --spec work/diff_spec.json \
   --diff-receipt work/diff_receipt.json \
   --auto-telemetry \
   --rotate-schedule \
@@ -180,7 +180,7 @@ Verify engine-side cache lookup with `read-pick`:
 cuda-xray read-pick \
   --spec-id rms_norm_f32.n1048576 \
   --sm sm_120a \
-  --spec work/spec.json \
+  --spec work/diff_spec.json \
   --workload-digest "<workload_digest>" \
   --expected-sha256 "<winner_binary_sha256>" \
   --cache ~/.cuda-xray/pick.json

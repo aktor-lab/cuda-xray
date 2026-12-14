@@ -604,25 +604,93 @@ class TestRecheck2_P1_3_P1_5_P1_6_P1_7_PartialClosures(unittest.TestCase):
 
 
 class TestRecheck2_P2_SimulatedReadmeWorkflow(unittest.TestCase):
-    """P2: Positive end-to-end simulated CLI workflow parsed directly from documented RUNNER_CONTRACT.md spec."""
+    """P2: Positive end-to-end CLI workflow parsed directly from documented RUNNER_CONTRACT.md specs."""
 
     def test_simulated_readme_spec_workflow_end_to_end_cpu_only(self) -> None:
+        import shutil
+
         readme_text = (REPO_ROOT / "README.md").read_text(encoding="utf-8")
         contract_text = (REPO_ROOT / "skills" / "cuda-xray" / "references" / "RUNNER_CONTRACT.md").read_text(encoding="utf-8")
-        # Extract the documented JSON spec block from RUNNER_CONTRACT.md (referenced by README.md)!
-        m_json = re.search(r"```json\s*(\{.*?\})\s*```", contract_text, re.DOTALL)
-        self.assertIsNotNone(m_json, "RUNNER_CONTRACT.md must contain a complete spec.json block")
-        readme_spec = json.loads(m_json.group(1))
-        self.assertIn("toolchain", readme_spec)
-        self.assertEqual(len(readme_spec["inputs"]), 2)
-        self.assertIn("--n", readme_spec["variants"][0]["diff_cmd"])
-        self.assertIn("--device", readme_spec["variants"][0]["bench_cmd"])
+        # Extract BOTH documented JSON spec blocks from RUNNER_CONTRACT.md:
+        # 1) runner_spec.json (for cuda_generic_runner) and 2) diff_spec.json (for diff-test / pick)
+        json_blocks = [json.loads(m.group(1)) for m in re.finditer(r"```json\s*(\{.*?\})\s*```", contract_text, re.DOTALL)]
+        runner_spec_doc = next((b for b in json_blocks if "module_path" in b and "args" in b), None)
+        diff_spec_doc = next((b for b in json_blocks if "variants" in b and "base_shape" in b), None)
+        self.assertIsNotNone(runner_spec_doc, "RUNNER_CONTRACT.md must contain a complete runner_spec.json block")
+        self.assertIsNotNone(diff_spec_doc, "RUNNER_CONTRACT.md must contain a complete diff_spec.json block")
+        assert runner_spec_doc is not None and diff_spec_doc is not None
+
+        self.assertIn("toolchain", diff_spec_doc)
+        self.assertEqual(len(diff_spec_doc["inputs"]), 2)
+        self.assertIn("--n", diff_spec_doc["variants"][0]["diff_cmd"])
+        self.assertIn("--device", diff_spec_doc["variants"][0]["bench_cmd"])
+        self.assertIn("runner_base.json", diff_spec_doc["variants"][0]["diff_cmd"])
+        self.assertIn("runner_vec4.json", diff_spec_doc["variants"][1]["diff_cmd"])
         self.assertIn("CUDA_VISIBLE_DEVICES", readme_text)
         self.assertIn("CUDA_DEVICE_ORDER=PCI_BUS_ID", contract_text)
 
         with tempfile.TemporaryDirectory() as td:
             tmp = Path(td)
             sim_uuid = "GPU-5090aaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
+
+            # Real compiled nvcc -O3 CLI/schema parity verification against the EXACT documented diff_cmd/bench_cmd flags!
+            nvcc = shutil.which("nvcc")
+            if nvcc:
+                real_bin = tmp / "real_cuda_generic_runner"
+                env_cpu = dict(os.environ, CUDA_VISIBLE_DEVICES="")
+                comp = subprocess.run(
+                    [
+                        nvcc, "-std=c++17", "-O3", "-arch=sm_120a",
+                        str(REPO_ROOT / "src" / "cuda_xray" / "native" / "cuda_generic_runner.cu"),
+                        "-lcuda", "-o", str(real_bin),
+                    ],
+                    capture_output=True, text=True, env=env_cpu, check=False,
+                )
+                self.assertEqual(comp.returncode, 0, f"nvcc compile failed:\n{comp.stderr}")
+                dummy_cubin = tmp / "base.ptx"
+                dummy_cubin.write_text(".version 8.7\n.target sm_120a\n.entry kernel_base() { ret; }\n", encoding="utf-8")
+                rspec = copy.deepcopy(runner_spec_doc)
+                rspec["module_path"] = str(dummy_cubin)
+                rspec_p = tmp / "runner_base.json"
+                rspec_p.write_text(json.dumps(rspec), encoding="utf-8")
+                # Substitute exact diff_cmd template from RUNNER_CONTRACT.md for an odd-tail shape (N=4099)
+                in_a_p = tmp / "in_a_4099.bin"
+                in_b_p = tmp / "in_b_4099.bin"
+                in_a_p.write_bytes(b"\x00" * (4099 * 4))
+                in_b_p.write_bytes(b"\x00" * (4099 * 4))
+                out_p = tmp / "out_4099.bin"
+                subs_diff = {
+                    "./cuda_generic_runner": str(real_bin),
+                    "runner_base.json": str(rspec_p),
+                    "{N}": "4099",
+                    "{input_a}": str(in_a_p),
+                    "{input_b}": str(in_b_p),
+                    "{output_file}": str(out_p),
+                    "{canary_bytes}": "256",
+                }
+                real_diff_argv = [subs_diff.get(t, t) for t in diff_spec_doc["variants"][0]["diff_cmd"]] + ["--validate-spec"]
+                p_val_diff = subprocess.run(real_diff_argv, capture_output=True, text=True, env=env_cpu, check=False)
+                self.assertEqual(p_val_diff.returncode, 0, f"Documented diff_cmd rejected by real binary:\n{p_val_diff.stderr}")
+                vd = json.loads(p_val_diff.stdout)
+                self.assertEqual(vd["n"], 4099)
+                self.assertEqual(vd["grid"], [17, 1, 1])  # ceil(4099 / 256) == 17
+
+                subs_bench = {
+                    "./cuda_generic_runner": str(real_bin),
+                    "runner_base.json": str(rspec_p),
+                    "{N}": "4096",
+                    "{warmup}": "2",
+                    "{l2_flush_mib}": "192",
+                    "{slot}": "r1_s0_base",
+                    "{run_nonce}": "deadbeef",
+                }
+                real_bench_argv = [subs_bench.get(t, t) for t in diff_spec_doc["variants"][0]["bench_cmd"]] + ["--validate-spec"]
+                p_val_bench = subprocess.run(real_bench_argv, capture_output=True, text=True, env=env_cpu, check=False)
+                self.assertEqual(p_val_bench.returncode, 0, f"Documented bench_cmd rejected by real binary:\n{p_val_bench.stderr}")
+                vb = json.loads(p_val_bench.stdout)
+                self.assertEqual(vb["n"], 4096)
+                self.assertEqual(vb["grid"], [16, 1, 1])
+
             # Host-simulated CPU runner implementing the exact RUNNER_CONTRACT.md CLI flags & telemetry contract (fast N=4096)
             sim_runner = tmp / "cuda_generic_runner"
             sim_runner.write_text(
@@ -693,14 +761,14 @@ elif mode == "bench":
             )
             sim_runner.chmod(sim_runner.stat().st_mode | stat.S_IXUSR)
 
-            spec = copy.deepcopy(readme_spec)
+            spec = copy.deepcopy(diff_spec_doc)
             spec["base_shape"] = {"N": 4096}
             for v in spec["variants"]:
                 v["binary"] = str(sim_runner)
                 v["diff_cmd"] = [str(sim_runner) if t == "./cuda_generic_runner" else t for t in v["diff_cmd"]]
                 v["bench_cmd"] = [str(sim_runner) if t == "./cuda_generic_runner" else t for t in v["bench_cmd"]]
 
-            spec_p = tmp / "spec.json"
+            spec_p = tmp / "diff_spec.json"
             rec_p = tmp / "diff_receipt.json"
             cache_p = tmp / "pick.json"
             spec_p.write_text(json.dumps(spec), encoding="utf-8")

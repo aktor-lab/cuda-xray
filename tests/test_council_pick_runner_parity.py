@@ -816,6 +816,137 @@ class TestNativeCudaSourcesSanity(unittest.TestCase):
                     )
                     self.assertEqual(proc.returncode, 0, f"{src_name} compile failed:\n{proc.stderr}")
 
+    @unittest.skipUnless(shutil.which("nvcc"), "nvcc not found in PATH")
+    def test_compiled_generic_runner_o3_validate_spec_and_dynamic_shapes_offline(self) -> None:
+        """Compile cuda_generic_runner.cu with nvcc -std=c++17 -O3 -arch=sm_120a -lcuda and exercise
+        the REAL binary offline (CUDA_VISIBLE_DEVICES='') via --validate-spec (P0-1 UAF & P0-2 CLI parity).
+        """
+        nvcc = shutil.which("nvcc")
+        assert nvcc is not None
+        src_p = REPO_ROOT / "src" / "cuda_xray" / "native" / "cuda_generic_runner.cu"
+        env = os.environ.copy()
+        env["CUDA_VISIBLE_DEVICES"] = ""
+
+        with tempfile.TemporaryDirectory(prefix="cuda_xray_generic_o3_") as td:
+            tmp = Path(td)
+            bin_p = tmp / "cuda_generic_runner"
+            comp = subprocess.run(
+                [nvcc, "-std=c++17", "-O3", "-arch=sm_120a", str(src_p), "-lcuda", "-o", str(bin_p)],
+                capture_output=True,
+                text=True,
+                env=env,
+                check=False,
+            )
+            self.assertEqual(comp.returncode, 0, f"nvcc -O3 compile failed:\n{comp.stderr}")
+
+            mod_p = tmp / "kernel_base.ptx"
+            mod_p.write_text(".version 8.7\n.target sm_120a\n.entry kernel_base() { ret; }\n", encoding="utf-8")
+
+            runner_spec = {
+                "module_path": str(mod_p),
+                "kernel": "kernel_base",
+                "variant": "base",
+                "grid_mode": "auto_1d",
+                "block": [256, 1, 1],
+                "shared_mem_bytes": 0,
+                "warmup_iters": 2,
+                "iters": 40,
+                "args": [
+                    {"name": "a", "kind": "buffer", "role": "input", "dtype": "f32", "elements": 1024, "scale_with_n": True},
+                    {"name": "b", "kind": "buffer", "role": "input", "dtype": "f32", "elements": 1024, "scale_with_n": True},
+                    {"name": "out", "kind": "buffer", "role": "output", "dtype": "f32", "elements": 1024, "scale_with_n": True},
+                    {"name": "alpha", "kind": "scalar", "dtype": "f32", "value": 1.25},
+                    {"name": "n", "kind": "scalar", "dtype": "i32", "value": 1024, "scale_with_n": True},
+                ],
+            }
+            spec_p = tmp / "runner_spec.json"
+            spec_p.write_text(json.dumps(runner_spec, indent=2), encoding="utf-8")
+
+            # 1. Valid runner_spec.json at default N=1024 (proves JsonParser UAF under -O3 is gone)
+            p_base = subprocess.run(
+                [str(bin_p), "--validate-spec", "--spec", str(spec_p)],
+                capture_output=True, text=True, env=env, check=False,
+            )
+            self.assertEqual(p_base.returncode, 0, p_base.stderr)
+            d_base = json.loads(p_base.stdout)
+            self.assertTrue(d_base["ok"])
+            self.assertEqual(d_base["mode"], "validate-spec")
+            self.assertEqual(d_base["grid"], [4, 1, 1])
+            self.assertEqual(d_base["block"], [256, 1, 1])
+            self.assertEqual(d_base["args"][0]["payload_bytes"], 1024 * 4)
+            self.assertEqual(d_base["args"][4]["value"], 1024)
+
+            # 2. Odd-tail --n 1027 with --input-a / --input-b / --out + --set-arg + --smem
+            in_a_1027 = tmp / "in_a_1027.bin"
+            in_b_1027 = tmp / "in_b_1027.bin"
+            in_a_1027.write_bytes(b"\x00" * (1027 * 4))
+            in_b_1027.write_bytes(b"\x00" * (1027 * 4))
+            p_odd = subprocess.run(
+                [
+                    str(bin_p), "--validate-spec", "--mode", "diff", "--spec", str(spec_p),
+                    "--n", "1027",
+                    "--input-a", str(in_a_1027), "--input-b", str(in_b_1027),
+                    "--out", str(tmp / "out_1027.bin"),
+                    "--set-arg", "alpha=2.5",
+                    "--smem", "2048",
+                    "--canary-bytes", "256",
+                ],
+                capture_output=True, text=True, env=env, check=False,
+            )
+            self.assertEqual(p_odd.returncode, 0, p_odd.stderr)
+            d_odd = json.loads(p_odd.stdout)
+            self.assertEqual(d_odd["n"], 1027)
+            self.assertEqual(d_odd["grid"], [5, 1, 1])  # ceil(1027 / 256) == 5
+            self.assertEqual(d_odd["shared_mem_bytes"], 2048)
+            self.assertEqual(d_odd["args"][0]["payload_bytes"], 1027 * 4)
+            self.assertEqual(d_odd["args"][0]["file_size_bytes"], 1027 * 4)
+            self.assertEqual(d_odd["args"][1]["payload_bytes"], 1027 * 4)
+            self.assertEqual(d_odd["args"][2]["total_bytes"], 1027 * 4 + 512)
+            self.assertAlmostEqual(d_odd["args"][3]["value"], 2.5, places=5)
+            self.assertEqual(d_odd["args"][4]["value"], 1027)
+
+            # 3. Aligned --n 1024 with --input name=path + explicit --grid/--block/--output
+            in_a_1024 = tmp / "in_a_1024.bin"
+            in_b_1024 = tmp / "in_b_1024.bin"
+            in_a_1024.write_bytes(b"\x00" * (1024 * 4))
+            in_b_1024.write_bytes(b"\x00" * (1024 * 4))
+            p_aln = subprocess.run(
+                [
+                    str(bin_p), "--validate-spec", "--mode", "diff", "--spec", str(spec_p),
+                    "--n", "1024",
+                    "--input", f"a={in_a_1024}", "--input", f"b={in_b_1024}",
+                    "--output", str(tmp / "out_1024.bin"),
+                    "--grid", "8,1,1", "--block", "128,1,1",
+                ],
+                capture_output=True, text=True, env=env, check=False,
+            )
+            self.assertEqual(p_aln.returncode, 0, p_aln.stderr)
+            d_aln = json.loads(p_aln.stdout)
+            self.assertEqual(d_aln["grid"], [8, 1, 1])
+            self.assertEqual(d_aln["block"], [128, 1, 1])
+            self.assertEqual(d_aln["args"][0]["payload_bytes"], 4096)
+            self.assertEqual(d_aln["args"][1]["file_size_bytes"], 4096)
+
+            # 4. Negative controls: mismatched input size, invalid --n 0, unknown --set-arg fail closed
+            p_bad_sz = subprocess.run(
+                [str(bin_p), "--validate-spec", "--spec", str(spec_p), "--n", "1027", "--input-a", str(in_a_1024)],
+                capture_output=True, text=True, env=env, check=False,
+            )
+            self.assertNotEqual(p_bad_sz.returncode, 0)
+            self.assertIn("size mismatch", p_bad_sz.stderr)
+
+            p_bad_n = subprocess.run(
+                [str(bin_p), "--validate-spec", "--spec", str(spec_p), "--n", "0"],
+                capture_output=True, text=True, env=env, check=False,
+            )
+            self.assertNotEqual(p_bad_n.returncode, 0)
+
+            p_bad_arg = subprocess.run(
+                [str(bin_p), "--validate-spec", "--spec", str(spec_p), "--set-arg", "nonexistent=1"],
+                capture_output=True, text=True, env=env, check=False,
+            )
+            self.assertNotEqual(p_bad_arg.returncode, 0)
+
 
 if __name__ == "__main__":
     unittest.main()

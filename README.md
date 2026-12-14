@@ -179,22 +179,25 @@ cuda-xray world-model show --file world_model.json
 
 ### Generic Kernel Runner, `diff-test`, `pick` & `llmprobe`
 
-Build the bundled generic CUDA Driver API runner once (CPU-only compile; loads arbitrary `.cubin`/`.ptx` kernels declared in `spec.json`; see full schema in [`skills/cuda-xray/references/RUNNER_CONTRACT.md`](skills/cuda-xray/references/RUNNER_CONTRACT.md)):
+Build the bundled generic CUDA Driver API runner once (CPU-only compile; loads per-variant `.cubin`/`.ptx` kernels declared in `runner_spec.json` and validates specs offline via `--validate-spec`, while `diff-test`/`pick` consume `diff_spec.json`; see both schemas in [`skills/cuda-xray/references/RUNNER_CONTRACT.md`](skills/cuda-xray/references/RUNNER_CONTRACT.md)):
 
 ```bash
-nice -n 10 ionice -c 2 -n 7 nvcc -O3 -arch=sm_120a \
+nice -n 10 ionice -c 2 -n 7 nvcc -std=c++17 -O3 -arch=sm_120a \
   src/cuda_xray/native/cuda_generic_runner.cu -lcuda -o ./cuda_generic_runner
+
+# Optional CPU-only dry-run check of your per-variant runner_spec.json (no GPU/cuInit)
+CUDA_VISIBLE_DEVICES="" ./cuda_generic_runner --validate-spec --spec runner_spec.json --n 1027
 ```
 
 Run differential verification, warm palindromic ABBA selection with built-in telemetry, verified cache lookup, and end-to-end served-engine benchmarking:
 
 ```bash
 # 1. Mandatory differential test (deployment + aligned + mod-4 odd tails + dual canaries + input readback)
-cuda-xray diff-test --spec spec.json --out diff_receipt.json
+cuda-xray diff-test --spec diff_spec.json --out diff_receipt.json
 
 # 2. Cold-L2 ABBA picker with built-in NVML/nvidia-smi telemetry & rotated schedules
 cuda-xray pick \
-  --spec spec.json \
+  --spec diff_spec.json \
   --diff-receipt diff_receipt.json \
   --auto-telemetry \
   --rotate-schedule \
@@ -205,7 +208,7 @@ cuda-xray pick \
   --out pick_result.json
 
 # 3. Verified per-SM cache lookup
-cuda-xray read-pick --spec-id my_kernel.n1048576 --sm sm_120a --spec spec.json \
+cuda-xray read-pick --spec-id my_kernel.n1048576 --sm sm_120a --spec diff_spec.json \
   --workload-digest "<workload_digest>" --expected-sha256 "<winner_binary_sha256>" \
   --cache ~/.cuda-xray/pick.json
 
@@ -234,7 +237,7 @@ cuda-xray llmprobe \
 - [`skills/cuda-xray/SKILL.md`](skills/cuda-xray/SKILL.md) -- Concise coding-agent runbook (`< 12 KB`).
 - [`skills/cuda-xray/references/WORKFLOWS.md`](skills/cuda-xray/references/WORKFLOWS.md) -- Recipes for `llama.cpp`, `vLLM`, `SGLang`, PyTorch, Triton, and custom CUDA engines.
 - [`skills/cuda-xray/references/PLAYBOOK.md`](skills/cuda-xray/references/PLAYBOOK.md) -- Occupancy cliffs, stall-to-transform menu, saturation-veto pivots, and capture caveats.
-- [`skills/cuda-xray/references/RUNNER_CONTRACT.md`](skills/cuda-xray/references/RUNNER_CONTRACT.md) -- Complete `spec.json`, `cuda_generic_runner.cu`, `cuda-xray-app-wall-receipt/1`, runner JSON, and telemetry schemas.
+- [`skills/cuda-xray/references/RUNNER_CONTRACT.md`](skills/cuda-xray/references/RUNNER_CONTRACT.md) -- Complete `runner_spec.json` / `diff_spec.json`, `cuda_generic_runner.cu`, `cuda-xray-app-wall-receipt/1`, runner JSON, and telemetry schemas.
 
 ---
 
