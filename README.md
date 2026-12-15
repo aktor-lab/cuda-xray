@@ -89,7 +89,7 @@ CUDA_VISIBLE_DEVICES="" cuda-xray analyze src/cuda_xray/native/cuda_xray_runner.
 |---|---|---:|---:|---:|---|
 | `sm_86` | Ampere (RTX 30, RTX A-series, PCIe A40/A16/A10/A2, Laptops) | **38** | 48 / 16 / 16 (no occ cap) | 99 KiB + 1 KiB (100 KiB/SM) | Offline compiler/SASS/PTX/occupancy verified |
 | `sm_89` | Ada Lovelace (RTX 40, RTX Ada, PCIe L40S/L40/L4, Laptops) | **38** | 48 / 24 / 24 (no occ cap) | 99 KiB + 1 KiB (100 KiB/SM) | Offline compiler/SASS/PTX/occupancy verified |
-| `sm_120` / `sm_120a` | Blackwell (RTX PRO, GeForce RTX 50, Laptops) | **34** | 48 / 24 / 24 (caps occ) | 99 KiB + 1 KiB (100 KiB/SM) | **Offline + live end-to-end verified on `sm_120` (RTX PRO 6000 Blackwell)** |
+| `sm_120` / `sm_120a` | Blackwell (RTX PRO, GeForce RTX 50, Laptops) | **34** | 48 / 24 / 24 (caps occ) | 99 KiB + 1 KiB (100 KiB/SM) | **Offline + live end-to-end verified on `sm_120` (RTX PRO 6000 Blackwell; RTX PRO 4500 Blackwell fresh-clone `v0.2.0` @ `1286b002` — [receipt](receipts/rtxpro4500-sm120-v0.2.0-fresh-clone-20261215/README.md))** |
 | `sm_121` / `sm_121a` | Blackwell GB10 SoC (DGX Spark 128 GB unified) | **1** | 48 / 24 / 24 (caps occ) | 99 KiB + 1 KiB (100 KiB/SM) | Offline compiler/SASS/PTX/occupancy verified |
 
 Full 111-SKU tables, field provenance, live NVML resolution rules, and documented gaps live in [`docs/SKU_CATALOG.md`](docs/SKU_CATALOG.md). Toolkit minimum for Blackwell targets: **CUDA 12.8+** for `sm_120`/`sm_120a` and **CUDA 12.9+** for `sm_121`/`sm_121a`.
@@ -248,6 +248,9 @@ Run the offline unit test suite (CPU-only, zero GPU queries):
 ```bash
 CUDA_VISIBLE_DEVICES="" PYTHONPATH=src python3 -m unittest discover -s tests -v
 ```
+
+Public hardware verification receipts:
+- [`receipts/rtxpro4500-sm120-v0.2.0-fresh-clone-20261215/README.md`](receipts/rtxpro4500-sm120-v0.2.0-fresh-clone-20261215/README.md) — NVIDIA RTX PRO 4500 Blackwell (`sm_120`) fresh-clone end-to-end verification on `v0.2.0` (`1286b002`; `nsys` + wall receipt + `diff-test` + cold-L2 `pick` `NO_WINNER` + fail-closed `worker-status` / `dossier` / strict-drift `pick`, honestly disclosing absent `ncu` / `cuobjdump`).
 
 ---
 
