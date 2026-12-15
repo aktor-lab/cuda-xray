@@ -32,6 +32,13 @@ from typing import Any, Iterator, Sequence
 
 from .analyzer import demangle_short_name
 from .chip_profiles import base_arch, get_arch_spec, normalize_arch, resolve_chip_profile
+from .toolchain import (
+    build_unprivileged_fallback_guidance,
+    detect_wsl2,
+    format_ncu_permission_warning,
+    ncu_permission_remediation,
+    nsys_no_kernel_remediation,
+)
 
 SCHEMA = "cuda-xray-dossier/1"
 WORLD_MODEL_SCHEMA = "cuda-xray-world-model/1"
@@ -2126,6 +2133,7 @@ def build_dossier(
     target_calls: int | None = None,
     required_geometries: Sequence[dict[str, Any]] | None = None,
     max_bytes: int = STRICT_MAX_DOSSIER_BYTES,
+    is_wsl2: bool | None = None,
 ) -> dict[str, Any]:
     """Combine matched SASS/PTX analysis, matched profiler stalls/SOL, arch menu, and hard pre-gate into a <15 KB dossier."""
     chip_prof = resolve_chip_profile(chip) if chip else None
@@ -2686,6 +2694,94 @@ def build_dossier(
     gate.setdefault("manual_override_used", bool(manual_override_used))
     gate.setdefault("diagnostic_only", bool(manual_override_used))
 
+    # Extract WSL2/unprivileged profiler diagnostics & validated fallback timing evidence (without weakening fail-closed authorization)
+    prof_dict = profile if isinstance(profile, dict) else {}
+    prof_env = prof_dict.get("environment") if isinstance(prof_dict.get("environment"), dict) else {}
+    if is_wsl2 is not None:
+        eff_wsl2 = bool(is_wsl2)
+    elif "is_wsl2" in prof_env:
+        eff_wsl2 = bool(prof_env["is_wsl2"])
+    else:
+        eff_wsl2 = detect_wsl2()["is_wsl2"]
+
+    prof_km = prof_dict.get("kernel_metrics") if isinstance(prof_dict.get("kernel_metrics"), dict) else {}
+    prof_tl = prof_dict.get("timeline") if isinstance(prof_dict.get("timeline"), dict) else {}
+    prof_fb = prof_dict.get("fallback") if isinstance(prof_dict.get("fallback"), dict) else {}
+    ncu_perm_denied = prof_km.get("permission_error") == "ERR_NVGPUCTRPERM"
+    nsys_no_kern = prof_tl.get("diagnostic_code") == "nsys_no_kernel_activity"
+    fb_timing_ok = bool(prof_fb.get("triggered") and prof_fb.get("ok") and prof_fb.get("duration_us") is not None)
+    prof_ext_wall_ms = prof_dict.get("external_wall_ms")
+
+    fallback_timing_summary: dict[str, Any] | None = None
+    if fb_timing_ok:
+        fallback_timing_summary = {
+            "duration_us": prof_fb.get("duration_us"),
+            "app_wall_ms": prof_fb.get("app_wall_ms") if prof_fb.get("app_wall_ms") is not None else prof_ext_wall_ms,
+            "external_wall_ms": prof_ext_wall_ms,
+            "measured_wall_ms": prof_fb.get("measured_wall_ms"),
+            "kernel": prof_fb.get("kernel"),
+            "calls": prof_fb.get("calls"),
+            "timing_source": prof_fb.get("timing_source") or "cuda_events",
+            "argv": prof_fb.get("fallback_argv") or prof_fb.get("argv"),
+        }
+
+    unprivileged_guidance: dict[str, Any] | None = None
+    if ncu_perm_denied or nsys_no_kern or fb_timing_ok:
+        unprivileged_guidance = build_unprivileged_fallback_guidance(
+            is_wsl2=eff_wsl2,
+            kernel_name=kernel_name,
+            arch=norm_arch,
+        )
+
+    gate_remediation: dict[str, Any] | None = None
+    if ncu_perm_denied or nsys_no_kern:
+        gate_remediation = {}
+        if ncu_perm_denied:
+            gate_remediation["ncu"] = ncu_permission_remediation(is_wsl2=eff_wsl2)
+        if nsys_no_kern:
+            gate_remediation["nsys"] = nsys_no_kernel_remediation(is_wsl2=eff_wsl2)
+
+    if gate["status"] == "BLOCK_MISSING_EVIDENCE" and not require_same_run_e2e and not e2e_evidence_errors and not manual_override_used:
+        if fb_timing_ok:
+            gate["status"] = "UNPRIVILEGED_TIMING_ONLY"
+            gate["passed"] = False
+            gate["degraded"] = True
+            gate["fallback_duration_us"] = fallback_timing_summary["duration_us"] if fallback_timing_summary else None
+            gate["external_wall_ms"] = prof_ext_wall_ms
+            gate["fallback_app_wall_ms"] = fallback_timing_summary["app_wall_ms"] if fallback_timing_summary else None
+            wall_part = (
+                f", app_wall_ms={fallback_timing_summary['app_wall_ms']} ms"
+                if (fallback_timing_summary and fallback_timing_summary.get("app_wall_ms") is not None)
+                else ""
+            )
+            perm_part = (" " + format_ncu_permission_warning(is_wsl2=eff_wsl2)) if ncu_perm_denied else ""
+            nsys_part = " Nsight Systems recorded 0 CUDA kernels (nsys_no_kernel_activity)." if nsys_no_kern else ""
+            gate["reason"] = (
+                f"Degraded unprivileged timing mode (UNPRIVILEGED_TIMING_ONLY; authorized=False): recorded validated "
+                f"fallback timing (duration_us={prof_fb.get('duration_us')} us{wall_part}) without NCU SOL% or verified "
+                f"whole-application E2E share%.{nsys_part}{perm_part} Continue inside cuda-xray using `cuda-xray analyze` "
+                "(static PTX/SASS cliffs), `cuda_xray_hook.h` / `--fallback-cmd` timing, `cuda-xray diff-test`, and `cuda-xray pick` (ABBA)."
+            )
+        elif ncu_perm_denied or nsys_no_kern:
+            extra_notes: list[str] = []
+            if ncu_perm_denied:
+                extra_notes.append(format_ncu_permission_warning(is_wsl2=eff_wsl2))
+            if nsys_no_kern:
+                extra_notes.append(
+                    "Nsight Systems recorded 0 CUDA kernel rows (nsys_no_kernel_activity)."
+                )
+            gate["warnings"] = list(gate.get("warnings") or []) + extra_notes
+            gate["reason"] = (
+                str(gate["reason"]).rstrip()
+                + " "
+                + " ".join(extra_notes)
+                + " For immediate unprivileged work inside cuda-xray, run `cuda-xray analyze`, "
+                "`cuda-xray profile --fallback-cmd <timing_cmd>` (or `cuda_xray_hook.h`), `diff-test`, and `pick`."
+            )
+    if gate_remediation is not None:
+        gate["remediation"] = gate_remediation
+    gate.setdefault("degraded", False)
+
     ncu_launch_count = (
         int(matched_km.get("ncu_launch_count") or 1) if matched_km is not None else 0
     )
@@ -2798,6 +2894,27 @@ def build_dossier(
                 md_lines.append("- **Top-5 Stalls:** " + ", ".join(f"`{s['stall']}`={s['value']}{s.get('unit', '%')}" for s in stalls[:st_lim]))
         else:
             md_lines.append(f"- No matching Nsight Compute metrics (`{ncu_match_status}`).")
+        if fallback_timing_summary:
+            md_lines.append(
+                f"- **Unprivileged Timing Fallback (`UNPRIVILEGED_TIMING_ONLY`):** "
+                f"duration=`{fallback_timing_summary.get('duration_us')}` us | "
+                f"app_wall=`{fallback_timing_summary.get('app_wall_ms')}` ms | "
+                f"source=`{fallback_timing_summary.get('timing_source')}` (SOL counters unmeasured)"
+            )
+        if ncu_perm_denied and not compact:
+            md_lines.append(
+                f"- **NCU Remediation (`{'wsl2' if eff_wsl2 else 'linux'}`):** "
+                f"{_cap_field(format_ncu_permission_warning(is_wsl2=eff_wsl2), 420)}"
+            )
+        if nsys_no_kern and not compact:
+            md_lines.append(
+                "- **Nsys Diagnostic:** `nsys_no_kernel_activity` (0 CUDA kernels recorded in `CUPTI_ACTIVITY_KIND_KERNEL`)."
+            )
+        if unprivileged_guidance and not compact and not matched_km:
+            md_lines.append(
+                "- **Unprivileged Next Steps:** Stay in cuda-xray with `cuda-xray analyze` (static PTX/SASS), "
+                "`profile --fallback-cmd` / `cuda_xray_hook.h` (`CUDA_XRAY_TIME_LAUNCH`), `diff-test`, and `pick` (ABBA)."
+            )
         if missing_metrics and not compact:
             md_lines.append(f"- **Missing Metrics:** `{_cap_field(', '.join(missing_metrics), 200)}`")
 
@@ -2870,10 +2987,11 @@ def build_dossier(
     ).hexdigest()
 
     authorized = bool(gate["passed"]) and not manual_override_used
-    return {
+    out_dossier: dict[str, Any] = {
         "schema": SCHEMA,
         "ok": authorized,
         "authorized": authorized,
+        "degraded": bool(gate.get("degraded", False)),
         "manual_override_used": bool(manual_override_used),
         "diagnostic_only": bool(manual_override_used),
         "ncu_launch_count": ncu_launch_count,
@@ -2903,3 +3021,8 @@ def build_dossier(
         "within_budget": dossier_bytes <= eff_max_bytes,
         "markdown": markdown,
     }
+    if fallback_timing_summary is not None:
+        out_dossier["fallback_timing"] = fallback_timing_summary
+    if unprivileged_guidance is not None:
+        out_dossier["unprivileged_guidance"] = unprivileged_guidance
+    return out_dossier

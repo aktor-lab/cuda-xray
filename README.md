@@ -132,10 +132,10 @@ cuda-xray profile --ncu-csv ncu.csv --nsys-sqlite trace.sqlite \
   --app-wall-receipt wall_receipt.json --chip rtx_5090 --out profile.json
 ```
 
-**Non-privileged Linux hosts (`ERR_NVGPUCTRPERM`):**
-- `nsys` timeline tracing runs without root. Using `profile --emit-wall-receipt --keep-sqlite -- <your_engine_cmd>` establishes verified same-run `app_e2e_share_pct` so hotspots `>= 2%` unlock `dossier` cleanly while listing unmeasured NCU counters in `missing_metrics`.
-- To enable full Nsight Compute SOL and warp-stall counters without running as root, set `options nvidia NVreg_RestrictProfilingToAdminUsers=0` in `/etc/modprobe.d/nvidia-profiling.conf` (see [`docs/WORKFLOW_WALKTHROUGH.md`](docs/WORKFLOW_WALKTHROUGH.md) or [`skills/cuda-xray/references/PLAYBOOK.md`](skills/cuda-xray/references/PLAYBOOK.md)).
-- If using `--fallback-cmd`, point it only at an adapter that times the **actual target workload** (never substitute an unrelated demo binary).
+**Non-privileged Linux & WSL2 hosts (`ERR_NVGPUCTRPERM` / `nsys_no_kernel_activity`):**
+- **Native Linux:** `nsys` timeline tracing runs without root (`profile --emit-wall-receipt --keep-sqlite -- <cmd>` establishes verified `app_e2e_share_pct >= 2%`). To unlock full `ncu` SOL/stall counters without root, set `options nvidia NVreg_RestrictProfilingToAdminUsers=0` in `/etc/modprobe.d/nvidia-profiling.conf` (see [`docs/WORKFLOW_WALKTHROUGH.md`](docs/WORKFLOW_WALKTHROUGH.md) or [`skills/cuda-xray/references/PLAYBOOK.md`](skills/cuda-xray/references/PLAYBOOK.md)).
+- **WSL2:** Linux `modprobe` does not apply—enable `ncu` counters on Windows via **NVIDIA Control Panel -> Developer -> Manage GPU Performance Counters -> Allow access to the GPU performance counters to all users**, then run `wsl --shutdown` in Windows PowerShell/CMD. Run `cuda-xray toolchain` to verify WSL2 status and confirm no native Linux `nvidia-driver` shadows `/usr/lib/wsl/lib` (Windows host driver R525+ Win11 / R545+ Win10 required for `nsys` CUDA tracing; `cuda-xray profile` automatically applies WSL2-safe `nsys` flags + `CuptiUseRawGpuTimestamps=false`).
+- **Zero-admin fallback (when both `ncu` and `nsys` are blocked):** Stay inside `cuda-xray` with `cuda-xray analyze` (static PTX/SASS cliffs), `cuda-xray profile --fallback-cmd <cuda_events_cmd>` (records `UNPRIVILEGED_TIMING_ONLY`) or `src/cuda_xray/native/cuda_xray_hook.h` (`CUDA_XRAY_TIME_LAUNCH` -> `cuda-xray capture --from-jsonl`), `cuda-xray diff-test`, and `cuda-xray pick` (ABBA drift-gated benchmark). Always point `--fallback-cmd` at a timing adapter for the **actual target workload**.
 
 ### Capture & Replay (Shape-Only)
 

@@ -86,8 +86,9 @@ ncu --csv --kernel-name-base mangled --print-kernel-base mangled --rename-kernel
   --app-wall-receipt wall_receipt.json --chip rtx_5090 --out profile.json
 ```
 
-- **Non-privileged Linux (`ERR_NVGPUCTRPERM`):** `nsys` needs no counter privileges. Use `profile --emit-wall-receipt --keep-sqlite ...` (or `--app-wall-ms` with `--nsys-sqlite`) for verified E2E share (`>= 2%`). To unlock full `ncu` SOL/stall counters, set `options nvidia NVreg_RestrictProfilingToAdminUsers=0` (see `references/PLAYBOOK.md`).
-- **Shape capture & replay:** Prefer `--from-nsys-sqlite` over legacy `LD_PRELOAD` (incompatible with static `cudart` and CUDA 13.1+ shared `<<<...>>>`). For compile-time logging, include `src/cuda_xray/native/cuda_xray_hook.h`:
+- **Non-privileged Linux (`ERR_NVGPUCTRPERM`):** `nsys` needs no counter privileges (`profile --emit-wall-receipt --keep-sqlite ...` establishes verified E2E share `>= 2%`). Unlock `ncu` via `NVreg_RestrictProfilingToAdminUsers=0` (see `references/PLAYBOOK.md`).
+- **WSL2 & locked-down fallback:** Linux `modprobe` does not apply on WSL2—enable `ncu` on Windows (**NVIDIA Control Panel -> Developer -> Manage GPU Performance Counters -> Allow access to all users**), then run `wsl --shutdown`. If both `ncu` and `nsys` (`nsys_no_kernel_activity`) are blocked, stay in `cuda-xray`: `analyze` (PTX/SASS) + `profile --fallback-cmd` / `cuda_xray_hook.h` (`CUDA_XRAY_TIME_LAUNCH`) + `diff-test` + `pick` ABBA (see `references/WORKFLOWS.md`).
+- **Shape capture & replay:** Prefer `--from-nsys-sqlite` over `LD_PRELOAD` (unsupported on static `cudart` / CUDA 13.1+ shared `<<<...>>>`), or include `src/cuda_xray/native/cuda_xray_hook.h`:
   ```bash
   ./scripts/cuda-xray capture --from-nsys-sqlite trace.sqlite --engine llama_cpp --out capture.json
   ./scripts/cuda-xray replay capture.json --out replay.json --kernel my_kernel -- \
@@ -123,10 +124,10 @@ CUDA_VISIBLE_DEVICES="" ./scripts/cuda-xray analyze path/to/kernel.cu --arch sm_
 - **Auto-derived `--arch`:** Passing `--chip` derives `--arch` automatically and fails closed if an explicit `--arch` conflicts.
 - **Repeated NCU launches:** Use `--ncu-launch-id <id>` to select a specific launch row, or let `dossier` apply conservative aggregation.
 - **Pre-gate rules (exit code `3` when blocked):**
-  - Requires measured NCU SOL headroom (`>= 15%`, or strict `> 15%` with `--strict-sol-headroom`) **OR** verified same-run whole-app E2E share `>= 2%` (GPU-only trace span is diagnostic only).
-  - **88% SOL saturation veto (`BLOCK_SOL_SATURATED`):** Blocks `structural` edits; pivot `--hypothesis-class` to `byte_volume`, `fusion`, or `algorithmic`.
+  - Requires measured NCU SOL headroom (`>= 15%`, or `> 15%` with `--strict-sol-headroom`) **OR** verified same-run whole-app E2E share `>= 2%` (GPU-only span is diagnostic only).
+  - **88% SOL veto (`BLOCK_SOL_SATURATED`):** Blocks `structural` edits; pivot `--hypothesis-class` to `byte_volume`, `fusion`, or `algorithmic`.
   - **Hard 2-attempt cap (`BLOCK_HARD_STOP_ATTEMPTS`):** Blocks after 2 failed `structural` attempts in locked `world_model.json`.
-  - **Diagnostic overrides never authorize:** `--diagnostic-manual-override` (for manual `--sol-*`/`--e2e-share-pct`) forces `authorized=false` and never fakes measured E2E or erases a real SOL saturation veto.
+  - **Degraded / manual modes never authorize:** `UNPRIVILEGED_TIMING_ONLY` (`--fallback-cmd` without SOL/E2E) and `--diagnostic-manual-override` keep `authorized=false` (exit `3`).
 - **Record every attempt** (all hypothesis classes supported):
   ```bash
   ./scripts/cuda-xray world-model add --file world_model.json --target my_kernel --dossier-json dossier.json \

@@ -84,20 +84,30 @@ def _summarize_for_out(kind: str, res: dict[str, Any], out_path: str) -> dict[st
     if kind == "profile":
         tl = res.get("timeline") if isinstance(res.get("timeline"), dict) else {}
         fb = res.get("fallback") if isinstance(res.get("fallback"), dict) else {}
-        return {
+        km = res.get("kernel_metrics") if isinstance(res.get("kernel_metrics"), dict) else {}
+        env_info = res.get("environment") if isinstance(res.get("environment"), dict) else {}
+        summary_p: dict[str, Any] = {
             "schema": res.get("schema"),
             "ok": bool(res.get("ok")),
+            "profile_mode": res.get("profile_mode"),
+            "is_wsl2": bool(env_info.get("is_wsl2", False)),
             "out": str(out_path),
             "chip": res.get("chip"),
             "top_kernel_count": len(tl.get("top_kernels") or []),
             "whole_application_e2e_established": bool(tl.get("whole_application_e2e_established", False)),
             "gpu_trace_span_established": bool(tl.get("gpu_trace_span_established", False)),
             "fallback_triggered": bool(fb.get("triggered", False)),
+            "fallback_duration_us": fb.get("duration_us"),
             "missing_metrics": res.get("missing_metrics") or [],
             "errors": res.get("errors") or [],
         }
+        if tl.get("diagnostic_code"):
+            summary_p["nsys_diagnostic_code"] = tl.get("diagnostic_code")
+        if km.get("permission_error"):
+            summary_p["ncu_permission_error"] = km.get("permission_error")
+        return summary_p
     if kind == "capture":
-        return {
+        summary_c: dict[str, Any] = {
             "schema": res.get("schema"),
             "ok": bool(res.get("ok")),
             "out": str(out_path),
@@ -106,6 +116,9 @@ def _summarize_for_out(kind: str, res: dict[str, Any], out_path: str) -> dict[st
             "shapes_digest": res.get("shapes_digest"),
             "error": res.get("error"),
         }
+        if res.get("diagnostic_code"):
+            summary_c["diagnostic_code"] = res.get("diagnostic_code")
+        return summary_c
     if kind == "replay":
         return {
             "schema": res.get("schema"),

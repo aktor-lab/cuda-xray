@@ -78,13 +78,19 @@ cat /proc/driver/nvidia/params | grep RmProfilingAdminOnly
 
 In Docker/containers, the host kernel parameter above controls access (or run the container with `--cap-add=SYS_ADMIN` when host policy permits).
 
-### Option B: Zero-Root Workflow (No Admin Privileges)
+### Option B: WSL2 Hosts (Windows NVIDIA Control Panel)
 
-If you cannot modify driver parameters:
-1. Run `cuda-xray profile --emit-wall-receipt wall.json --keep-sqlite trace.sqlite -- <cmd>`.
-2. `nsys` timeline tracing runs without counter privileges and establishes verified same-run `app_e2e_share_pct`.
-3. Kernels with `>= 2%` verified E2E share pass the `dossier` pre-gate cleanly; combine with offline `analyze` SASS/PTX cliffs, `diff-test`, `pick --auto-telemetry`, and `llmprobe`.
-4. Always note the explicit `missing_metrics` reported by `profile.json`; never treat unmeasured SOL counters as `0%`.
+Under WSL2, GPU counters are controlled on the **Windows host**, NOT via Linux `modprobe` (`NVreg_RestrictProfilingToAdminUsers=0` and `/proc/driver/nvidia/params` do not apply inside WSL2):
+
+1. On Windows, open **NVIDIA Control Panel -> Developer -> Manage GPU Performance Counters -> Allow access to the GPU performance counters to all users**.
+2. In Windows PowerShell or Command Prompt, run `wsl --shutdown`, then reopen your WSL2 shell.
+3. For `nsys` CUDA kernel tracing under WSL2, confirm the Windows host NVIDIA driver is **R525+ on Windows 11** (or **R545+ on Windows 10**) and that no native Linux `nvidia-driver` package shadows `/usr/lib/wsl/lib/libcuda.so.1` (check with `cuda-xray toolchain`). `cuda-xray profile` automatically uses WSL2-safe flags (`--sample=none --cpuctxsw=none --backtrace=none --trace=cuda,nvtx,osrt`) with `NSYS_CONFIG_DIRECTIVES="CuptiUseRawGpuTimestamps=false"`.
+
+### Option C: Zero-Root / Locked-Down Fallback (Native Linux & WSL2)
+
+If you cannot modify host driver/counter settings:
+1. On native Linux where `nsys` works: run `cuda-xray profile --emit-wall-receipt wall.json --keep-sqlite trace.sqlite -- <cmd>` to establish verified same-run `app_e2e_share_pct` (`>= 2%` passes `dossier` cleanly).
+2. If **both** `ncu` (`ERR_NVGPUCTRPERM`) and `nsys` (`nsys_no_kernel_activity`) are blocked (e.g. locked-down WSL2/containers): stay inside `cuda-xray` using `analyze` (zero-GPU static PTX/SASS cliffs), `profile --fallback-cmd <cuda_events_cmd>` or `src/cuda_xray/native/cuda_xray_hook.h` (`CUDA_XRAY_TIME_LAUNCH` -> `capture --from-jsonl`), `diff-test`, and `pick` (ABBA drift-gated benchmarking). `profile` and `dossier` record `UNPRIVILEGED_TIMING_ONLY` with explicit `missing_metrics`; never treat unmeasured SOL counters as `0%`.
 
 ---
 

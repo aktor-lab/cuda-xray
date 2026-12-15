@@ -41,18 +41,23 @@ cuda-xray profile \
 
 Because `--out` is passed, `profile` writes the full JSON to `work/profile.json` and prints a compact summary to stdout.
 
-### Troubleshooting Non-Root Linux `ERR_NVGPUCTRPERM`
+### Troubleshooting Non-Root Linux & WSL2 (`ERR_NVGPUCTRPERM` / `nsys_no_kernel_activity`)
 
-By default on Linux, NVIDIA's driver restricts hardware performance counters (`ncu`) to root / `CAP_SYS_ADMIN`. If you see `ERR_NVGPUCTRPERM`:
+By default, NVIDIA drivers restrict hardware performance counters (`ncu`) to administrators.
 
-1. **Zero-root path (works immediately):** `nsys` timeline tracing does not require admin counters. The command above still records `work/trace.sqlite` and `work/wall_receipt.json`, establishing verified `app_e2e_share_pct` (`whole_application_e2e_established: true`). Any kernel consuming `>= 2.0%` of whole-application wall time passes `dossier` cleanly while `profile.json` explicitly lists unmeasured NCU counters in `missing_metrics`.
-2. **Unlock full Nsight Compute SOL & warp-stall counters (recommended on dev boxes):**
+1. **Native Linux — Zero-root path:** `nsys` timeline tracing does not require admin counters. The command above still records `work/trace.sqlite` and `work/wall_receipt.json`, establishing verified `app_e2e_share_pct` (`whole_application_e2e_established: true`). Any kernel consuming `>= 2.0%` of whole-application wall time passes `dossier` cleanly while `profile.json` explicitly lists unmeasured NCU counters in `missing_metrics`.
+2. **Native Linux — Unlock full Nsight Compute SOL & warp-stall counters:**
    ```bash
    echo 'options nvidia NVreg_RestrictProfilingToAdminUsers=0' | sudo tee /etc/modprobe.d/nvidia-profiling.conf
    sudo update-initramfs -u   # Fedora/RHEL: sudo dracut --force
    # Reboot, then verify RmProfilingAdminOnly: 0
    cat /proc/driver/nvidia/params | grep RmProfilingAdminOnly
    ```
+3. **WSL2 — Enable Windows host counters & check `nsys` prerequisites:**
+   - Linux `modprobe` does **not** apply inside WSL2. On Windows, open **NVIDIA Control Panel -> Developer -> Manage GPU Performance Counters -> Allow access to the GPU performance counters to all users**, then run `wsl --shutdown` in Windows PowerShell/CMD and reopen WSL2.
+   - Run `cuda-xray toolchain` to verify WSL2 detection and ensure no native Linux `nvidia-driver` shadows `/usr/lib/wsl/lib/libcuda.so.1` (Windows host driver R525+ on Win11 / R545+ on Win10 is required for `nsys` CUDA tracing; `cuda-xray profile` automatically applies WSL2-safe flags and `NSYS_CONFIG_DIRECTIVES="CuptiUseRawGpuTimestamps=false"`).
+4. **Locked-down WSL2 / container fallback (when both `ncu` and `nsys` are blocked):**
+   - Run `cuda-xray analyze` (zero-GPU static PTX/SASS cliffs), `cuda-xray profile --fallback-cmd "<cuda_events_timing_cmd>"` (or `src/cuda_xray/native/cuda_xray_hook.h` `CUDA_XRAY_TIME_LAUNCH` -> `cuda-xray capture --from-jsonl`), `cuda-xray diff-test`, and `cuda-xray pick` (ABBA drift-gated benchmark). `profile` and `dossier` cleanly surface `UNPRIVILEGED_TIMING_ONLY` with explicit `missing_metrics`.
 
 ---
 

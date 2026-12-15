@@ -221,9 +221,11 @@ For compile-time launch logging inside your own C++/CUDA binary without `nsys`, 
 
 ---
 
-## 4. Non-Privileged Linux Profiling Workflow (`ERR_NVGPUCTRPERM`)
+## 4. Non-Privileged Linux & WSL2 Profiling Workflows
 
-When running as a non-root user on Linux without `NVreg_RestrictProfilingToAdminUsers=0`:
+### 4a. Non-Privileged Native Linux (`ERR_NVGPUCTRPERM`)
+
+When running as a non-root user on native Linux without `NVreg_RestrictProfilingToAdminUsers=0`:
 
 1. `ncu` returns `ERR_NVGPUCTRPERM` (discarded cleanly; missing counters are listed explicitly in `missing_metrics`).
 2. `nsys` timeline tracing still succeeds without root. Running:
@@ -234,3 +236,33 @@ When running as a non-root user on Linux without `NVreg_RestrictProfilingToAdmin
    produces `whole_application_e2e_established: true` with verified same-run `app_e2e_share_pct`.
 3. Any kernel with `app_e2e_share_pct >= 2.0%` passes the `dossier` pre-gate honestly without needing manual overrides, using static `analyze` cliffs + E2E share to guide optimization.
 4. For full SOL% and warp-stall counters, enable admin-free counters once on the host (see `references/PLAYBOOK.md`).
+
+### 4b. WSL2 Setup & Zero-Admin Unprivileged Fallback
+
+Under WSL2, GPUs are paravirtualized through the Windows host driver (`/usr/lib/wsl/lib`), so Linux `modprobe nvidia NVreg_RestrictProfilingToAdminUsers=0` does **not** apply. Run `./scripts/cuda-xray toolchain` first to inspect WSL2 status and check for shadowing native Linux `nvidia-driver` libraries.
+
+**Unlocking full Nsight profiling on WSL2 (Windows host):**
+1. **Nsight Compute (`ncu`) counters:** On Windows, open **NVIDIA Control Panel -> Developer -> Manage GPU Performance Counters -> Allow access to the GPU performance counters to all users**, then run `wsl --shutdown` in Windows PowerShell/CMD and reopen WSL2.
+2. **Nsight Systems (`nsys`) CUDA tracing:** Ensure the Windows host NVIDIA driver is **R525+ on Windows 11** (or **R545+ on Windows 10**) and that no native Linux `nvidia-driver` package shadows `/usr/lib/wsl/lib/libcuda.so.1`. `cuda-xray profile` automatically applies WSL2-safe flags (`--sample=none --cpuctxsw=none --backtrace=none --trace=cuda,nvtx,osrt`) and `NSYS_CONFIG_DIRECTIVES="CuptiUseRawGpuTimestamps=false"`, and classifies 0-kernel traces explicitly as `nsys_no_kernel_activity`.
+
+**Zero-admin fallback inside `cuda-xray` (when BOTH `ncu` and `nsys` are blocked):**
+Stay inside `cuda-xray` instead of writing ad-hoc timing scripts:
+1. **Static PTX/SASS cliffs (zero GPU):**
+   ```bash
+   CUDA_VISIBLE_DEVICES="" ./scripts/cuda-xray analyze path/to/kernel.cu --arch sm_120a --block-threads 256 --out artifacts/analyze.json
+   ```
+2. **Zero-permission CUDA-event kernel timing (`--fallback-cmd` or `cuda_xray_hook.h`):**
+   - Pass a CUDA-events timing command emitting `{"ok": true, "kernel": "...", "duration_us": ...}` (or use `CUDA_XRAY_PRINT_FALLBACK_TIMING` from `src/cuda_xray/native/cuda_xray_hook.h`):
+     ```bash
+     ./scripts/cuda-xray profile --chip rtx_5090 \
+       --fallback-cmd "./my_cuda_events_bench --json" \
+       --out artifacts/profile.json -- ./my_engine --bench
+     ```
+     This records `profile_mode: "UNPRIVILEGED_TIMING_ONLY"`, captures fallback `duration_us` + `external_wall_ms`, and passes cleanly into `dossier --force` (marked `UNPRIVILEGED_TIMING_ONLY`, `authorized: false`).
+   - Or instrument launches with `CUDA_XRAY_TIME_LAUNCH(stream, "my_kernel", grid, block, smem, "\"N\":%d", N)` from `src/cuda_xray/native/cuda_xray_hook.h` (`CUDA_XRAY_CAPTURE_OUT=launches.jsonl`) and rank timed kernels via `./scripts/cuda-xray capture --from-jsonl launches.jsonl --out artifacts/capture.json`.
+3. **Differential verification & cold-L2 ABBA selection (zero counter permissions required):**
+   ```bash
+   ./scripts/cuda-xray diff-test --spec artifacts/diff_spec.json --out artifacts/diff_receipt.json
+   ./scripts/cuda-xray pick --spec artifacts/diff_spec.json --diff-receipt artifacts/diff_receipt.json \
+     --auto-telemetry --rotate-schedule --rounds 3 --warmup 2 --out artifacts/pick.json
+   ```

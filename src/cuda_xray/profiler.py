@@ -31,11 +31,19 @@ import tempfile
 import time
 import uuid
 from pathlib import Path
-from typing import Any, Callable, Sequence
+from typing import Any, Callable, Mapping, Sequence
 
 from .analyzer import demangle_short_name
 from .chip_profiles import ChipProfile, resolve_chip_profile
-from .toolchain import discover_ncu, discover_nsys
+from .toolchain import (
+    build_unprivileged_fallback_guidance,
+    detect_wsl2,
+    discover_ncu,
+    discover_nsys,
+    format_ncu_permission_warning,
+    ncu_permission_remediation,
+    nsys_no_kernel_remediation,
+)
 
 SCHEMA = "cuda-xray-profile/1"
 APP_WALL_RECEIPT_SCHEMA = "cuda-xray-app-wall-receipt/1"
@@ -260,14 +268,72 @@ EXPECTED_NCU_METRICS: tuple[str, ...] = (
 )
 
 
-def _default_run(cmd: list[str], timeout: int = 300) -> tuple[int, str, str]:
+def _default_run(
+    cmd: list[str],
+    timeout: int = 300,
+    env: Mapping[str, str] | None = None,
+) -> tuple[int, str, str]:
     try:
-        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, check=False)
+        run_env = dict(os.environ) if env is not None else None
+        if run_env is not None and env is not None:
+            run_env.update(env)
+        proc = subprocess.run(cmd, env=run_env, capture_output=True, text=True, timeout=timeout, check=False)
         return proc.returncode, proc.stdout or "", proc.stderr or ""
     except subprocess.TimeoutExpired:
         return 124, "", f"command timed out after {timeout}s"
     except OSError as exc:
         return 127, "", str(exc)
+
+
+def build_nsys_profile_cmd(
+    nsys_path: str,
+    rep_base: Path | str,
+    cmd: Sequence[str],
+    *,
+    is_wsl2: bool = False,
+    env: Mapping[str, str] | None = None,
+) -> tuple[list[str], dict[str, str]]:
+    """Build verified `nsys profile` argv and optional env overrides (WSL2-safe when `is_wsl2=True`).
+
+    Every CLI switch is verified against Nsight Systems (`--trace`, `--sample=none`, `--cpuctxsw=none`,
+    `--backtrace=none`, `-o`, `--stats=false`). On WSL2, uses `--trace=cuda,nvtx,osrt` + `--backtrace=none`
+    and sets `NSYS_CONFIG_DIRECTIVES` with `CuptiUseRawGpuTimestamps=false` (unless already configured by
+    the user) so WDDM virtualized GPUs avoid Linux perf/hardware-timestamp drops without altering native Linux.
+    """
+    if is_wsl2:
+        argv = [
+            nsys_path,
+            "profile",
+            "--trace=cuda,nvtx,osrt",
+            "--sample=none",
+            "--cpuctxsw=none",
+            "--backtrace=none",
+            "-o",
+            str(rep_base),
+            "--stats=false",
+            *list(cmd),
+        ]
+        e: Mapping[str, str] = os.environ if env is None else env
+        existing = str(e.get("NSYS_CONFIG_DIRECTIVES") or "").strip()
+        if "CuptiUseRawGpuTimestamps=" in existing:
+            directives = existing
+        elif existing:
+            directives = f"{existing.rstrip(';')};CuptiUseRawGpuTimestamps=false"
+        else:
+            directives = "CuptiUseRawGpuTimestamps=false"
+        return argv, {"NSYS_CONFIG_DIRECTIVES": directives}
+    argv = [
+        nsys_path,
+        "profile",
+        "--trace=cuda",
+        "--sample=none",
+        "--cpuctxsw=none",
+        "-o",
+        str(rep_base),
+        "--stats=false",
+        *list(cmd),
+    ]
+    return argv, {}
 
 
 def read_text_maybe_gz(path: Path | str) -> str:
@@ -442,16 +508,19 @@ def parse_ncu_csv(
     kernel_filter: str | None = None,
     peak_bw_gbs: float | None = None,
     ideal_bytes: float | None = None,
+    is_wsl2: bool | None = None,
 ) -> dict[str, Any]:
     """Parse Nsight Compute CSV (default label, metric-name long, or raw-page wide format)."""
+    eff_wsl2 = detect_wsl2()["is_wsl2"] if is_wsl2 is None else bool(is_wsl2)
     warnings: list[str] = []
     permission_error: str | None = None
     for line in (text or "").splitlines():
         if "ERR_NVGPUCTRPERM" in line:
             permission_error = "ERR_NVGPUCTRPERM"
-            warnings.append("NCU ERR_NVGPUCTRPERM: GPU performance counters disabled for non-privileged user.")
+            warnings.append(format_ncu_permission_warning(is_wsl2=eff_wsl2))
         elif line.startswith("==ERROR=="):
             warnings.append(line.strip())
+    remediation = ncu_permission_remediation(is_wsl2=eff_wsl2) if permission_error == "ERR_NVGPUCTRPERM" else None
 
     # Extract CSV table lines starting from header `"ID"` or `ID,`
     all_lines = (text or "").splitlines()
@@ -462,7 +531,7 @@ def parse_ncu_csv(
             break
 
     if header_idx is None:
-        return {
+        out_empty: dict[str, Any] = {
             "ok": False,
             "permission_error": permission_error,
             "kernels": [],
@@ -481,6 +550,9 @@ def parse_ncu_csv(
             "missing_metrics": list(EXPECTED_NCU_METRICS),
             "warnings": warnings,
         }
+        if remediation is not None:
+            out_empty["remediation"] = remediation
+        return out_empty
 
     csv_block = "\n".join(ln for ln in all_lines[header_idx:] if ln.strip() and not ln.startswith("=="))
     reader = csv.DictReader(io.StringIO(csv_block))
@@ -662,7 +734,7 @@ def parse_ncu_csv(
         for r in parsed_kernels
     )
 
-    return {
+    out_parsed: dict[str, Any] = {
         "ok": bool(parsed_kernels) and has_any_core and permission_error is None,
         "permission_error": permission_error,
         "kernels": parsed_kernels,
@@ -681,6 +753,9 @@ def parse_ncu_csv(
         "missing_metrics": missing,
         "warnings": warnings,
     }
+    if remediation is not None:
+        out_parsed["remediation"] = remediation
+    return out_parsed
 
 
 # --------------------------------------------------------------------------- Nsight Systems E2E Timeline parser
@@ -809,42 +884,97 @@ def _parse_nsys_fixed_width_text(text: str) -> list[dict[str, Any]]:
     return events
 
 
+_RE_NSYS_NO_DATA = re.compile(
+    r"(?i)(?:does not contain cuda|no cuda.*data|skipped:.*cuda|report was successfully generated,?\s*but no data|no kernel|0 rows)"
+)
+
+
+def _make_no_kernel_timeline(
+    *,
+    mode: str,
+    is_wsl2: bool,
+    error: str,
+    has_kernel_table: bool | None = None,
+    runtime_api_row_count: int = 0,
+    memcpy_row_count: int = 0,
+    sqlite_path: str | None = None,
+    external_wall_ms: float | None = None,
+) -> dict[str, Any]:
+    out: dict[str, Any] = {
+        "ok": False,
+        "mode": mode,
+        "diagnostic_code": "nsys_no_kernel_activity",
+        "kernel_row_count": 0,
+        "runtime_api_row_count": int(runtime_api_row_count),
+        "memcpy_row_count": int(memcpy_row_count),
+        "has_kernel_table": has_kernel_table,
+        "is_wsl2": bool(is_wsl2),
+        "error": error,
+        "remediation": nsys_no_kernel_remediation(is_wsl2=is_wsl2),
+        "multi_device": False,
+        "device_count": 0,
+        "exclusive_available": False,
+        "gpu_trace_span_established": False,
+        "whole_application_e2e_established": False,
+        "application_e2e_established": False,
+        "trace_span_denominator": "none",
+        "e2e_scope_note": error,
+        "top_kernels": [],
+        "memory_ops": [],
+        "total_kernel_time_us": 0.0,
+        "wall_span_us": 0.0,
+        "gpu_busy_pct": None,
+        "gpu_idle_pct": None,
+        "host_gap_pct": None,
+        "overlap_ratio": None,
+        "gap_count": 0,
+        "largest_gap_us": 0.0,
+        "cuda_graphs": {
+            "available": False,
+            "uses_cuda_graphs": None,
+            "graph_launches": None,
+            "eager_launches": None,
+            "graph_kernel_share_pct": None,
+        },
+    }
+    if sqlite_path is not None:
+        out["sqlite_path"] = sqlite_path
+    if external_wall_ms is not None:
+        out["external_wall_ms"] = external_wall_ms
+    return out
+
+
 def parse_nsys_timeline(
     text: str,
     *,
     top_n: int = 10,
     gap_threshold_us: float = 5.0,
+    is_wsl2: bool | None = None,
 ) -> dict[str, Any]:
     """Parse Nsight Systems `cuda_gpu_trace` CSV/text, `cuda_gpu_kern_sum` CSV, or JSON timeline."""
+    eff_wsl2 = detect_wsl2()["is_wsl2"] if is_wsl2 is None else bool(is_wsl2)
     raw = (text or "").strip()
     if not raw:
-        return {
-            "ok": False,
-            "mode": "empty",
-            "top_kernels": [],
-            "memory_ops": [],
-            "total_kernel_time_us": 0.0,
-            "wall_span_us": 0.0,
-            "gpu_busy_pct": None,
-            "gpu_idle_pct": None,
-            "host_gap_pct": None,
-            "overlap_ratio": None,
-            "gap_count": 0,
-            "largest_gap_us": 0.0,
-            "cuda_graphs": {
-                "available": False,
-                "uses_cuda_graphs": None,
-                "graph_launches": None,
-                "eager_launches": None,
-                "graph_kernel_share_pct": None,
-            },
-        }
+        return _make_no_kernel_timeline(
+            mode="empty",
+            is_wsl2=eff_wsl2,
+            error=(
+                "Nsight Systems produced empty trace output (0 CUDA kernel rows)."
+                + (" Under WSL2, check Windows host driver R525+ (Win11)/R545+ (Win10), /usr/lib/wsl/lib shadowing, and CuptiUseRawGpuTimestamps=false." if eff_wsl2 else "")
+            ),
+        )
 
     if raw.startswith("{") or raw.startswith("["):
         try:
             payload = json.loads(raw)
             events = payload.get("events", []) if isinstance(payload, dict) else payload
-            return _analyze_launch_events(events, top_n=top_n, gap_threshold_us=gap_threshold_us)
+            res_json = _analyze_launch_events(events, top_n=top_n, gap_threshold_us=gap_threshold_us)
+            if not res_json.get("top_kernels"):
+                res_json["diagnostic_code"] = "nsys_no_kernel_activity"
+                res_json["kernel_row_count"] = 0
+                res_json["is_wsl2"] = eff_wsl2
+                res_json["remediation"] = nsys_no_kernel_remediation(is_wsl2=eff_wsl2)
+            return res_json
         except ValueError:
             pass
 
@@ -864,6 +994,15 @@ def parse_nsys_timeline(
             csv_start = idx
             break
     if csv_start is None:
+        if _RE_NSYS_NO_DATA.search(raw):
+            return _make_no_kernel_timeline(
+                mode="nsys_csv",
+                is_wsl2=eff_wsl2,
+                error=(
+                    "Nsight Systems stats reported no CUDA kernel trace data (0 kernel rows)."
+                    + (" Under WSL2, verify Windows host driver R525+ (Win11)/R545+ (Win10), avoid native Linux nvidia-driver shadowing /usr/lib/wsl/lib, or use the unprivileged fallback." if eff_wsl2 else "")
+                ),
+            )
         return {
             "ok": False,
             "mode": "unrecognized",
@@ -946,7 +1085,18 @@ def parse_nsys_timeline(
                 ),
                 "is_graph": is_graph,
             })
-        return _analyze_launch_events(events, top_n=top_n, gap_threshold_us=gap_threshold_us)
+        res_ev = _analyze_launch_events(events, top_n=top_n, gap_threshold_us=gap_threshold_us)
+        if not res_ev.get("top_kernels"):
+            res_ev["diagnostic_code"] = "nsys_no_kernel_activity"
+            res_ev["kernel_row_count"] = 0
+            res_ev["is_wsl2"] = eff_wsl2
+            res_ev["remediation"] = nsys_no_kernel_remediation(is_wsl2=eff_wsl2)
+            if not res_ev.get("error"):
+                res_ev["error"] = (
+                    "Nsight Systems trace CSV contained 0 CUDA compute kernel rows."
+                    + (" Under WSL2, check host driver R525+/R545+, /usr/lib/wsl/lib shadowing, CuptiUseRawGpuTimestamps=false, or use --fallback-cmd / cuda_xray_hook.h." if eff_wsl2 else "")
+                )
+        return res_ev
 
     # Case 2: Aggregated `nsys stats --report cuda_gpu_kern_sum` CSV
     per_kernel: list[dict[str, Any]] = []
@@ -1229,6 +1379,7 @@ def parse_nsys_sqlite(
     gap_threshold_us: float = 5.0,
     app_wall_us: float | None = None,
     app_wall_receipt: dict[str, Any] | Path | str | None = None,
+    is_wsl2: bool | None = None,
 ) -> dict[str, Any]:
     """Read-only Nsight Systems SQLite parser joining CUPTI_ACTIVITY_KIND_KERNEL with StringIds.
 
@@ -1236,7 +1387,9 @@ def parse_nsys_sqlite(
     TU tags), Nsight `demangledName`, device/context metadata, per-geometry launch breakdown, CUDA Graph IDs,
     diagnostic `runtime_api_span_us`, and (ONLY when same-run `app_wall_us` is explicitly verified)
     `whole_application_e2e_established=True` with `app_e2e_share_pct` distinct from diagnostic `gpu_span_share_pct`.
+    Explicitly classifies 0-kernel traces as `diagnostic_code="nsys_no_kernel_activity"` with WSL2-aware remediation.
     """
+    eff_wsl2 = detect_wsl2()["is_wsl2"] if is_wsl2 is None else bool(is_wsl2)
     p = Path(sqlite_path).resolve()
     if not p.is_file():
         return {
@@ -1257,19 +1410,41 @@ def parse_nsys_sqlite(
     try:
         cur = con.cursor()
         tables = {r[0] for r in cur.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
+
+        def _table_count(tbl: str) -> int:
+            if tbl not in tables:
+                return 0
+            row_c = cur.execute(f"SELECT COUNT(*) FROM {tbl}").fetchone()
+            return int(row_c[0]) if row_c and row_c[0] is not None else 0
+
+        rt_row_count = _table_count("CUPTI_ACTIVITY_KIND_RUNTIME")
+        memcpy_row_count = _table_count("CUPTI_ACTIVITY_KIND_MEMCPY") + _table_count("CUPTI_ACTIVITY_KIND_MEMSET")
+
         if "CUPTI_ACTIVITY_KIND_KERNEL" not in tables or "StringIds" not in tables:
-            return {
-                "ok": False,
-                "mode": "nsys_sqlite",
-                "error": f"SQLite file {p} lacks CUPTI_ACTIVITY_KIND_KERNEL or StringIds tables",
-                "multi_device": False,
-                "device_count": 0,
-                "gpu_trace_span_established": False,
-                "whole_application_e2e_established": False,
-                "application_e2e_established": False,
-                "top_kernels": [],
-                "memory_ops": [],
-            }
+            missing_tbls = [t for t in ("CUPTI_ACTIVITY_KIND_KERNEL", "StringIds") if t not in tables]
+            rt_note = (
+                f" (observed {rt_row_count} CUPTI_ACTIVITY_KIND_RUNTIME row(s) but 0 kernel rows)"
+                if rt_row_count > 0
+                else ""
+            )
+            wsl_note = (
+                " Under WSL2, verify Windows host driver R525+ (Win11) / R545+ (Win10), no native Linux nvidia-driver shadowing /usr/lib/wsl/lib, "
+                "and NSYS_CONFIG_DIRECTIVES=CuptiUseRawGpuTimestamps=false, or use --fallback-cmd / cuda_xray_hook.h."
+                if eff_wsl2
+                else ""
+            )
+            return _make_no_kernel_timeline(
+                mode="nsys_sqlite",
+                is_wsl2=eff_wsl2,
+                has_kernel_table="CUPTI_ACTIVITY_KIND_KERNEL" in tables,
+                runtime_api_row_count=rt_row_count,
+                memcpy_row_count=memcpy_row_count,
+                sqlite_path=str(p),
+                error=(
+                    f"SQLite file {p} lacks {' and '.join(missing_tbls)} tables "
+                    f"(0 CUDA kernels recorded in CUPTI_ACTIVITY_KIND_KERNEL){rt_note}.{wsl_note}"
+                ),
+            )
 
         def _decode_nsys_pid(val: Any) -> int | None:
             if val is None or isinstance(val, bool):
@@ -1748,9 +1923,49 @@ def parse_nsys_sqlite(
                 f"app_wall_us ({rec_wall_us:.3f} us) cannot be shorter than child combined CUDA activity span ({child_combined_span_us:.3f} us)"
             )
 
+    kernel_event_count = sum(1 for e in events if not e.get("is_memory_op"))
+    if kernel_event_count == 0:
+        rt_note = (
+            f" (observed {rt_row_count} CUPTI_ACTIVITY_KIND_RUNTIME row(s) and {memcpy_row_count} memcpy/memset row(s), but 0 kernel rows)"
+            if (rt_row_count > 0 or memcpy_row_count > 0)
+            else ""
+        )
+        wsl_note = (
+            " Under WSL2, verify Windows host driver R525+ (Win11) / R545+ (Win10), no native Linux nvidia-driver shadowing /usr/lib/wsl/lib, "
+            "and NSYS_CONFIG_DIRECTIVES=CuptiUseRawGpuTimestamps=false, or use --fallback-cmd / cuda_xray_hook.h."
+            if eff_wsl2
+            else ""
+        )
+        tl_no_kern = _make_no_kernel_timeline(
+            mode="nsys_sqlite",
+            is_wsl2=eff_wsl2,
+            has_kernel_table=True,
+            runtime_api_row_count=rt_row_count,
+            memcpy_row_count=memcpy_row_count,
+            sqlite_path=str(p),
+            error=(
+                f"Nsight Systems SQLite {p} has an empty CUPTI_ACTIVITY_KIND_KERNEL table "
+                f"(0 CUDA kernel rows recorded){rt_note}.{wsl_note}"
+            ),
+        )
+        tl_no_kern["runtime_api_span_us"] = runtime_api_span_us
+        tl_no_kern["combined_activity_span_us"] = combined_activity_span_us
+        tl_no_kern["observed_pids"] = sorted(observed_pids)
+        tl_no_kern["observed_device_uuids"] = observed_device_uuids
+        tl_no_kern["session_start_epoch_s"] = session_start_epoch_s
+        tl_no_kern["analysis_duration_us"] = analysis_duration_us
+        tl_no_kern["app_wall_receipt_verified"] = False
+        tl_no_kern["provenance_bound"] = False
+        return tl_no_kern
+
     tl = _analyze_launch_events(events, top_n=top_n, gap_threshold_us=gap_threshold_us)
     tl["mode"] = "nsys_sqlite"
     tl["sqlite_path"] = str(p)
+    tl["kernel_row_count"] = kernel_event_count
+    tl["runtime_api_row_count"] = rt_row_count
+    tl["memcpy_row_count"] = memcpy_row_count
+    tl["has_kernel_table"] = True
+    tl["is_wsl2"] = eff_wsl2
     tl["runtime_api_span_us"] = runtime_api_span_us
     tl["combined_activity_span_us"] = combined_activity_span_us
     tl["observed_pids"] = sorted(observed_pids)
@@ -1984,7 +2199,23 @@ def _parse_fallback_timing_stdout(stdout: str) -> dict[str, Any]:
     dur = _to_float(obj.get("duration_us") if "duration_us" in obj else (obj.get("median_us") if "median_us" in obj else obj.get("avg_us")))
     if dur is None or dur <= 0.0:
         return {"ok": False, "duration_us": None, "error": f"invalid non-positive fallback duration_us={dur!r}"}
-    return {"ok": True, "duration_us": round(dur, 4), "raw": obj, "error": None}
+    fb_kernel = str(obj.get("kernel") or "").strip() or None
+    fb_app_wall_ms = _to_float(obj.get("app_wall_ms"))
+    if fb_app_wall_ms is not None and fb_app_wall_ms <= 0.0:
+        fb_app_wall_ms = None
+    raw_calls = obj.get("calls")
+    fb_calls = int(raw_calls) if (not isinstance(raw_calls, bool) and isinstance(raw_calls, int) and raw_calls > 0) else None
+    fb_source = str(obj.get("timing_source") or "").strip() or None
+    return {
+        "ok": True,
+        "duration_us": round(dur, 4),
+        "kernel": fb_kernel,
+        "app_wall_ms": round(fb_app_wall_ms, 4) if fb_app_wall_ms is not None else None,
+        "calls": fb_calls,
+        "timing_source": fb_source,
+        "raw": obj,
+        "error": None,
+    }
 
 
 # --------------------------------------------------------------------------- Top-level Profile Orchestrator
@@ -1997,6 +2228,7 @@ def _empty_failed_ncu_data(
     ideal_bytes: float | None = None,
     peak_bw_gbs: float | None = None,
     warnings: Sequence[str] = (),
+    remediation: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     out: dict[str, Any] = {
         "ok": False,
@@ -2021,6 +2253,8 @@ def _empty_failed_ncu_data(
         out["probe_classification"] = probe_classification
     if probe_reason is not None:
         out["probe_reason"] = probe_reason
+    if remediation is not None:
+        out["remediation"] = remediation
     return out
 
 
@@ -2049,8 +2283,10 @@ def run_profile(
     nsys_path: str | None = None,
     opt_root: Path | str = Path("/opt/nvidia"),
     runner: SubprocFn | None = None,
+    is_wsl2: bool | None = None,
+    env: Mapping[str, str] | None = None,
 ) -> dict[str, Any]:
-    """Run or ingest Nsight Systems / Nsight Compute profiles with validated ERR_NVGPUCTRPERM fallback."""
+    """Run or ingest Nsight Systems / Nsight Compute profiles with WSL2-safe flags and validated ERR_NVGPUCTRPERM fallback."""
     if nsys_sqlite_path is None and nsys_csv_path is not None and (app_wall_ms is not None or app_wall_receipt_path is not None):
         raise ValueError(
             "--app-wall-ms and --app-wall-receipt require --nsys-sqlite (not --nsys-csv); "
@@ -2061,7 +2297,13 @@ def run_profile(
     if isinstance(launch_count, bool) or not isinstance(launch_count, int) or launch_count < 0:
         raise ValueError(f"launch_count must be a non-negative integer (0 = unbounded), got {launch_count!r}")
 
-    run_fn = runner or _default_run
+    eff_wsl2 = detect_wsl2(env=env)["is_wsl2"] if is_wsl2 is None else bool(is_wsl2)
+
+    def _exec_cmd(argv: list[str], *, env_overrides: Mapping[str, str] | None = None) -> tuple[int, str, str]:
+        if runner is not None:
+            return runner(argv)
+        return _default_run(argv, env=env_overrides if env_overrides else None)
+
     chip_prof: ChipProfile | None = resolve_chip_profile(chip) if chip else None
     peak_bw_gbs = chip_prof.peak_dram_bw_gbs if chip_prof else None
     app_wall_us = (float(app_wall_ms) * 1000.0) if app_wall_ms is not None else None
@@ -2071,6 +2313,7 @@ def run_profile(
 
     timeline: dict[str, Any] | None = None
     ncu_data: dict[str, Any] | None = None
+    nsys_invocation: dict[str, Any] | None = None
     external_wall_ms: float | None = None
     preserved_sqlite_path: str | None = str(Path(nsys_sqlite_path)) if nsys_sqlite_path is not None else None
     emitted_receipt: dict[str, Any] | None = None
@@ -2081,6 +2324,11 @@ def run_profile(
         "reason": None,
         "mode": None,
         "duration_us": None,
+        "measured_wall_ms": None,
+        "app_wall_ms": None,
+        "kernel": None,
+        "calls": None,
+        "timing_source": None,
         "fallback_argv": None,
         "argv": None,
         "error": None,
@@ -2095,16 +2343,28 @@ def run_profile(
             top_n=top_n,
             app_wall_us=app_wall_us,
             app_wall_receipt=app_wall_receipt_path,
+            is_wsl2=eff_wsl2,
         )
     elif nsys_csv_path is not None:
-        timeline = parse_nsys_timeline(read_text_maybe_gz(nsys_csv_path), top_n=top_n)
+        timeline = parse_nsys_timeline(read_text_maybe_gz(nsys_csv_path), top_n=top_n, is_wsl2=eff_wsl2)
     elif cmd and discovered_nsys:
         with tempfile.TemporaryDirectory(prefix="cuda_xray_nsys_") as tmpdir:
             rep_base = Path(tmpdir) / "trace"
-            nsys_cmd = [discovered_nsys, "profile", "--trace=cuda", "--sample=none", "--cpuctxsw=none", "-o", str(rep_base), "--stats=false", *list(cmd)]
+            nsys_cmd, nsys_env_overrides = build_nsys_profile_cmd(
+                discovered_nsys,
+                rep_base,
+                cmd,
+                is_wsl2=eff_wsl2,
+                env=env,
+            )
+            nsys_invocation = {
+                "argv": list(nsys_cmd),
+                "env_overrides": dict(nsys_env_overrides),
+                "wsl2_safe_mode": eff_wsl2,
+            }
             t0_epoch = time.time()
             t0_mono = time.monotonic()
-            rc, out, err = run_fn(nsys_cmd)
+            rc, out, err = _exec_cmd(nsys_cmd, env_overrides=nsys_env_overrides)
             t1_mono = time.monotonic()
             t1_epoch = time.time()
             measured_wall_ms = max((t1_mono - t0_mono) * 1000.0, 1e-3)
@@ -2115,7 +2375,7 @@ def run_profile(
             rep_file = rep_base.with_suffix(".nsys-rep")
             if rc == 0 and rep_file.is_file():
                 stats_cmd = [discovered_nsys, "stats", "--quiet", "--force-export=true", "--report", "cuda_gpu_trace", "--format", "csv", str(rep_file)]
-                rc_s, out_s, err_s = run_fn(stats_cmd)
+                rc_s, out_s, err_s = _exec_cmd(stats_cmd)
                 sqlite_file = rep_base.with_suffix(".sqlite")
                 if sqlite_file.is_file():
                     eff_sqlite_file = sqlite_file
@@ -2126,61 +2386,98 @@ def run_profile(
                         eff_sqlite_file = dest_sqlite
                         preserved_sqlite_path = str(dest_sqlite)
 
-                    receipt_arg: dict[str, Any] | Path | str | None = app_wall_receipt_path
-                    if emit_wall_receipt_path is not None and app_wall_receipt_path is None:
-                        pre_tl = parse_nsys_sqlite(eff_sqlite_file, top_n=top_n)
-                        obs_pids = list(pre_tl.get("observed_pids") or [])
-                        obs_uuids = list(pre_tl.get("observed_device_uuids") or [])
-                        rec_pid = int(obs_pids[0]) if len(obs_pids) == 1 else None
-                        rec_uuid = child_device_uuid or (obs_uuids[0] if len(obs_uuids) == 1 else None)
-                        if rec_pid is None:
-                            raise ValueError(
-                                f"Cannot emit app_wall_receipt: expected exactly 1 observed child PID in SQLite trace, "
-                                f"found {obs_pids!r}."
+                    pre_tl = parse_nsys_sqlite(eff_sqlite_file, top_n=top_n, is_wsl2=eff_wsl2)
+                    if pre_tl.get("diagnostic_code") == "nsys_no_kernel_activity":
+                        timeline = pre_tl
+                        timeline["external_wall_ms"] = external_wall_ms
+                        if emit_wall_receipt_path is not None:
+                            warnings.append(
+                                "nsys exited 0 with 0 recorded CUDA kernels (nsys_no_kernel_activity); "
+                                "skipped app_wall_receipt emission."
                             )
-                        if rec_uuid is None:
-                            raise ValueError(
-                                f"Cannot emit app_wall_receipt: expected 1 observed GPU UUID (or explicit child_device_uuid), "
-                                f"found {obs_uuids!r}."
+                    else:
+                        receipt_arg: dict[str, Any] | Path | str | None = app_wall_receipt_path
+                        if emit_wall_receipt_path is not None and app_wall_receipt_path is None:
+                            obs_pids = list(pre_tl.get("observed_pids") or [])
+                            obs_uuids = list(pre_tl.get("observed_device_uuids") or [])
+                            rec_pid = int(obs_pids[0]) if len(obs_pids) == 1 else None
+                            rec_uuid = child_device_uuid or (obs_uuids[0] if len(obs_uuids) == 1 else None)
+                            if rec_pid is None:
+                                raise ValueError(
+                                    f"Cannot emit app_wall_receipt: expected exactly 1 observed child PID in SQLite trace, "
+                                    f"found {obs_pids!r}."
+                                )
+                            if rec_uuid is None:
+                                raise ValueError(
+                                    f"Cannot emit app_wall_receipt: expected 1 observed GPU UUID (or explicit child_device_uuid), "
+                                    f"found {obs_uuids!r}."
+                                )
+                            emitted_receipt = emit_app_wall_receipt(
+                                emit_wall_receipt_path,
+                                child_argv=list(cmd),
+                                child_pid=rec_pid,
+                                child_device_uuid=rec_uuid,
+                                external_wall_ms=measured_wall_ms,
+                                external_launch_epoch_s=t0_epoch,
+                                external_exit_epoch_s=t1_epoch,
+                                child_returncode=0,
+                                child_workload=child_workload,
+                                child_iters=child_iters,
+                                child_binary_sha256=child_binary_sha256,
                             )
-                        emitted_receipt = emit_app_wall_receipt(
-                            emit_wall_receipt_path,
-                            child_argv=list(cmd),
-                            child_pid=rec_pid,
-                            child_device_uuid=rec_uuid,
-                            external_wall_ms=measured_wall_ms,
-                            external_launch_epoch_s=t0_epoch,
-                            external_exit_epoch_s=t1_epoch,
-                            child_returncode=0,
-                            child_workload=child_workload,
-                            child_iters=child_iters,
-                            child_binary_sha256=child_binary_sha256,
-                        )
-                        receipt_arg = emitted_receipt
-                        effective_receipt_path = str(Path(emit_wall_receipt_path))
+                            receipt_arg = emitted_receipt
+                            effective_receipt_path = str(Path(emit_wall_receipt_path))
 
-                    timeline = parse_nsys_sqlite(
-                        eff_sqlite_file,
-                        top_n=top_n,
-                        app_wall_us=app_wall_us,
-                        app_wall_receipt=receipt_arg,
-                    )
-                    timeline["external_wall_ms"] = external_wall_ms
+                        timeline = parse_nsys_sqlite(
+                            eff_sqlite_file,
+                            top_n=top_n,
+                            app_wall_us=app_wall_us,
+                            app_wall_receipt=receipt_arg,
+                            is_wsl2=eff_wsl2,
+                        )
+                        timeline["external_wall_ms"] = external_wall_ms
                 elif rc_s == 0 and out_s.strip():
-                    timeline = parse_nsys_timeline(out_s, top_n=top_n)
+                    timeline = parse_nsys_timeline(out_s, top_n=top_n, is_wsl2=eff_wsl2)
                     timeline["external_wall_ms"] = external_wall_ms
                     if emit_wall_receipt_path is not None:
                         warnings.append(
                             "emit_wall_receipt_path requested, but nsys did not produce a .sqlite export; receipt not written."
                         )
                 else:
-                    warnings.append(f"nsys stats export failed (rc={rc_s}): {(err_s or out_s).strip()[:200]}")
+                    stats_detail = (err_s or out_s).strip()[:200]
+                    if rc_s == 0 or _RE_NSYS_NO_DATA.search(stats_detail) or not stats_detail:
+                        timeline = _make_no_kernel_timeline(
+                            mode="nsys_stats",
+                            is_wsl2=eff_wsl2,
+                            has_kernel_table=False,
+                            external_wall_ms=external_wall_ms,
+                            error=(
+                                "Nsight Systems exited 0 but `nsys stats` found 0 CUDA kernel rows"
+                                + (f" ({stats_detail})" if stats_detail else "")
+                                + "."
+                            ),
+                        )
+                    else:
+                        warnings.append(f"nsys stats export failed (rc={rc_s}): {stats_detail}")
             elif rc == 0 and ((out or "").strip()):
                 # Supports mocked nsys scripts emitting CSV directly in offline tests
-                timeline = parse_nsys_timeline(out, top_n=top_n)
+                timeline = parse_nsys_timeline(out, top_n=top_n, is_wsl2=eff_wsl2)
                 timeline["external_wall_ms"] = external_wall_ms
+            elif rc == 0:
+                timeline = _make_no_kernel_timeline(
+                    mode="nsys_profile",
+                    is_wsl2=eff_wsl2,
+                    has_kernel_table=False,
+                    external_wall_ms=external_wall_ms,
+                    error=(
+                        "Nsight Systems exited 0 but produced neither a .nsys-rep report with CUDA kernels nor trace CSV output."
+                    ),
+                )
             else:
                 warnings.append(f"nsys invocation failed (rc={rc}): {(err or out).strip()[:200]}")
+
+    if isinstance(timeline, dict) and timeline.get("diagnostic_code") == "nsys_no_kernel_activity":
+        warnings.append(str(timeline.get("error") or "nsys recorded 0 CUDA kernel rows (nsys_no_kernel_activity)."))
 
     # 2. Nsight Compute deep counters (explicit mangled names, bounded launches, separate stdout/stderr classification)
     if ncu_csv_path is not None:
@@ -2189,6 +2486,7 @@ def run_profile(
             kernel_filter=kernel_filter,
             peak_bw_gbs=peak_bw_gbs,
             ideal_bytes=ideal_bytes,
+            is_wsl2=eff_wsl2,
         )
     elif cmd:
         if discovered_ncu:
@@ -2208,7 +2506,7 @@ def run_profile(
             if kernel_filter:
                 ncu_cmd.extend(["-k", kernel_filter])
             ncu_cmd.extend(list(cmd))
-            rc, out, err = run_fn(ncu_cmd)
+            rc, out, err = _exec_cmd(ncu_cmd)
             probe = classify_ncu_probe_output(
                 returncode=rc,
                 csv_text=out or "",
@@ -2222,6 +2520,7 @@ def run_profile(
                     kernel_filter=kernel_filter,
                     peak_bw_gbs=peak_bw_gbs,
                     ideal_bytes=ideal_bytes,
+                    is_wsl2=eff_wsl2,
                 )
                 ncu_data["probe_classification"] = p_cls
                 ncu_data["probe_reason"] = probe["reason"]
@@ -2232,7 +2531,8 @@ def run_profile(
                     probe_reason=probe["reason"],
                     ideal_bytes=ideal_bytes,
                     peak_bw_gbs=peak_bw_gbs,
-                    warnings=["NCU ERR_NVGPUCTRPERM: GPU performance counters disabled for non-privileged user."],
+                    warnings=[format_ncu_permission_warning(is_wsl2=eff_wsl2)],
+                    remediation=ncu_permission_remediation(is_wsl2=eff_wsl2),
                 )
             else:
                 # Contradictory output (e.g. stderr-only metrics or ERR_NVGPUCTRPERM + competing error),
@@ -2257,6 +2557,49 @@ def run_profile(
                 warnings=["ncu binary not found"],
             )
 
+    def _run_fallback_timing(reason_label: str) -> None:
+        nonlocal external_wall_ms
+        fallback_info["triggered"] = True
+        fallback_info["reason"] = reason_label
+        fallback_info["mode"] = "cuda_events_runner"
+        if fallback_cmd:
+            fb_argv = list(fallback_cmd)
+            fallback_info["fallback_argv"] = fb_argv
+            fallback_info["argv"] = fb_argv
+            fb_t0 = time.monotonic()
+            rc_fb, out_fb, err_fb = _exec_cmd(fb_argv)
+            fb_wall_ms = round(max((time.monotonic() - fb_t0) * 1000.0, 1e-3), 3)
+            fallback_info["measured_wall_ms"] = fb_wall_ms
+            if external_wall_ms is None:
+                external_wall_ms = fb_wall_ms
+            parsed_fb = _parse_fallback_timing_stdout(out_fb)
+            if rc_fb == 0 and parsed_fb["ok"]:
+                fb_dur = parsed_fb["duration_us"]
+                fallback_info["duration_us"] = fb_dur
+                fallback_info["kernel"] = parsed_fb.get("kernel")
+                fallback_info["app_wall_ms"] = parsed_fb.get("app_wall_ms") or external_wall_ms
+                fallback_info["calls"] = parsed_fb.get("calls")
+                fallback_info["timing_source"] = parsed_fb.get("timing_source") or "cuda_events"
+                fallback_info["ok"] = True
+                if ncu_data is not None:
+                    ncu_data["duration_us"] = fb_dur
+                    ncu_data["roofline"] = compute_roofline_floor(
+                        dram_bytes=None,
+                        ideal_bytes=ideal_bytes,
+                        duration_us=fb_dur,
+                        peak_bw_gbs=peak_bw_gbs,
+                    )
+            else:
+                fallback_info["ok"] = False
+                fallback_info["error"] = parsed_fb.get("error") or (err_fb or out_fb).strip()[:200] or f"fallback rc={rc_fb}"
+        else:
+            fallback_info["ok"] = False
+            fallback_info["error"] = (
+                "ERR_NVGPUCTRPERM encountered and no explicit --fallback-cmd timing adapter was supplied "
+                "(refusing to re-execute arbitrary target command as CUDA events)."
+            )
+            fallback_info["remediation"] = ncu_permission_remediation(is_wsl2=eff_wsl2)
+
     # 3. ERR_NVGPUCTRPERM / NCU_NOT_FOUND fallback ONLY via explicit validated --fallback-cmd
     #    (NEVER re-runs original cmd, NEVER masks FAIL_CONTRADICTORY_OUTPUT / FAIL_PARTIAL_ERROR / FAIL_ERROR!)
     if ncu_data is not None:
@@ -2265,37 +2608,12 @@ def run_profile(
         perm_err = ncu_data.get("permission_error")
         can_fallback = perm_err == "ERR_NVGPUCTRPERM" or (perm_err == "NCU_NOT_FOUND" and bool(fallback_cmd))
         if can_fallback:
-            reason = perm_err or "NCU_UNAVAILABLE"
-            fallback_info["triggered"] = True
-            fallback_info["reason"] = reason
-            fallback_info["mode"] = "cuda_events_runner"
-            if fallback_cmd:
-                fb_argv = list(fallback_cmd)
-                fallback_info["fallback_argv"] = fb_argv
-                fallback_info["argv"] = fb_argv
-                rc_fb, out_fb, err_fb = run_fn(fb_argv)
-                parsed_fb = _parse_fallback_timing_stdout(out_fb)
-                if rc_fb == 0 and parsed_fb["ok"]:
-                    fb_dur = parsed_fb["duration_us"]
-                    fallback_info["duration_us"] = fb_dur
-                    fallback_info["ok"] = True
-                    ncu_data["duration_us"] = fb_dur
-                    ncu_data["roofline"] = compute_roofline_floor(
-                        dram_bytes=None,
-                        ideal_bytes=ideal_bytes,
-                        duration_us=fb_dur,
-                        peak_bw_gbs=peak_bw_gbs,
-                    )
-                else:
-                    fallback_info["ok"] = False
-                    fallback_info["error"] = parsed_fb.get("error") or (err_fb or out_fb).strip()[:200] or f"fallback rc={rc_fb}"
-            else:
-                fallback_info["ok"] = False
-                fallback_info["error"] = (
-                    "ERR_NVGPUCTRPERM encountered and no explicit --fallback-cmd timing adapter was supplied "
-                    "(refusing to re-execute arbitrary target command as CUDA events)."
-                )
+            _run_fallback_timing(perm_err or "NCU_UNAVAILABLE")
             missing_metrics = list(EXPECTED_NCU_METRICS)
+    elif fallback_cmd and cmd is None and ncu_csv_path is None and nsys_csv_path is None and nsys_sqlite_path is None:
+        # First-class direct unprivileged fallback mode when user invokes `profile --fallback-cmd ...` directly
+        _run_fallback_timing("EXPLICIT_FALLBACK_ONLY")
+        missing_metrics = list(EXPECTED_NCU_METRICS)
 
     ncu_clean_perm_or_missing = bool(
         ncu_data is not None and ncu_data.get("permission_error") in ("ERR_NVGPUCTRPERM", "NCU_NOT_FOUND")
@@ -2315,9 +2633,32 @@ def run_profile(
         or (fallback_info.get("triggered") and fallback_info.get("ok"))
     )
 
+    ncu_ok = bool(ncu_data and ncu_data.get("ok"))
+    tl_ok = bool(timeline and timeline.get("ok"))
+    fb_ok = bool(fallback_info.get("triggered") and fallback_info.get("ok"))
+    if ncu_ok and tl_ok:
+        profile_mode = "FULL_PROFILING"
+    elif ncu_ok:
+        profile_mode = "NCU_ONLY"
+    elif tl_ok and overall_ok:
+        profile_mode = "TIMELINE_ONLY"
+    elif fb_ok:
+        profile_mode = "UNPRIVILEGED_TIMING_ONLY"
+    else:
+        profile_mode = "FAILED"
+
+    nsys_no_kern = bool(isinstance(timeline, dict) and timeline.get("diagnostic_code") == "nsys_no_kernel_activity")
+    ncu_perm_denied = bool(isinstance(ncu_data, dict) and ncu_data.get("permission_error") == "ERR_NVGPUCTRPERM")
+    need_unpriv_guidance = profile_mode == "UNPRIVILEGED_TIMING_ONLY" or nsys_no_kern or ncu_perm_denied
+
     out_profile: dict[str, Any] = {
         "schema": SCHEMA,
         "ok": overall_ok,
+        "profile_mode": profile_mode,
+        "environment": {
+            "platform": "wsl2" if eff_wsl2 else "linux",
+            "is_wsl2": eff_wsl2,
+        },
         "tools": {
             "ncu": discovered_ncu,
             "nsys": discovered_nsys,
@@ -2329,6 +2670,14 @@ def run_profile(
         "missing_metrics": missing_metrics,
         "warnings": list(dict.fromkeys(warnings)),
     }
+    if nsys_invocation is not None:
+        out_profile["nsys_invocation"] = nsys_invocation
+    if need_unpriv_guidance:
+        out_profile["unprivileged_guidance"] = build_unprivileged_fallback_guidance(
+            is_wsl2=eff_wsl2,
+            kernel_name=kernel_filter,
+            arch=chip_prof.arch if chip_prof else None,
+        )
     if external_wall_ms is not None:
         out_profile["external_wall_ms"] = external_wall_ms
     if preserved_sqlite_path is not None:

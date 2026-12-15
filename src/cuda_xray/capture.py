@@ -33,7 +33,7 @@ from typing import Any, Callable, Optional, Sequence
 
 from .analyzer import demangle_short_name
 from .dossier import canonical_kernel_id
-from .toolchain import discover_nsys
+from .toolchain import detect_wsl2, discover_nsys, nsys_no_kernel_remediation
 
 CAPTURE_SCHEMA = "cuda-xray-capture/1"
 REPLAY_SCHEMA = "cuda-xray-replay/1"
@@ -605,12 +605,15 @@ def capture_from_nsys_csv(
     engine: str = "arbitrary",
     kernel_filter: str | None = None,
     out_path: Path | str | None = None,
+    is_wsl2: bool | None = None,
 ) -> dict[str, Any]:
     """Ingest an Nsight Systems `cuda_gpu_trace` CSV export into a `cuda-xray-capture/1` manifest."""
+    eff_wsl2 = detect_wsl2()["is_wsl2"] if is_wsl2 is None else bool(is_wsl2)
     p = Path(nsys_csv_path)
     parse_err: str | None = None
+    raw_text = p.read_text(encoding="utf-8", errors="replace")
     try:
-        records = parse_nsys_capture_csv(p.read_text(encoding="utf-8", errors="replace"), kernel_filter=kernel_filter)
+        records = parse_nsys_capture_csv(raw_text, kernel_filter=kernel_filter)
     except ValueError as exc:
         records = []
         parse_err = str(exc)
@@ -620,7 +623,22 @@ def capture_from_nsys_csv(
         manifest["shapes_digest"] = None
         manifest["error"] = parse_err
     elif not records:
-        manifest["error"] = "No matching compute kernel launches found in Nsight Systems CSV."
+        unfiltered_empty = True
+        if kernel_filter:
+            try:
+                unfiltered_empty = len(parse_nsys_capture_csv(raw_text, kernel_filter=None)) == 0
+            except ValueError:
+                unfiltered_empty = True
+        if unfiltered_empty:
+            manifest["diagnostic_code"] = "nsys_no_kernel_activity"
+            manifest["is_wsl2"] = eff_wsl2
+            manifest["remediation"] = nsys_no_kernel_remediation(is_wsl2=eff_wsl2)
+            manifest["error"] = (
+                "No compute kernel launches found in Nsight Systems CSV (nsys_no_kernel_activity)."
+                + (" Under WSL2, verify host driver R525+/R545+, /usr/lib/wsl/lib, and CuptiUseRawGpuTimestamps=false, or use native/cuda_xray_hook.h (`CUDA_XRAY_TIME_LAUNCH`) + `capture --from-jsonl`." if eff_wsl2 else "")
+            )
+        else:
+            manifest["error"] = "No matching compute kernel launches found in Nsight Systems CSV."
     if out_path is not None:
         op = Path(out_path)
         op.parent.mkdir(parents=True, exist_ok=True)
@@ -766,12 +784,14 @@ def capture_from_nsys_sqlite(
     engine: str = "arbitrary",
     kernel_filter: str | None = None,
     out_path: Path | str | None = None,
+    is_wsl2: bool | None = None,
 ) -> dict[str, Any]:
     """Ingest an Nsight Systems exported `.sqlite` database into a portable `cuda-xray-capture/1` manifest.
 
     Preferred over `LD_PRELOAD` for CUDA 13.1+ shared runtime and static `cudart_static` binaries.
     Explicitly marks `capture_scope="shape_only"` and `buffer_digests_captured=False`.
     """
+    eff_wsl2 = detect_wsl2()["is_wsl2"] if is_wsl2 is None else bool(is_wsl2)
     p = Path(sqlite_path)
     parse_err: str | None = None
     try:
@@ -806,8 +826,27 @@ def capture_from_nsys_sqlite(
     if parse_err is not None:
         manifest["shapes_digest"] = None
         manifest["error"] = parse_err
+        if "CUPTI_ACTIVITY_KIND_KERNEL" in parse_err and "lacks required" in parse_err:
+            manifest["diagnostic_code"] = "nsys_no_kernel_activity"
+            manifest["is_wsl2"] = eff_wsl2
+            manifest["remediation"] = nsys_no_kernel_remediation(is_wsl2=eff_wsl2)
     elif not records:
-        manifest["error"] = "No matching compute kernel launches found in Nsight Systems SQLite."
+        unfiltered_empty = True
+        if kernel_filter:
+            try:
+                unfiltered_empty = len(parse_nsys_capture_sqlite(p, kernel_filter=None)) == 0
+            except (ValueError, sqlite3.Error):
+                unfiltered_empty = True
+        if unfiltered_empty:
+            manifest["diagnostic_code"] = "nsys_no_kernel_activity"
+            manifest["is_wsl2"] = eff_wsl2
+            manifest["remediation"] = nsys_no_kernel_remediation(is_wsl2=eff_wsl2)
+            manifest["error"] = (
+                "No compute kernel launches found in Nsight Systems SQLite (CUPTI_ACTIVITY_KIND_KERNEL had 0 rows; nsys_no_kernel_activity)."
+                + (" Under WSL2, verify Windows host driver R525+/R545+, /usr/lib/wsl/lib, and CuptiUseRawGpuTimestamps=false, or use native/cuda_xray_hook.h (`CUDA_XRAY_TIME_LAUNCH`) + `capture --from-jsonl`." if eff_wsl2 else "")
+            )
+        else:
+            manifest["error"] = "No matching compute kernel launches found in Nsight Systems SQLite."
 
     if out_path is not None:
         op = Path(out_path)

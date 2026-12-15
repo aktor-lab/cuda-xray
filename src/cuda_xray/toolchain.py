@@ -12,7 +12,7 @@ import re
 import shutil
 import subprocess
 from pathlib import Path
-from typing import Any, Callable, Sequence
+from typing import Any, Callable, Mapping, Sequence
 
 from .chip_profiles import normalize_arch
 
@@ -21,6 +21,14 @@ COMPARE_FIELDS = ("cuda_version", "cxx_id", "cxx_version", "sm_arch")
 REQUIRED_MATCH_FIELDS = ("sm_arch",)
 _RE_NVCC = re.compile(r"release\s+(\d+\.\d+),\s*V(\d+(?:\.\d+)+)", re.IGNORECASE)
 _RE_VER = re.compile(r"(\d+(?:\.\d+)+)")
+_RE_WSL = re.compile(r"(?:microsoft|wsl2?)", re.IGNORECASE)
+
+DEFAULT_WSL_LIB_DIR = Path("/usr/lib/wsl/lib")
+DEFAULT_SHADOW_LIB_DIRS: tuple[Path, ...] = (
+    Path("/usr/lib/x86_64-linux-gnu"),
+    Path("/usr/local/lib"),
+    Path("/usr/lib64"),
+)
 
 RunFn = Callable[[list[str]], "tuple[int, str]"]
 
@@ -214,6 +222,299 @@ def parse_cxx_version(version_text: str, dump_version: str = "") -> dict[str, st
     return {"cxx_id": cxx_id, "cxx_version": ver, "cxx_major": ver.split(".")[0] if ver else None}
 
 
+def _read_text_safe(path: Path | str | None) -> str:
+    if path is None:
+        return ""
+    try:
+        return Path(path).read_text(encoding="utf-8", errors="replace").strip()
+    except OSError:
+        return ""
+
+
+def detect_wsl2(
+    *,
+    env: Mapping[str, str] | None = None,
+    proc_version_path: Path | str | None = Path("/proc/version"),
+    proc_osrelease_path: Path | str | None = Path("/proc/sys/kernel/osrelease"),
+) -> dict[str, Any]:
+    """Detect whether execution is inside WSL2 via injectable/mockable `/proc` and environment probes."""
+    e: Mapping[str, str] = os.environ if env is None else env
+    signals: list[str] = []
+
+    distro_raw = str(e.get("WSL_DISTRO_NAME") or "").strip()
+    distro_name = distro_raw or None
+    if distro_name:
+        signals.append("env:WSL_DISTRO_NAME")
+    if str(e.get("WSL_INTEROP") or "").strip():
+        signals.append("env:WSL_INTEROP")
+
+    proc_ver = _read_text_safe(proc_version_path)
+    if proc_ver and _RE_WSL.search(proc_ver):
+        signals.append("proc_version")
+
+    osrelease = _read_text_safe(proc_osrelease_path)
+    if osrelease and _RE_WSL.search(osrelease):
+        signals.append("proc_osrelease")
+
+    return {
+        "is_wsl2": bool(signals),
+        "distro_name": distro_name,
+        "signals": signals,
+        "kernel_release": osrelease or None,
+    }
+
+
+def _path_is_within(candidate: Path, root: Path) -> bool:
+    try:
+        candidate.resolve(strict=False).relative_to(root.resolve(strict=False))
+        return True
+    except (OSError, ValueError):
+        return False
+
+
+def check_wsl2_cuda_traps(
+    *,
+    env: Mapping[str, str] | None = None,
+    wsl_lib_dir: Path | str = DEFAULT_WSL_LIB_DIR,
+    shadow_lib_dirs: Sequence[Path | str] = DEFAULT_SHADOW_LIB_DIRS,
+) -> dict[str, Any]:
+    """Check common WSL2 CUDA/Nsight library traps (e.g. native Linux `nvidia-driver` shadowing `/usr/lib/wsl/lib`)."""
+    e: Mapping[str, str] = os.environ if env is None else env
+    wsl_dir = Path(wsl_lib_dir)
+    wsl_lib_present = wsl_dir.is_dir()
+    wsl_libcuda_present = wsl_lib_present and any(
+        (wsl_dir / fname).exists() for fname in ("libcuda.so.1", "libcuda.so")
+    )
+
+    scan_dirs: list[Path] = []
+    ld_path = str(e.get("LD_LIBRARY_PATH") or "").strip()
+    if ld_path:
+        for entry in ld_path.split(os.pathsep):
+            entry_s = entry.strip()
+            if entry_s:
+                scan_dirs.append(Path(entry_s))
+    for d in shadow_lib_dirs:
+        scan_dirs.append(Path(d))
+
+    shadowing_paths: list[str] = []
+    seen_dirs: set[str] = set()
+    for d in scan_dirs:
+        ds = str(d)
+        if ds in seen_dirs:
+            continue
+        seen_dirs.add(ds)
+        if _path_is_within(d, wsl_dir) or not d.is_dir():
+            continue
+        for fname in ("libcuda.so.1", "libcuda.so"):
+            cand = d / fname
+            if cand.exists() or cand.is_symlink():
+                if not _path_is_within(cand, wsl_dir):
+                    s_cand = str(cand)
+                    if s_cand not in shadowing_paths:
+                        shadowing_paths.append(s_cand)
+
+    warnings: list[str] = []
+    if not wsl_libcuda_present:
+        warnings.append(
+            f"WSL2 host CUDA driver bridge not found at {wsl_dir}/libcuda.so.1; "
+            "verify an NVIDIA Windows host driver (R525+ on Windows 11, R545+ on Windows 10) is installed and WSL2 GPU support is enabled."
+        )
+    if shadowing_paths:
+        warnings.append(
+            "Native Linux NVIDIA driver library detected inside WSL2 shadowing /usr/lib/wsl/lib: "
+            + ", ".join(shadowing_paths[:4])
+            + ". Remove native Linux `nvidia-driver` / `libnvidia-compute` packages inside WSL2 and install only `cuda-toolkit` "
+            "(never overwrite the Windows host `/usr/lib/wsl/lib/libcuda.so*` bridge)."
+        )
+
+    return {
+        "wsl_lib_dir": str(wsl_dir),
+        "wsl_lib_present": wsl_lib_present,
+        "wsl_libcuda_present": wsl_libcuda_present,
+        "shadowing_libcuda_paths": shadowing_paths,
+        "warnings": warnings,
+    }
+
+
+def ncu_permission_remediation(*, is_wsl2: bool) -> dict[str, Any]:
+    """Return platform-accurate remediation for Nsight Compute `ERR_NVGPUCTRPERM`."""
+    if is_wsl2:
+        return {
+            "platform": "wsl2",
+            "code": "ERR_NVGPUCTRPERM",
+            "linux_modprobe_applies": False,
+            "summary": (
+                "Under WSL2, Nsight Compute GPU performance counters are controlled on the Windows host "
+                "(Linux `modprobe nvidia NVreg_RestrictProfilingToAdminUsers=0` does NOT apply inside WSL2)."
+            ),
+            "steps": [
+                "On Windows, open NVIDIA Control Panel -> Developer -> Manage GPU Performance Counters -> Allow access to the GPU performance counters to all users.",
+                "In Windows PowerShell or Command Prompt, run `wsl --shutdown`, then reopen your WSL2 terminal so the updated host driver policy takes effect.",
+            ],
+            "unprivileged_fallback": (
+                "Without Windows GPU counter permissions, stay inside cuda-xray: use `cuda-xray analyze` "
+                "(zero-GPU static PTX/SASS cliffs), `cuda-xray profile --fallback-cmd <timing_cmd>` or "
+                "`src/cuda_xray/native/cuda_xray_hook.h` (`CUDA_XRAY_TIME_LAUNCH` CUDA-event timing), "
+                "`cuda-xray diff-test`, and `cuda-xray pick` (ABBA drift-gated benchmarking)."
+            ),
+        }
+    return {
+        "platform": "linux",
+        "code": "ERR_NVGPUCTRPERM",
+        "linux_modprobe_applies": True,
+        "summary": (
+            "On native Linux, NVIDIA restricts GPU performance counters (`ncu`) to root / `CAP_SYS_ADMIN` by default."
+        ),
+        "steps": [
+            "echo 'options nvidia NVreg_RestrictProfilingToAdminUsers=0' | sudo tee /etc/modprobe.d/nvidia-profiling.conf",
+            "Regenerate initramfs (`sudo update-initramfs -u` on Ubuntu/Debian or `sudo dracut --force` on Fedora/RHEL), reboot, and verify `RmProfilingAdminOnly: 0` in `/proc/driver/nvidia/params`.",
+        ],
+        "unprivileged_fallback": (
+            "Without root/counter permissions on native Linux, `nsys` timeline tracing still works: run "
+            "`cuda-xray profile --emit-wall-receipt wall.json --keep-sqlite trace.sqlite -- <cmd>` "
+            "for verified E2E share (>= 2%), or use `cuda-xray analyze` + `--fallback-cmd` / `cuda_xray_hook.h` + `cuda-xray pick`."
+        ),
+    }
+
+
+def nsys_no_kernel_remediation(*, is_wsl2: bool) -> dict[str, Any]:
+    """Return platform-accurate diagnostics and next steps when `nsys` exits 0 with 0 recorded CUDA kernels."""
+    if is_wsl2:
+        return {
+            "platform": "wsl2",
+            "code": "nsys_no_kernel_activity",
+            "summary": (
+                "Nsight Systems (`nsys`) exited 0 but recorded 0 CUDA kernel rows in `CUPTI_ACTIVITY_KIND_KERNEL` under WSL2."
+            ),
+            "steps": [
+                "Verify the Windows host NVIDIA driver is R525+ on Windows 11 (or R545+ on Windows 10) and no native Linux `nvidia-driver` library shadows `/usr/lib/wsl/lib/libcuda.so.1`.",
+                "Use WSL2-safe flags (`--sample=none --cpuctxsw=none --backtrace=none --trace=cuda,nvtx,osrt`) with `NSYS_CONFIG_DIRECTIVES=\"CuptiUseRawGpuTimestamps=false\"` to avoid WDDM raw GPU timestamp/hardware CUPTI drops (software CUPTI tracing).",
+                "If WSL2 still drops kernel records, use the unprivileged fallback inside cuda-xray: `cuda-xray analyze` (static PTX/SASS), `cuda-xray profile --fallback-cmd <cuda_events_cmd>` or `src/cuda_xray/native/cuda_xray_hook.h` (`CUDA_XRAY_TIME_LAUNCH` -> `cuda-xray capture --from-jsonl`), `cuda-xray diff-test`, and `cuda-xray pick` (ABBA benchmark).",
+            ],
+        }
+    return {
+        "platform": "linux",
+        "code": "nsys_no_kernel_activity",
+        "summary": (
+            "Nsight Systems (`nsys`) exited 0 but recorded 0 CUDA kernel rows in `CUPTI_ACTIVITY_KIND_KERNEL`."
+        ),
+        "steps": [
+            "Confirm the target command actually launches CUDA kernels on a visible GPU (check `CUDA_VISIBLE_DEVICES` and child process exit status).",
+            "If the workload launches CUDA kernels in a forked child before exec, verify tracing scope or pass `--trace=cuda,nvtx,osrt`.",
+            "Alternatively use `cuda-xray analyze` (static PTX/SASS), `cuda-xray profile --fallback-cmd <cuda_events_cmd>` or `src/cuda_xray/native/cuda_xray_hook.h`, `cuda-xray diff-test`, and `cuda-xray pick`.",
+        ],
+    }
+
+
+def build_unprivileged_fallback_guidance(
+    *,
+    is_wsl2: bool,
+    kernel_name: str | None = None,
+    arch: str | None = None,
+) -> dict[str, Any]:
+    """Return structured next-step guidance for optimizing inside cuda-xray without GPU counter privileges."""
+    arch_flag = arch or "sm_120a"
+    kern_hint = f" --kernel {kernel_name}" if kernel_name else ""
+    return {
+        "mode": "UNPRIVILEGED_TIMING_ONLY",
+        "platform": "wsl2" if is_wsl2 else "linux",
+        "is_wsl2": bool(is_wsl2),
+        "summary": (
+            "Hardware GPU performance counters (ncu) and/or Nsight Systems (nsys) kernel tracing are unavailable "
+            "without elevated host permissions. Stay inside cuda-xray using static PTX/SASS analysis, "
+            "CUDA-event / --fallback-cmd timing, differential verification, and cold-L2 ABBA picking."
+        ),
+        "recommended_steps": [
+            f"Static compiler/PTX/SASS forensics (zero GPU): `cuda-xray analyze <path/to/kernel.cu> --arch {arch_flag}{kern_hint} --out analyze.json`",
+            "Unprivileged kernel timing: run `cuda-xray profile --fallback-cmd \"<cuda_events_timing_cmd>\" --out profile.json` "
+            "or include `src/cuda_xray/native/cuda_xray_hook.h` (`CUDA_XRAY_TIME_LAUNCH` / `CUDA_XRAY_RECORD_TIMED_LAUNCH`) "
+            "and ingest with `cuda-xray capture --from-jsonl launches.jsonl --out capture.json`.",
+            "Differential verification & ABBA selection (zero counter permissions): `cuda-xray diff-test --spec diff_spec.json --out diff_receipt.json` "
+            "then `cuda-xray pick --spec diff_spec.json --diff-receipt diff_receipt.json --auto-telemetry --rotate-schedule --out pick.json`.",
+        ],
+        "ncu_counter_remediation": ncu_permission_remediation(is_wsl2=is_wsl2),
+        "nsys_remediation": nsys_no_kernel_remediation(is_wsl2=is_wsl2),
+    }
+
+
+def format_ncu_permission_warning(*, is_wsl2: bool) -> str:
+    """Return a concise one-line platform-accurate `ERR_NVGPUCTRPERM` warning string."""
+    rem = ncu_permission_remediation(is_wsl2=is_wsl2)
+    if is_wsl2:
+        return (
+            "NCU ERR_NVGPUCTRPERM (WSL2): GPU performance counters are controlled on the Windows host "
+            "(Linux modprobe NVreg_RestrictProfilingToAdminUsers=0 does not apply). "
+            "Enable in Windows: NVIDIA Control Panel -> Developer -> Manage GPU Performance Counters -> "
+            "Allow access to the GPU performance counters to all users, then run `wsl --shutdown` in Windows PowerShell/CMD."
+        )
+    return (
+        "NCU ERR_NVGPUCTRPERM (Linux): GPU performance counters disabled for non-privileged user. "
+        "Enable via `options nvidia NVreg_RestrictProfilingToAdminUsers=0` in /etc/modprobe.d/nvidia-profiling.conf "
+        "(regenerate initramfs + reboot), or use `nsys` with `--emit-wall-receipt` / `--fallback-cmd`."
+    )
+
+
+def detect_environment_diagnostics(
+    *,
+    env: Mapping[str, str] | None = None,
+    proc_version_path: Path | str | None = Path("/proc/version"),
+    proc_osrelease_path: Path | str | None = Path("/proc/sys/kernel/osrelease"),
+    wsl_lib_dir: Path | str = DEFAULT_WSL_LIB_DIR,
+    shadow_lib_dirs: Sequence[Path | str] = DEFAULT_SHADOW_LIB_DIRS,
+) -> dict[str, Any]:
+    """Probe WSL2 vs native Linux environment status, WSL2 CUDA traps, and accurate Nsight remediations (CPU-only)."""
+    wsl = detect_wsl2(
+        env=env,
+        proc_version_path=proc_version_path,
+        proc_osrelease_path=proc_osrelease_path,
+    )
+    is_wsl2 = bool(wsl["is_wsl2"])
+    ncu_rem = ncu_permission_remediation(is_wsl2=is_wsl2)
+    warnings: list[str] = []
+
+    out: dict[str, Any] = {
+        "platform": "wsl2" if is_wsl2 else "linux",
+        "is_wsl2": is_wsl2,
+        "wsl2": wsl,
+        "ncu_counter_remediation": ncu_rem,
+        "warnings": warnings,
+    }
+
+    if is_wsl2:
+        traps = check_wsl2_cuda_traps(
+            env=env,
+            wsl_lib_dir=wsl_lib_dir,
+            shadow_lib_dirs=shadow_lib_dirs,
+        )
+        out["wsl2_traps"] = traps
+        out["wsl2_prerequisites"] = {
+            "windows_host_driver": "NVIDIA Windows host driver R525+ on Windows 11 or R545+ on Windows 10 (required for WSL2 Nsight Systems/CUPTI CUDA tracing).",
+            "linux_driver_rule": "Do NOT install native Linux `nvidia-driver` packages inside WSL2; install only `cuda-toolkit` so `/usr/lib/wsl/lib/libcuda.so*` from Windows is used.",
+            "ncu_counters": (
+                "Enable on Windows host: NVIDIA Control Panel -> Developer -> Manage GPU Performance Counters -> "
+                "Allow access to the GPU performance counters to all users, then run `wsl --shutdown` in Windows PowerShell/CMD."
+            ),
+            "nsys_cupti_caveats": (
+                "Use WSL2-safe `nsys profile` flags (`--sample=none --cpuctxsw=none --backtrace=none --trace=cuda,nvtx,osrt`) "
+                "and `NSYS_CONFIG_DIRECTIVES=\"CuptiUseRawGpuTimestamps=false\"` (software CUPTI timestamps instead of raw hardware GPU timestamps on WDDM). "
+                "If `nsys` still records 0 kernel rows, stay inside cuda-xray via `analyze`, `--fallback-cmd` / `cuda_xray_hook.h` CUDA-event timing, `diff-test`, and `pick`."
+            ),
+        }
+        warnings.extend(traps["warnings"])
+        warnings.append(
+            "WSL2 detected: Nsight Compute counters require Windows NVIDIA Control Panel -> Developer -> "
+            "Manage GPU Performance Counters -> Allow access to all users, followed by `wsl --shutdown` "
+            "(Linux modprobe NVreg_RestrictProfilingToAdminUsers=0 does not apply)."
+        )
+        warnings.append(
+            "WSL2 Nsight Systems caveat: requires Windows host driver R525+ (Win11) / R545+ (Win10), "
+            "WSL2-safe flags (`--sample=none --cpuctxsw=none --trace=cuda,nvtx,osrt`), and `CuptiUseRawGpuTimestamps=false` "
+            "if hardware CUPTI kernel tracing drops rows; use `analyze` + `--fallback-cmd` / `cuda_xray_hook.h` + `pick` if blocked."
+        )
+
+    return out
+
+
 def detect_toolchain(
     sm_arch: str | None = None,
     *,
@@ -222,8 +523,12 @@ def detect_toolchain(
     run_fn: RunFn | None = None,
     env: dict[str, str] | None = None,
     opt_root: Path | str = Path("/opt/nvidia"),
+    proc_version_path: Path | str | None = Path("/proc/version"),
+    proc_osrelease_path: Path | str | None = Path("/proc/sys/kernel/osrelease"),
+    wsl_lib_dir: Path | str = DEFAULT_WSL_LIB_DIR,
+    shadow_lib_dirs: Sequence[Path | str] = DEFAULT_SHADOW_LIB_DIRS,
 ) -> dict[str, Any]:
-    """Probe nvcc, host C++, and Nsight tool availability (100% CPU-only)."""
+    """Probe nvcc, host C++, Nsight tool availability, and WSL2/Linux profiling diagnostics (100% CPU-only)."""
     norm_sm_arch = normalize_arch(sm_arch) if sm_arch is not None else None
     run = run_fn or _default_run
     e = os.environ if env is None else env
@@ -244,6 +549,14 @@ def detect_toolchain(
         if rc == 0:
             cx = parse_cxx_version(out, dump if rc2 == 0 else "")
 
+    environment = detect_environment_diagnostics(
+        env=e,
+        proc_version_path=proc_version_path,
+        proc_osrelease_path=proc_osrelease_path,
+        wsl_lib_dir=wsl_lib_dir,
+        shadow_lib_dirs=shadow_lib_dirs,
+    )
+
     return {
         "schema": TOOLCHAIN_SCHEMA,
         "nvcc": nvcc_path,
@@ -255,6 +568,7 @@ def detect_toolchain(
         "cxx_major": cx["cxx_major"],
         "sm_arch": norm_sm_arch,
         "tools": tools,
+        "environment": environment,
     }
 
 
