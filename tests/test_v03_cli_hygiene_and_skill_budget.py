@@ -504,6 +504,54 @@ class TestV03CliEndToEnd(unittest.TestCase):
         rc_notool, _, _ = _run_cli(["comm-bench"])
         self.assertEqual(rc_notool, 1)
 
+    def test_cli_comm_bench_p0_tool_mismatch_doca_log_and_conflicting_logs(self) -> None:
+        fab_path = self.root / "fabric.json"
+        fab_path.write_text(json.dumps(_sample_fabric_json()), encoding="utf-8")
+        pt_log = self.root / "rdma.log"
+        pt_log.write_text(_sample_perftest_log(), encoding="utf-8")
+        nccl_log = self.root / "nccl.log"
+        nccl_log.write_text(_sample_nccl_log(transport="IB"), encoding="utf-8")
+        doca_log = self.root / "doca.log"
+        doca_log.write_text(
+            "DOCA Perftest (doca_perftest) - RDMA Write BW\n"
+            "#bytes     #iterations    BW peak[Gb/sec]    BW average[Gb/sec]   MsgRate[Mpps]\n"
+            "16777216   500            194.00             192.00               0.0014\n",
+            encoding="utf-8",
+        )
+
+        # --tool nccl-allreduce --perftest-log rdma.log MUST exit 2 with COMM_TOOL_MISMATCH
+        rc_mix, out_mix, _ = _run_cli([
+            "comm-bench", "--tool", "nccl-allreduce", "--fabric-json", str(fab_path), "--perftest-log", str(pt_log)
+        ])
+        self.assertEqual(rc_mix, 2)
+        d_mix = json.loads(out_mix)
+        self.assertFalse(d_mix["ok"])
+        self.assertFalse(d_mix["authorized_for_dossier"])
+        self.assertIn("COMM_TOOL_MISMATCH", d_mix["diagnostics"]["codes"])
+        self.assertEqual(d_mix["points"], [])
+
+        # --tool ib-write-bw --doca-log doca.log MUST exit 2 with COMM_TOOL_MISMATCH
+        rc_d_bad, out_d_bad, _ = _run_cli([
+            "comm-bench", "--tool", "ib-write-bw", "--fabric-json", str(fab_path), "--doca-log", str(doca_log)
+        ])
+        self.assertEqual(rc_d_bad, 2)
+        self.assertIn("COMM_TOOL_MISMATCH", json.loads(out_d_bad)["diagnostics"]["codes"])
+
+        # --tool doca-perftest --doca-log doca.log passes cleanly (exit 0)
+        rc_d_ok, out_d_ok, _ = _run_cli([
+            "comm-bench", "--tool", "doca-perftest", "--fabric-json", str(fab_path), "--doca-log", str(doca_log)
+        ])
+        self.assertEqual(rc_d_ok, 0, out_d_ok)
+        self.assertEqual(json.loads(out_d_ok)["tool_family"], "doca_perftest")
+
+        # Conflicting multiple log flags (--nccl-log + --perftest-log) fail closed (exit 2)
+        rc_multi, out_multi, _ = _run_cli([
+            "comm-bench", "--tool", "nccl-allreduce", "--fabric-json", str(fab_path),
+            "--nccl-log", str(nccl_log), "--perftest-log", str(pt_log),
+        ])
+        self.assertEqual(rc_multi, 2)
+        self.assertIn("COMM_TOOL_MISMATCH", json.loads(out_multi)["diagnostics"]["codes"])
+
     def test_cli_analyze_comm_verified_unverified_and_nic_counters(self) -> None:
         r0 = self.root / "rank0.csv"
         r1 = self.root / "rank1.csv"

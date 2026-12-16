@@ -927,6 +927,7 @@ def _cmd_comm_bench(args: argparse.Namespace) -> int:
     fabric_info = _load_json_object(args.fabric_json, "fabric-json") if args.fabric_json else None
     nccl_log_text = Path(args.nccl_log).read_text(encoding="utf-8") if args.nccl_log else None
     perftest_log_text = Path(args.perftest_log).read_text(encoding="utf-8") if args.perftest_log else None
+    doca_log_text = Path(args.doca_log).read_text(encoding="utf-8") if args.doca_log else None
     ledger_obj = _load_json_object(args.ledger_json, "ledger-json") if args.ledger_json else None
 
     res = run_comm_bench(
@@ -942,6 +943,7 @@ def _cmd_comm_bench(args: argparse.Namespace) -> int:
         ranks=args.ranks,
         nccl_log_text=nccl_log_text,
         perftest_log_text=perftest_log_text,
+        doca_log_text=doca_log_text,
         ledger_obj=ledger_obj,
         allow_tcp=args.allow_tcp,
     )
@@ -1461,6 +1463,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_cb.add_argument("--ranks", type=int, default=2, help="Number of collective ranks (default: 2)")
     p_cb.add_argument("--nccl-log", default=None, help="Offline NCCL test + NCCL_DEBUG=INFO log file to parse")
     p_cb.add_argument("--perftest-log", default=None, help="Offline rdma-perftest / doca_perftest log file to parse")
+    p_cb.add_argument("--doca-log", default=None, help="Offline doca_perftest log file to parse (requires doca-perftest tool)")
     p_cb.add_argument("--ledger-json", default=None, help="Offline cuda-xray-ibverbs-ledger/1 JSON file to parse")
     p_cb.add_argument("--allow-tcp", action="store_true", help="Allow TCP/Socket transport without failing closed (still marked socket)")
     p_cb.add_argument("--compare-parent", default=None, help="Parent cuda-xray-comm-bench/1 JSON for fail-closed A/B comparison")

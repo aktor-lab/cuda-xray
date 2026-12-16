@@ -1946,16 +1946,50 @@ def parse_nccl_tests_output(
     return points
 
 
-def detect_perftest_tool_family(text: str, tool_hint: str | None = None) -> str:
-    """Identify whether a perftest output came from ``doca_perftest`` or ``rdma_perftest``."""
+def _detect_log_tool_family(text: str) -> str | None:
+    """Detect explicit tool family markers in raw benchmark output without fallback guessing."""
+    stripped = text.strip()
+    if stripped.startswith("{") or stripped.startswith("["):
+        try:
+            payload = json.loads(stripped)
+            if isinstance(payload, Mapping):
+                schema = str(payload.get("schema") or "")
+                if schema == IBVERBS_LEDGER_SCHEMA:
+                    return "ibverbs_ring"
+                ops = payload.get("operations")
+                if isinstance(ops, list) and any(isinstance(op, Mapping) and "wr_seq" in op for op in ops):
+                    return "ibverbs_ring"
+                tool_meta = f"{payload.get('tool', '')} {payload.get('tool_family', '')}".lower()
+                if "doca" in tool_meta:
+                    return "doca_perftest"
+                if "rdma_perftest" in tool_meta or tool_meta.strip().startswith("ib"):
+                    return "rdma_perftest"
+                if "nccl" in tool_meta:
+                    return "nccl_tests"
+        except ValueError:
+            pass
+
     if re.search(r"\bdoca[_\-\s]perftest\b|\bDOCA\s+RDMA\b", text, re.IGNORECASE):
         return "doca_perftest"
     if re.search(
-        r"\b(?:RDMA_Write_BW|RDMA_Read_BW|RDMA_Write_Lat|Send_BW|ib_write_bw|ib_write_lat|ib_read_bw|ib_send_bw)\b",
+        r"\b(?:RDMA[\s_]+(?:Write|Read|Send)[\s_]+(?:BW|Lat)|Send[\s_]+(?:BW|Lat)|"
+        r"ib_write_bw|ib_write_lat|ib_read_bw|ib_read_lat|ib_send_bw|ib_send_lat)\b",
         text,
         re.IGNORECASE,
-    ):
+    ) or re.search(r"#bytes\s+#iterations\s+(?:BW|t_min|t_avg)", text, re.IGNORECASE):
         return "rdma_perftest"
+    if re.search(r"\bNCCL\s+INFO\b", text, re.IGNORECASE) or re.search(
+        r"#\s+size\s+count\s+type\s+redop\b", text, re.IGNORECASE
+    ):
+        return "nccl_tests"
+    return None
+
+
+def detect_perftest_tool_family(text: str, tool_hint: str | None = None) -> str:
+    """Identify whether a perftest output came from ``doca_perftest`` or ``rdma_perftest``."""
+    explicit = _detect_log_tool_family(text)
+    if explicit in ("doca_perftest", "rdma_perftest"):
+        return explicit
     if tool_hint:
         low = tool_hint.strip().lower()
         if "doca" in low:
@@ -2028,7 +2062,14 @@ def parse_rdma_perftest_output(text: str, *, mode: str = "bw") -> list[dict[str,
                     time_us = size_b / (bw_gbs * 1000.0)
                 if bw_gbs is None and time_us is not None and time_us > 0.0:
                     bw_gbs = size_b / (time_us * 1000.0)
-                points.append({
+                bw_peak_gbs: float | None = None
+                if _is_real_number(row.get("bw_peak_gbs")):
+                    bw_peak_gbs = float(row["bw_peak_gbs"])
+                elif _is_real_number(row.get("bw_peak_gbps")):
+                    bw_peak_gbs = float(row["bw_peak_gbps"]) / 8.0
+                elif _is_real_number(row.get("bw_peak_mbs")):
+                    bw_peak_gbs = float(row["bw_peak_mbs"]) / 1000.0
+                pt_json: dict[str, Any] = {
                     "bytes": size_b,
                     "iterations": row.get("iterations"),
                     "time_us": round(time_us, 6) if time_us is not None else None,
@@ -2036,7 +2077,10 @@ def parse_rdma_perftest_output(text: str, *, mode: str = "bw") -> list[dict[str,
                     "busbw_gbs": round(bw_gbs, 6) if bw_gbs is not None else None,
                     "tool_family": tool_family,
                     "mode": mode,
-                })
+                }
+                if bw_peak_gbs is not None:
+                    pt_json["bw_peak_gbs"] = round(bw_peak_gbs, 6)
+                points.append(pt_json)
             return points
         except ValueError:
             pass
@@ -2646,6 +2690,170 @@ def _evaluate_counter_snapshots(
     return deltas, _dedupe_preserve(codes), errors, degraded, impossible_rate
 
 
+def _ingest_nccl_output(
+    text: str,
+    *,
+    tool: str,
+    collective: str,
+    ranks: int,
+    counter_deltas: Mapping[str, Any],
+) -> tuple[list[dict[str, Any]], str, dict[str, Any] | None, bool, list[str], list[str]]:
+    """Shared offline/live parser and verifier for ``nccl-tests`` output."""
+    codes: list[str] = []
+    errors: list[str] = []
+
+    detected_family = _detect_log_tool_family(text)
+    if detected_family is not None and detected_family != "nccl_tests":
+        codes.append("COMM_TOOL_MISMATCH")
+        errors.append(
+            f"Requested tool {tool!r} ('nccl_tests') does not match log tool family {detected_family!r}."
+        )
+        return [], "unknown", None, False, codes, errors
+
+    points = parse_nccl_tests_output(text, collective=collective, ranks=ranks)
+    transport_detail = parse_nccl_debug_transport(
+        text,
+        counter_deltas=counter_deltas if counter_deltas else None,
+    )
+    transport_status = transport_detail["transport_status"]
+    tcp_fallback_detected = bool(transport_detail["tcp_fallback_detected"])
+
+    has_wrong = False
+    for p in points:
+        if (p.get("wrong_count") or 0) > 0:
+            has_wrong = True
+            break
+        oop = p.get("out_of_place")
+        if isinstance(oop, Mapping) and (oop.get("wrong_count") or 0) > 0:
+            has_wrong = True
+            break
+    if has_wrong:
+        codes.append("COLLECTIVE_VERIFICATION_WRONG")
+        errors.append("nccl-tests reported non-zero #wrong verification errors.")
+
+    return points, transport_status, transport_detail, tcp_fallback_detected, codes, errors
+
+
+def _ingest_perftest_output(
+    text: str,
+    *,
+    tool: str,
+    tool_key: str,
+    expected_family: str,
+    counter_deltas: Mapping[str, Any],
+    fabric_info: Mapping[str, Any] | None,
+) -> tuple[list[dict[str, Any]], str, list[str], list[str]]:
+    """Shared offline/live parser and verifier for ``rdma_perftest`` / ``doca_perftest`` output."""
+    codes: list[str] = []
+    errors: list[str] = []
+
+    explicit_family = _detect_log_tool_family(text)
+    if explicit_family is not None and explicit_family != expected_family:
+        codes.append("COMM_TOOL_MISMATCH")
+        errors.append(
+            f"Requested tool {tool!r} ({expected_family}) does not match log tool family {explicit_family!r}."
+        )
+        return [], "unknown", codes, errors
+
+    detected_family = detect_perftest_tool_family(text, tool_hint=tool_key)
+    if detected_family != expected_family:
+        codes.append("COMM_TOOL_MISMATCH")
+        errors.append(
+            f"Requested tool {tool!r} ({expected_family}) does not match log tool family {detected_family!r}."
+        )
+        return [], "unknown", codes, errors
+
+    pt_mode = "lat" if "lat" in tool_key else "bw"
+    points = parse_rdma_perftest_output(text, mode=pt_mode)
+    for pt in points:
+        pt["tool_family"] = expected_family
+
+    transport_status = "unknown"
+    if points:
+        if counter_deltas and counter_deltas.get("valid") is False:
+            transport_status = "unknown"
+        elif fabric_info is not None and str(fabric_info.get("fabric_health") or "").upper() == "UNAVAILABLE":
+            transport_status = "unknown"
+        else:
+            transport_status = "rdma_verified"
+
+    return points, transport_status, codes, errors
+
+
+def _collect_measured_directional_rates(
+    points: Sequence[Mapping[str, Any]],
+    *,
+    collective: str,
+    ranks: int,
+) -> tuple[float | None, float | None, str | None]:
+    """Return ``(peak_series_busbw_gbs, max_directional_gbs, max_directional_source)``.
+
+    - ``peak_series_busbw_gbs`` takes the maximum bus bandwidth across BOTH top-level
+      and ``out_of_place`` series so a faster out-of-place measurement is never masked
+      behind a lower in-place series, while keeping perftest average ``busbw_gbs``
+      comparable across runs.
+    - ``max_directional_gbs`` inspects EVERY measured directional rate field across all
+      series: top-level ``busbw_gbs``, ``out_of_place.busbw_gbs``, ``bw_peak_gbs``,
+      ``bw_avg_gbs``, recomputed directional busbw from ``(bytes, time_us)`` and
+      ``(bytes, out_of_place.time_us)``, plus ``algbw_gbs`` / ``out_of_place.algbw_gbs``
+      whenever the collective's busbw factor is >= 1.0.
+    """
+    canonical = normalize_collective_name(collective)
+    if canonical == "all_reduce":
+        factor = 2.0 * (ranks - 1) / float(ranks)
+    elif canonical in ("all_gather", "reduce_scatter", "all_to_all"):
+        factor = (ranks - 1) / float(ranks)
+    else:
+        factor = 1.0
+
+    series_busbws: list[float] = []
+    directional_candidates: list[tuple[float, str]] = []
+
+    def _add(val: Any, label: str) -> None:
+        if _is_real_number(val) and float(val) > 0.0:
+            directional_candidates.append((float(val), label))
+
+    for pt in points:
+        if not isinstance(pt, Mapping):
+            continue
+        size_b = pt.get("bytes")
+        is_lat_only = str(pt.get("mode") or "").lower() == "lat"
+
+        if _is_real_number(pt.get("busbw_gbs")):
+            val = float(pt["busbw_gbs"])
+            series_busbws.append(val)
+            _add(val, "busbw_gbs")
+        elif not is_lat_only and _is_real_int(size_b) and int(size_b) > 0 and _is_real_number(pt.get("time_us")) and float(pt["time_us"]) > 0.0:
+            recomp = compute_collective_rates(canonical, ranks, int(size_b), float(pt["time_us"]))
+            series_busbws.append(recomp["busbw_gbs"])
+            _add(recomp["busbw_gbs"], "recomputed_busbw_gbs")
+        if _is_real_number(pt.get("bw_avg_gbs")):
+            _add(pt["bw_avg_gbs"], "bw_avg_gbs")
+        if _is_real_number(pt.get("bw_peak_gbs")):
+            _add(pt["bw_peak_gbs"], "bw_peak_gbs")
+        if factor >= 1.0 - 1e-12 and _is_real_number(pt.get("algbw_gbs")):
+            _add(pt["algbw_gbs"], "algbw_gbs")
+
+        oop = pt.get("out_of_place")
+        if isinstance(oop, Mapping):
+            if _is_real_number(oop.get("busbw_gbs")):
+                oval = float(oop["busbw_gbs"])
+                series_busbws.append(oval)
+                _add(oval, "out_of_place.busbw_gbs")
+            elif _is_real_int(size_b) and int(size_b) > 0 and _is_real_number(oop.get("time_us")) and float(oop["time_us"]) > 0.0:
+                recomp_oop = compute_collective_rates(canonical, ranks, int(size_b), float(oop["time_us"]))
+                series_busbws.append(recomp_oop["busbw_gbs"])
+                _add(recomp_oop["busbw_gbs"], "out_of_place.recomputed_busbw_gbs")
+            if factor >= 1.0 - 1e-12 and _is_real_number(oop.get("algbw_gbs")):
+                _add(oop["algbw_gbs"], "out_of_place.algbw_gbs")
+
+    peak_series = round(max(series_busbws), 6) if series_busbws else None
+    if directional_candidates:
+        max_val, max_src = max(directional_candidates, key=lambda pair: pair[0])
+        return peak_series, round(max_val, 6), max_src
+    return peak_series, None, None
+
+
 def run_comm_bench(
     *,
     tool: str,
@@ -2660,6 +2868,7 @@ def run_comm_bench(
     ranks: int = 2,
     nccl_log_text: str | None = None,
     perftest_log_text: str | None = None,
+    doca_log_text: str | None = None,
     ledger_obj: Mapping[str, Any] | str | None = None,
     allow_tcp: bool = False,
     launcher_cmd: Sequence[str] | None = None,
@@ -2670,9 +2879,10 @@ def run_comm_bench(
 ) -> dict[str, Any]:
     """Run or parse a communication benchmark and compute alpha-beta roofline.
 
-    Supports offline parsing via ``nccl_log_text``, ``perftest_log_text``, or
-    ``ledger_obj`` (raw ``ibverbs`` ring ledger), OR live invocation via
-    injectable ``run_fn``. Never clips directional rates exceeding 100% of
+    Supports offline parsing via ``nccl_log_text``, ``perftest_log_text``,
+    ``doca_log_text``, or ``ledger_obj`` (raw ``ibverbs`` ring ledger), OR live
+    invocation via injectable ``run_fn``. Enforces strict bidirectional
+    tool-family isolation and never clips directional rates exceeding 100% of
     fabric line rate.
     """
     tool_key = str(tool or "").strip().lower()
@@ -2710,8 +2920,53 @@ def run_comm_bench(
     impossible_rate_detected = bool(cnt_impossible)
     cmd_failed = False
 
+    # Enforce strict bidirectional isolation between requested tool_family and supplied offline input source(s)
+    provided_sources = [
+        name
+        for name, val in (
+            ("ledger_obj", ledger_obj),
+            ("nccl_log_text", nccl_log_text),
+            ("perftest_log_text", perftest_log_text),
+            ("doca_log_text", doca_log_text),
+        )
+        if val is not None
+    ]
+    input_source_mismatch = False
+    if len(provided_sources) > 1:
+        input_source_mismatch = True
+        codes.append("COMM_TOOL_MISMATCH")
+        errors.append(
+            f"Conflicting offline log sources supplied simultaneously: {', '.join(provided_sources)}."
+        )
+    elif ledger_obj is not None and tool_family != "ibverbs_ring":
+        input_source_mismatch = True
+        codes.append("COMM_TOOL_MISMATCH")
+        errors.append(
+            f"ledger_obj input requires tool_family='ibverbs_ring', but requested tool {tool!r} has {tool_family!r}."
+        )
+    elif nccl_log_text is not None and tool_family != "nccl_tests":
+        input_source_mismatch = True
+        codes.append("COMM_TOOL_MISMATCH")
+        errors.append(
+            f"nccl_log_text input requires tool_family='nccl_tests', but requested tool {tool!r} has {tool_family!r}."
+        )
+    elif doca_log_text is not None and tool_family != "doca_perftest":
+        input_source_mismatch = True
+        codes.append("COMM_TOOL_MISMATCH")
+        errors.append(
+            f"doca_log_text input requires tool_family='doca_perftest', but requested tool {tool!r} has {tool_family!r}."
+        )
+    elif perftest_log_text is not None and tool_family not in ("rdma_perftest", "doca_perftest"):
+        input_source_mismatch = True
+        codes.append("COMM_TOOL_MISMATCH")
+        errors.append(
+            f"perftest_log_text input is incompatible with requested tool {tool!r} ({tool_family!r})."
+        )
+
+    if input_source_mismatch:
+        pass
     # Mode 1: Raw ibverbs ring ledger (no NCCL required)
-    if ledger_obj is not None:
+    elif ledger_obj is not None:
         ledger_res = parse_ibverbs_ring_ledger(ledger_obj)
         tool_family = "ibverbs_ring"
         collective = ledger_res["collective"]
@@ -2725,37 +2980,32 @@ def run_comm_bench(
 
     # Mode 2: Offline NCCL log text
     elif nccl_log_text is not None:
-        points = parse_nccl_tests_output(nccl_log_text, collective=collective, ranks=ranks)
-        transport_detail = parse_nccl_debug_transport(
+        points, transport_status, transport_detail, tcp_fallback_detected, n_codes, n_errors = _ingest_nccl_output(
             nccl_log_text,
-            counter_deltas=counter_deltas if counter_deltas else None,
+            tool=tool,
+            collective=collective,
+            ranks=ranks,
+            counter_deltas=counter_deltas,
         )
-        transport_status = transport_detail["transport_status"]
-        tcp_fallback_detected = bool(transport_detail["tcp_fallback_detected"])
-        if any((p.get("wrong_count") or 0) > 0 for p in points):
-            codes.append("COLLECTIVE_VERIFICATION_WRONG")
-            errors.append("nccl-tests reported non-zero #wrong verification errors.")
+        codes.extend(n_codes)
+        errors.extend(n_errors)
 
-    # Mode 3: Offline perftest (ib_write_* or doca_perftest) log text
-    elif perftest_log_text is not None:
-        pt_mode = "lat" if "lat" in tool_key else "bw"
-        detected_family = detect_perftest_tool_family(perftest_log_text, tool_hint=tool_key)
-        if tool_family in ("rdma_perftest", "doca_perftest") and detected_family != tool_family:
-            codes.append("COMM_TOOL_MISMATCH")
-            errors.append(
-                f"Requested tool {tool!r} ({tool_family}) does not match log tool family {detected_family!r}."
-            )
-            tool_family = detected_family
-        points = parse_rdma_perftest_output(perftest_log_text, mode=pt_mode)
-        if points:
-            if counter_deltas and counter_deltas.get("valid") is False:
-                transport_status = "unknown"
-            elif fabric_info is not None and str(fabric_info.get("fabric_health") or "").upper() == "UNAVAILABLE":
-                transport_status = "unknown"
-            else:
-                transport_status = "rdma_verified"
+    # Mode 3: Offline perftest (rdma_perftest or doca_perftest) log text
+    elif perftest_log_text is not None or doca_log_text is not None:
+        raw_pt = doca_log_text if doca_log_text is not None else perftest_log_text
+        assert raw_pt is not None
+        points, transport_status, pt_codes, pt_errors = _ingest_perftest_output(
+            raw_pt,
+            tool=tool,
+            tool_key=tool_key,
+            expected_family=tool_family,
+            counter_deltas=counter_deltas,
+            fabric_info=fabric_info,
+        )
+        codes.extend(pt_codes)
+        errors.extend(pt_errors)
 
-    # Mode 4: Injectable live command invocation
+    # Mode 4: Injectable live command invocation (uses the EXACT same post-parse verifiers as offline modes)
     else:
         if default_binary is None:
             errors.append(f"Tool {tool!r} requires ledger_obj input.")
@@ -2798,35 +3048,52 @@ def run_comm_bench(
                 codes.append("COMM_BENCH_CMD_FAILED")
                 errors.append(f"Benchmark command exited with code {rc}: {stderr_txt.strip() or stdout_txt.strip()}")
             elif tool_family == "nccl_tests":
-                points = parse_nccl_tests_output(combined, collective=collective, ranks=ranks)
-                transport_detail = parse_nccl_debug_transport(
+                points, transport_status, transport_detail, tcp_fallback_detected, n_codes, n_errors = _ingest_nccl_output(
                     combined,
-                    counter_deltas=counter_deltas if counter_deltas else None,
+                    tool=tool,
+                    collective=collective,
+                    ranks=ranks,
+                    counter_deltas=counter_deltas,
                 )
-                transport_status = transport_detail["transport_status"]
-                tcp_fallback_detected = bool(transport_detail["tcp_fallback_detected"])
+                codes.extend(n_codes)
+                errors.extend(n_errors)
             else:
-                pt_mode = "lat" if "lat" in tool_key else "bw"
-                points = parse_rdma_perftest_output(combined, mode=pt_mode)
-                if points:
-                    transport_status = "rdma_verified"
+                points, transport_status, pt_codes, pt_errors = _ingest_perftest_output(
+                    combined,
+                    tool=tool,
+                    tool_key=tool_key,
+                    expected_family=tool_family,
+                    counter_deltas=counter_deltas,
+                    fabric_info=fabric_info,
+                )
+                codes.extend(pt_codes)
+                errors.extend(pt_errors)
 
     # Roofline & OLS alpha-beta fit
     fit = fit_alpha_beta(points)
-    busbws = [float(p["busbw_gbs"]) for p in points if _is_real_number(p.get("busbw_gbs"))]
-    peak_busbw_gbs = round(max(busbws), 6) if busbws else None
+    peak_busbw_gbs, max_directional_gbs, max_directional_src = _collect_measured_directional_rates(
+        points,
+        collective=collective,
+        ranks=int(ranks),
+    )
 
     line_rate_efficiency_pct: float | None = None
-    if peak_busbw_gbs is not None and fabric_line_rate_gbs is not None and fabric_line_rate_gbs > 0.0:
-        # CRITICAL: NEVER clip directional efficiency above 100%!
-        raw_eff = (peak_busbw_gbs / fabric_line_rate_gbs) * 100.0
-        line_rate_efficiency_pct = round(raw_eff, 4)
-        if peak_busbw_gbs > fabric_line_rate_gbs * (1.0 + 1e-9):
+    if fabric_line_rate_gbs is not None and fabric_line_rate_gbs > 0.0:
+        if peak_busbw_gbs is not None:
+            line_rate_efficiency_pct = round((peak_busbw_gbs / fabric_line_rate_gbs) * 100.0, 4)
+        # Check EVERY measured directional rate (in_place, out_of_place, bw_peak, recomputed)
+        # against the physical directional fabric line rate. NEVER clip above 100%!
+        if max_directional_gbs is not None and max_directional_gbs > fabric_line_rate_gbs * (1.0 + 1e-9):
             impossible_rate_detected = True
+            max_eff = round((max_directional_gbs / fabric_line_rate_gbs) * 100.0, 4)
+            if line_rate_efficiency_pct is None or max_eff > line_rate_efficiency_pct:
+                line_rate_efficiency_pct = max_eff
+            if peak_busbw_gbs is None or max_directional_gbs > peak_busbw_gbs:
+                peak_busbw_gbs = max_directional_gbs
             codes.append("IMPOSSIBLE_DIRECTIONAL_RATE")
             errors.append(
-                f"Measured peak directional busbw ({peak_busbw_gbs:g} GB/s, {line_rate_efficiency_pct:.2f}%) "
-                f"exceeds physical fabric line rate ({fabric_line_rate_gbs:g} GB/s)."
+                f"Measured directional rate ({max_directional_src}={max_directional_gbs:g} GB/s, "
+                f"{max_eff:.2f}%) exceeds physical fabric line rate ({fabric_line_rate_gbs:g} GB/s)."
             )
 
     # Check fabric_info TCP fallback risk
@@ -2990,6 +3257,61 @@ def compare_comm_benches(
             ],
         }
 
+    # Verify point-level tool_family agreement and reject reports flagged with COMM_TOOL_MISMATCH
+    point_families_by_side: dict[str, set[str]] = {}
+    for label, obj, top_fam in (("parent", parent, p_fam), ("candidate", candidate, c_fam)):
+        diag = obj.get("diagnostics") or {}
+        diag_codes = set(diag.get("codes") or []) if isinstance(diag, Mapping) else set()
+        if "COMM_TOOL_MISMATCH" in diag_codes:
+            return {
+                "ok": False,
+                "comparable": False,
+                "code": "COMM_TOOL_MISMATCH",
+                "exit_code": 2,
+                "parent_tool_family": p_fam,
+                "candidate_tool_family": c_fam,
+                "errors": [f"{label} benchmark flagged COMM_TOOL_MISMATCH; comparison rejected."],
+            }
+        pt_fams: set[str] = set()
+        for pt in obj.get("points") or []:
+            if isinstance(pt, Mapping):
+                pf = pt.get("tool_family") or pt.get("source_tool_family")
+                if pf is not None:
+                    pt_fams.add(str(pf))
+        if pt_fams and (len(pt_fams) > 1 or any(pf != top_fam for pf in pt_fams)):
+            return {
+                "ok": False,
+                "comparable": False,
+                "code": "COMM_TOOL_MISMATCH",
+                "exit_code": 2,
+                "parent_tool_family": p_fam,
+                "candidate_tool_family": c_fam,
+                "errors": [
+                    f"{label} benchmark has point-level tool_family {sorted(pt_fams)!r} "
+                    f"disagreeing with top-level tool_family {top_fam!r}."
+                ],
+            }
+        point_families_by_side[label] = pt_fams
+
+    if (
+        point_families_by_side["parent"]
+        and point_families_by_side["candidate"]
+        and point_families_by_side["parent"] != point_families_by_side["candidate"]
+    ):
+        return {
+            "ok": False,
+            "comparable": False,
+            "code": "COMM_TOOL_MISMATCH",
+            "exit_code": 2,
+            "parent_tool_family": p_fam,
+            "candidate_tool_family": c_fam,
+            "errors": [
+                f"Point-level tool families disagree between parent "
+                f"{sorted(point_families_by_side['parent'])!r} and candidate "
+                f"{sorted(point_families_by_side['candidate'])!r}."
+            ],
+        }
+
     if parent.get("collective") != candidate.get("collective"):
         return {
             "ok": False,
@@ -3023,6 +3345,27 @@ def compare_comm_benches(
                 "code": "IMPOSSIBLE_DIRECTIONAL_RATE",
                 "exit_code": 2,
                 "errors": [f"{label} benchmark flagged IMPOSSIBLE_DIRECTIONAL_RATE; comparison rejected."],
+            }
+        if obj.get("ok") is not True or obj.get("authorized_for_dossier") is not True:
+            diag_codes = list(diag.get("codes") or []) if isinstance(diag, Mapping) else []
+            return {
+                "ok": False,
+                "comparable": False,
+                "code": "COMM_BENCH_UNVERIFIED",
+                "exit_code": 2,
+                "errors": [
+                    f"{label} benchmark is failed or unauthorized for comparison "
+                    f"(ok={obj.get('ok')!r}, authorized_for_dossier={obj.get('authorized_for_dossier')!r}, "
+                    f"codes={diag_codes!r})."
+                ],
+            }
+        if not (obj.get("points") or []):
+            return {
+                "ok": False,
+                "comparable": False,
+                "code": "NO_BENCHMARK_POINTS",
+                "exit_code": 2,
+                "errors": [f"{label} benchmark has no measurement points; comparison rejected."],
             }
 
     p_roof = parent.get("roofline") or {}

@@ -1303,6 +1303,186 @@ DOCA Perftest (doca_perftest) - RDMA Write BW
         self.assertFalse(res_leak["ok"])
         self.assertIn("IBVERBS_UNREDACTED_MR_FIELDS", res_leak["codes"])
 
+    def test_36_p0_1_live_run_fn_verification_parity_with_offline(self) -> None:
+        fab = self._healthy_fabric_200g()
+        # 1. Live run_fn returning nccl-tests with #wrong = 1 must match offline rejection
+        wrong_ip = HEALTHY_NCCL_LOG.rstrip()[:-1] + "1"
+        res_offline = run_comm_bench(tool="nccl-allreduce", fabric_info=fab, nccl_log_text=wrong_ip)
+        res_live = run_comm_bench(tool="nccl-allreduce", fabric_info=fab, run_fn=lambda _argv: (0, wrong_ip, ""))
+        for r in (res_offline, res_live):
+            self.assertFalse(r["ok"])
+            self.assertEqual(r["exit_code"], 2)
+            self.assertFalse(r["authorized_for_dossier"])
+            self.assertIn("COLLECTIVE_VERIFICATION_WRONG", r["diagnostics"]["codes"])
+
+        # 2. Out-of-place #wrong = 1 in live run_fn also fails closed
+        wrong_oop = HEALTHY_NCCL_LOG.replace(
+            "3120.40   21.51   21.51      0", "3120.40   21.51   21.51      2"
+        )
+        res_oop_live = run_comm_bench(tool="nccl-allreduce", fabric_info=fab, run_fn=lambda _argv: (0, wrong_oop, ""))
+        self.assertFalse(res_oop_live["ok"])
+        self.assertEqual(res_oop_live["exit_code"], 2)
+        self.assertFalse(res_oop_live["authorized_for_dossier"])
+        self.assertIn("COLLECTIVE_VERIFICATION_WRONG", res_oop_live["diagnostics"]["codes"])
+
+        # 3. Live run_fn emitting DOCA output under ib-write-bw fails with COMM_TOOL_MISMATCH
+        doca_log = (
+            "DOCA Perftest (doca_perftest) - RDMA Write BW\n"
+            " #bytes     #iterations    BW peak[Gb/sec]    BW average[Gb/sec]   MsgRate[Mpps]\n"
+            " 16777216   500            194.00             192.00               0.0014\n"
+        )
+        res_doca_live = run_comm_bench(tool="ib-write-bw", fabric_info=fab, run_fn=lambda _argv: (0, doca_log, ""))
+        self.assertFalse(res_doca_live["ok"])
+        self.assertEqual(res_doca_live["exit_code"], 2)
+        self.assertFalse(res_doca_live["authorized_for_dossier"])
+        self.assertIn("COMM_TOOL_MISMATCH", res_doca_live["diagnostics"]["codes"])
+
+        # 4. Live perftest with UNAVAILABLE fabric stays unverified (same as offline)
+        ib_log = (
+            "RDMA_Write_BW Test\n"
+            "#bytes  #iterations  BW peak[MB/sec]   BW average[MB/sec]  MsgRate[Mpps]\n"
+            "16777216  1000  24300.00  24100.00   0.001436\n"
+        )
+        unavail_fab = {**fab, "fabric_health": "UNAVAILABLE"}
+        res_unavail = run_comm_bench(tool="ib-write-bw", fabric_info=unavail_fab, run_fn=lambda _argv: (0, ib_log, ""))
+        self.assertEqual(res_unavail["transport_status"], "unknown")
+        self.assertFalse(res_unavail["authorized_for_dossier"])
+
+    def test_37_p0_2_impossible_rate_checked_across_all_series_and_fields(self) -> None:
+        fab = self._healthy_fabric_200g()  # 25.0 GB/s line rate
+
+        # 1. Astra P0-2 exact case: out-of-place 32.00 GB/s (128%) masked behind in-place 21.79 GB/s
+        oop_impossible = HEALTHY_NCCL_LOG.replace("3120.40   21.51   21.51", "2097.15   32.00   32.00")
+        r_oop = run_comm_bench(tool="nccl-allreduce", fabric_info=fab, nccl_log_text=oop_impossible)
+        self.assertFalse(r_oop["ok"])
+        self.assertEqual(r_oop["exit_code"], 2)
+        self.assertFalse(r_oop["authorized_for_dossier"])
+        self.assertTrue(r_oop["diagnostics"]["impossible_rate_detected"])
+        self.assertIn("IMPOSSIBLE_DIRECTIONAL_RATE", r_oop["diagnostics"]["codes"])
+        self.assertAlmostEqual(r_oop["roofline"]["peak_busbw_gbs"], 32.0, places=2)
+        self.assertAlmostEqual(r_oop["roofline"]["line_rate_efficiency_pct"], 128.0, places=2)
+
+        # 2. Impossible out-of-place algbw on all_reduce (busbw_factor >= 1.0) also fails closed
+        oop_alg_impossible = HEALTHY_NCCL_LOG.replace("3120.40   21.51   21.51", "3120.40   28.00   21.51")
+        r_alg = run_comm_bench(tool="nccl-allreduce", fabric_info=fab, nccl_log_text=oop_alg_impossible)
+        self.assertFalse(r_alg["ok"])
+        self.assertEqual(r_alg["exit_code"], 2)
+        self.assertIn("IMPOSSIBLE_DIRECTIONAL_RATE", r_alg["diagnostics"]["codes"])
+
+        # 3. rdma-perftest with valid BW average (22.0 GB/s) but impossible BW peak (27.5 GB/s = 110%)
+        ib_peak_over = (
+            "RDMA_Write_BW Test\n"
+            "#bytes  #iterations  BW peak[MB/sec]   BW average[MB/sec]  MsgRate[Mpps]\n"
+            "16777216  1000  27500.00  22000.00   0.001436\n"
+        )
+        r_ib_peak = run_comm_bench(tool="ib-write-bw", fabric_info=fab, perftest_log_text=ib_peak_over)
+        self.assertFalse(r_ib_peak["ok"])
+        self.assertEqual(r_ib_peak["exit_code"], 2)
+        self.assertFalse(r_ib_peak["authorized_for_dossier"])
+        self.assertIn("IMPOSSIBLE_DIRECTIONAL_RATE", r_ib_peak["diagnostics"]["codes"])
+        self.assertAlmostEqual(r_ib_peak["roofline"]["line_rate_efficiency_pct"], 110.0, places=2)
+
+        # 4. doca_perftest JSON with impossible bw_peak_gbps (220 Gbps = 27.5 GB/s > 25.0 GB/s)
+        doca_json_over = json.dumps({
+            "tool": "doca_perftest",
+            "results": [{"bytes": 16777216, "iterations": 500, "bw_gbps": 180.0, "bw_peak_gbps": 220.0}],
+        })
+        r_doca_peak = run_comm_bench(tool="doca-perftest", fabric_info=fab, doca_log_text=doca_json_over)
+        self.assertFalse(r_doca_peak["ok"])
+        self.assertEqual(r_doca_peak["exit_code"], 2)
+        self.assertIn("IMPOSSIBLE_DIRECTIONAL_RATE", r_doca_peak["diagnostics"]["codes"])
+
+        # 5. Legitimate 4-rank all_gather at 90% wire rate (busbw=22.5 GB/s, algbw=30.0 GB/s) must NOT false-positive
+        ag_log = (
+            "node-a1.example.internal:1001:1001 [0] NCCL INFO Channel 00/01 : 0 1 2 3\n"
+            "node-a1.example.internal:1001:1001 [0] NCCL INFO Channel 00 : 0[0] -> 1[0] [send] via NET/IB/0/GDRDMA\n"
+            "#       size         count      type   redop    root     time   algbw   busbw #wrong     time   algbw   busbw #wrong\n"
+            "    16777216       4194304     float    none      -1   560.00   29.96   22.47      0   559.24   30.00   22.50      0\n"
+        )
+        r_ag = run_comm_bench(tool="nccl-allgather", fabric_info=fab, ranks=4, nccl_log_text=ag_log)
+        self.assertTrue(r_ag["ok"])
+        self.assertEqual(r_ag["exit_code"], 0)
+        self.assertFalse(r_ag["diagnostics"]["impossible_rate_detected"])
+
+    def test_38_p0_3_strict_bidirectional_tool_family_isolation_and_compare_guards(self) -> None:
+        fab = self._healthy_fabric_200g()
+        rdma_log = (
+            "RDMA_Write_BW Test\n"
+            "#bytes  #iterations  BW peak[MB/sec]   BW average[MB/sec]  MsgRate[Mpps]\n"
+            "16777216  1000  24300.00  24100.00   0.001436\n"
+        )
+        doca_log = (
+            "DOCA Perftest (doca_perftest) - RDMA Write BW\n"
+            "#bytes     #iterations    BW peak[Gb/sec]    BW average[Gb/sec]   MsgRate[Mpps]\n"
+            "16777216   500            194.00             192.00               0.0014\n"
+        )
+        valid_ledger = TestIbverbsRingLedger()._valid_ledger()
+
+        # All mismatched tool <-> input-source / content-banner combinations fail closed with COMM_TOOL_MISMATCH
+        mismatches = [
+            dict(tool="nccl-allreduce", perftest_log_text=rdma_log),
+            dict(tool="nccl-allreduce", doca_log_text=doca_log),
+            dict(tool="nccl-allreduce", ledger_obj=valid_ledger),
+            dict(tool="nccl-allreduce", nccl_log_text=rdma_log),
+            dict(tool="ib-write-bw", nccl_log_text=HEALTHY_NCCL_LOG),
+            dict(tool="ib-write-bw", doca_log_text=doca_log),
+            dict(tool="ib-write-bw", ledger_obj=valid_ledger),
+            dict(tool="ib-write-bw", perftest_log_text=doca_log),
+            dict(tool="ib-write-bw", perftest_log_text=HEALTHY_NCCL_LOG),
+            dict(tool="doca-perftest", nccl_log_text=HEALTHY_NCCL_LOG),
+            dict(tool="doca-perftest", perftest_log_text=rdma_log),
+            dict(tool="doca-perftest", doca_log_text=rdma_log),
+            dict(tool="doca-perftest", ledger_obj=valid_ledger),
+            dict(tool="ibverbs-ring", nccl_log_text=HEALTHY_NCCL_LOG),
+            dict(tool="ibverbs-ring", perftest_log_text=rdma_log),
+            dict(tool="ibverbs-ring", doca_log_text=doca_log),
+            # Multiple conflicting log sources simultaneously
+            dict(tool="nccl-allreduce", nccl_log_text=HEALTHY_NCCL_LOG, perftest_log_text=rdma_log),
+            dict(tool="doca-perftest", perftest_log_text=doca_log, doca_log_text=doca_log),
+        ]
+        for case in mismatches:
+            with self.subTest(case=list(case.keys()), tool=case["tool"]):
+                res = run_comm_bench(fabric_info=fab, **case)
+                self.assertFalse(res["ok"])
+                self.assertEqual(res["exit_code"], 2)
+                self.assertFalse(res["authorized_for_dossier"])
+                self.assertIn("COMM_TOOL_MISMATCH", res["diagnostics"]["codes"])
+                self.assertEqual(res["points"], [])
+
+        # Valid doca_log_text with doca-perftest succeeds
+        good_doca = run_comm_bench(tool="doca-perftest", fabric_info=fab, doca_log_text=doca_log)
+        self.assertTrue(good_doca["ok"])
+        self.assertEqual(good_doca["exit_code"], 0)
+        self.assertEqual(good_doca["tool_family"], "doca_perftest")
+
+        # compare_comm_benches rejects:
+        good_nccl = run_comm_bench(tool="nccl-allreduce", fabric_info=fab, nccl_log_text=HEALTHY_NCCL_LOG)
+        bad_mix = run_comm_bench(tool="nccl-allreduce", fabric_info=fab, perftest_log_text=rdma_log)
+        cmp_mix = compare_comm_benches(good_nccl, bad_mix)
+        self.assertFalse(cmp_mix["ok"])
+        self.assertFalse(cmp_mix["comparable"])
+        self.assertEqual(cmp_mix["exit_code"], 2)
+        self.assertEqual(cmp_mix["code"], "COMM_TOOL_MISMATCH")
+
+        # Tampered report with mismatched point-level tool_family is rejected
+        tampered = json.loads(json.dumps(good_nccl))
+        tampered["points"][-1]["tool_family"] = "rdma_perftest"
+        cmp_tampered = compare_comm_benches(good_nccl, tampered)
+        self.assertFalse(cmp_tampered["ok"])
+        self.assertFalse(cmp_tampered["comparable"])
+        self.assertEqual(cmp_tampered["exit_code"], 2)
+        self.assertEqual(cmp_tampered["code"], "COMM_TOOL_MISMATCH")
+
+        # Failed/unauthorized report (wrong_count=1) is rejected from comparison
+        wrong_nccl = run_comm_bench(
+            tool="nccl-allreduce", fabric_info=fab, nccl_log_text=HEALTHY_NCCL_LOG.rstrip()[:-1] + "1"
+        )
+        cmp_wrong = compare_comm_benches(good_nccl, wrong_nccl)
+        self.assertFalse(cmp_wrong["ok"])
+        self.assertFalse(cmp_wrong["comparable"])
+        self.assertEqual(cmp_wrong["exit_code"], 2)
+        self.assertEqual(cmp_wrong["code"], "COMM_BENCH_UNVERIFIED")
+
 
 if __name__ == "__main__":
     unittest.main()
