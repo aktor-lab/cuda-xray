@@ -49,12 +49,13 @@ Multi-GPU traces captured on **one host** share a single monotonic clock domain 
 ./scripts/cuda-xray analyze-comm --single-host-sqlite multi_gpu.sqlite \
   --topo-json topo.json --nccl-log nccl_debug.log --tp 4 --out comm.json
 
-# Or pass per-rank traces from the same host explicitly
-./scripts/cuda-xray analyze-comm --single-host \
+# Independent rank captures require synchronization evidence
+./scripts/cuda-xray analyze-comm --clock-sync-receipt clock.json \
   --rank-trace gpu0=g0.sqlite --rank-trace gpu1=g1.sqlite --out comm.json
 ```
 
-- Sets `clock_sync_mode: "single_host_monotonic"`, `authorized_for_dossier: true`, exit `0`.
+- Splitting one SQLite capture by device gives `clock_sync_mode: "single_host_monotonic"`. Multiple source hosts or a rank with no positive-duration GPU activity prevent authorization. The Python API also accepts trusted in-memory traces with matching nonempty `host_id`, `capture_id` and `clock_domain` from the same capture. A hostname or `--single-host` alone cannot establish synchronization.
+- The measured PP bubble requires all stages and verified global timing. Partial traces retain rank-local gap fractions. EP byte skew requires complete payload sizes across ranks.
 - **Fail-closed multi-host guardrail:** If rank traces carry conflicting host IDs (or span multiple hosts without `--clock-sync-receipt` or `--barrier-nvtx`), `analyze-comm` still fails closed (`CLOCK_SKEW_UNVERIFIED`, exit `2`, `authorized_for_dossier: false`), even if `--single-host` was passed.
 
 ### Parallelism-Specific Diagnostics (`comm_diagnostics`)
@@ -89,10 +90,13 @@ CUDA_VISIBLE_DEVICES="" ./scripts/cuda-xray parallel-plan --gpus rtx4090:3 \
 
 ---
 
+The advisor preserves physical inventory in `physical_gpus` and limits candidates to the captured visibility mask. Use `recommended_cuda_visible_devices` for the chosen layout. Each candidate reports the estimated bottlenecks for its TP, PP and EP groups.
+
 ## 4. Multi-GPU Fleet Upgrades (`fleet`)
 
 - **Multi-GPU nodes & intra-node clusters (`cuda-xray-fleet/1`):** Nodes accept an optional `devices` list (`gpu_index`, `device_uuid`, `chip`, `arch`, `vram_gb`). Clusters accept either `node_id` or `node_id:gpu_index` members, allowing single-host `pcie`/`nvlink` clusters (`expected_rtt_ms: 0`) while still rejecting duplicate physical GPUs and blocking cross-site/WAN collectives (`CROSS_SITE_COLLECTIVE_BLOCKED`, exit `3`).
 - **Workstation GUI opt-in & safe SSH options:** Optional per-node `allow_gui_procs` (default `false`) and `max_gui_mib` forward `--allow-gui-procs` / `--max-gui-mib` to remote `worker-status` only when explicitly enabled. Optional token-validated `proxy_jump` (`-J`) and `identity_file` (`-i`) preserve `BatchMode=yes`, `ForwardAgent=no`, and `ClearAllForwardings=yes`.
+- Indexed runs resolve and recheck each GPU index and UUID before launch. The UUID identifies the lock and the visible device. Declare permitted perftest addresses on cluster members as `host` or `rdma_fabric.ip`. Discovery excludes failed probes and leaves cross-host RTT unspecified until measured.
 - **N-rank placement, remote topology & discovery:**
 
 ```bash

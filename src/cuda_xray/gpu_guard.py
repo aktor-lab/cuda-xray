@@ -274,6 +274,11 @@ def _parse_util_pct(raw: str) -> float | None:
 def resolve_gpu_lock_path(lock_path: Path | str | None = None, *, device_key: str | None = None) -> Path:
     raw = str(lock_path) if lock_path is not None else os.environ.get(LOCK_ENV, DEFAULT_LOCK_PATH)
     p = Path(raw).expanduser().resolve()
+    return device_lock_path(p, device_key)
+
+
+def device_lock_path(p: Path, device_key: str | None) -> Path:
+    """Derive a device-specific lock without resolving a remote home locally."""
     if device_key:
         safe = "".join(ch if (ch.isalnum() or ch in ("-", "_", ".")) else "_" for ch in str(device_key))
         return p.with_name(f"{p.stem}.{safe}{p.suffix or '.lock'}")
@@ -822,8 +827,10 @@ def check_gpu_status(
             if (gpu["index"] < 0 or not uuid_ok or not name_ok or util is None or not 0 <= util <= 100
                     or not vram_valid
                     or (device_uuid and gpu["uuid"] != device_uuid)
-                    or (not device_uuid and device_index is not None and gpu["index"] != device_index)):
+                    or (device_index is not None and gpu["index"] != device_index)):
                 incomplete = True
+        if (device_uuid or device_index is not None) and len(gpus) != 1:
+            incomplete = True
         if incomplete or not gpus or probe_errors:
             probe_errors.append("STRICT_INVENTORY_INCOMPLETE")
 

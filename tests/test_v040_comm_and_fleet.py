@@ -81,14 +81,14 @@ def _write_multi_gpu_sqlite(path: Path, *, include_p2p_memcpy: bool = False) -> 
 class TestV040CommAnalyzerSingleHostTpPpEp(unittest.TestCase):
     def test_single_host_fast_path_matching_host_and_multi_host_fail_closed(self) -> None:
         r0 = {
-            "host_id": "ws-local-01",
+            "capture_id": "step-1", "clock_domain": "monotonic", "host_id": "ws-local-01",
             "kernels": [
                 {"start_ns": 1_000_000, "end_ns": 2_000_000, "name": "gemm_f16"},
                 {"start_ns": 2_000_000, "end_ns": 4_000_000, "name": "ncclDevKernel_AllReduce_RING_LL"},
             ],
         }
         r1 = {
-            "host_id": "ws-local-01",
+            "capture_id": "step-1", "clock_domain": "monotonic", "host_id": "ws-local-01",
             "kernels": [
                 {"start_ns": 1_000_000, "end_ns": 2_400_000, "name": "gemm_f16"},
                 {"start_ns": 2_400_000, "end_ns": 4_000_000, "name": "ncclDevKernel_AllReduce_RING_LL"},
@@ -149,7 +149,7 @@ class TestV040CommAnalyzerSingleHostTpPpEp(unittest.TestCase):
                     "payload_bytes": 16384,
                 })
                 t += 50_000
-            return {"host_id": "ws-tp3", "kernels": kernels}
+            return {"capture_id": "step-1", "clock_domain": "monotonic", "host_id": "ws-tp3", "kernels": kernels}
 
         topo_info = {
             "schema": "cuda-xray-topo/1",
@@ -179,14 +179,14 @@ class TestV040CommAnalyzerSingleHostTpPpEp(unittest.TestCase):
 
         # Negative control: large 16 MiB AllReduces on symmetric TP=2 with P2P/CUMEM -> none of those 3 fire!
         big_r0 = {
-            "host_id": "ws-tp2",
+            "capture_id": "step-1", "clock_domain": "monotonic", "host_id": "ws-tp2",
             "kernels": [
                 {"start_ns": 1_000_000, "end_ns": 3_000_000, "name": "gemm_f16"},
                 {"start_ns": 3_000_000, "end_ns": 4_000_000, "name": "ncclDevKernel_AllReduce_RING_LL", "payload_bytes": 16_777_216},
             ],
         }
         big_r1 = {
-            "host_id": "ws-tp2",
+            "capture_id": "step-1", "clock_domain": "monotonic", "host_id": "ws-tp2",
             "kernels": [
                 {"start_ns": 1_000_000, "end_ns": 3_000_000, "name": "gemm_f16"},
                 {"start_ns": 3_000_000, "end_ns": 4_000_000, "name": "ncclDevKernel_AllReduce_RING_LL", "payload_bytes": 16_777_216},
@@ -207,14 +207,14 @@ class TestV040CommAnalyzerSingleHostTpPpEp(unittest.TestCase):
         # Staggered PP=3: stage0 runs 0..2ms, SendRecv 2..2.5ms; stage1 runs 2.5..6.5ms (imbalanced!), SendRecv 6.5..7ms; stage2 runs 7..9ms
         # Must NOT trigger CAUSAL_INVERSION_DETECTED!
         s0 = {
-            "host_id": "ws-pp",
+            "capture_id": "step-1", "clock_domain": "monotonic", "host_id": "ws-pp",
             "kernels": [
                 {"start_ns": 0, "end_ns": 2_000_000, "name": "stage0_mlp"},
                 {"start_ns": 2_000_000, "end_ns": 2_500_000, "name": "ncclDevKernel_SendRecv"},
             ],
         }
         s1 = {
-            "host_id": "ws-pp",
+            "capture_id": "step-1", "clock_domain": "monotonic", "host_id": "ws-pp",
             "kernels": [
                 {"start_ns": 2_000_000, "end_ns": 2_500_000, "name": "cudaMemcpyPeerAsync"},
                 {"start_ns": 2_500_000, "end_ns": 6_500_000, "name": "stage1_mlp"},
@@ -222,7 +222,7 @@ class TestV040CommAnalyzerSingleHostTpPpEp(unittest.TestCase):
             ],
         }
         s2 = {
-            "host_id": "ws-pp",
+            "capture_id": "step-1", "clock_domain": "monotonic", "host_id": "ws-pp",
             "kernels": [
                 {"start_ns": 6_500_000, "end_ns": 7_000_000, "name": "[CUDA memcpy PtoP]"},
                 {"start_ns": 7_000_000, "end_ns": 9_000_000, "name": "stage2_mlp"},
@@ -259,7 +259,7 @@ class TestV040CommAnalyzerSingleHostTpPpEp(unittest.TestCase):
         for i in range(4):
             mult = 3 if i == 2 else 1
             traces_skew[f"ep{i}"] = {
-                "host_id": "ws-ep",
+                "capture_id": "step-1", "clock_domain": "monotonic", "host_id": "ws-ep",
                 "kernels": [
                     {"start_ns": 1_000_000, "end_ns": 1_000_000 + 200_000 * mult, "name": "ncclDevKernel_AllToAll", "payload_bytes": 262_144 * mult},
                     {"start_ns": 2_000_000, "end_ns": 2_000_000 + 1_000_000 * mult, "name": "moe_expert_ffn"},
@@ -277,7 +277,7 @@ class TestV040CommAnalyzerSingleHostTpPpEp(unittest.TestCase):
         traces_bal = {}
         for i in range(4):
             traces_bal[f"ep{i}"] = {
-                "host_id": "ws-ep",
+                "capture_id": "step-1", "clock_domain": "monotonic", "host_id": "ws-ep",
                 "kernels": [
                     {"start_ns": 1_000_000, "end_ns": 1_200_000, "name": "ncclAllToAll", "payload_bytes": 262_144},
                     {"start_ns": 1_200_000, "end_ns": 2_200_000, "name": "moe_expert_ffn"},

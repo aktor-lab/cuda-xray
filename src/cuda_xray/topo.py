@@ -390,43 +390,15 @@ def parse_nvidia_smi_topo(text: str) -> dict[str, Any]:
             if m_leg:
                 nic_legend[m_leg.group(1)] = m_leg.group(2)
 
-    # Find matrix header line (contains GPU0)
-    header_idx: int | None = None
-    for i, ln in enumerate(lines):
-        if re.search(r"\bGPU0\b", ln):
-            header_idx = i
-            break
+    header_idx = next((i for i, line in enumerate(lines) if re.match(r"^\s*GPU\d+\b", line)), None)
     if header_idx is None:
         return empty
 
-    def _split_cols(line: str) -> list[str]:
-        if "\t" in line:
-            return [c.strip() for c in line.split("\t") if c.strip()]
-        return [c.strip() for c in re.split(r"\s{2,}", line.strip()) if c.strip()]
-
-    raw_header = _split_cols(lines[header_idx])
-    # Sometimes header tokens are separated by single spaces (e.g. "GPU0 GPU1 CPU Affinity NUMA Affinity")
-    if len(raw_header) <= 2:
-        # Parse multi-word headers like "CPU Affinity", "NUMA Affinity", "GPU NUMA ID"
-        h_line = lines[header_idx].strip()
-        h_line = re.sub(r"\bCPU\s+Affinity\b", "CPU_AFFINITY", h_line)
-        h_line = re.sub(r"\bNUMA\s+Affinity\b", "NUMA_AFFINITY", h_line)
-        h_line = re.sub(r"\bGPU\s+NUMA\s+ID\b", "GPU_NUMA_ID", h_line)
-        raw_header = h_line.split()
-
-    norm_cols: list[str] = []
-    for c in raw_header:
-        cu = c.strip()
-        cl = cu.lower()
-        if cl in ("cpu affinity", "cpu_affinity"):
-            norm_cols.append("CPU_AFFINITY")
-        elif cl in ("numa affinity", "numa_affinity"):
-            norm_cols.append("NUMA_AFFINITY")
-        elif cl in ("gpu numa id", "gpu_numa_id"):
-            norm_cols.append("GPU_NUMA_ID")
-        else:
-            norm_cols.append(cu)
-
+    header = lines[header_idx]
+    for label in ("CPU Affinity", "NUMA Affinity", "GPU NUMA ID"):
+        header = re.sub(r"\b" + r"\s+".join(label.split()) + r"\b",
+                        label.upper().replace(" ", "_"), header, flags=re.IGNORECASE)
+    norm_cols = header.split()
     gpu_cols = [c for c in norm_cols if re.fullmatch(r"GPU\d+", c)]
     nic_cols = [c for c in norm_cols if re.fullmatch(r"(?:NIC\d+|mlx\d+_\d+|ib\d+|roce\w*|en\w+)", c, re.IGNORECASE)]
     matrix_cols = [c for c in norm_cols if c not in ("CPU_AFFINITY", "NUMA_AFFINITY", "GPU_NUMA_ID")]
@@ -444,10 +416,7 @@ def parse_nvidia_smi_topo(text: str) -> dict[str, Any]:
             break
         if re.match(r"^(?:Legend|NIC\s+Legend)\s*:", stripped, re.IGNORECASE):
             break
-        if "\t" in ln:
-            parts = [c.strip() for c in ln.split("\t") if c.strip()]
-        else:
-            parts = stripped.split()
+        parts = stripped.split()
         if len(parts) < 2:
             continue
         row_label = parts[0]
@@ -830,6 +799,21 @@ def parse_nccl_intra_node_transports(log_text: str) -> dict[str, Any]:
 
 # --------------------------------------------------------------------------- Ordering Helper
 
+def visible_gpus(gpus, mask):
+    """Match physical indices or unambiguous GPU UUID prefixes in a captured mask."""
+    if mask is None:
+        return list(gpus)
+    selected = []
+    for token in str(mask).split(","):
+        token = token.strip()
+        matches = [g for g in gpus if str(g["index"]) == token or
+                   (token.startswith("GPU-") and str(g.get("uuid") or "").startswith(token))]
+        if len(matches) != 1 or matches[0] in selected:
+            break
+        selected.append(matches[0])
+    return selected
+
+
 def compute_optimal_gpu_ordering(
     gpus: Sequence[Mapping[str, Any]],
     gpu_matrix: Mapping[str, Mapping[str, str]] | None = None,
@@ -1131,18 +1115,19 @@ def probe_topology(
     p2p_parsed = parse_p2p_matrix(p2p_matrix) if p2p_matrix is not None else None
 
     # 8. Correlate ACS bridges covering GPU buses
-    gpu_buses = {int(g["index"]): _bdf_bus_num(g.get("pci_bdf")) for g in gpus}
     acs_bridges_affecting_gpus: list[dict[str, Any]] = []
     for br in lspci_parsed["bridges_with_acs"]:
         sec = br.get("secondary_bus")
         sub = br.get("subordinate_bus")
         covered_gpus: list[str] = []
         if sec is not None and sub is not None:
-            for gidx, gbus in gpu_buses.items():
-                if gbus is not None and sec <= gbus <= sub:
-                    covered_gpus.append(f"GPU{gidx}")
+            for gpu in gpus:
+                bdf = gpu.get("pci_bdf")
+                bus = _bdf_bus_num(bdf)
+                if bus is not None and bdf.split(":")[0] == br["bdf"].split(":")[0] and sec <= bus <= sub:
+                    covered_gpus.append(gpu["label"])
         acs_entry = dict(br, covered_gpus=sorted(covered_gpus))
-        if covered_gpus or (len(gpus) >= 2 and sec is None):
+        if covered_gpus:
             acs_bridges_affecting_gpus.append(acs_entry)
 
     # 9. Evaluate structured diagnostics for unusual & real-world CUDA configurations
@@ -1571,28 +1556,32 @@ def probe_topology(
         )
 
     # 10. Compute optimal GPU ordering and overall P2P status
-    ordering = compute_optimal_gpu_ordering(gpus, gpu_matrix)
+    ordering = compute_optimal_gpu_ordering(visible_gpus(gpus, cvd_raw), gpu_matrix)
     diag_codes = [d["code"] for d in diagnostics]
     has_nvlink_any = any(
         isinstance(g.get("nvlink"), Mapping) and int(g["nvlink"].get("active_links") or 0) > 0
         for g in gpus
     ) or any(str(c).startswith("NV") for c in distinct_non_self_links)
 
-    if n_gpus <= 1:
+    if not n_gpus:
+        p2p_status = "unknown"
+        if not errors:
+            errors.append("No GPUs found in inventory")
+    elif n_gpus == 1:
         p2p_status = "single_gpu"
     elif "NCCL_P2P_FALLBACK_TO_SHM" in diag_codes:
         p2p_status = "shm_fallback"
     elif "PCIE_ACS_P2P_BLOCKED" in diag_codes:
         p2p_status = "acs_blocked"
     elif has_nvlink_any:
-        p2p_status = "nvlink"
+        p2p_status = "mixed" if any(not c.startswith("NV") for c in distinct_non_self_links) else "nvlink"
     elif p2p_capable_pairs or (p2p_parsed and p2p_parsed["enabled_pairs"]):
         p2p_status = "pcie_p2p"
     else:
         p2p_status = "unknown"
 
     host_isa = normalize_host_isa(platform.machine())
-    ok = bool(gpus) or (not errors)
+    ok = bool(gpus)
     exit_code = 0 if ok else 2
 
     result: dict[str, Any] = {

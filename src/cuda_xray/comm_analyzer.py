@@ -503,8 +503,6 @@ def _extract_sqlite_trace(
         for row in k_rows:
             st = _strict_int(row[0])
             en = _strict_int(row[1])
-            if st is None or en is None or en <= st:
-                continue
             dev_id = _strict_int(row[2])
             if dev_id is None:
                 dev_id = 0
@@ -516,6 +514,8 @@ def _extract_sqlite_trace(
                 strm_id = 0
             corr_id = _strict_int(row[5])
             observed_device_ids.add(dev_id)
+            if st is None or en is None or en <= st:
+                continue
 
             names = [str(x).strip() for x in (row[6], row[7], row[8], row[9]) if x is not None and str(x).strip()]
             primary_name = names[0] if names else "<unknown>"
@@ -675,8 +675,6 @@ def _extract_sqlite_trace(
                 ).fetchall():
                     st = _strict_int(row[0])
                     en = _strict_int(row[1])
-                    if st is None or en is None or en <= st:
-                        continue
                     ck = row[6]
                     src_d = _strict_int(row[8])
                     dst_d = _strict_int(row[9])
@@ -691,6 +689,8 @@ def _extract_sqlite_trace(
                     if dev_id is None:
                         dev_id = 0
                     observed_device_ids.add(dev_id)
+                    if st is None or en is None or en <= st:
+                        continue
                     comm_events.append({
                         "start_ns": st,
                         "end_ns": en,
@@ -703,17 +703,28 @@ def _extract_sqlite_trace(
                         "source": "cupti_p2p_memcpy",
                     })
 
-        # 7c. Optional host identifier from TARGET_INFO_HOST / TARGET_INFO_SYSTEM_ENV
-        sqlite_host_id: str | None = None
-        for h_tbl in ("TARGET_INFO_HOST", "TARGET_INFO_SYSTEM_ENV"):
-            if h_tbl in tables and sqlite_host_id is None:
-                h_cols = {str(r[1]) for r in cur.execute(f'PRAGMA table_info("{h_tbl}")').fetchall()}
-                for h_col in ("hostName", "hostname", "host_name", "name"):
-                    if h_col in h_cols:
-                        h_row = cur.execute(f'SELECT "{h_col}" FROM "{h_tbl}" WHERE "{h_col}" IS NOT NULL LIMIT 1').fetchone()
-                        if h_row and str(h_row[0]).strip():
-                            sqlite_host_id = str(h_row[0]).strip()
-                            break
+        # A merged capture must not inherit the identity of its first target.
+        hosts: set[str] = set()
+        targets: set[str] = set()
+        for table in sorted(tables):
+            if not table.upper().startswith("TARGET_INFO_") or not re.fullmatch(r"[A-Za-z0-9_]+", table):
+                continue
+            for col in cur.execute(f'PRAGMA table_info("{table}")').fetchall():
+                name = col[1]
+                key = name.lower().replace("_", "")
+                if key in ("host", "hostname") or (table.upper() == "TARGET_INFO_HOST" and key == "name"):
+                    values = hosts
+                elif key == "hostid" or (table.upper() == "TARGET_INFO_HOST" and key == "id"):
+                    values = targets
+                else:
+                    continue
+                for (value,) in cur.execute(f'SELECT DISTINCT "{name}" FROM "{table}"'):
+                    if value is None or not str(value).strip():
+                        return {"ok": False, "error": f"Rank {rank_id}: incomplete SQLite host identity"}
+                    values.add(str(value).strip().lower())
+        if len(hosts) > 1 or len(targets) > 1:
+            return {"ok": False, "error": f"Rank {rank_id}: multiple SQLite source hosts"}
+        sqlite_host_id = next(iter(hosts or targets), None)
 
         device_uuids = sorted({gpu_id_to_uuid[d] for d in observed_device_ids if d in gpu_id_to_uuid})
         if not device_uuids and gpu_id_to_uuid:
@@ -1010,8 +1021,11 @@ def _extract_dict_trace(
         if nu and nu not in uuids:
             uuids.append(nu)
 
-    raw_host = data.get("host_id") or data.get("host") or data.get("hostname")
-    host_id = str(raw_host).strip() if raw_host is not None and str(raw_host).strip() else None
+    aliases = [data[k] for k in ("host_id", "host", "hostname") if k in data]
+    hosts = {h.strip().lower() for h in aliases if isinstance(h, str)}
+    if aliases and (len(hosts) != 1 or "" in hosts or not all(isinstance(h, str) for h in aliases)):
+        return {"ok": False, "error": f"Rank {rank_id}: invalid or contradictory host identity"}
+    host_id = next(iter(hosts), None)
 
     return {
         "ok": True,
@@ -1019,6 +1033,8 @@ def _extract_dict_trace(
         "source_kind": "dict",
         "source_path": None,
         "host_id": host_id,
+        "capture_id": data.get("capture_id"),
+        "clock_domain": data.get("clock_domain"),
         "head_padding_detected": bool(data.get("head_padding_detected", False)),
         "microbatches": _strict_int(data.get("microbatches")),
         "compute_events": compute_events,
@@ -1046,6 +1062,8 @@ def split_single_host_sqlite_trace(
         comm_nvtx_regex=comm_nvtx_regex,
         barrier_nvtx=barrier_nvtx,
     )
+    if tr.get("ok") and tr.get("source_kind") != "sqlite":
+        return [], "Single-host split requires an SQLite capture."
     if not tr.get("ok"):
         return [], str(tr.get("error") or f"Failed to extract single-host SQLite trace {p}")
 
@@ -1379,14 +1397,12 @@ def verify_clock_sync(
     barrier_nvtx: str | None = None,
     single_host: bool = False,
     rank_hosts: Mapping[str, str | None] | None = None,
+    rank_captures: Mapping[str, tuple[str, str]] | None = None,
 ) -> dict[str, Any]:
     """Fail-closed cross-rank clock-sync gate enforcing pairwise uncertainty `ε_i + ε_j` and barrier monotonicity.
 
-    When all ranks are proven to originate from the same single host (matching non-empty host IDs
-    across all ranks, single-host SQLite split by CUDA ``deviceId``, or explicit ``single_host=True``
-    with zero conflicting hosts), admits cross-GPU attribution with
-    ``clock_sync_mode: "single_host_monotonic"`` without requiring a PTP/chrony receipt.
-    Multi-host ranks remain strictly fail-closed.
+    The monotonic fast path requires a shared capture, clock domain and host.
+    The single_host flag alone is never evidence of synchronization.
 
     When `shortest_phase_us` is supplied (and `strict_phase_bound=True`), the effective tolerance is
     `min(max_skew_us, 0.05 * shortest_phase_us)`.
@@ -1616,7 +1632,7 @@ def verify_clock_sync(
     if rank_hosts is not None:
         for r in ranks:
             raw_h = rank_hosts.get(r)
-            hs = str(raw_h).strip().lower() if raw_h is not None and str(raw_h).strip() else None
+            hs = (raw_h.strip().lower() or None) if isinstance(raw_h, str) else None
             norm_hosts[r] = hs
     distinct_hosts = {h for h in norm_hosts.values() if h is not None}
     if len(distinct_hosts) > 1:
@@ -1629,7 +1645,12 @@ def verify_clock_sync(
             method="none",
         )
     all_ranks_same_host = bool(ranks) and len(distinct_hosts) == 1 and all(norm_hosts.get(r) is not None for r in ranks)
-    if all_ranks_same_host or (single_host and len(distinct_hosts) <= 1):
+    captures = [(rank_captures or {}).get(r) for r in ranks]
+    common_capture = all(
+        isinstance(c, tuple) and len(c) == 2 and all(isinstance(v, str) and v.strip() for v in c)
+        and c == captures[0] for c in captures
+    )
+    if all_ranks_same_host and common_capture:
         host_desc = next(iter(distinct_hosts)) if distinct_hosts else "single_host"
         return {
             "verified": True,
@@ -2002,7 +2023,7 @@ def _compute_rank_local_metrics(trace: Mapping[str, Any]) -> dict[str, Any]:
     ep_intervals = [(int(e["start_ns"]), int(e["end_ns"])) for e in alltoall_ep_events]
     ep_union_ns = interval_union_ns(ep_intervals) if ep_intervals else 0
     ep_bytes_vals = [int(e["payload_bytes"]) for e in alltoall_ep_events if e.get("payload_bytes") is not None]
-    ep_total_bytes = sum(ep_bytes_vals) if ep_bytes_vals else None
+    ep_total_bytes = sum(ep_bytes_vals) if ep_bytes_vals and len(ep_bytes_vals) == len(alltoall_ep_events) else None
 
     def _event_launch_delay_us(ev: Mapping[str, Any]) -> float | None:
         cid = ev.get("correlation_id")
@@ -2563,22 +2584,22 @@ def _analyze_pipeline_parallelism(
     total_p2p_count = sum(int(rm.get("p2p_handoff_count") or 0) for rm in rank_metrics)
     if total_p2p_count == 0 and (pp_size is None or pp_size < 2):
         return None, []
-    if len(rank_metrics) < 2:
+    if not rank_metrics or (len(rank_metrics) < 2 and not pp_size):
         return None, []
 
     p_stages = int(pp_size) if (pp_size is not None and pp_size >= 2) else len(rank_metrics)
     diags: list[dict[str, Any]] = []
 
-    # Determine makespan denominator
-    if clock_verified and global_makespan_ns is not None and global_makespan_ns > 0:
-        makespan_ns = int(global_makespan_ns)
-    else:
-        starts = [int(rm["step_start_ns"]) for rm in rank_metrics if rm.get("step_start_ns") is not None]
-        ends = [int(rm["step_end_ns"]) for rm in rank_metrics if rm.get("step_end_ns") is not None]
-        if clock_verified and starts and ends and max(ends) > min(starts):
-            makespan_ns = max(ends) - min(starts)
-        else:
-            makespan_ns = max((int(rm.get("step_wall_ns") or 0) for rm in rank_metrics), default=0)
+    coverage_complete = p_stages == len(rank_metrics)
+    global_window = bool(coverage_complete and clock_verified and global_makespan_ns
+                         and global_makespan_ns > 0)
+    makespan_ns = global_makespan_ns if global_window else 0
+    if not coverage_complete:
+        diags.append({
+            "code": "PIPELINE_STAGE_COVERAGE_INCOMPLETE", "category": "topology", "severity": "WARN",
+            "message": "A verified one-to-one trace for every pipeline stage is required for global bubble attribution.",
+            "evidence": {"expected_stages": p_stages, "observed_ranks": len(rank_metrics)},
+        })
 
     stage_rows: list[dict[str, Any]] = []
     stage_comp_ns_list: list[int] = []
@@ -2607,7 +2628,10 @@ def _analyze_pipeline_parallelism(
         stage_rows.append({
             "rank": rm["rank"],
             "compute_ms": round(c_ns / 1e6, 4),
-            "wait_ms": round(wait_ns / 1e6, 4),
+            "wait_ms": round(wait_ns / 1e6, 4) if global_window else None,
+            "rank_local_gap_fraction": (
+                round(max(0.0, 1 - c_ns / rm["step_wall_ns"]), 4) if rm.get("step_wall_ns") else None
+            ),
             "p2p_handoff_count": hc,
             "p2p_handoff_ms": round(p2p_ns / 1e6, 4),
             "p2p_overlap_ms": round(p2p_ov / 1e6, 4),
@@ -2629,6 +2653,8 @@ def _analyze_pipeline_parallelism(
             inferred_m = max(1, int(round(statistics.median(handoff_counts))))
         else:
             inferred_m = 1
+    if inferred_m <= 0:
+        raise ValueError("microbatches must be positive")
     gpipe_theoretical_bubble = round((p_stages - 1) / float(inferred_m + p_stages - 1), 4)
 
     # Stage balance skew
@@ -2719,7 +2745,9 @@ def _analyze_pipeline_parallelism(
         })
 
     pp_summary = {
-        "stages": p_stages,
+        "stages": min(len(rank_metrics), p_stages),
+        "expected_stages": p_stages,
+        "stage_coverage_complete": coverage_complete,
         "microbatches_assumed": inferred_m,
         "clock_sync_verified": bool(clock_verified),
         "makespan_ms": round(makespan_ns / 1e6, 4) if makespan_ns > 0 else None,
@@ -2774,7 +2802,7 @@ def _analyze_expert_parallelism(
     byte_ratio: float | None = None
     byte_skew_pct: float | None = None
     hot_byte_rank: str | None = None
-    if len(ep_bytes_by_rank) >= 2:
+    if len(ep_bytes_by_rank) == len(rank_metrics) and (ep_size is None or ep_size == len(rank_metrics)):
         b_vals = [v for v in ep_bytes_by_rank.values() if v > 0]
         if len(b_vals) >= 2:
             med_b = float(statistics.median(b_vals))
@@ -2942,7 +2970,9 @@ def analyze_comm(
     pairs: list[tuple[str, Any]] = []
     parse_err: str | None = None
 
-    if single_host_sqlite is not None:
+    if single_host_sqlite is not None and rank_traces:
+        parse_err = "Use either single_host_sqlite or individual rank traces."
+    elif single_host_sqlite is not None:
         split_traces, split_err = split_single_host_sqlite_trace(
             single_host_sqlite,
             comm_nvtx_regex=comm_nvtx_regex,
@@ -3035,9 +3065,20 @@ def analyze_comm(
                 comm_nvtx_regex=comm_nvtx_regex,
                 barrier_nvtx=barrier_nvtx,
             )
-            if not split_err and len(split_traces) >= 2:
+            if split_err or len(split_traces) < 2:
+                errors.append(split_err or "Incomplete multi-device SQLite split")
+            else:
                 extracted_traces = split_traces
                 rank_ids = [str(tr["rank"]) for tr in extracted_traces]
+
+    if microbatches is not None and (type(microbatches) is not int or microbatches <= 0):
+        errors.append("microbatches must be a positive integer")
+    for tr in extracted_traces:
+        if tr.get("microbatches") is not None and tr["microbatches"] <= 0:
+            errors.append(f"Rank {tr['rank']}: microbatches must be positive")
+        if not any(ev["end_ns"] > ev["start_ns"] for field in ("compute_events", "comm_events")
+                   for ev in tr[field]):
+            errors.append(f"Rank {tr['rank']}: no positive-duration GPU activity")
 
     if errors:
         out_fail: dict[str, Any] = {
@@ -3099,28 +3140,15 @@ def analyze_comm(
     if nccl_log_text is not None and str(nccl_log_text).strip():
         nccl_transport_info = parse_nccl_debug_transport(str(nccl_log_text))
 
-    # Determine per-rank host provenance for single-host monotonic fast path
-    rank_hosts: dict[str, str | None] = {}
-    sqlite_resolved_paths: set[str] = set()
+    # Only the actual device split shares an SQLite timebase. Reusing a path
+    # or hostname for independent rank files is insufficient.
+    rank_hosts = {tr["rank"]: tr.get("host_id") for tr in extracted_traces}
+    rank_captures = {}
     for tr in extracted_traces:
-        rk = str(tr["rank"])
-        hid = tr.get("host_id")
-        if tr.get("source_kind") == "sqlite" and tr.get("source_path"):
-            try:
-                sqlite_resolved_paths.add(str(Path(tr["source_path"]).resolve()))
-            except OSError:
-                sqlite_resolved_paths.add(str(tr["source_path"]))
-        rank_hosts[rk] = str(hid).strip() if hid is not None and str(hid).strip() else None
-    # If all ranks came from the exact same SQLite file path, they share one single-host monotonic clock!
-    if (
-        len(extracted_traces) >= 2
-        and all(tr.get("source_kind") == "sqlite" and tr.get("source_path") for tr in extracted_traces)
-        and len(sqlite_resolved_paths) == 1
-        and all(rank_hosts.get(str(tr["rank"])) is None for tr in extracted_traces)
-    ):
-        sole_path = next(iter(sqlite_resolved_paths))
-        for tr in extracted_traces:
-            rank_hosts[str(tr["rank"])] = f"single_host_sqlite:{sole_path}"
+        if tr.get("same_single_host_sqlite"):
+            rank_captures[tr["rank"]] = (tr["source_path"], "sqlite_monotonic")
+        elif tr["source_kind"] == "dict":
+            rank_captures[tr["rank"]] = (tr.get("capture_id"), tr.get("clock_domain"))
 
     # 2. Compute exact rank-local overlap/exposed metrics FIRST (always valid regardless of cross-rank clock sync!)
     rank_metrics = [_compute_rank_local_metrics(tr) for tr in extracted_traces]
@@ -3168,6 +3196,7 @@ def analyze_comm(
         barrier_nvtx=barrier_nvtx,
         single_host=bool(single_host or single_host_sqlite is not None),
         rank_hosts=rank_hosts,
+        rank_captures=rank_captures,
     )
 
     # 5. Aggregate rank-local summary (always computed accurately, zero fabrication on 0 denominators)

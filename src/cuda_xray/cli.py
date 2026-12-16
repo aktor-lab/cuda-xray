@@ -1684,7 +1684,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_fi.set_defaults(func=_cmd_fabric_info)
 
     # comm-bench
-    p_cb = sub.add_parser("comm-bench", help="Run or parse NCCL / rdma-perftest / DOCA / raw ibverbs ring benchmarks and alpha-beta roofline")
+    p_cb = sub.add_parser("comm-bench", allow_abbrev=False, help="Run or parse NCCL / rdma-perftest / DOCA / raw ibverbs ring benchmarks and alpha-beta roofline")
     p_cb.add_argument("--tool", default=None, help="Benchmark tool (e.g. nccl-allreduce, ib_write_bw, doca_perftest, ibverbs-ring)")
     p_cb.add_argument("--fabric-json", default=None, help="Optional cuda-xray-fabric/1 JSON report for line-rate efficiency")
     p_cb.add_argument("--min-bytes", default="8", help="Minimum message size in bytes or suffix like 64K (default: 8)")
@@ -1711,7 +1711,7 @@ def build_parser() -> argparse.ArgumentParser:
     # analyze-comm
     p_ac = sub.add_parser("analyze-comm", help="Analyze multi-rank comm/compute overlap, stragglers, TP/PP/EP, and fail-closed clock sync")
     p_ac.add_argument("--rank-trace", action="append", default=[], help="Repeatable per-rank trace input: rank0=path (SQLite/CSV/JSON)")
-    p_ac.add_argument("--single-host", action="store_true", help="Single-host multi-GPU monotonic clock fast path (fails closed if traces span multiple hosts)")
+    p_ac.add_argument("--single-host", action="store_true", help="Split a single multi-GPU SQLite capture by device (independent files require clock evidence)")
     p_ac.add_argument("--single-host-sqlite", default=None, help="Single-host multi-GPU nsys SQLite trace to split by CUDA deviceId")
     p_ac.add_argument("--clock-sync-receipt", default=None, help="Optional cuda-xray-clock-sync/1 receipt JSON")
     p_ac.add_argument("--max-skew-us", type=float, default=DEFAULT_MAX_SKEW_US, help="Maximum allowed cross-rank clock skew in microseconds (default: 500.0)")

@@ -12,7 +12,7 @@ from pathlib import Path
 from typing import Any, Mapping, Sequence
 
 from .chip_profiles import resolve_chip_profile
-from .topo import compute_optimal_gpu_ordering, link_tier_score, pcie_effective_bw_gbs
+from .topo import compute_optimal_gpu_ordering, pcie_effective_bw_gbs, visible_gpus
 
 PARALLEL_PLAN_SCHEMA = "cuda-xray-parallel-plan/1"
 
@@ -95,7 +95,15 @@ def parse_gpu_spec(spec: str) -> list[dict[str, Any]]:
     return gpus
 
 
+def _positive(value, label):
+    if type(value) not in (int, float) or not math.isfinite(value) or value <= 0:
+        raise ValueError(f"{label} must be finite and positive")
+    return value
+
+
 def _gpus_from_topo(topo_info: Mapping[str, Any]) -> list[dict[str, Any]]:
+    if not isinstance(topo_info, Mapping) or topo_info.get("ok") is False:
+        raise ValueError("A successful topology report is required.")
     raw_gpus = topo_info.get("gpus")
     if not isinstance(raw_gpus, list) or not raw_gpus:
         raise ValueError("Topology report contains no GPUs.")
@@ -118,18 +126,18 @@ def _gpus_from_topo(topo_info: Mapping[str, Any]) -> list[dict[str, Any]]:
         mem_gib = g.get("memory_total_gib")
         if mem_gib is None and prof is not None and prof.memory_gb is not None:
             mem_gib = float(prof.memory_gb)
-        if mem_gib is None:
-            mem_gib = 24.0
+        _positive(mem_gib, "GPU memory_total_gib")
         bw_gbs = float(prof.peak_dram_bw_gbs) if (prof is not None and prof.peak_dram_bw_gbs is not None) else 700.0
         is_uma = bool(g.get("is_uma")) or (prof is not None and bool(prof.unified_memory))
         out.append({
             "index": idx,
+            "uuid": g.get("uuid"),
             "label": str(g.get("label") or f"GPU{idx}"),
             "name": name,
             "chip": prof.chip_id if prof is not None else chip_id,
             "arch": prof.arch if prof is not None else None,
             "compute_cap": g.get("compute_cap") or (prof.compute_capability if prof is not None else None),
-            "memory_total_gib": round(float(mem_gib), 3),
+            "memory_total_gib": float(mem_gib),
             "peak_dram_bw_gbs": round(bw_gbs, 2),
             "is_uma": is_uma,
             "pcie_gen_current": g.get("pcie_gen_current"),
@@ -144,7 +152,7 @@ def _gpus_from_topo(topo_info: Mapping[str, Any]) -> list[dict[str, Any]]:
 
 
 def _usable_vram_gib(gpu: Mapping[str, Any]) -> float:
-    total = float(gpu.get("memory_total_gib") or 24.0)
+    total = float(_positive(gpu.get("memory_total_gib"), "GPU memory_total_gib"))
     if gpu.get("is_uma"):
         # Reserve host OS / page cache / unified memory headroom on UMA SoCs (e.g. GB10 / DGX Spark)
         os_reserve = min(16.0, max(4.0, total * 0.15))
@@ -208,7 +216,11 @@ def _effective_interconnect(
             "p2p_degraded": True,
         }
 
-    if p2p_status == "nvlink":
+    matrix = (topo_info or {}).get("topology_matrix") or {}
+    labels = [f"GPU{g['index']}" for g in gpus]
+    links = [str(matrix.get(a, {}).get(b) or matrix.get(b, {}).get(a) or "").upper()
+             for a in labels for b in labels if a != b]
+    if links and all(code.startswith("NV") for code in links):
         nv_bws = [
             float(g["nvlink"]["total_bw_gbs"])
             for g in gpus
@@ -226,11 +238,15 @@ def _effective_interconnect(
     # PCIe min link bandwidth across selected GPUs
     pcie_bws = [float(g["pcie_bw_current_gbs"]) for g in gpus if g.get("pcie_bw_current_gbs") is not None]
     min_pcie = min(pcie_bws) if pcie_bws else 24.0
-    cross_numa = "CROSS_NUMA_GPU_TOPOLOGY" in diag_codes
-    low_bw = min_pcie < 8.0 or "LOW_BANDWIDTH_PCIE_LINK" in diag_codes
+    numa = {g["numa_node"] for g in gpus if g.get("numa_node") not in (None, -1)}
+    cross_numa = "SYS" in links or len(numa) > 1 or (
+        not matrix and "CROSS_NUMA_GPU_TOPOLOGY" in diag_codes)
+    low_bw = min_pcie < 8.0 or any(0 < (g.get("pcie_width_current") or 0) <= 4 for g in gpus)
 
     if low_bw:
         eff_bw = max(0.5, round(min_pcie * 0.72, 2))
+        if cross_numa:
+            eff_bw = min(eff_bw, 16.0)
         return {
             "kind": "low_bw_pcie",
             "effective_bw_gbs": eff_bw,
@@ -357,8 +373,8 @@ def _evaluate_candidate(
     concurrency: int,
     moe_experts: int | None,
     active_experts: int | None,
-    link_info: Mapping[str, Any],
-    topo_matrix: Mapping[str, Mapping[str, str]] | None,
+    topo_info: Mapping[str, Any] | None,
+    interconnect: str | None,
 ) -> dict[str, Any]:
     """Analytically evaluate VRAM fit, decode latency, throughput, and warnings for one candidate layout."""
     n_used = len(selected_gpus)
@@ -460,9 +476,20 @@ def _evaluate_candidate(
         stage_compute_ms_list.append(stage_max_comp_ms)
 
     # Compute communication overhead (TP AllReduce, EP AllToAll, PP P2P handoffs)
-    eff_bw_gbs = float(link_info["effective_bw_gbs"])
-    ar_alpha_us = float(link_info["allreduce_alpha_us"])
-    p2p_alpha_us = float(link_info["p2p_handoff_alpha_us"])
+    def bottleneck(groups):
+        profiles = [_effective_interconnect(group, topo_info, interconnect) for group in groups]
+        slowest = min(profiles, key=lambda x: x["effective_bw_gbs"])
+        return {**slowest, "allreduce_alpha_us": max(x["allreduce_alpha_us"] for x in profiles),
+                "p2p_handoff_alpha_us": max(x["p2p_handoff_alpha_us"] for x in profiles),
+                "p2p_degraded": any(x["p2p_degraded"] for x in profiles)}
+
+    tp_link = bottleneck(group[i:i+tp] for group in stage_gpu_groups for i in range(0, len(group), tp)) if tp > 1 else None
+    ep_link = bottleneck(group[i::tp] for group in stage_gpu_groups for i in range(tp)) if ep > 1 else None
+    pp_link = bottleneck(pair for left, right in zip(stage_gpu_groups, stage_gpu_groups[1:])
+                         for pair in zip(left, right)) if pp > 1 else None
+    link_info = tp_link or ep_link or pp_link or _effective_interconnect(selected_gpus, topo_info, interconnect)
+    eff_bw_gbs = link_info["effective_bw_gbs"]
+    ar_alpha_us = link_info["allreduce_alpha_us"]
 
     # TP AllReduce: 2 per layer (attention + MLP), ring algorithm volume 2*(tp-1)/tp * msg_bytes
     tp_comm_ms = 0.0
@@ -479,7 +506,7 @@ def _evaluate_candidate(
     if ep > 1:
         top_k = float(active_experts or 2)
         a2a_msg_bytes = float(concurrency * hidden_size * 2) * top_k * ((ep - 1) / float(ep))
-        per_a2a_us = (ar_alpha_us * 1.25) + (a2a_msg_bytes / (eff_bw_gbs * 1e9)) * 1e6
+        per_a2a_us = (ep_link["allreduce_alpha_us"] * 1.25) + (a2a_msg_bytes / (ep_link["effective_bw_gbs"] * 1e9)) * 1e6
         ep_comm_ms = (2.0 * layers * per_a2a_us) / 1000.0
 
     # PP P2P stage handoffs: (pp - 1) per token
@@ -487,7 +514,7 @@ def _evaluate_candidate(
     pp_bubble_fraction = 0.0
     if pp > 1:
         handoff_bytes = float(hidden_size * 2)  # per sequence token activation
-        per_handoff_us = p2p_alpha_us + (handoff_bytes / (eff_bw_gbs * 1e9)) * 1e6
+        per_handoff_us = pp_link["p2p_handoff_alpha_us"] + (handoff_bytes / (pp_link["effective_bw_gbs"] * 1e9)) * 1e6
         pp_comm_ms = ((pp - 1) * per_handoff_us) / 1000.0
         # GPipe / 1F1B pipeline bubble for m = concurrency microbatches across p = pp stages
         m_eff = max(1, concurrency)
@@ -542,7 +569,6 @@ def _evaluate_candidate(
             f"Mixed compute capabilities under synchronous TP={tp}: slower GPU acts as straggler on every AllReduce."
         )
 
-    ordering = compute_optimal_gpu_ordering(selected_gpus, topo_matrix)
     return {
         "layout": layout,
         "tp": tp,
@@ -550,7 +576,9 @@ def _evaluate_candidate(
         "ep": ep,
         "gpus_used": n_used,
         "gpu_indices": [int(g["index"]) for g in selected_gpus],
-        "cuda_visible_devices": ordering["cuda_visible_devices"],
+        "cuda_visible_devices": ",".join(str(g["index"]) for g in selected_gpus),
+        "interconnect": link_info,
+        "group_interconnects": {"tp": tp_link, "pp": pp_link, "ep": ep_link},
         "layer_split": layer_split,
         "fits": all_fit,
         "min_headroom_gib": round(min_headroom_gib, 3) if math.isfinite(min_headroom_gib) else None,
@@ -594,8 +622,18 @@ def plan_parallelism(
     """Build an offline analytical `cuda-xray-parallel-plan/1` (`runtime_verified: false`)."""
     if topo_info is None and not gpus_spec:
         raise ValueError("Provide either topo_info (--topo-file) or gpus_spec (--gpus).")
-    if layers < 1 or hidden_size < 64 or kv_heads < 1 or params_b <= 0 or quant_bits <= 0 or context_len < 1 or concurrency < 1:
-        raise ValueError("Model geometry parameters (layers, hidden_size, kv_heads, params_b, quant_bits, context_len, concurrency) must be positive.")
+    for label, value in (("params_b", params_b), ("quant_bits", quant_bits), ("kv_bits", kv_bits)):
+        _positive(value, label)
+    for label, value in (("layers", layers), ("hidden_size", hidden_size), ("kv_heads", kv_heads),
+                         ("context_len", context_len), ("concurrency", concurrency),
+                         ("num_heads", num_heads), ("head_dim", head_dim), ("vocab_size", vocab_size),
+                         ("moe_experts", moe_experts), ("active_experts", active_experts)):
+        if value is None and label in {"num_heads", "head_dim", "vocab_size", "moe_experts", "active_experts"}:
+            continue
+        if type(value) is not int or value < (64 if label == "hidden_size" else 1):
+            raise ValueError(f"Invalid model dimension {label}={value!r}")
+    if active_experts is not None and (not moe_experts or active_experts > moe_experts):
+        raise ValueError("active_experts requires at least that many moe_experts")
 
     topo_obj: Mapping[str, Any] | None = None
     if topo_info is not None:
@@ -612,6 +650,11 @@ def plan_parallelism(
         hardware_source = "sku_catalog_spec"
 
     topo_matrix = topo_obj.get("topology_matrix") if isinstance(topo_obj, Mapping) else None
+    physical_gpus = gpus
+    mask = ((topo_obj or {}).get("environment") or {}).get("cuda_visible_devices")
+    gpus = visible_gpus(physical_gpus, mask)
+    if not gpus:
+        raise ValueError("CUDA_VISIBLE_DEVICES selects no identifiable GPUs")
     ordering = compute_optimal_gpu_ordering(gpus, topo_matrix)
     by_idx = {int(g["index"]): g for g in gpus}
     ordered_gpus = [by_idx[i] for i in ordering["ordered_indices"]]
@@ -630,6 +673,8 @@ def plan_parallelism(
 
     # Propagate topology warnings or infer from offline GPU spec
     topo_diag_codes = set((topo_obj or {}).get("diagnostic_codes") or [])
+    if gpus != physical_gpus or "CUDA_VISIBLE_DEVICES_SUBSET" in topo_diag_codes:
+        _warn("CUDA_VISIBLE_DEVICES_SUBSET", "Candidate layouts use only GPUs visible in the captured environment.")
     for code, msg in (
         ("LOW_BANDWIDTH_PCIE_LINK", "Low-bandwidth PCIe link/riser detected: TP AllReduce will choke; prefer PP or exclude narrow-link GPUs."),
         ("PCIE_ACS_P2P_BLOCKED", "PCIe ACS blocks direct GPU-to-GPU P2P: TP latency/BW severely degraded until ACS is disabled."),
@@ -688,7 +733,8 @@ def plan_parallelism(
         concurrency=concurrency,
         moe_experts=moe_experts,
         active_experts=active_experts,
-        topo_matrix=topo_matrix,
+        topo_info=topo_obj,
+        interconnect=interconnect,
     )
 
     # 1. single_gpu (pick largest VRAM / highest BW GPU)
@@ -697,7 +743,6 @@ def plan_parallelism(
         layout="single_gpu",
         tp=1, pp=1, ep=1,
         selected_gpus=[best_single],
-        link_info=link_info,
         **common_kw,
     ))
 
@@ -707,19 +752,16 @@ def plan_parallelism(
             layout="tp",
             tp=n_gpus, pp=1, ep=1,
             selected_gpus=ordered_gpus,
-            link_info=link_info,
             **common_kw,
         ))
 
         # 2b. If low-BW GPUs should be excluded from TP OR N is non-power-of-two, also evaluate clean TP subset
         tp_elig = [by_idx[i] for i in ordering["tp_eligible_indices"]]
         if len(tp_elig) >= 2 and len(tp_elig) < n_gpus:
-            elig_link = _effective_interconnect(tp_elig, None, interconnect if interconnect != "auto" else "auto")
             candidates.append(_evaluate_candidate(
                 layout="tp",
                 tp=len(tp_elig), pp=1, ep=1,
                 selected_gpus=tp_elig,
-                link_info=elig_link,
                 **common_kw,
             ))
         elif n_gpus >= 3 and (n_gpus & (n_gpus - 1)) != 0:
@@ -729,7 +771,6 @@ def plan_parallelism(
                     layout="tp",
                     tp=pow2, pp=1, ep=1,
                     selected_gpus=ordered_gpus[:pow2],
-                    link_info=link_info,
                     **common_kw,
                 ))
 
@@ -738,7 +779,6 @@ def plan_parallelism(
             layout="pp",
             tp=1, pp=n_gpus, ep=1,
             selected_gpus=ordered_gpus,
-            link_info=link_info,
             **common_kw,
         ))
 
@@ -751,7 +791,6 @@ def plan_parallelism(
                         layout="hybrid_tp_pp",
                         tp=tp_c, pp=pp_c, ep=1,
                         selected_gpus=ordered_gpus,
-                        link_info=link_info,
                         **common_kw,
                     ))
 
@@ -762,7 +801,6 @@ def plan_parallelism(
                 layout="tp_ep",
                 tp=1, pp=1, ep=n_gpus,
                 selected_gpus=ordered_gpus,
-                link_info=link_info,
                 **common_kw,
             ))
             # Hybrid TP x EP factorizations
@@ -774,7 +812,6 @@ def plan_parallelism(
                             layout="tp_ep",
                             tp=tp_c, pp=1, ep=ep_c,
                             selected_gpus=ordered_gpus,
-                            link_info=link_info,
                             **common_kw,
                         ))
 
@@ -787,12 +824,12 @@ def plan_parallelism(
         for m_test in (1, 2, 4, 8, 16, 32, 64, 128):
             c_tp = _evaluate_candidate(
                 layout="tp", tp=n_gpus, pp=1, ep=1,
-                selected_gpus=ordered_gpus, link_info=link_info,
+                selected_gpus=ordered_gpus,
                 **{**common_kw, "concurrency": m_test},
             )
             c_pp = _evaluate_candidate(
                 layout="pp", tp=1, pp=n_gpus, ep=1,
-                selected_gpus=ordered_gpus, link_info=link_info,
+                selected_gpus=ordered_gpus,
                 **{**common_kw, "concurrency": m_test},
             )
             if c_pp["analytical_perf"]["aggregate_tok_per_s"] >= c_tp["analytical_perf"]["aggregate_tok_per_s"]:
@@ -820,7 +857,7 @@ def plan_parallelism(
         # Favor low latency at low concurrency (<=2), aggregate throughput at higher concurrency
         primary = perf["per_stream_tok_per_s"] if concurrency <= 2 else perf["aggregate_tok_per_s"]
         penalty = 1.0
-        if c["tp"] > 1 and link_info.get("p2p_degraded"):
+        if c["tp"] > 1 and c["interconnect"].get("p2p_degraded"):
             penalty *= 0.45
         if c["tp"] > 1 and (is_hetero_vram or len(ccs) >= 2):
             penalty *= 0.65
@@ -844,7 +881,8 @@ def plan_parallelism(
         "gpu_count": n_gpus,
         "gpus": ordered_gpus,
         "interconnect": link_info,
-        "recommended_cuda_visible_devices": ordering["cuda_visible_devices"],
+        "physical_gpus": physical_gpus,
+        "recommended_cuda_visible_devices": recommended["cuda_visible_devices"] if recommended else None,
         "tp_eligible_gpu_indices": ordering["tp_eligible_indices"],
         "tp_excluded_low_bw_gpu_indices": ordering["tp_excluded_low_bw_indices"],
         "model": {
