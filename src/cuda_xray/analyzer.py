@@ -18,10 +18,13 @@ from pathlib import Path
 from typing import Any, Callable, Sequence
 
 from .chip_profiles import (
+    CHIP_PROFILES,
+    ChipProfile,
     base_arch,
     compute_occupancy,
     get_arch_spec,
     normalize_arch,
+    resolve_chip_profile,
 )
 from .toolchain import discover_cuda_tool
 
@@ -313,10 +316,17 @@ def _empty_inst_stats(source: str = "none") -> dict[str, Any]:
         "membar_count": 0,
         "local_loads": 0,
         "local_stores": 0,
-        "global_loads": {"128b": 0, "64b": 0, "32b": 0, "16b": 0, "8b": 0, "other": 0, "total": 0},
-        "global_stores": {"128b": 0, "64b": 0, "32b": 0, "16b": 0, "8b": 0, "other": 0, "total": 0},
-        "shared_loads": {"128b": 0, "64b": 0, "32b": 0, "16b": 0, "8b": 0, "other": 0, "total": 0},
-        "shared_stores": {"128b": 0, "64b": 0, "32b": 0, "16b": 0, "8b": 0, "other": 0, "total": 0},
+        "global_loads": {"256b": 0, "128b": 0, "64b": 0, "32b": 0, "16b": 0, "8b": 0, "other": 0, "total": 0},
+        "global_stores": {"256b": 0, "128b": 0, "64b": 0, "32b": 0, "16b": 0, "8b": 0, "other": 0, "total": 0},
+        "shared_loads": {"256b": 0, "128b": 0, "64b": 0, "32b": 0, "16b": 0, "8b": 0, "other": 0, "total": 0},
+        "shared_stores": {"256b": 0, "128b": 0, "64b": 0, "32b": 0, "16b": 0, "8b": 0, "other": 0, "total": 0},
+        "cache_policy_hints": {
+            "l2_evict_first": 0,
+            "l2_evict_last": 0,
+            "l1_no_allocate": 0,
+            "createpolicy_evict_first": 0,
+            "createpolicy_evict_last": 0,
+        },
         "async_copy_count": 0,
         "tma_count": 0,
         "tma_control_count": 0,
@@ -340,6 +350,8 @@ def _empty_inst_stats(source: str = "none") -> dict[str, Any]:
 
 def _sass_width_bucket(opcode: str) -> str:
     op = opcode.upper()
+    if ".256" in op or ".V8" in op:
+        return "256b"
     if ".128" in op or ".V4" in op:
         return "128b"
     if ".64" in op or ".V2" in op:
@@ -422,6 +434,16 @@ def parse_sass(text: str) -> tuple[str | None, dict[str, dict[str, Any]]]:
             st["global_stores"][b] += 1
             st["global_stores"]["total"] += 1
 
+        if op.startswith(("LDG", "STG", "LDGSTS", "UTMA")) or "TMA" in op:
+            cph = st["cache_policy_hints"]
+            op_parts = op.split(".")
+            if "EF" in op_parts or "EVICT_FIRST" in op:
+                cph["l2_evict_first"] += 1
+            if "EL" in op_parts or "EVICT_LAST" in op:
+                cph["l2_evict_last"] += 1
+            if "NA" in op_parts or "NO_ALLOCATE" in op or "CS" in op_parts:
+                cph["l1_no_allocate"] += 1
+
         if op.startswith("LDS"):
             b = _sass_width_bucket(op)
             st["shared_loads"][b] += 1
@@ -482,20 +504,26 @@ def parse_sass(text: str) -> tuple[str | None, dict[str, dict[str, Any]]]:
 def _ptx_width_bucket(op: str) -> str:
     low = op.lower()
     vec = 1
-    if ".v4." in low:
+    if ".v8." in low:
+        vec = 8
+    elif ".v4." in low:
         vec = 4
     elif ".v2." in low:
         vec = 2
     elem_bits = 32
-    if any(t in low for t in (".b64", ".u64", ".s64", ".f64")):
+    if ".b256" in low:
+        elem_bits = 256
+    elif ".b128" in low:
+        elem_bits = 128
+    elif any(t in low for t in (".b64", ".u64", ".s64", ".f64")):
         elem_bits = 64
     elif any(t in low for t in (".b16", ".u16", ".s16", ".f16", ".bf16")):
         elem_bits = 16
     elif any(t in low for t in (".b8", ".u8", ".s8")):
         elem_bits = 8
-    elif ".b128" in low:
-        elem_bits = 128
     bits = vec * elem_bits
+    if bits >= 256:
+        return "256b"
     if bits >= 128:
         return "128b"
     if bits == 64:
@@ -572,6 +600,23 @@ def parse_ptx(text: str) -> tuple[str | None, dict[str, dict[str, Any]]]:
         elif op.startswith(("membar", "fence")):
             st["membar_count"] += 1
 
+        if op.startswith("createpolicy"):
+            cph = st["cache_policy_hints"]
+            if "l2::evict_first" in op:
+                cph["createpolicy_evict_first"] += 1
+                cph["l2_evict_first"] += 1
+            if "l2::evict_last" in op:
+                cph["createpolicy_evict_last"] += 1
+                cph["l2_evict_last"] += 1
+        else:
+            cph = st["cache_policy_hints"]
+            if "l2::evict_first" in op:
+                cph["l2_evict_first"] += 1
+            if "l2::evict_last" in op:
+                cph["l2_evict_last"] += 1
+            if "l1::no_allocate" in op:
+                cph["l1_no_allocate"] += 1
+
         if op.startswith("ld.local"):
             st["local_loads"] += 1
         elif op.startswith("st.local"):
@@ -638,16 +683,44 @@ def parse_ptx(text: str) -> tuple[str | None, dict[str, dict[str, Any]]]:
 
 # --------------------------------------------------------------------------- Labeled Heuristics & FP8/NVFP4 Notes
 
+def _resolve_heuristic_sku_context(
+    arch: str,
+    chip: str | None = None,
+) -> tuple[float | None, str | None, str | None]:
+    """Resolve (l2_mib, memory_model, chip_id) from sku_catalog without hardcoding a single SKU."""
+    prof: ChipProfile | None = None
+    if chip:
+        try:
+            prof = resolve_chip_profile(chip)
+        except ValueError:
+            prof = None
+    if prof is None and base_arch(arch) == "sm_121":
+        prof = CHIP_PROFILES.get("gb10")
+    if prof is None:
+        return None, None, None
+    mem_model = "unified_coherent" if prof.unified_memory else "discrete"
+    return prof.l2_cache_mib, mem_model, prof.chip_id
+
+
+_VEC_LOOP_INTENT_RE = re.compile(
+    r"(?:float4|uint4|int4|double2|short8|char16|T\.vectorized|reinterpret_cast\s*<\s*(?:const\s+)?(?:float4|uint4|int4)|#pragma\s+unroll)",
+    re.IGNORECASE,
+)
+
+
 def build_labeled_heuristics(
     kernel_rec: dict[str, Any],
     inst: dict[str, Any],
     arch: str,
     *,
     source_text: str | None = None,
+    chip: str | None = None,
 ) -> list[dict[str, Any]]:
-    """Generate explicitly labeled static heuristics (local/spill, coalescing, bank conflicts)."""
+    """Generate explicitly labeled static heuristics (local/spill, hidden stack LMEM, coalescing, bank conflicts, SKU/L2 advisories)."""
     heuristics: list[dict[str, Any]] = []
     spec = get_arch_spec(arch)
+    b_arch = base_arch(arch)
+    l2_mib, memory_model, chip_id = _resolve_heuristic_sku_context(arch, chip=chip)
 
     spill_st = kernel_rec.get("spill_stores")
     spill_ld = kernel_rec.get("spill_loads")
@@ -714,10 +787,41 @@ def build_labeled_heuristics(
             "message": "Heuristic (local/spill): No register spills, stack frame, or LDL/STL local-memory ops detected.",
         })
 
+    # Explicit hidden stack-frame LMEM warning when stack_bytes > 0 despite 0 spill loads and 0 spill stores
+    if stack_b > 0 and (spill_ld == 0 and spill_st == 0):
+        heuristics.append({
+            "name": "hidden_stack_frame_lmem_risk",
+            "code": "HIDDEN_STACK_FRAME_LMEM_RISK",
+            "kind": "heuristic",
+            "severity": "high",
+            "confidence": "high",
+            "evidence": {
+                "stack_bytes": stack_b,
+                "spill_stores_bytes": spill_st,
+                "spill_loads_bytes": spill_ld,
+                "local_mem_bytes": lmem_raw,
+                "local_load_insts": inst.get("local_loads") if has_insts else None,
+                "local_store_insts": inst.get("local_stores") if has_insts else None,
+            },
+            "message": (
+                f"Heuristic (HIDDEN_STACK_FRAME_LMEM_RISK): Kernel allocates a {stack_b} B stack frame despite "
+                "0 register spill loads and 0 spill stores. Non-constant indexing of local arrays lowers to "
+                "stack-frame local-memory (LMEM) traffic invisible to register-spill counts; replace dynamic "
+                "array indexing with compile-time unrolled selection or register variables."
+            ),
+        })
+
     gl = inst.get("global_loads") or {}
     gs = inst.get("global_stores") or {}
     tot_g = int(gl.get("total", 0)) + int(gs.get("total", 0))
-    wide_g = int(gl.get("128b", 0)) + int(gs.get("128b", 0)) + int(inst.get("async_copy_count", 0)) + int(inst.get("tma_count", 0))
+    wide_g = (
+        int(gl.get("256b", 0))
+        + int(gs.get("256b", 0))
+        + int(gl.get("128b", 0))
+        + int(gs.get("128b", 0))
+        + int(inst.get("async_copy_count", 0))
+        + int(inst.get("tma_count", 0))
+    )
     narrow_g = int(gl.get("32b", 0)) + int(gl.get("16b", 0)) + int(gl.get("8b", 0)) + int(gs.get("32b", 0)) + int(gs.get("16b", 0)) + int(gs.get("8b", 0))
     if has_insts and tot_g > 0:
         narrow_ratio = round(narrow_g / float(tot_g), 3)
@@ -735,8 +839,8 @@ def build_labeled_heuristics(
                     "tma_count": int(inst.get("tma_count", 0)),
                 },
                 "message": (
-                    f"Heuristic (coalescing): {int(narrow_ratio * 100)}% of global memory ops are <=32-bit with zero 128-bit/async/TMA transfers. "
-                    + ("Consider vectorized 128-bit loads (float4/int4/ld.global.v4) or TMA cp.async.bulk for contiguous tiles."
+                    f"Heuristic (coalescing): {int(narrow_ratio * 100)}% of global memory ops are <=32-bit with zero 128-bit/256-bit/async/TMA transfers. "
+                    + ("Consider vectorized 128-bit/256-bit loads (float4/uint4/ld.global.v4/v8.u32) or TMA cp.async.bulk for contiguous tiles."
                        if spec.has_tma else
                        "Consider vectorized 128-bit loads (float4/int4/ld.global.v4) or cp.async (LDGSTS) for contiguous tiles.")
                 ),
@@ -753,6 +857,78 @@ def build_labeled_heuristics(
                     "runtime sector efficiency must still be verified with Nsight Compute."
                 ),
             })
+
+        # Explicit NARROW_VECTOR_LOAD_WARNING / LDG128_EMISSION_WARNING when loads lower only to 32b/64b
+        tot_g_loads = int(gl.get("total", 0))
+        wide_g_loads = (
+            int(gl.get("256b", 0))
+            + int(gl.get("128b", 0))
+            + int(inst.get("async_copy_count", 0))
+            + int(inst.get("tma_count", 0))
+        )
+        scalar_32_64_loads = int(gl.get("32b", 0)) + int(gl.get("64b", 0))
+        vec_loop_intent = bool(source_text and _VEC_LOOP_INTENT_RE.search(source_text))
+        if tot_g_loads > 0 and wide_g_loads == 0 and scalar_32_64_loads > 0 and (
+            vec_loop_intent or (scalar_32_64_loads / float(tot_g_loads) >= 0.6 and scalar_32_64_loads >= 2)
+        ):
+            heuristics.append({
+                "name": "narrow_vector_load_warning",
+                "code": "NARROW_VECTOR_LOAD_WARNING",
+                "alias_codes": ["LDG128_EMISSION_WARNING"],
+                "kind": "heuristic",
+                "severity": "medium",
+                "confidence": "high" if vec_loop_intent else "medium",
+                "evidence": {
+                    "global_loads": gl,
+                    "scalar_32b_64b_loads": scalar_32_64_loads,
+                    "wide_loads": wide_g_loads,
+                    "vectorized_loop_intent_in_source": vec_loop_intent,
+                },
+                "message": (
+                    "Heuristic (NARROW_VECTOR_LOAD_WARNING / LDG128_EMISSION_WARNING): "
+                    f"Global loads lowered to {scalar_32_64_loads} scalar 32b/64b loads with zero 128b/256b/async/TMA emission. "
+                    "Force aligned 128-bit loads (uint4/float4 -> LDG.128) or 256-bit loads (ld.global...v8.u32 -> LDG.256 on Blackwell) "
+                    "for contiguous streaming loops."
+                ),
+            })
+
+    # General SKU/L2-driven cache-policy & streaming bandwidth advisories
+    cph = inst.get("cache_policy_hints") or {}
+    is_small_l2_or_unified = (memory_model == "unified_coherent") or (l2_mib is not None and l2_mib <= 32.0)
+    if is_small_l2_or_unified:
+        eff_l2 = float(l2_mib) if l2_mib is not None else 24.0
+        cold_tile_mib = round(eff_l2 * 0.67, 1)
+        is_blackwell = b_arch in ("sm_120", "sm_121")
+        bw_note = (
+            " On Blackwell streaming loads, benchmark 256-bit `ld.global.L1::no_allocate.L2::evict_first.v8.u32` "
+            "against `cp.async`, which can hit a lower streaming bandwidth ceiling on cold tiles."
+            if is_blackwell
+            else ""
+        )
+        heuristics.append({
+            "name": "small_l2_cache_policy_advisory",
+            "code": "SMALL_L2_CACHE_POLICY_ADVISORY",
+            "kind": "heuristic",
+            "severity": "info",
+            "confidence": "medium",
+            "evidence": {
+                "chip": chip_id,
+                "l2_cache_mib": eff_l2,
+                "memory_model": memory_model,
+                "cold_tile_threshold_mib": cold_tile_mib,
+                "cache_policy_hints": cph,
+                "global_loads_256b": int(gl.get("256b", 0)),
+                "async_copy_count": int(inst.get("async_copy_count", 0)),
+            },
+            "message": (
+                f"Heuristic (small-L2 / unified cache policy, L2={eff_l2:g} MiB): "
+                f"Apply weight-only `L2::evict_first` (`createpolicy.fractional.L2::evict_first`) only to cold "
+                f"streaming tiles exceeding ~67% of L2 (>= {cold_tile_mib:g} MiB); do NOT apply `evict_first` to "
+                "activations or warm intermediates. If persisting L2 (`CU_LIMIT_PERSISTING_L2_CACHE_SIZE`) is used, "
+                "call `cuCtxResetPersistingL2Cache()` before large prefill GEMMs to prevent stale `evict_last` lines "
+                f"from starving GEMM working sets.{bw_note}"
+            ),
+        })
 
     sl = inst.get("shared_loads") or {}
     ss = inst.get("shared_stores") or {}
@@ -916,6 +1092,7 @@ def analyze_file(
     input_path: Path | str,
     *,
     arch: str = "sm_120",
+    chip: str | None = None,
     block_threads: int = 256,
     dynamic_smem_bytes: int = 0,
     kernel_filter: str | None = None,
@@ -944,6 +1121,8 @@ def analyze_file(
     nvcc = discover_cuda_tool("nvcc", explicit=nvcc_path)
     ptxas = discover_cuda_tool("ptxas", explicit=ptxas_path)
     cuobjdump = discover_cuda_tool("cuobjdump", explicit=cuobjdump_path)
+    if runner is not None and cuobjdump is None and cuobjdump_path is None:
+        cuobjdump = "cuobjdump"
 
     limitations: list[str] = []
     missing_tools: list[str] = []
@@ -993,33 +1172,39 @@ def analyze_file(
             source_text = path.read_text(encoding="utf-8", errors="replace")
             if not nvcc:
                 _note_missing_tool("nvcc")
-                return _fail("nvcc not found in PATH or /usr/local/cuda/bin; cannot compile .cu offline.")
-            cubin_path = tmp / f"{path.stem}_{norm_arch}.cubin"
-            common_flags: list[str] = [f"-arch={norm_arch}"]
-            for inc in include_dirs:
-                common_flags.extend(["-I", str(inc)])
-            for d in defines:
-                common_flags.append(f"-D{d}")
-            common_flags.extend(str(f) for f in extra_nvcc_flags)
-
-            cmd_cubin = [nvcc, "-cubin", *common_flags, "-Xptxas=-v", str(path), "-o", str(cubin_path)]
-            commands_run.append(cmd_cubin)
-            rc, out, err = run_fn(cmd_cubin)
-            if rc != 0:
-                return _fail(f"nvcc compilation failed (rc={rc}): {(err or out).strip()}")
-            if not ptxas_text:
-                ptxas_text = (err or "") + "\n" + (out or "")
-
-            if not ptx_available:
-                ptx_out = tmp / f"{path.stem}_{norm_arch}.ptx"
-                cmd_ptx = [nvcc, "-ptx", *common_flags, str(path), "-o", str(ptx_out)]
-                commands_run.append(cmd_ptx)
-                rc_p, _, err_p = run_fn(cmd_ptx)
-                if rc_p == 0 and ptx_out.is_file():
-                    ptx_text = ptx_out.read_text(encoding="utf-8", errors="replace")
-                    ptx_available = bool(ptx_text.strip())
+                if ptxas_text.strip() or sass_available or ptx_available:
+                    limitations.append(
+                        "nvcc not found in PATH or /usr/local/cuda/bin; analyzing .cu using supplied sidecar ptxas/SASS/PTX artifacts."
+                    )
                 else:
-                    limitations.append(f"nvcc -ptx failed (rc={rc_p}): {err_p.strip()}")
+                    return _fail("nvcc not found in PATH or /usr/local/cuda/bin; cannot compile .cu offline.")
+            else:
+                cubin_path = tmp / f"{path.stem}_{norm_arch}.cubin"
+                common_flags: list[str] = [f"-arch={norm_arch}"]
+                for inc in include_dirs:
+                    common_flags.extend(["-I", str(inc)])
+                for d in defines:
+                    common_flags.append(f"-D{d}")
+                common_flags.extend(str(f) for f in extra_nvcc_flags)
+
+                cmd_cubin = [nvcc, "-cubin", *common_flags, "-Xptxas=-v", str(path), "-o", str(cubin_path)]
+                commands_run.append(cmd_cubin)
+                rc, out, err = run_fn(cmd_cubin)
+                if rc != 0:
+                    return _fail(f"nvcc compilation failed (rc={rc}): {(err or out).strip()}")
+                if not ptxas_text:
+                    ptxas_text = (err or "") + "\n" + (out or "")
+
+                if not ptx_available:
+                    ptx_out = tmp / f"{path.stem}_{norm_arch}.ptx"
+                    cmd_ptx = [nvcc, "-ptx", *common_flags, str(path), "-o", str(ptx_out)]
+                    commands_run.append(cmd_ptx)
+                    rc_p, _, err_p = run_fn(cmd_ptx)
+                    if rc_p == 0 and ptx_out.is_file():
+                        ptx_text = ptx_out.read_text(encoding="utf-8", errors="replace")
+                        ptx_available = bool(ptx_text.strip())
+                    else:
+                        limitations.append(f"nvcc -ptx failed (rc={rc_p}): {err_p.strip()}")
 
         elif ext == ".ptx":
             ptx_text = ptx_text or path.read_text(encoding="utf-8", errors="replace")
@@ -1293,6 +1478,11 @@ def analyze_file(
                 inst["tma_control_count"] = max(inst["tma_control_count"], ptx_inst["tma_control_count"])
                 inst["distinct_barriers_used"] = max(inst["distinct_barriers_used"], ptx_inst["distinct_barriers_used"])
                 inst["allocated_barriers_est"] = max(inst.get("allocated_barriers_est", 0), ptx_inst.get("allocated_barriers_est", 0))
+                s_cph = dict(sass_inst.get("cache_policy_hints") or {})
+                p_cph = ptx_inst.get("cache_policy_hints") or {}
+                for hk, hv in p_cph.items():
+                    s_cph[hk] = max(int(s_cph.get(hk, 0)), int(hv))
+                inst["cache_policy_hints"] = s_cph
         elif ptx_inst is not None:
             inst = dict(ptx_inst)
         else:
@@ -1394,7 +1584,7 @@ def analyze_file(
             "occupancy": occ,
             "instructions": inst,
         }
-        k_rec["heuristics"] = build_labeled_heuristics(k_rec, inst, k_arch, source_text=source_text)
+        k_rec["heuristics"] = build_labeled_heuristics(k_rec, inst, k_arch, source_text=source_text, chip=chip)
         k_rec["fp8_nvfp4_isa_notes"] = build_fp8_nvfp4_isa_notes(k_arch, inst)
         kernels_out.append(k_rec)
 

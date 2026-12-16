@@ -121,8 +121,18 @@ _CAPTURED_ENV_KEYS: tuple[str, ...] = (
     "NCCL_IB_DISABLE",
     "NCCL_NET",
     "NCCL_GID_INDEX",
+    "NCCL_IB_GID_INDEX",
     "NCCL_IB_HCA",
+    "NCCL_IB_TC",
+    "NCCL_PROTO",
+    "NCCL_MIN_NCHANNELS",
+    "NCCL_MAX_NCHANNELS",
+    "NCCL_BUFFSIZE",
+    "NCCL_IB_QPS_PER_CONNECTION",
+    "NCCL_IB_PREPOST_RECEIVE_WORK_REQUESTS",
     "NCCL_SOCKET_IFNAME",
+    "GLOO_SOCKET_IFNAME",
+    "TP_SOCKET_IFNAME",
     "NCCL_DEBUG",
     "NCCL_DEBUG_SUBSYS",
     "NCCL_NET_GDR_LEVEL",
@@ -152,6 +162,8 @@ _ERROR_COUNTER_NAMES: tuple[str, ...] = (
     "out_of_sequence",
     "rnr_nak_retry_err",
     "implied_nak_seq_err",
+    "roce_adp_retrans",
+    "rx_out_of_buffer",
 )
 
 _CONGESTION_COUNTER_NAMES: tuple[str, ...] = (
@@ -998,6 +1010,10 @@ def _probe_sysfs_infiniband(
             if phys_raw is not None and phys_raw.strip():
                 entry["phys_state"] = phys_raw.strip()
 
+            phys_id_raw = read_file_fn(f"{p_base}/phys_port_id")
+            if phys_id_raw is not None and phys_id_raw.strip():
+                entry["phys_port_id"] = phys_id_raw.strip()
+
             gid_indices = list_dir_fn(f"{p_base}/gids") or []
             for idx_str in sorted(gid_indices, key=lambda x: int(x) if str(x).isdigit() else 999999):
                 if not str(idx_str).isdigit():
@@ -1080,6 +1096,325 @@ def _check_library(
     return False
 
 
+_SHARED_ROCE_PORT_RE = re.compile(r"^roce(?:P\d+)?(p\d+s\d+f\d+)$")
+_SHARED_NETDEV_PORT_RE = re.compile(r"^en(?:P\d+)?(p\d+s\d+f\d+np\d+)$")
+_WIFI_IFACE_RE = re.compile(r"^(?:wl[a-z0-9_.-]*|wlan\d*|wifi\d*)$", re.IGNORECASE)
+_KERNEL_MAJOR_RE = re.compile(r"^(\d+)\.(\d+)")
+
+
+def _physical_port_group_key(hca_name: str, netdev: str | None = None, phys_port_id: str | None = None) -> str | None:
+    """Return canonical physical-port key when an HCA name/netdev/ID indicates a multi-function PCIe port."""
+    if phys_port_id and str(phys_port_id).strip():
+        return f"phys:{str(phys_port_id).strip().lower()}"
+    m_hca = _SHARED_ROCE_PORT_RE.match(str(hca_name or "").strip())
+    if m_hca:
+        return m_hca.group(1)
+    if netdev:
+        m_nd = _SHARED_NETDEV_PORT_RE.match(str(netdev).strip())
+        if m_nd:
+            return m_nd.group(1)
+    return None
+
+
+def _parse_nccl_hca_filter_list(raw: str | None) -> tuple[bool, set[str]]:
+    """Parse `NCCL_IB_HCA` into `(is_exclude_mode, hca_names)`."""
+    s = str(raw or "").strip()
+    if not s:
+        return False, set()
+    exclude = s.startswith("^")
+    if exclude:
+        s = s[1:].strip()
+    names: set[str] = set()
+    for tok in s.split(","):
+        t = tok.strip().lstrip("=")
+        if not t:
+            continue
+        # Strip optional `:port` suffix
+        hname = t.split(":", 1)[0].strip()
+        if hname:
+            names.add(hname)
+    return exclude, names
+
+
+def _parse_env_byte_size(raw: str | None) -> int | None:
+    s = str(raw or "").strip()
+    if not s:
+        return None
+    low = s.lower()
+    for suf, mult in (("gib", 1024 ** 3), ("gb", 1024 ** 3), ("g", 1024 ** 3), ("mib", 1024 ** 2), ("mb", 1024 ** 2), ("m", 1024 ** 2), ("kib", 1024), ("kb", 1024), ("k", 1024)):
+        if low.endswith(suf) and low[:-len(suf)].strip().isdigit():
+            return int(low[:-len(suf)].strip()) * mult
+    return int(low) if low.isdigit() else None
+
+
+def _detect_shared_physical_port_groups(
+    all_port_records: Sequence[Mapping[str, Any]],
+    *,
+    hca_filter: str | None = None,
+    nccl_ib_hca: str | None = None,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Detect sibling PCIe functions sharing a single physical RDMA/QSFP port and single-path half-BW hazards."""
+    by_pkey: dict[str, list[Mapping[str, Any]]] = {}
+    for rec in all_port_records:
+        pkey = _physical_port_group_key(
+            str(rec.get("name") or ""),
+            rec.get("netdev"),
+            rec.get("phys_port_id"),
+        )
+        if pkey is None:
+            continue
+        by_pkey.setdefault(pkey, []).append(rec)
+
+    nccl_excl, nccl_names = _parse_nccl_hca_filter_list(nccl_ib_hca)
+    groups: list[dict[str, Any]] = []
+    advisories: list[dict[str, Any]] = []
+
+    for pkey in sorted(by_pkey.keys()):
+        members = by_pkey[pkey]
+        unique_names = sorted({str(m["name"]) for m in members})
+        if len(unique_names) < 2:
+            continue
+        active_names = sorted({str(m["name"]) for m in members if m.get("state") == "ACTIVE"})
+        # Determine configured HCAs considering --hca and NCCL_IB_HCA
+        configured_names = list(unique_names)
+        if hca_filter is not None:
+            configured_names = sorted({
+                str(m["name"]) for m in members
+                if hca_filter in (m.get("name"), m.get("netdev"))
+            })
+        elif nccl_names:
+            if nccl_excl:
+                configured_names = sorted(n for n in unique_names if n not in nccl_names)
+            else:
+                configured_names = sorted(n for n in unique_names if n in nccl_names)
+
+        counter_warning = (
+            "Physical-port wire byte counters (port_rcv_data/port_xmit_data) are duplicated across "
+            "sibling PCIe functions sharing a physical port; DO NOT sum them across sibling HCAs "
+            "(per-function rx_out_of_buffer remains independent)."
+        )
+        groups.append({
+            "physical_port_key": pkey,
+            "hcas": unique_names,
+            "active_hcas": active_names,
+            "configured_hcas": configured_names,
+            "counter_dedup_warning": counter_warning,
+        })
+
+        if active_names:
+            partial_active = len(active_names) < len(unique_names)
+            partial_configured = bool(configured_names) and len(configured_names) < len(unique_names)
+            if partial_active or partial_configured:
+                advisories.append({
+                    "code": "SINGLE_PATH_HALF_BW_RISK",
+                    "severity": "WARN",
+                    "physical_port_key": pkey,
+                    "hcas": unique_names,
+                    "active_hcas": active_names,
+                    "configured_hcas": configured_names,
+                    "message": (
+                        f"Shared physical port `{pkey}` exposes {len(unique_names)} PCIe functions ({', '.join(unique_names)}), "
+                        f"but only {len(active_names)} active / {len(configured_names)} configured. "
+                        "Using a single PCIe function of a multi-path physical port silently halves peak RDMA bandwidth; "
+                        "enable and configure all sibling PCIe functions for full wire rate."
+                    ),
+                })
+
+    return groups, advisories
+
+
+def _evaluate_host_and_nccl_preflight(
+    *,
+    captured_env: Mapping[str, str | None],
+    hcas: Sequence[Mapping[str, Any]],
+    has_active_hca: bool,
+    policy_mode: str,
+    memory_model: str | None,
+    chip_profile: Any | None,
+    reader: Callable[[str], str | None],
+    kernel_release: str | None,
+) -> tuple[list[dict[str, Any]], list[str], dict[str, Any]]:
+    """Run read-only injectable Linux host & NCCL environment preflight diagnostics (never fails on absent procfs)."""
+    advisories: list[dict[str, Any]] = []
+    hazards: list[str] = []
+    host_preflight: dict[str, Any] = {
+        "kernel_release": kernel_release,
+        "kho_off_present": None,
+    }
+
+    # 1. Linux >= 7.0 /proc/cmdline kho=off check when active RDMA HCAs exist
+    if kernel_release:
+        m_k = _KERNEL_MAJOR_RE.match(str(kernel_release).strip())
+        if m_k and int(m_k.group(1)) >= 7 and has_active_hca:
+            cmdline = reader("/proc/cmdline")
+            if cmdline is not None:
+                has_kho_off = bool(re.search(r"(?:^|\s)kho=off(?:\s|$)", cmdline))
+                host_preflight["kho_off_present"] = has_kho_off
+                if not has_kho_off:
+                    advisories.append({
+                        "code": "KHO_MISSING_OFF_RISK",
+                        "severity": "WARN",
+                        "kernel_release": str(kernel_release).strip(),
+                        "message": (
+                            f"Linux {str(kernel_release).strip()} (>= 7.0) with active RDMA HCAs is missing `kho=off` "
+                            "in /proc/cmdline. Kexec Handover (CONFIG_KEXEC_HANDOVER_ENABLE_DEFAULT=y) with CMA=0 can "
+                            "cause `ibv_reg_mr` ENOMEM failures under memory pressure; add `kho=off` to kernel boot parameters."
+                        ),
+                    })
+
+    # 2. Fatal ConnectX-7 prepost receive work request hazard
+    prepost_raw = str(captured_env.get("NCCL_IB_PREPOST_RECEIVE_WORK_REQUESTS") or "").strip().lower()
+    if prepost_raw in ("1", "true", "yes"):
+        hazards.append("CX7_PREPOST_WORK_REQUEST_HAZARD")
+        advisories.append({
+            "code": "CX7_PREPOST_WORK_REQUEST_HAZARD",
+            "severity": "ERROR",
+            "env_key": "NCCL_IB_PREPOST_RECEIVE_WORK_REQUESTS",
+            "env_value": captured_env.get("NCCL_IB_PREPOST_RECEIVE_WORK_REQUESTS"),
+            "message": (
+                "NCCL_IB_PREPOST_RECEIVE_WORK_REQUESTS=1 is set: fatal hazard on ConnectX-7 HCAs "
+                "(causes CQ completion crash / wc.wr_id=-1). Set NCCL_IB_PREPOST_RECEIVE_WORK_REQUESTS=0 or unset it."
+            ),
+        })
+
+    # 3. NCCL_PROTO allowing LL128 without ^LL128 on RoCEv2/ring fabrics
+    has_active_roce = any(
+        h.get("state") == "ACTIVE"
+        and (h.get("transport") in ("RoCEv2", "RoCE") or str(h.get("link_layer") or "").lower() == "ethernet")
+        for h in hcas
+    )
+    proto_raw = captured_env.get("NCCL_PROTO")
+    if proto_raw is not None and str(proto_raw).strip():
+        p_str = str(proto_raw).strip()
+        p_low = p_str.lower()
+        is_negated = p_low.startswith("^")
+        tokens = [t.strip() for t in p_low.lstrip("^").split(",") if t.strip()]
+        ll128_explicitly_excluded = is_negated and "ll128" in tokens
+        ll128_allowed = (not ll128_explicitly_excluded) and (
+            (not is_negated and "ll128" in tokens) or (is_negated and "ll128" not in tokens)
+        )
+        if ll128_allowed:
+            advisories.append({
+                "code": "NCCL_PROTO_LL128_ROCE_RISK",
+                "severity": "WARN",
+                "env_key": "NCCL_PROTO",
+                "env_value": p_str,
+                "message": (
+                    f"NCCL_PROTO={p_str!r} permits LL128 without `^LL128` exclusion. On RoCEv2 / ring fabrics, "
+                    "LL128 can cause severe bandwidth cliffs; set `NCCL_PROTO=^LL128` unless benchmarked clean."
+                ),
+            })
+    elif has_active_roce:
+        advisories.append({
+            "code": "NCCL_PROTO_LL128_ROCE_RISK",
+            "severity": "INFO",
+            "env_key": "NCCL_PROTO",
+            "env_value": None,
+            "message": (
+                "NCCL_PROTO is unset on an active RoCEv2 fabric (LL128 remains enabled by default). "
+                "Consider setting `NCCL_PROTO=^LL128` on RoCEv2/ring fabrics to avoid mid-size collective cliffs."
+            ),
+        })
+
+    # 4. nChannels * NCCL_BUFFSIZE vs chip L2 size
+    n_ch_candidates: list[int] = []
+    for ck in ("NCCL_MAX_NCHANNELS", "NCCL_MIN_NCHANNELS"):
+        cv = str(captured_env.get(ck) or "").strip()
+        if cv.isdigit() and int(cv) > 0:
+            n_ch_candidates.append(int(cv))
+    buff_bytes = _parse_env_byte_size(captured_env.get("NCCL_BUFFSIZE"))
+    l2_mib = getattr(chip_profile, "l2_cache_mib", None) if chip_profile is not None else None
+    if l2_mib is None and memory_model == "unified_coherent":
+        l2_mib = 24.0
+    if n_ch_candidates and buff_bytes is not None and l2_mib is not None and l2_mib > 0:
+        n_ch = max(n_ch_candidates)
+        total_buf_mib = (n_ch * buff_bytes) / (1024.0 * 1024.0)
+        if total_buf_mib > float(l2_mib):
+            advisories.append({
+                "code": "NCCL_BUFFER_EXCEEDS_L2_WARNING",
+                "severity": "WARN",
+                "n_channels": n_ch,
+                "buffsize_bytes": buff_bytes,
+                "total_buffer_mib": round(total_buf_mib, 2),
+                "l2_cache_mib": float(l2_mib),
+                "message": (
+                    f"NCCL channel buffer footprint ({n_ch} channels * {buff_bytes} B = {total_buf_mib:.1f} MiB) "
+                    f"exceeds target GPU L2 cache ({float(l2_mib):g} MiB), risking L2 thrashing and elevated CNP/memory pressure."
+                ),
+            })
+
+    # 5. Pinned NCCL_IB_GID_INDEX / NCCL_GID_INDEX drift risk
+    for gk in ("NCCL_IB_GID_INDEX", "NCCL_GID_INDEX"):
+        gv = str(captured_env.get(gk) or "").strip()
+        if gv.isdigit():
+            advisories.append({
+                "code": "PINNED_GID_INDEX_DRIFT_RISK",
+                "severity": "WARN",
+                "env_key": gk,
+                "env_value": gv,
+                "message": (
+                    f"{gk}={gv} pins a static RoCEv2 GID slot. Re-added IPv4 GIDs can shift to a new slot index "
+                    "after peer reboots; prefer subnet-based auto-discovery (leaving GID index unset) where supported."
+                ),
+            })
+            break
+
+    # 6. Wireless control-plane interface check
+    for sk in ("NCCL_SOCKET_IFNAME", "GLOO_SOCKET_IFNAME", "TP_SOCKET_IFNAME"):
+        sv = str(captured_env.get(sk) or "").strip()
+        if not sv:
+            continue
+        is_excl = sv.startswith("^")
+        if is_excl:
+            continue
+        for tok in sv.split(","):
+            iface = tok.strip().lstrip("=")
+            if iface and not iface.startswith("^") and _WIFI_IFACE_RE.match(iface):
+                advisories.append({
+                    "code": "CONTROL_PLANE_WIFI_RISK",
+                    "severity": "WARN",
+                    "env_key": sk,
+                    "interface": iface,
+                    "message": (
+                        f"{sk} selects wireless interface `{iface}` for control-plane sockets. "
+                        "Wi-Fi jitter stalls collective bootstrap and per-step RPCs; bind control-plane sockets to a wired interface."
+                    ),
+                })
+                break
+
+    # 7. DSCP / NCCL_IB_TC alignment under lossless PFC
+    tc_raw = str(captured_env.get("NCCL_IB_TC") or "").strip()
+    tc_int = int(tc_raw) if tc_raw.isdigit() else None
+    any_pfc_active = any(h.get("state") == "ACTIVE" and h.get("pfc_enabled") is True for h in hcas)
+    any_trust_pcp = any(h.get("state") == "ACTIVE" and str(h.get("trust_mode") or "").lower() == "pcp" for h in hcas)
+    if has_active_roce and (policy_mode == "lossless_pfc" or any_pfc_active):
+        if tc_int is None or tc_int == 0:
+            advisories.append({
+                "code": "ROCE_TC_DSCP_MISALIGNMENT",
+                "severity": "WARN",
+                "env_key": "NCCL_IB_TC",
+                "env_value": tc_raw or None,
+                "message": (
+                    "Lossless PFC is active/requested on RoCEv2, but NCCL_IB_TC is unset or 0 (best-effort queue). "
+                    "Unmarked traffic bypasses PFC priority queues and drops under incast; align NCCL_IB_TC "
+                    "(e.g., 106 = (DSCP 26 << 2) | ECT(0)) with switch DSCP->priority PFC/ECN mappings."
+                ),
+            })
+        elif any_trust_pcp and tc_int > 0:
+            advisories.append({
+                "code": "ROCE_TC_DSCP_MISALIGNMENT",
+                "severity": "WARN",
+                "env_key": "NCCL_IB_TC",
+                "env_value": tc_raw,
+                "message": (
+                    f"NCCL_IB_TC={tc_raw} sets DSCP traffic class, but an active HCA reports trust_mode='pcp' instead of 'dscp'. "
+                    "Align NIC trust state (`mlnx_qos --trust dscp`) with DSCP-based lossless PFC."
+                ),
+            })
+
+    return advisories, hazards, host_preflight
+
+
 # ---------------------------------------------------------------------------
 # Public API: `probe_fabric`
 # ---------------------------------------------------------------------------
@@ -1097,6 +1432,7 @@ def probe_fabric(
     env: Mapping[str, str] | None = None,
     find_library_fn: Callable[[str], str | None] | None = None,
     host_isa: str | None = None,
+    kernel_release: str | None = None,
 ) -> dict[str, Any]:
     """Probe local RDMA / RoCEv2 / GPUDirect RDMA / NCCL fabric configuration.
 
@@ -1164,11 +1500,13 @@ def probe_fabric(
 
     # Env vars
     captured_env: dict[str, str | None] = {k: env_map.get(k) for k in _CAPTURED_ENV_KEYS}
-    env_gid_index_raw = captured_env.get("NCCL_GID_INDEX")
+    env_gid_index_raw = captured_env.get("NCCL_IB_GID_INDEX") or captured_env.get("NCCL_GID_INDEX")
     env_gid_index: int | None = None
     if env_gid_index_raw is not None and str(env_gid_index_raw).strip().isdigit():
         env_gid_index = int(str(env_gid_index_raw).strip())
 
+    # Track unfiltered port summaries so shared-physical-port grouping still catches --hca single-path filtering
+    all_port_summaries: list[dict[str, Any]] = []
     # Assemble HCA port records
     hcas: list[dict[str, Any]] = []
     for key in all_keys:
@@ -1205,6 +1543,15 @@ def probe_fabric(
                 if g.get("netdev"):
                     netdev = g["netdev"]
                     break
+
+        pre_state = s_rec.get("state") or i_rec.get("state") or r_rec.get("state")
+        all_port_summaries.append({
+            "name": hca_name,
+            "port": port_num,
+            "netdev": netdev,
+            "state": pre_state,
+            "phys_port_id": s_rec.get("phys_port_id"),
+        })
 
         if hca_filter is not None and hca_filter not in (hca_name, netdev):
             continue
@@ -1469,12 +1816,38 @@ def probe_fabric(
 
     tcp_fallback_risk = bool(ib_disabled or net_socket or ucx_tcp_only or not has_active_hca)
 
+    # 3b. Shared physical-port multi-function HCA detection & injectable Linux/NCCL preflight
+    shared_physical_port_groups, dual_path_advisories = _detect_shared_physical_port_groups(
+        all_port_summaries,
+        hca_filter=hca_filter,
+        nccl_ib_hca=captured_env.get("NCCL_IB_HCA"),
+    )
+    eff_kernel_release = kernel_release
+    if eff_kernel_release is None:
+        raw_osrel = reader("/proc/sys/kernel/osrelease")
+        if raw_osrel is not None and raw_osrel.strip():
+            eff_kernel_release = raw_osrel.strip()
+        elif read_file_fn is None:
+            eff_kernel_release = platform.release() or None
+    env_advisories, nccl_hazards, host_preflight = _evaluate_host_and_nccl_preflight(
+        captured_env=captured_env,
+        hcas=hcas,
+        has_active_hca=has_active_hca,
+        policy_mode=policy_mode,
+        memory_model=memory_model,
+        chip_profile=chip_profile,
+        reader=reader,
+        kernel_release=eff_kernel_release,
+    )
+    preflight_advisories = [*dual_path_advisories, *env_advisories]
+
     nccl_info = {
         "libnccl_found": libnccl_found,
         "libibverbs_found": libibverbs_found,
         "libdoca_rdma_found": libdoca_rdma_found,
         "env": captured_env,
         "tcp_fallback_risk": tcp_fallback_risk,
+        "hazards": nccl_hazards,
     }
 
     # 4. Determine fabric_health & requirements
@@ -1488,7 +1861,7 @@ def probe_fabric(
 
     if not hcas:
         fabric_health = "UNAVAILABLE"
-    elif any(h["degraded_reasons"] for h in evaluated_hcas) or tcp_fallback_risk:
+    elif any(h["degraded_reasons"] for h in evaluated_hcas) or tcp_fallback_risk or bool(nccl_hazards):
         fabric_health = "DEGRADED"
     else:
         fabric_health = "HEALTHY"
@@ -1525,8 +1898,11 @@ def probe_fabric(
         "switch_policy_verified": switch_policy_verified,
         "hcas": hcas,
         "unused_down_hcas": unused_down_hcas,
+        "shared_physical_port_groups": shared_physical_port_groups,
         "gpudirect_rdma": gpudirect_rdma,
         "nccl": nccl_info,
+        "host_preflight": host_preflight,
+        "preflight_advisories": preflight_advisories,
         "fabric_health": fabric_health,
         "unavailable_fields": _dedupe_preserve(unavailable_fields),
         "errors": errors,

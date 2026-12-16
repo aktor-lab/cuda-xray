@@ -14,6 +14,7 @@ import unittest
 from cuda_xray.diff_tester import pack_elements, run_diff_test, unpack_elements, verify_diff_receipt
 from cuda_xray.pick import run_pick
 from cuda_xray.profiler import run_profile
+from cuda_xray.toolchain import discover_cuda_tool
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 WRAPPER = REPO_ROOT / "skills" / "cuda-xray" / "scripts" / "cuda-xray"
@@ -245,7 +246,9 @@ class TestCLISubprocessEndToEnd(unittest.TestCase):
             p_tc = subprocess.run([str(WRAPPER), "toolchain", "--arch", "sm_120a"], capture_output=True, text=True, check=False)
             self.assertEqual(p_tc.returncode, 0, p_tc.stderr)
             tc_json = json.loads(p_tc.stdout)
-            self.assertIsNotNone(tc_json["tools"]["nvcc"])
+            self.assertIn("nvcc", tc_json["tools"])
+            if discover_cuda_tool("nvcc"):
+                self.assertIsNotNone(tc_json["tools"]["nvcc"])
 
             # 2. diff-test & pick via real subprocess mock runner scripts (no GPU)
             diff_runner = tmp / "mock_diff_runner.py"

@@ -1,4 +1,4 @@
-# CUDA X-Ray Cross-Architecture & Host ISA Portability Reference (v0.3.0)
+# CUDA X-Ray Cross-Architecture & Host ISA Portability Reference (v0.3.1)
 
 Offline binary/PTX compatibility matrix, host ELF ISA inspection, hardware roofline/L2/wave-quantization shift modeling, GB10 unified-memory pressure checks, and v3 receipt binding for `sm_120`/`sm_120a`/`sm_120f` <-> `sm_121`/`sm_121a`.
 
@@ -90,3 +90,14 @@ CUDA_VISIBLE_DEVICES="" ./scripts/cuda-xray arch-check \
 
 - Legacy v0.2 receipts and cache entries without `host_isa`/`chip` remain valid when `--expected-host-isa` / `--expected-chip` are omitted (100% backward compatible), and fail closed when explicitly requested.
 - `pick` refuses cross-arch/cross-host receipts **before warmup** and leaves `pick.json` byte-for-byte unchanged.
+
+---
+
+## 6. Host / UMA Guardrails & Workstation GUI Admission (v0.3.1)
+
+Pass `--host-diagnostics` to `arch-check` or `worker-status` for read-only, container-safe host & unified-memory diagnostics (missing sysfs/procfs paths stay `null` in `unavailable_fields`):
+
+- **Heterogeneous CPU & L3 cluster topology (`HETEROGENEOUS_CPU_L3_TOPOLOGY`):** Inspects `/sys/devices/system/cpu/cpu*/cpu_capacity` and `cache/index3/{shared_cpu_list,size}` to identify asymmetric P/E cores and shared L3 clusters so latency-sensitive workers, IPC, and RDMA proxies stay within the larger shared L3 cluster without starving on smaller clusters.
+- **64 KiB page kernels, UVM leaf packing & Order-13 fragmentation (`O13_FRAGMENTATION_WARNING`, `UVM_LEAF_PACKING_EXPANDABLE_SEGMENTS_WARNING`):** Checks `PAGESIZE`, `/sys/module/nvidia_uvm/parameters/uvm_pack_sysmem_leaf_tables`, and `/proc/buddyinfo` Order-13 (`512 MiB`) free share (`< 50%` warns of unified-memory DRAM bandwidth drift); warns if `PYTORCH_CUDA_ALLOC_CONF` enables `expandable_segments:True` alongside 64 KiB UVM leaf-table packing (prefer native `cudaMalloc`).
+- **Thermal / EC SM clock-latch & RTC sync (`SM_CLOCK_LATCH_SUSPECTED`, `RTC_SYSTOHC_EC_MAILBOX_RISK`):** Flags `SM clock < 1,000 MHz` at `P0` with zero reported throttle reason, and warns when `STA_UNSYNC` is clear or `chrony` `rtcsync` is enabled (periodic kernel RTC writes can contend with ARM SoC EC thermal/power mailboxes).
+- **Opt-in workstation GUI process admission (`worker-status`):** Headless `worker-status --strict-inventory` remains 100% fail-closed on any active GPU process by default. On interactive workstations, pass `--allow-gui-procs` (admitting known desktop compositors/display servers/browser helpers below `--gui-max-vram-mib`, default `1024` MiB) and/or repeatable validated `--ignore-process-pattern <substr>`; admitted helpers are recorded transparently in `ignored_gui_procs`, while unrecognized compute processes still fail closed (exit `2`).

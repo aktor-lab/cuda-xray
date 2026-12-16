@@ -130,20 +130,94 @@ ARCH_STALL_MENUS: dict[str, dict[str, str]] = {
             "(no PDL on sm_89)."
         ),
     },
-    "sm_120": dict(STALL_TO_TRANSFORM_MENU),
+    "sm_120": {
+        **STALL_TO_TRANSFORM_MENU,
+        "long_scoreboard": (
+            "DRAM/L2 latency exposed (Blackwell sm_120): double-buffer via cp.async/TMA bulk_g2s, hoist weight "
+            "loads above pdl_wait(), widen to 128-bit ld.global.nc.v4 or 256-bit ld.global.L1::no_allocate.L2::evict_first.v8.u32 "
+            "for cold streaming weights, or raise CTAs/SM with __launch_bounds__(T, minB)."
+        ),
+        "lg_throttle": (
+            "LSU queue full of narrow global ops (sm_120): coalesce to 128-bit ld.global.nc.v4, Blackwell 256-bit "
+            "v8.u32 (LDG.256), or TMA bulk copies; batch per-thread loads and avoid per-element atomics."
+        ),
+    },
     "sm_121": {
         **STALL_TO_TRANSFORM_MENU,
         "long_scoreboard": (
-            "Unified memory latency/BW exposed (GB10 sm_121, ~273 GB/s LPDDR5X, 48 SMs): minimize DRAM bytes "
-            "(fuse producers/consumers, keep activations in L2/SMEM), double-buffer via cp.async/TMA, "
-            "and use 128-bit coalesced loads."
+            "Unified memory latency/BW exposed (Blackwell unified SoC sm_121, 24 MiB L2, ~273 GB/s LPDDR5X): "
+            "minimize off-L2 bytes (fuse producers/consumers), benchmark 256-bit ld.global.L1::no_allocate.L2::evict_first.v8.u32 "
+            "vs cp.async on cold streaming weights >~67% of L2 (never evict_first on activations/warm intermediates), "
+            "and reset persisting L2 (cuCtxResetPersistingL2Cache) before large prefill GEMMs."
+        ),
+        "lg_throttle": (
+            "LSU queue full of narrow global ops (sm_121): coalesce to 128-bit uint4/float4 (LDG.128) or Blackwell "
+            "256-bit v8.u32 (LDG.256) loads; avoid scalar 32b/64b vector loops and per-element atomics."
         ),
         "sm_underfill": (
-            "Grid < 48 SMs on GB10 (sm_121): split-K or row-split to >= 48 CTAs without blowing unified-memory "
-            "working set out of L2."
+            "Grid < 48 SMs on unified Blackwell SoC (sm_121): split-K or row-split to >= 48 CTAs without blowing "
+            "unified-memory working set out of L2."
         ),
     },
 }
+
+
+def build_sku_roofline_advisories(
+    arch: str,
+    chip_prof: Any | None = None,
+    k_analysis: dict[str, Any] | None = None,
+    matched_km: dict[str, Any] | None = None,
+) -> list[dict[str, Any]]:
+    """Build universal SKU/L2-driven advisories from curated chip metadata (never hardcoded to one SKU)."""
+    advisories: list[dict[str, Any]] = []
+    b_arch = base_arch(arch)
+    l2_mib = getattr(chip_prof, "l2_cache_mib", None) if chip_prof is not None else None
+    is_unified = bool(getattr(chip_prof, "unified_memory", False)) if chip_prof is not None else (b_arch == "sm_121")
+    if l2_mib is None and b_arch == "sm_121":
+        l2_mib = 24.0
+
+    inst = (k_analysis or {}).get("instructions") or {}
+    gl = inst.get("global_loads") or {}
+    cph = inst.get("cache_policy_hints") or {}
+
+    if is_unified or (l2_mib is not None and l2_mib <= 32.0):
+        eff_l2 = float(l2_mib) if l2_mib is not None else 24.0
+        cold_thresh = round(eff_l2 * 0.67, 1)
+        advisories.append({
+            "code": "SMALL_L2_EVICT_FIRST_ADVISORY",
+            "severity": "info",
+            "l2_cache_mib": eff_l2,
+            "cold_tile_threshold_mib": cold_thresh,
+            "memory_model": "unified_coherent" if is_unified else "discrete",
+            "message": (
+                f"Small-L2 / unified target ({eff_l2:g} MiB L2): use weight-only L2::evict_first for cold streaming "
+                f"tiles >~67% of L2 (>= {cold_thresh:g} MiB); avoid evict_first on activations or warm intermediates, "
+                "and call cuCtxResetPersistingL2Cache() before large prefill GEMMs if CU_LIMIT_PERSISTING_L2_CACHE_SIZE is used."
+            ),
+        })
+        if b_arch in ("sm_120", "sm_121") and int(gl.get("256b", 0)) == 0:
+            advisories.append({
+                "code": "BLACKWELL_256B_STREAMING_ADVISORY",
+                "severity": "info",
+                "async_copy_count": int(inst.get("async_copy_count", 0)),
+                "cache_policy_hints": cph,
+                "message": (
+                    "Blackwell streaming bandwidth note: compare 256-bit `ld.global.L1::no_allocate.L2::evict_first.v8.u32` "
+                    "(LDG.256) against `cp.async`, which can plateau at a lower cold-L2 streaming bandwidth ceiling."
+                ),
+            })
+
+    if matched_km is not None and matched_km.get("memory_counter_source") == "lts_sysmem":
+        advisories.append({
+            "code": "UNIFIED_LTS_SYSMEM_COUNTERS",
+            "severity": "info",
+            "hbm_or_dram_bytes_read": matched_km.get("hbm_or_dram_bytes_read"),
+            "message": (
+                "Unified-memory NCU calibration: off-L2 memory traffic was measured via `lts__d_sectors_fill_sysmem.sum * 32` "
+                "(rather than discrete `dram__*` counters)."
+            ),
+        })
+    return advisories
 
 
 @functools.lru_cache(maxsize=512)
@@ -3058,6 +3132,12 @@ def build_dossier(
         sm_count=sm_count,
         host_gap_pct=eff_host_gap,
     )
+    sku_advisories = build_sku_roofline_advisories(
+        norm_arch,
+        chip_prof=chip_prof,
+        k_analysis=k_analysis,
+        matched_km=matched_km,
+    )
     src_extract = extract_kernel_source(source_path, kernel_name) if source_path else {"found": False}
 
     def _cap_field(text: str, max_field_bytes: int) -> str:
@@ -3139,10 +3219,15 @@ def build_dossier(
                     + ")"
                 )
             if not compact and roof.get("roofline_floor_us") is not None:
+                mem_src = matched_km.get("memory_counter_source")
+                src_tag = f" | src=`{mem_src}`" if mem_src else ""
                 md_lines.append(
                     f"- **DRAM Roofline:** measured=`{roof.get('dram_bytes_measured')}` B | floor=`{roof.get('roofline_floor_us')}` us | "
-                    f"gap=`{roof.get('roofline_gap_ratio')}`x | amp=`{roof.get('dram_amplification_ratio')}`x"
+                    f"gap=`{roof.get('roofline_gap_ratio')}`x | amp=`{roof.get('dram_amplification_ratio')}`x{src_tag}"
                 )
+            if not compact and sku_advisories:
+                for adv in sku_advisories[:2]:
+                    md_lines.append(f"- **SKU Advisory (`{adv['code']}`):** {_cap_field(adv['message'], 240)}")
             if stalls:
                 st_lim = 3 if compact else 5
                 md_lines.append("- **Top-5 Stalls:** " + ", ".join(f"`{s['stall']}`={s['value']}{s.get('unit', '%')}" for s in stalls[:st_lim]))
@@ -3297,6 +3382,7 @@ def build_dossier(
         "whole_application_e2e_established": bool(gate.get("whole_application_e2e_established", False)),
         "e2e_scope_note": tl_scope_note,
         "transform_hints": hints,
+        "sku_advisories": sku_advisories,
         "missing_metrics": missing_metrics,
         "world_model_path": str(wm_path),
         "world_model_attempts": len(wm.get("attempts") or []),

@@ -479,21 +479,22 @@ class TestP1_NumericalOccupancyAnalyzerNsightCaptureCacheCurated(unittest.TestCa
             cu = tmp / "k.cu"
             cu.write_text('extern "C" __global__ void k(float* x){ __shared__ float s[1024]; s[threadIdx.x]=x[threadIdx.x]; __syncthreads(); x[threadIdx.x]=s[threadIdx.x]; }', encoding="utf-8")
             nvcc = discover_cuda_tool("nvcc")
-            c86 = tmp / "k86.cubin"
-            c120 = tmp / "k120.cubin"
-            subprocess.run([nvcc, "-cubin", "-arch=sm_86", str(cu), "-o", str(c86)], check=True, capture_output=True)
-            subprocess.run([nvcc, "-cubin", "-arch=sm_120a", str(cu), "-o", str(c120)], check=True, capture_output=True)
+            if nvcc:
+                c86 = tmp / "k86.cubin"
+                c120 = tmp / "k120.cubin"
+                subprocess.run([nvcc, "-cubin", "-arch=sm_86", str(cu), "-o", str(c86)], check=True, capture_output=True)
+                subprocess.run([nvcc, "-cubin", "-arch=sm_120a", str(cu), "-o", str(c120)], check=True, capture_output=True)
 
-            self.assertFalse(analyze_file(c86, arch="sm_120a")["ok"])
-            r86 = analyze_file(c86, arch="sm_86")
-            r120 = analyze_file(c120, arch="sm_120a")
-            self.assertTrue(r86["ok"] and r120["ok"])
-            # Both normalize to exact 4096 B user SMEM (sm_120a subtracts 1024 B runtime reservation once!)
-            self.assertEqual(r86["kernels"][0]["smem_bytes"], 4096)
-            self.assertEqual(r120["kernels"][0]["smem_bytes"], 4096)
-            # Without ptxas log on bare cubin, spill_loads MUST be None (not fake 0!)
-            self.assertIsNone(r86["kernels"][0]["spill_loads"])
-            self.assertIn("spill_loads", r86["kernels"][0]["unavailable_fields"])
+                self.assertFalse(analyze_file(c86, arch="sm_120a")["ok"])
+                r86 = analyze_file(c86, arch="sm_86")
+                r120 = analyze_file(c120, arch="sm_120a")
+                self.assertTrue(r86["ok"] and r120["ok"])
+                # Both normalize to exact 4096 B user SMEM (sm_120a subtracts 1024 B runtime reservation once!)
+                self.assertEqual(r86["kernels"][0]["smem_bytes"], 4096)
+                self.assertEqual(r120["kernels"][0]["smem_bytes"], 4096)
+                # Without ptxas log on bare cubin, spill_loads MUST be None (not fake 0!)
+                self.assertIsNone(r86["kernels"][0]["spill_loads"])
+                self.assertIn("spill_loads", r86["kernels"][0]["unavailable_fields"])
 
             # Real NVFP4 PTX with :: modifiers and TMA PTX separating copy from commit/wait
             fp4_ptx = (

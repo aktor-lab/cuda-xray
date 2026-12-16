@@ -39,7 +39,7 @@ Supported: **Ampere (`sm_86`)**, **Ada (`sm_89`)**, **Blackwell (`sm_120`/`120a`
 Never dump raw `chip-info --list` (362 KB) or `--arch` (117 KB) into context; use `--live`, `--brief`, `--chip <sku>`, and `--out <file>` (writes full JSON, prints concise summary).
 
 ```bash
-./scripts/cuda-xray worker-status --strict-inventory
+./scripts/cuda-xray worker-status --strict-inventory          # Headless strict default (or add --allow-gui-procs / --host-diagnostics on workstations)
 ./scripts/cuda-xray chip-info --live
 CUDA_VISIBLE_DEVICES="" ./scripts/cuda-xray chip-info --chip rtx_5090
 CUDA_VISIBLE_DEVICES="" ./scripts/cuda-xray toolchain --arch sm_120a
@@ -63,7 +63,7 @@ CUDA_VISIBLE_DEVICES="" ./scripts/cuda-xray toolchain --compare-parent parent_tc
 CUDA_VISIBLE_DEVICES="" ./scripts/cuda-xray analyze path/to/kernel.cu --arch sm_120a --block-threads 256 --out analyze.json
 ```
 
-- Zero GPU calls (`.cu`/`.ptx`/`.cubin`, optional `nvdisasm`). Models 1,024 B runtime SMEM/CTA and CC 12.x barrier caps (`24 / barriers_used`); never fabricates missing tools (`null` in `unavailable_fields`). Skip vendor blobs (`cuBLAS`/`cuDNN`).
+- Zero GPU calls (`.cu`/`.ptx`/`.cubin`, optional `nvdisasm`). Models 1,024 B runtime SMEM/CTA, CC 12.x barrier caps (`24 / barriers_used`), `256b` (`LDG.256`/`v8.u32`) & cache-policy hints (`L2::evict_first`), and hidden stack-frame LMEM spills (`stack_bytes > 0` with `0` reg spills); never fabricates missing tools (`null` in `unavailable_fields`). Skip vendor blobs (`cuBLAS`/`cuDNN`).
 
 ### 4. Pre-Gate & Dossier (`dossier`, `world-model`)
 
@@ -93,7 +93,7 @@ CUDA_VISIBLE_DEVICES="" ./scripts/cuda-xray analyze path/to/kernel.cu --arch sm_
 
 ---
 
-## Distributed RoCEv2/NCCL, Fleet & Portability (v0.3.0)
+## Distributed RoCEv2/NCCL, Fleet & Portability (v0.3.1)
 
 ### 6. Fabric, Comm Roofline & Multi-Rank Overlap (`fabric-info`, `comm-bench`, `analyze-comm`)
 
@@ -108,7 +108,7 @@ See [`references/DISTRIBUTED.md`](./references/DISTRIBUTED.md) for schemas, `ibv
   --out comm_analysis.json
 ```
 
-- Fails closed (exit `2`) on silent TCP/Socket fallback, impossible rates (`>100%` line rate), cross-tool comparisons, or unverified clock sync (`authorized_for_dossier: false`). Pass `--comm-json` + `--fabric-json` into `dossier` with `--hypothesis-class comm_opt|topology`.
+- Fails closed (exit `2`) on silent TCP/Socket fallback, impossible rates (`>100%` line rate), cross-tool comparisons, fatal `NCCL_IB_PREPOST_RECEIVE_WORK_REQUESTS=1`, or unverified clock sync (`authorized_for_dossier: false`). Surfaces dual-function shared-port half-BW risks, `roce_adp_retrans`/`rx_out_of_buffer`, tiny-collective fusion, and proxy wakeup gaps. Pass `--comm-json` + `--fabric-json` into `dossier` with `--hypothesis-class comm_opt|topology`.
 
 ### 7. Multi-Host Fleet Orchestration (`fleet`)
 

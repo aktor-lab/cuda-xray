@@ -29,12 +29,165 @@ try:
 except ImportError:
     fcntl = None  # type: ignore[assignment]
 
+from .arch_check import inspect_host_uma_diagnostics
 from .chip_profiles import resolve_chip_profile
 from .telemetry_collector import ensure_pci_bus_id_env
 
 GPU_GUARD_SCHEMA = "cuda-xray-gpu-guard/1"
 LOCK_ENV = "CUDA_XRAY_GPU_LOCK"
 DEFAULT_LOCK_PATH = "~/.cuda-xray/gpu.lock"
+DEFAULT_GUI_MAX_VRAM_MIB = 1024.0
+
+KNOWN_GUI_PROCESS_NAMES: frozenset[str] = frozenset({
+    # Display servers & Wayland/X11 compositors
+    "xorg",
+    "xwayland",
+    "gnome-shell",
+    "kwin_wayland",
+    "kwin_x11",
+    "sway",
+    "hyprland",
+    "wayfire",
+    "weston",
+    "mutter",
+    "cinnamon",
+    "plasmashell",
+    "sddm",
+    "gdm",
+    "gdm-wayland-session",
+    "lightdm",
+    "picom",
+    "compton",
+    "dwm",
+    "openbox",
+    "xfwm4",
+    "river",
+    "labwc",
+    "niri",
+    "cosmic-comp",
+    "xdg-desktop-portal",
+    "xdg-desktop-portal-gtk",
+    "xdg-desktop-portal-kde",
+    "xdg-desktop-portal-wlr",
+    "xdg-desktop-portal-hyprland",
+    # Desktop browsers, WebEngine & GPU-accelerated terminals/editors
+    "chrome",
+    "chromium",
+    "chromium-browser",
+    "google-chrome",
+    "google-chrome-stable",
+    "brave",
+    "brave-browser",
+    "firefox",
+    "firefox-bin",
+    "firefox-esr",
+    "librewolf",
+    "zen-bin",
+    "vivaldi-bin",
+    "opera",
+    "msedge",
+    "webkitwebprocess",
+    "qtwebengineprocess",
+    "alacritty",
+    "kitty",
+    "wezterm-gui",
+    "ghostty",
+    "foot",
+    "konsole",
+    "gnome-terminal-server",
+    "code",
+    "electron",
+    "obsidian",
+    "slack",
+    "discord",
+    "spotify",
+    "signal-desktop",
+    "dwm.exe",
+    "explorer.exe",
+})
+
+_KNOWN_GUI_PREFIXES: tuple[str, ...] = (
+    "xdg-desktop-portal",
+    "kwin_",
+    "gnome-shell",
+    "webkit",
+    "qtwebengine",
+    "chromium",
+    "google-chrome",
+    "firefox",
+    "cosmic-",
+)
+
+_COMPUTE_DENY_PREFIXES: tuple[str, ...] = (
+    "python",
+    "vllm",
+    "sglang",
+    "llama",
+    "ollama",
+    "torch",
+    "cuda",
+    "nccl",
+    "nvcc",
+    "nsys",
+    "ncu",
+    "pytest",
+    "triton",
+    "mpi",
+    "ray",
+    "deepspeed",
+    "accelerate",
+)
+
+_INVALID_PATTERN_TOKENS: frozenset[str] = frozenset({"*", ".*", "?", ".+", ".", "/"})
+
+
+def _process_basename(process_name: str) -> str:
+    raw = str(process_name or "").strip()
+    if not raw:
+        return ""
+    # Strip trailing arguments if any, handling both POSIX and Windows separators
+    exe = raw.split()[0]
+    base = exe.replace("\\", "/").rsplit("/", 1)[-1].strip().lower()
+    return base
+
+
+def validate_ignore_process_patterns(patterns: Sequence[str] | None) -> list[str]:
+    """Strictly validate repeatable `--ignore-process-pattern` substrings (fail closed on wildcards/empty)."""
+    if not patterns:
+        return []
+    validated: list[str] = []
+    for raw in patterns:
+        if not isinstance(raw, str):
+            raise ValueError(f"ignore_process_pattern must be a string, got {type(raw).__name__}")
+        pat = raw.strip()
+        if len(pat) < 2:
+            raise ValueError(f"ignore_process_pattern must be at least 2 non-whitespace characters, got {raw!r}")
+        if "\0" in raw or any(ord(ch) < 32 for ch in raw):
+            raise ValueError(f"ignore_process_pattern contains control characters: {raw!r}")
+        if pat in _INVALID_PATTERN_TOKENS or set(pat) <= {"*", "?", "."}:
+            raise ValueError(f"ignore_process_pattern cannot be a wildcard token: {raw!r}")
+        validated.append(pat)
+    return validated
+
+
+def is_known_gui_process(
+    process_name: str,
+    used_memory_mib: float | None,
+    *,
+    max_vram_mib: float = DEFAULT_GUI_MAX_VRAM_MIB,
+) -> bool:
+    """Return True iff `process_name` is a known workstation GUI compositor/browser helper below `max_vram_mib`."""
+    base = _process_basename(process_name)
+    if not base:
+        return False
+    if any(base.startswith(deny) for deny in _COMPUTE_DENY_PREFIXES):
+        return False
+    matched = (base in KNOWN_GUI_PROCESS_NAMES) or any(base.startswith(pref) for pref in _KNOWN_GUI_PREFIXES)
+    if not matched:
+        return False
+    if used_memory_mib is not None and used_memory_mib > float(max_vram_mib):
+        return False
+    return True
 
 _UNIFIED_GPU_NAME_RE = re.compile(r"\b(?:gb10|grace|jetson|tegra)\b", re.IGNORECASE)
 _EXPLICIT_NA_VRAM_TOKENS = frozenset({"[n/a]", "n/a", "[not supported]", "not supported"})
@@ -437,11 +590,20 @@ def check_gpu_status(
     strict_inventory: bool = False,
     mem_info_reader: Callable[[], dict[str, int]] | None = None,
     host_isa: str | None = None,
+    allow_gui_procs: bool = False,
+    gui_max_vram_mib: float = DEFAULT_GUI_MAX_VRAM_MIB,
+    ignore_process_patterns: Sequence[str] | None = None,
+    include_host_diagnostics: bool = False,
+    host_diagnostics_kwargs: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Query active GPU compute processes, utilization/VRAM, and lockfile state.
 
-    Returns structured status including `{busy, processes, lock_held, safe_to_benchmark}`.
+    Returns structured status including `{busy, processes, ignored_gui_procs, lock_held, safe_to_benchmark}`.
     """
+    if isinstance(gui_max_vram_mib, bool) or not isinstance(gui_max_vram_mib, (int, float)) or not math.isfinite(float(gui_max_vram_mib)) or float(gui_max_vram_mib) < 0:
+        raise ValueError(f"gui_max_vram_mib must be a finite non-negative number, got {gui_max_vram_mib!r}")
+    validated_patterns = validate_ignore_process_patterns(ignore_process_patterns)
+
     exec_fn = run_fn or _default_run
     env = ensure_pci_bus_id_env()
     smi = shutil.which("nvidia-smi") or "nvidia-smi"
@@ -455,6 +617,7 @@ def check_gpu_status(
         target_selector = ["-i", str(int(device_index))]
 
     processes: list[dict[str, Any]] = []
+    ignored_gui_procs: list[dict[str, Any]] = []
     gpus: list[dict[str, Any]] = []
     probe_errors: list[str] = []
 
@@ -492,11 +655,30 @@ def check_gpu_status(
                     continue
                 if pid_val in ignored:
                     continue
-                processes.append({
+                pname = parts[1]
+                proc_rec = {
                     "pid": pid_val,
-                    "process_name": parts[1],
+                    "process_name": pname,
                     "used_memory_mib": mem_val,
-                })
+                }
+                if allow_gui_procs and is_known_gui_process(pname, mem_val, max_vram_mib=gui_max_vram_mib):
+                    ignored_gui_procs.append({
+                        **proc_rec,
+                        "filter_reason": "allow_gui_procs",
+                    })
+                    continue
+                matched_pat = next(
+                    (pat for pat in validated_patterns if pat.lower() in pname.lower()),
+                    None,
+                )
+                if matched_pat is not None:
+                    ignored_gui_procs.append({
+                        **proc_rec,
+                        "filter_reason": "ignore_process_pattern",
+                        "matched_pattern": matched_pat,
+                    })
+                    continue
+                processes.append(proc_rec)
     except (OSError, subprocess.SubprocessError) as exc:
         probe_errors.append(f"nvidia-smi compute-apps unavailable: {exc}")
 
@@ -638,6 +820,10 @@ def check_gpu_status(
             extra.update(_memory_pressure({}))
 
     resolved_host_isa = _normalize_host_isa(host_isa if host_isa is not None else platform.machine())
+    if include_host_diagnostics:
+        diag_kwargs = dict(host_diagnostics_kwargs or {})
+        diag_kwargs.setdefault("host_isa", resolved_host_isa)
+        extra["host_diagnostics"] = inspect_host_uma_diagnostics(**diag_kwargs)
     safe_to_benchmark = not reasons
     return {
         "schema": GPU_GUARD_SCHEMA,
@@ -645,6 +831,7 @@ def check_gpu_status(
         "host_isa": resolved_host_isa,
         "busy": busy,
         "processes": processes,
+        "ignored_gui_procs": ignored_gui_procs,
         "gpus": gpus,
         "lock_held": lock_held,
         "lock_held_by_self": bool(lock_state["lock_held_by_self"]),

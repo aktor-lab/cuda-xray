@@ -39,6 +39,10 @@ DEFAULT_NCCL_KERNEL_REGEX = (
 )
 DEFAULT_MAX_SKEW_US = 500.0
 DEFAULT_HOST_GAP_THRESHOLD_NS = 50_000  # 50 us minimum unlabeled GPU idle gap counted as host-enqueue stall
+TINY_COLLECTIVE_MAX_BYTES = 4096
+TINY_COLLECTIVE_MAX_DURATION_NS = 50_000  # 50 us fallback when payload bytes are absent from trace
+PROXY_WAKEUP_GAP_THRESHOLD_NS = 20_000_000  # 20 ms inter-collective idle gap
+PROXY_WAKEUP_TAIL_LATENCY_US = 200.0  # 200 us elevated launch/host-wake tail latency
 
 COMM_REGIMES: tuple[str, ...] = (
     "ROCE_FABRIC_DEGRADED",
@@ -72,6 +76,8 @@ _NIC_ERROR_COUNTER_KEYS: frozenset[str] = frozenset({
     "implied_nak_seq_err",
     "rx_crc_errors",
     "rx_discards",
+    "roce_adp_retrans",
+    "rx_out_of_buffer",
 })
 _LOST_RECORD_COL_NAMES: frozenset[str] = frozenset({
     "lost_records",
@@ -773,6 +779,28 @@ def _extract_csv_trace(
     }
 
 
+_BYTE_HINT_RE = re.compile(r"\b(\d+)\s*(KiB|KB|B)\b", re.IGNORECASE)
+
+
+def _extract_payload_bytes(ev: Mapping[str, Any], name: str = "") -> int | None:
+    for key in ("bytes", "payload_bytes", "msg_bytes", "size_bytes"):
+        if key in ev and ev[key] is not None:
+            iv = _strict_int(ev[key])
+            if iv is not None and iv >= 0:
+                return iv
+    if name:
+        m = _BYTE_HINT_RE.search(name)
+        if m:
+            num = int(m.group(1))
+            unit = m.group(2).lower()
+            if unit == "kib":
+                return num * 1024
+            if unit == "kb":
+                return num * 1000
+            return num
+    return None
+
+
 def _extract_dict_trace(
     data: Mapping[str, Any],
     *,
@@ -797,6 +825,16 @@ def _extract_dict_trace(
     nvtx_comm_events: list[dict[str, Any]] = []
     barrier_events: list[dict[str, Any]] = []
     sync_events: list[dict[str, Any]] = []
+    launch_by_corr: dict[int, tuple[int, int]] = {}
+
+    for lev in data.get("launches") or []:
+        if not isinstance(lev, Mapping):
+            continue
+        cid = _strict_int(lev.get("correlation_id"))
+        lst = _strict_int(lev.get("start_ns"))
+        len_ns = _strict_int(lev.get("end_ns"))
+        if cid is not None and lst is not None and len_ns is not None and len_ns >= lst:
+            launch_by_corr[cid] = (lst, len_ns)
 
     for ev in data.get("kernels") or []:
         st = _strict_int(ev.get("start_ns"))
@@ -813,6 +851,8 @@ def _extract_dict_trace(
             "context_id": _strict_int(ev.get("context_id")) or 0,
             "stream_id": _strict_int(ev.get("stream_id")) or 0,
             "correlation_id": _strict_int(ev.get("correlation_id")),
+            "payload_bytes": _extract_payload_bytes(ev, name),
+            "launch_delay_us": _finite_float(ev.get("launch_delay_us", ev.get("host_wake_latency_us"))),
             "source": "nccl_kernel" if is_comm else "cuda_kernel",
         }
         (comm_events if is_comm else compute_events).append(rec)
@@ -837,7 +877,9 @@ def _extract_dict_trace(
                 "device_id": ndev,
                 "context_id": nctx,
                 "stream_id": _strict_int(ev.get("stream_id")),
-                "correlation_id": None,
+                "correlation_id": _strict_int(ev.get("correlation_id")),
+                "payload_bytes": _extract_payload_bytes(ev, txt),
+                "launch_delay_us": _finite_float(ev.get("launch_delay_us", ev.get("host_wake_latency_us"))),
                 "source": "nvtx",
             })
 
@@ -876,7 +918,7 @@ def _extract_dict_trace(
         "nvtx_comm_events": nvtx_comm_events,
         "barrier_events": barrier_events,
         "sync_events": sync_events,
-        "launch_by_corr": {},
+        "launch_by_corr": launch_by_corr,
         "device_uuids": sorted(uuids),
         "unavailable_fields": [],
     }
@@ -1657,15 +1699,16 @@ def _compute_rank_local_metrics(trace: Mapping[str, Any]) -> dict[str, Any]:
     host_sync_union_ivs = list(sync_intervals) + unlabeled_gap_intervals
     host_sync_exposed_ns = interval_difference_ns(host_sync_union_ivs, all_gpu_intervals) if host_sync_union_ivs else 0
 
-    # Compute launch enqueue latency stats if runtime correlation IDs are available
+    # Compute launch enqueue latency stats if runtime correlation IDs or direct launch_delay_us are available
     launch_delays_ns: list[int] = []
-    if launch_by_corr:
-        for ev in compute_events + comm_events:
-            cid = ev.get("correlation_id")
-            if cid is not None and cid in launch_by_corr:
-                rt_s, _ = launch_by_corr[cid]
-                if ev["start_ns"] >= rt_s:
-                    launch_delays_ns.append(int(ev["start_ns"]) - int(rt_s))
+    for ev in compute_events + comm_events + nvtx_comm_events:
+        cid = ev.get("correlation_id")
+        if cid is not None and cid in launch_by_corr:
+            rt_s, _ = launch_by_corr[cid]
+            if ev["start_ns"] >= rt_s:
+                launch_delays_ns.append(int(ev["start_ns"]) - int(rt_s))
+        elif ev.get("launch_delay_us") is not None and float(ev["launch_delay_us"]) >= 0.0:
+            launch_delays_ns.append(int(round(float(ev["launch_delay_us"]) * 1000.0)))
 
     overlap_ratio = (overlap_ns / comm_union_ns) if comm_union_ns > 0 else None
     overlap_pct = round(100.0 * overlap_ns / comm_union_ns, 4) if comm_union_ns > 0 else None
@@ -1674,6 +1717,31 @@ def _compute_rank_local_metrics(trace: Mapping[str, Any]) -> dict[str, Any]:
 
     # Build ordered list of collective spans (prefer NCCL kernels; fall back to NVTX comm ranges for verbs/DOCA rings)
     raw_collectives = comm_events if comm_events else nvtx_comm_events
+    tiny_collective_count = 0
+    tiny_collective_bytes_known_count = 0
+    for ev in raw_collectives:
+        pb = ev.get("payload_bytes")
+        if pb is None:
+            pb = _extract_payload_bytes(ev, str(ev.get("name") or ""))
+        dur_ns = max(0, int(ev["end_ns"]) - int(ev["start_ns"]))
+        if pb is not None:
+            if pb <= TINY_COLLECTIVE_MAX_BYTES:
+                tiny_collective_count += 1
+                tiny_collective_bytes_known_count += 1
+        elif dur_ns <= TINY_COLLECTIVE_MAX_DURATION_NS:
+            tiny_collective_count += 1
+
+    def _event_launch_delay_us(ev: Mapping[str, Any]) -> float | None:
+        cid = ev.get("correlation_id")
+        if cid is not None and cid in launch_by_corr:
+            rt_s, _ = launch_by_corr[cid]
+            if int(ev["start_ns"]) >= rt_s:
+                return (int(ev["start_ns"]) - int(rt_s)) / 1000.0
+        dl = ev.get("launch_delay_us")
+        if dl is not None and float(dl) >= 0.0:
+            return float(dl)
+        return None
+
     merged_collectives: list[dict[str, Any]] = []
     if raw_collectives:
         # Merge overlapping comm spans into logical collective phases on this rank
@@ -1683,16 +1751,46 @@ def _compute_rank_local_metrics(trace: Mapping[str, Any]) -> dict[str, Any]:
             "end_ns": int(ordered_c[0]["end_ns"]),
             "name": str(ordered_c[0]["name"]),
             "source": str(ordered_c[0]["source"]),
+            "launch_delay_us": _event_launch_delay_us(ordered_c[0]),
         }
         for ev in ordered_c[1:]:
             s, e = int(ev["start_ns"]), int(ev["end_ns"])
+            ev_ld = _event_launch_delay_us(ev)
             if s <= cur["end_ns"]:
                 if e > cur["end_ns"]:
                     cur["end_ns"] = e
+                if ev_ld is not None and (cur["launch_delay_us"] is None or ev_ld > cur["launch_delay_us"]):
+                    cur["launch_delay_us"] = ev_ld
             else:
                 merged_collectives.append(cur)
-                cur = {"start_ns": s, "end_ns": e, "name": str(ev["name"]), "source": str(ev["source"])}
+                cur = {
+                    "start_ns": s,
+                    "end_ns": e,
+                    "name": str(ev["name"]),
+                    "source": str(ev["source"]),
+                    "launch_delay_us": ev_ld,
+                }
         merged_collectives.append(cur)
+
+    # Inter-collective idle gap & post-gap wakeup tail metrics
+    inter_coll_gaps_ns: list[int] = []
+    post_gap_launch_delays_us: list[float] = []
+    post_gap_durs_us: list[float] = []
+    all_coll_durs_us = [(int(c["end_ns"]) - int(c["start_ns"])) / 1000.0 for c in merged_collectives]
+    for idx in range(1, len(merged_collectives)):
+        gap_ns = int(merged_collectives[idx]["start_ns"]) - int(merged_collectives[idx - 1]["end_ns"])
+        if gap_ns > 0:
+            inter_coll_gaps_ns.append(gap_ns)
+        if gap_ns > PROXY_WAKEUP_GAP_THRESHOLD_NS:
+            post_ld = merged_collectives[idx].get("launch_delay_us")
+            if post_ld is not None:
+                post_gap_launch_delays_us.append(float(post_ld))
+            post_gap_durs_us.append((int(merged_collectives[idx]["end_ns"]) - int(merged_collectives[idx]["start_ns"])) / 1000.0)
+    gaps_over_20ms_count = sum(1 for g in inter_coll_gaps_ns if g > PROXY_WAKEUP_GAP_THRESHOLD_NS)
+    max_inter_coll_gap_ms = round(max(inter_coll_gaps_ns) / 1e6, 3) if inter_coll_gaps_ns else None
+    median_coll_dur_us = float(statistics.median(all_coll_durs_us)) if all_coll_durs_us else None
+    max_post_gap_dur_us = round(max(post_gap_durs_us), 3) if post_gap_durs_us else None
+    max_post_gap_launch_delay_us = round(max(post_gap_launch_delays_us), 3) if post_gap_launch_delays_us else None
 
     return {
         "rank": rank_id,
@@ -1721,8 +1819,15 @@ def _compute_rank_local_metrics(trace: Mapping[str, Any]) -> dict[str, Any]:
         "host_sync_exposed_pct": host_sync_exposed_pct,
         "max_launch_delay_us": round(max(launch_delays_ns) / 1000.0, 3) if launch_delays_ns else None,
         "collective_count": len(merged_collectives),
+        "tiny_collective_count": tiny_collective_count,
+        "tiny_collective_bytes_known_count": tiny_collective_bytes_known_count,
+        "max_inter_collective_gap_ms": max_inter_coll_gap_ms,
+        "gaps_over_20ms_count": gaps_over_20ms_count,
+        "max_post_gap_launch_delay_us": max_post_gap_launch_delay_us,
         "per_context": per_context_stats,
         "_collectives": merged_collectives,
+        "_median_collective_dur_us": median_coll_dur_us,
+        "_max_post_gap_dur_us": max_post_gap_dur_us,
         "_compute_intervals": [(int(e["start_ns"]), int(e["end_ns"])) for e in compute_events],
         "_sync_intervals": sync_intervals,
         "_unavailable_fields": unavailable_local,
@@ -1921,6 +2026,77 @@ def _attribute_cross_rank_collectives(
     }
 
 
+def _detect_comm_opt_diagnostics(rank_metrics: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
+    """Detect universal multi-rank `comm_opt` signals: tiny-collective fusion & proxy wakeup gaps."""
+    diagnostics: list[dict[str, Any]] = []
+    if not rank_metrics:
+        return diagnostics
+
+    max_tiny = max((int(rm.get("tiny_collective_count") or 0) for rm in rank_metrics), default=0)
+    max_tiny_bytes_known = max((int(rm.get("tiny_collective_bytes_known_count") or 0) for rm in rank_metrics), default=0)
+    max_total = max((int(rm.get("collective_count") or 0) for rm in rank_metrics), default=0)
+    if max_tiny_bytes_known >= 3 or (max_total >= 12 and max_tiny >= 6):
+        diagnostics.append({
+            "code": "TINY_COLLECTIVE_FUSION_OPPORTUNITY",
+            "category": "comm_opt",
+            "severity": "WARN",
+            "evidence": {
+                "max_per_step_tiny_collectives": max_tiny,
+                "max_per_step_tiny_le_4kib_known": max_tiny_bytes_known,
+                "max_per_step_collectives": max_total,
+                "tiny_threshold_bytes": TINY_COLLECTIVE_MAX_BYTES,
+            },
+            "message": (
+                f"Detected {max_tiny} tiny collectives/step (<= 4 KiB / micro-collectives out of {max_total}/step). "
+                "Consider fusing adjacent verification, sampling, or metadata collectives into a single collective "
+                "to eliminate redundant per-step network roundtrips."
+            ),
+        })
+
+    gaps_cnt = sum(int(rm.get("gaps_over_20ms_count") or 0) for rm in rank_metrics)
+    gap_vals = [float(rm["max_inter_collective_gap_ms"]) for rm in rank_metrics if rm.get("max_inter_collective_gap_ms") is not None]
+    max_gap_ms = max(gap_vals) if gap_vals else None
+    post_ld_vals = [float(rm["max_post_gap_launch_delay_us"]) for rm in rank_metrics if rm.get("max_post_gap_launch_delay_us") is not None]
+    max_post_ld_us = max(post_ld_vals) if post_ld_vals else None
+    all_ld_vals = [float(rm["max_launch_delay_us"]) for rm in rank_metrics if rm.get("max_launch_delay_us") is not None]
+    max_ld_us = max(all_ld_vals) if all_ld_vals else None
+
+    dur_spike = False
+    post_dur_tail_us: float | None = None
+    for rm in rank_metrics:
+        med_d = rm.get("_median_collective_dur_us")
+        post_d = rm.get("_max_post_gap_dur_us")
+        if med_d is not None and post_d is not None and post_d >= max(2.0 * float(med_d), float(med_d) + 100.0):
+            dur_spike = True
+            post_dur_tail_us = max(post_dur_tail_us or 0.0, float(post_d))
+
+    elevated_wake = (
+        (max_post_ld_us is not None and max_post_ld_us >= PROXY_WAKEUP_TAIL_LATENCY_US)
+        or (max_ld_us is not None and max_ld_us >= PROXY_WAKEUP_TAIL_LATENCY_US)
+        or dur_spike
+    )
+    if gaps_cnt > 0 and elevated_wake:
+        diagnostics.append({
+            "code": "PROXY_WAKEUP_GAP_SUSPECTED",
+            "category": "comm_opt",
+            "severity": "WARN",
+            "evidence": {
+                "max_inter_collective_gap_ms": max_gap_ms,
+                "gaps_over_20ms_count": gaps_cnt,
+                "max_launch_delay_us": max_ld_us,
+                "max_post_gap_launch_delay_us": max_post_ld_us,
+                "post_gap_duration_tail_us": round(post_dur_tail_us, 3) if post_dur_tail_us is not None else None,
+            },
+            "message": (
+                f"Detected inter-collective idle gap(s) > 20 ms (max={max_gap_ms:.2f} ms, count={gaps_cnt}) paired "
+                "with elevated launch/host-wake tail latency. Tune RDMA/collective proxy spin-hold window (20-200 ms) "
+                "to avoid premature mid-burst futex parking, and consider selective poll-busy mode during long prefill "
+                "compute phases vs futex park during true idle."
+            ),
+        })
+    return diagnostics
+
+
 # --------------------------------------------------------------------------- Transform Hints & Main Entrypoint
 
 def _build_comm_transform_hints(
@@ -1929,41 +2105,49 @@ def _build_comm_transform_hints(
     straggler_rank: str | None = None,
     straggler_cause: str | None = None,
     fabric_degraded_reasons: Sequence[str] = (),
+    comm_diagnostics: Sequence[Mapping[str, Any]] = (),
 ) -> list[str]:
     if comm_regime == "ROCE_FABRIC_DEGRADED":
         detail = f" ({'; '.join(fabric_degraded_reasons[:2])})" if fabric_degraded_reasons else ""
-        return [
+        hints = [
             f"Fix degraded RoCEv2/RDMA fabric before kernel tuning{detail}: verify HCA ACTIVE rate, GID index, PFC/ECN policy, and eliminate TCP socket fallback.",
             "Re-run `cuda-xray fabric-info --require-roce` and `cuda-xray comm-bench` to verify clean RDMA line-rate efficiency.",
         ]
-    if comm_regime == "STRAGGLER_BOUND":
+    elif comm_regime == "STRAGGLER_BOUND":
         rk = straggler_rank or "late rank"
         if straggler_cause == "host_launch_delay":
-            return [
+            hints = [
                 f"Eliminate host launch/enqueue stall on late producer `{rk}` (NOT waiting victim ranks): capture steady-state loops in CUDA Graphs and remove host syncs/CPU stalls before collective launch.",
                 "Audit CPU thread pinning, GIL/Python dispatch overhead, and NUMA affinity on the straggler host.",
             ]
-        return [
-            f"Balance compute/data shard load on late producer `{rk}` (ranks waiting longest in NCCL are victims, not the straggler).",
-            "Profile the late producer rank's pre-collective kernels for dynamic shape skew, thermal/clock throttling, or uneven token/batch partitioning.",
-        ]
-    if comm_regime == "COMM_BOUND":
-        return [
+        else:
+            hints = [
+                f"Balance compute/data shard load on late producer `{rk}` (ranks waiting longest in NCCL are victims, not the straggler).",
+                "Profile the late producer rank's pre-collective kernels for dynamic shape skew, thermal/clock throttling, or uneven token/batch partitioning.",
+            ]
+    elif comm_regime == "COMM_BOUND":
+        hints = [
             "Overlap collectives with independent compute on a dedicated high-priority CUDA stream or chunk/pipeline GEMM + AllReduce/ReduceScatter.",
             "Reduce collective byte volume (FP8/NVFP4 quantization, gradient/activation compression) or fuse small collectives into bucketed transfers.",
         ]
-    if comm_regime == "HOST_SYNC_BOUND":
-        return [
+    elif comm_regime == "HOST_SYNC_BOUND":
+        hints = [
             "Remove exposed `cudaStreamSynchronize`/`cudaDeviceSynchronize` calls from the hot step loop and replace with async CUDA events or CUDA Graphs.",
             "Reduce host-to-GPU launch gaps by batching micro-launches and avoiding synchronous CPU RDMA polling stalls.",
         ]
-    if comm_regime == "UNVERIFIED":
-        return [
+    elif comm_regime == "UNVERIFIED":
+        hints = [
             "Cross-rank clock synchronization is unverified or exceeded tolerance: collect a valid `cuda-xray-clock-sync/1` PTP/chrony receipt or matched barrier NVTX markers before making multi-rank regime decisions.",
         ]
-    return [
-        "Communication is well-hidden or negligible; proceed with single-GPU NCU SOL and roofline optimization (`cuda-xray dossier`).",
-    ]
+    else:
+        hints = [
+            "Communication is well-hidden or negligible; proceed with single-GPU NCU SOL and roofline optimization (`cuda-xray dossier`).",
+        ]
+    for diag in comm_diagnostics:
+        msg = str(diag.get("message") or "").strip()
+        if msg and msg not in hints:
+            hints.append(msg)
+    return hints
 
 
 def _normalize_rank_traces_input(rank_traces: Mapping[str | int, Any] | Sequence[Any]) -> tuple[list[tuple[str, Any]], str | None]:
@@ -2045,6 +2229,7 @@ def analyze_comm(
             },
             "comm_regime": "UNVERIFIED",
             "fabric_degraded_reasons": [],
+            "comm_diagnostics": [],
             "per_rank": [],
             "device_uuids": [],
             "transform_hints": [],
@@ -2111,6 +2296,7 @@ def analyze_comm(
             },
             "comm_regime": "UNVERIFIED",
             "fabric_degraded_reasons": [],
+            "comm_diagnostics": [],
             "per_rank": [],
             "device_uuids": [],
             "transform_hints": [],
@@ -2285,6 +2471,7 @@ def analyze_comm(
         exit_code = 0
 
     all_device_uuids = sorted({u for rm in rank_metrics for u in (rm.get("device_uuids") or [])})
+    comm_diagnostics = _detect_comm_opt_diagnostics(rank_metrics)
     clean_per_rank = [
         {k: v for k, v in rm.items() if not k.startswith("_")}
         for rm in rank_metrics
@@ -2323,6 +2510,7 @@ def analyze_comm(
         },
         "comm_regime": comm_regime,
         "fabric_degraded_reasons": fabric_degraded_reasons,
+        "comm_diagnostics": comm_diagnostics,
         "per_rank": clean_per_rank,
         "device_uuids": all_device_uuids,
         "transform_hints": _build_comm_transform_hints(
@@ -2330,6 +2518,7 @@ def analyze_comm(
             straggler_rank=straggler_rank,
             straggler_cause=straggler_cause,
             fabric_degraded_reasons=fabric_degraded_reasons,
+            comm_diagnostics=comm_diagnostics,
         ),
         "unavailable_fields": sorted(set(unavailable_fields)),
         "errors": errors,

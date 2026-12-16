@@ -2,13 +2,19 @@
 from __future__ import annotations
 
 import json
+import math
+import os
+import platform
 import re
 import subprocess
 from pathlib import Path
+from typing import Any, Callable, Mapping, Sequence
 
 from .chip_profiles import ARCH_SPECS, normalize_arch, resolve_chip_profile
 
 ARCH_CHECK_SCHEMA = "cuda-xray-arch-check/1"
+HOST_UMA_DIAGNOSTICS_SCHEMA = "cuda-xray-host-uma-diagnostics/1"
+STA_UNSYNC_BIT = 0x0040
 
 
 def normalize_host_isa(raw: str | None) -> str | None:
@@ -309,11 +315,363 @@ def _payload(value):
     return value
 
 
+def _default_read_sys_file(path: str) -> str | None:
+    try:
+        return Path(path).read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return None
+
+
+def _default_list_sys_dir(path: str) -> list[str] | None:
+    try:
+        p = Path(path)
+        if not p.is_dir():
+            return None
+        return sorted(entry.name for entry in p.iterdir())
+    except OSError:
+        return None
+
+
+def _parse_cpu_list_spec(raw: str) -> list[int]:
+    cpus: set[int] = set()
+    for part in str(raw or "").strip().split(","):
+        tok = part.strip()
+        if not tok:
+            continue
+        if "-" in tok:
+            bounds = tok.split("-", 1)
+            if bounds[0].strip().isdigit() and bounds[1].strip().isdigit():
+                lo, hi = int(bounds[0].strip()), int(bounds[1].strip())
+                if 0 <= lo <= hi <= 4096:
+                    cpus.update(range(lo, hi + 1))
+        elif tok.isdigit():
+            cpus.add(int(tok))
+    return sorted(cpus)
+
+
+def _parse_cache_size_kib(raw: str | None) -> int | None:
+    s = str(raw or "").strip().upper()
+    if not s:
+        return None
+    m = re.fullmatch(r"(\d+)\s*([KMG])?B?", s)
+    if not m:
+        return None
+    val = int(m.group(1))
+    unit = m.group(2) or ""
+    if unit == "M":
+        return val * 1024
+    if unit == "G":
+        return val * 1024 * 1024
+    if unit == "K":
+        return val
+    return max(0, val // 1024)
+
+
+def _is_zero_throttle_reason(raw: Any) -> bool:
+    if raw is None or isinstance(raw, bool):
+        return False
+    if isinstance(raw, int):
+        return raw == 0
+    s = str(raw).strip().lower()
+    if not s or s in ("n/a", "[n/a]", "unknown", "[not supported]", "not supported"):
+        return False
+    if s in ("none", "not active", "0"):
+        return True
+    if re.fullmatch(r"0x0+", s):
+        return True
+    return False
+
+
+def inspect_host_uma_diagnostics(
+    *,
+    read_file_fn: Callable[[str], str | None] | None = None,
+    list_dir_fn: Callable[[str], list[str] | None] | None = None,
+    run_fn: Callable[[Sequence[str]], Any] | None = None,
+    page_size_fn: Callable[[], int | None] | None = None,
+    env: Mapping[str, str] | None = None,
+    host_isa: str | None = None,
+    gpu_clock_samples: Sequence[Mapping[str, Any]] | None = None,
+    adjtimex_status: int | None = None,
+    probe_nvidia_smi: bool = False,
+) -> dict[str, Any]:
+    """Read-only, injectable host CPU/L3, 64 KiB UVM/buddyinfo, clock-latch, and RTC-sync diagnostics.
+
+    Gracefully records missing sysfs/procfs paths in ``unavailable_fields`` without failing closed.
+    """
+    reader = read_file_fn or _default_read_sys_file
+    lister = list_dir_fn or _default_list_sys_dir
+    env_map = env if env is not None else os.environ
+    eff_isa = normalize_host_isa(host_isa if host_isa is not None else platform.machine())
+
+    findings: list[dict[str, Any]] = []
+    unavailable_fields: list[str] = []
+
+    # 1. Heterogeneous CPU capacity & shared L3 cluster topology
+    cpu_base = "/sys/devices/system/cpu"
+    cpu_entries = lister(cpu_base)
+    cpu_capacities: dict[int, int] = {}
+    l3_cluster_map: dict[tuple[int, ...], int | None] = {}
+    if cpu_entries:
+        cpu_ids: list[int] = []
+        for name in cpu_entries:
+            m_cpu = re.fullmatch(r"cpu(\d+)", str(name))
+            if m_cpu:
+                cpu_ids.append(int(m_cpu.group(1)))
+        for cid in sorted(cpu_ids):
+            cap_raw = reader(f"{cpu_base}/cpu{cid}/cpu_capacity")
+            if cap_raw is not None and cap_raw.strip().isdigit():
+                cpu_capacities[cid] = int(cap_raw.strip())
+            shared_raw = reader(f"{cpu_base}/cpu{cid}/cache/index3/shared_cpu_list")
+            if shared_raw is not None and shared_raw.strip():
+                members = tuple(_parse_cpu_list_spec(shared_raw))
+                if members:
+                    size_kib = _parse_cache_size_kib(reader(f"{cpu_base}/cpu{cid}/cache/index3/size"))
+                    if members not in l3_cluster_map or (l3_cluster_map[members] is None and size_kib is not None):
+                        l3_cluster_map[members] = size_kib
+    else:
+        unavailable_fields.append("cpu_topology.sysfs_cpu")
+
+    if not cpu_capacities:
+        unavailable_fields.append("cpu_topology.cpu_capacity")
+    if not l3_cluster_map:
+        unavailable_fields.append("cpu_topology.l3_clusters")
+
+    l3_clusters: list[dict[str, Any]] = []
+    for members, size_kib in sorted(l3_cluster_map.items()):
+        caps = [cpu_capacities[c] for c in members if c in cpu_capacities]
+        l3_clusters.append({
+            "cpus": list(members),
+            "l3_size_kib": size_kib,
+            "l3_size_mib": round(size_kib / 1024.0, 2) if size_kib is not None else None,
+            "min_capacity": min(caps) if caps else None,
+            "max_capacity": max(caps) if caps else None,
+        })
+
+    heterogeneous_capacity = len(set(cpu_capacities.values())) > 1
+    distinct_l3_sizes = {c["l3_size_kib"] for c in l3_clusters if c["l3_size_kib"] is not None}
+    asymmetric_l3 = len(distinct_l3_sizes) > 1
+    if heterogeneous_capacity or asymmetric_l3:
+        sev = "WARN" if asymmetric_l3 else "INFO"
+        findings.append(_finding(
+            "HETEROGENEOUS_CPU_L3_TOPOLOGY",
+            (
+                f"Detected heterogeneous CPU/L3 topology (distinct_capacities={sorted(set(cpu_capacities.values()))}, "
+                f"l3_clusters={len(l3_clusters)}, asymmetric_l3={asymmetric_l3}). Pin latency-sensitive workers, IPC, "
+                "and RDMA proxies within the larger shared L3 cluster and isolate background/progress threads to avoid asymmetric L3 starvation."
+            ),
+            sev,
+        ))
+
+    # 2. Linux 64 KiB page size, UVM leaf packing, /proc/buddyinfo Order-13 free share, expandable_segments
+    page_size: int | None = None
+    if page_size_fn is not None:
+        page_size = page_size_fn()
+    else:
+        try:
+            page_size = int(os.sysconf("SC_PAGE_SIZE"))
+        except (AttributeError, OSError, ValueError):
+            page_size = None
+    if page_size is None:
+        unavailable_fields.append("uma_memory.page_size_bytes")
+
+    uvm_leaf_raw = reader("/sys/module/nvidia_uvm/parameters/uvm_pack_sysmem_leaf_tables")
+    uvm_pack_leaf: bool | None = None
+    if uvm_leaf_raw is not None:
+        s_uvm = uvm_leaf_raw.strip().lower()
+        if s_uvm in ("y", "1", "true", "yes"):
+            uvm_pack_leaf = True
+        elif s_uvm in ("n", "0", "false", "no"):
+            uvm_pack_leaf = False
+    if uvm_pack_leaf is None:
+        unavailable_fields.append("uma_memory.uvm_pack_sysmem_leaf_tables")
+
+    buddy_raw = reader("/proc/buddyinfo")
+    order_totals: list[int] = []
+    order13_blocks: int | None = None
+    order13_free_share_pct: float | None = None
+    if buddy_raw is not None:
+        for line in buddy_raw.splitlines():
+            m_b = re.match(r"^\s*Node\s+\d+,\s+zone\s+\S+\s+(.*)$", line)
+            if not m_b:
+                continue
+            nums = [int(tok) for tok in m_b.group(1).split() if tok.isdigit()]
+            if not nums:
+                continue
+            if len(nums) > len(order_totals):
+                order_totals.extend([0] * (len(nums) - len(order_totals)))
+            for idx, cnt in enumerate(nums):
+                order_totals[idx] += cnt
+        if order_totals and page_size and page_size > 0:
+            total_buddy_bytes = sum(cnt * (page_size << order) for order, cnt in enumerate(order_totals))
+            if len(order_totals) > 13:
+                order13_blocks = order_totals[13]
+                if total_buddy_bytes > 0:
+                    o13_bytes = order13_blocks * (page_size << 13)
+                    order13_free_share_pct = round(100.0 * o13_bytes / float(total_buddy_bytes), 2)
+    else:
+        unavailable_fields.append("uma_memory.buddyinfo")
+
+    if page_size == 65536 and order13_free_share_pct is not None and order13_free_share_pct < 50.0:
+        findings.append(_finding(
+            "O13_FRAGMENTATION_WARNING",
+            (
+                f"64 KiB page host reports only {order13_free_share_pct:.2f}% of buddyinfo free memory in "
+                f"Order-13 (512 MiB) contiguous blocks ({order13_blocks} blocks; threshold >= 50%). "
+                "Memory fragmentation can degrade unified-memory DRAM bandwidth (~7-9%); reboot or reclaim before timing."
+            ),
+            "WARN",
+        ))
+
+    alloc_conf = str(env_map.get("PYTORCH_CUDA_ALLOC_CONF") or env_map.get("PYTORCH_ALLOC_CONF") or "").strip()
+    expandable_segments_on = bool(re.search(r"\bexpandable_segments\s*:\s*true\b", alloc_conf, re.IGNORECASE))
+    if uvm_pack_leaf is True and expandable_segments_on:
+        findings.append(_finding(
+            "UVM_LEAF_PACKING_EXPANDABLE_SEGMENTS_WARNING",
+            (
+                "Detected `expandable_segments:True` alongside `uvm_pack_sysmem_leaf_tables=Y` on a 64 KiB UVM host. "
+                "VMM expandable segments can conflict with 64 KiB leaf-table packing and contiguous weight arenas; "
+                "prefer native `cudaMalloc` when UVM leaf-table packing is enabled."
+            ),
+            "WARN",
+        ))
+
+    # 3. Thermal / EC SM clock-latch check (SM clock < 1,000 MHz at P0 with zero reported throttle reason)
+    parsed_clock_samples: list[dict[str, Any]] = []
+    if gpu_clock_samples is not None:
+        for idx_s, item in enumerate(gpu_clock_samples):
+            if not isinstance(item, Mapping):
+                continue
+            sm_raw = item.get("sm_clock_mhz", item.get("clock_sm_mhz"))
+            sm_val = float(sm_raw) if isinstance(sm_raw, (int, float)) and not isinstance(sm_raw, bool) and math.isfinite(float(sm_raw)) else None
+            parsed_clock_samples.append({
+                "index": item.get("index", idx_s),
+                "name": item.get("name"),
+                "pstate": str(item.get("pstate") or "").strip().upper() or None,
+                "sm_clock_mhz": sm_val,
+                "throttle_reasons": item.get("throttle_reasons", item.get("clocks_event_reasons")),
+            })
+    elif probe_nvidia_smi or run_fn is not None:
+        cmd = [
+            "nvidia-smi",
+            "--query-gpu=index,name,pstate,clocks.current.sm,clocks_event_reasons.active",
+            "--format=csv,noheader,nounits",
+        ]
+        try:
+            res = run_fn(cmd) if run_fn is not None else subprocess.run(cmd, capture_output=True, text=True, timeout=10, check=False)
+            if isinstance(res, tuple):
+                rc_smi, out_smi = int(res[0]), str(res[1] or "")
+            else:
+                rc_smi, out_smi = int(getattr(res, "returncode", 1)), str(getattr(res, "stdout", "") or "")
+            if rc_smi == 0 and out_smi.strip():
+                for line in out_smi.splitlines():
+                    parts = [p.strip() for p in line.split(",")]
+                    if len(parts) < 5:
+                        continue
+                    try:
+                        sm_mhz = float(parts[3])
+                    except ValueError:
+                        sm_mhz = None
+                    parsed_clock_samples.append({
+                        "index": int(parts[0]) if parts[0].isdigit() else parts[0],
+                        "name": parts[1] or None,
+                        "pstate": parts[2].upper() or None,
+                        "sm_clock_mhz": sm_mhz,
+                        "throttle_reasons": parts[4],
+                    })
+            else:
+                unavailable_fields.append("clock_latch.nvidia_smi")
+        except (OSError, subprocess.SubprocessError):
+            unavailable_fields.append("clock_latch.nvidia_smi")
+    else:
+        unavailable_fields.append("clock_latch.gpu_clock_samples")
+
+    clock_latch_suspected = False
+    for sample in parsed_clock_samples:
+        pstate = sample.get("pstate")
+        sm_mhz = sample.get("sm_clock_mhz")
+        t_reason = sample.get("throttle_reasons")
+        if pstate == "P0" and sm_mhz is not None and 0.0 < sm_mhz < 1000.0 and _is_zero_throttle_reason(t_reason):
+            clock_latch_suspected = True
+            findings.append(_finding(
+                "SM_CLOCK_LATCH_SUSPECTED",
+                (
+                    f"GPU {sample.get('index')} reports SM clock {sm_mhz:g} MHz (< 1,000 MHz) while at P0 with "
+                    f"zero reported throttle reason ({t_reason!r}). Suspect firmware/EC power-limit clock latch; "
+                    "verify power limit and SoC EC health (on affected ARM SoCs, full AC power removal may be required)."
+                ),
+                "WARN",
+            ))
+
+    # 4. Optional read-only STA_UNSYNC / RTC-sync check (EC mailbox contention risk on ARM SoCs)
+    sta_unsync: bool | None = None
+    chrony_rtcsync_enabled: bool | None = None
+    if adjtimex_status is not None and isinstance(adjtimex_status, int) and not isinstance(adjtimex_status, bool):
+        sta_unsync = bool(adjtimex_status & STA_UNSYNC_BIT)
+    else:
+        unavailable_fields.append("rtc_sync.adjtimex_status")
+
+    for chrony_path in ("/etc/chrony/chrony.conf", "/etc/chrony.conf"):
+        c_raw = reader(chrony_path)
+        if c_raw is not None:
+            has_rtcsync = any(
+                re.match(r"^\s*rtcsync\b", ln)
+                for ln in c_raw.splitlines()
+            )
+            chrony_rtcsync_enabled = has_rtcsync
+            break
+    if chrony_rtcsync_enabled is None:
+        unavailable_fields.append("rtc_sync.chrony_conf")
+
+    rtc_sync_risk = (sta_unsync is False) or (chrony_rtcsync_enabled is True)
+    if rtc_sync_risk:
+        findings.append(_finding(
+            "RTC_SYSTOHC_EC_MAILBOX_RISK",
+            (
+                f"Kernel RTC sync appears active (sta_unsync={sta_unsync}, chrony_rtcsync={chrony_rtcsync_enabled}, "
+                f"host_isa={eff_isa}). Periodic kernel RTC writes (CONFIG_RTC_SYSTOHC / rtcsync) can contend with "
+                "ARM SoC EC thermal/power mailboxes and induce silent clock latches; disable `rtcsync` so `STA_UNSYNC` stays set."
+            ),
+            "WARN",
+        ))
+
+    return {
+        "schema": HOST_UMA_DIAGNOSTICS_SCHEMA,
+        "ok": True,
+        "host_isa": eff_isa,
+        "cpu_topology": {
+            "cpu_count_with_capacity": len(cpu_capacities),
+            "heterogeneous_capacity": heterogeneous_capacity,
+            "asymmetric_l3_clusters": asymmetric_l3,
+            "l3_clusters": l3_clusters,
+        },
+        "uma_memory": {
+            "page_size_bytes": page_size,
+            "is_64k_page_kernel": (page_size == 65536) if page_size is not None else None,
+            "uvm_pack_sysmem_leaf_tables": uvm_pack_leaf,
+            "order13_free_blocks": order13_blocks,
+            "order13_free_share_pct": order13_free_share_pct,
+            "expandable_segments_enabled": expandable_segments_on,
+        },
+        "clock_latch": {
+            "samples": parsed_clock_samples,
+            "sm_clock_latch_suspected": clock_latch_suspected,
+        },
+        "rtc_sync": {
+            "sta_unsync": sta_unsync,
+            "chrony_rtcsync_enabled": chrony_rtcsync_enabled,
+            "rtc_systohc_ec_mailbox_risk": rtc_sync_risk,
+        },
+        "findings": findings,
+        "unavailable_fields": sorted(set(unavailable_fields)),
+    }
+
+
 def check_arch_portability(*, input_path=None, entry=None, analyze_json=None, receipt_json=None,
                            source_chip=None, source_arch=None, source_host_isa=None,
                            target_chip=None, target_arch=None, target_host_isa=None,
                            target_device_uuid=None, grid_ctas=None, resident_ctas_per_sm=None,
-                           dynamic_smem_bytes=None, mem_pressure=None, run_fn=None) -> dict:
+                           dynamic_smem_bytes=None, mem_pressure=None, host_diagnostics=None,
+                           run_fn=None) -> dict:
     analysis = _payload(analyze_json) if analyze_json is not None else {}
     source_arch = source_arch or analysis.get("arch")
     src = _hardware(source_chip or source_arch)
@@ -375,13 +733,23 @@ def check_arch_portability(*, input_path=None, entry=None, analyze_json=None, re
         error = memory_pressure_error(mem_pressure)
         if error:
             findings.append(_finding("UNIFIED_MEMORY_PRESSURE", error))
+    host_diag_report = None
+    if host_diagnostics is True:
+        host_diag_report = inspect_host_uma_diagnostics(host_isa=tgt["host_isa"])
+    elif isinstance(host_diagnostics, dict):
+        host_diag_report = host_diagnostics
+    if host_diag_report is not None:
+        findings.extend(host_diag_report.get("findings") or [])
     errors = [f["message"] for f in findings if f["severity"] == "ERROR"]
     unavailable = [f"{name}.{key}" for name, obj in (("source", src), ("target", tgt),
                    ("shifts", shifts), ("shifts.wave_quantization", shifts["wave_quantization"]))
                    for key, value in obj.items() if value is None]
     changed = any(src[k] != tgt[k] for k in src) or target_device_uuid is not None
-    return dict(schema=ARCH_CHECK_SCHEMA, ok=not errors, portable=not errors,
-                exit_code=2 if errors else 0, runtime_verified=False,
-                requires_target_reverification=bool(errors or changed or input_path or analysis),
-                source=src, target=tgt, images=images, shifts=shifts, findings=findings,
-                unavailable_fields=unavailable, errors=errors)
+    out = dict(schema=ARCH_CHECK_SCHEMA, ok=not errors, portable=not errors,
+               exit_code=2 if errors else 0, runtime_verified=False,
+               requires_target_reverification=bool(errors or changed or input_path or analysis),
+               source=src, target=tgt, images=images, shifts=shifts, findings=findings,
+               unavailable_fields=unavailable, errors=errors)
+    if host_diag_report is not None:
+        out["host_diagnostics"] = host_diag_report
+    return out

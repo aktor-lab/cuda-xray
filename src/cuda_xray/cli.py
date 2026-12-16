@@ -371,6 +371,7 @@ def _cmd_analyze(args: argparse.Namespace) -> int:
     res = analyze_file(
         args.input,
         arch=args.arch,
+        chip=args.chip,
         block_threads=args.block_threads,
         dynamic_smem_bytes=args.dynamic_smem,
         kernel_filter=args.kernel,
@@ -413,6 +414,7 @@ def _cmd_profile(args: argparse.Namespace) -> int:
         launch_skip=args.launch_skip,
         launch_count=args.launch_count,
         chip=args.chip,
+        arch=args.arch,
         ideal_bytes=args.ideal_bytes,
         top_n=args.top_n,
         ncu_path=args.ncu,
@@ -722,6 +724,14 @@ def _cmd_worker_status(args: argparse.Namespace) -> int:
     }
     if args.strict_inventory:
         kwargs["strict_inventory"] = True
+    if args.allow_gui_procs:
+        kwargs["allow_gui_procs"] = True
+    if args.gui_max_vram_mib is not None:
+        kwargs["gui_max_vram_mib"] = args.gui_max_vram_mib
+    if args.ignore_process_pattern:
+        kwargs["ignore_process_patterns"] = args.ignore_process_pattern
+    if args.host_diagnostics:
+        kwargs["include_host_diagnostics"] = True
     if args.reservation_cmd is not None:
         try:
             kwargs["reservation_check_cmd"] = json.loads(args.reservation_cmd)
@@ -1134,6 +1144,7 @@ def _cmd_arch_check(args: argparse.Namespace) -> int:
         resident_ctas_per_sm=args.resident_ctas_per_sm,
         dynamic_smem_bytes=args.dynamic_smem_bytes,
         mem_pressure=mem_pressure,
+        host_diagnostics=True if args.host_diagnostics else None,
     )
     if args.out:
         Path(args.out).parent.mkdir(parents=True, exist_ok=True)
@@ -1173,6 +1184,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_ws.add_argument("--lock-path", default=None, help="Optional GPU lockfile path")
     p_ws.add_argument("--max-util-pct", type=float, default=15.0, help="Maximum idle GPU utilization threshold in percent (default: 15.0)")
     p_ws.add_argument("--strict-inventory", action="store_true", help="Fail closed if GPU/process inventory rows are missing or malformed")
+    p_ws.add_argument("--allow-gui-procs", action="store_true", help="Opt-in workstation mode: admit well-known desktop compositor/browser GUI processes below --gui-max-vram-mib (recorded in ignored_gui_procs)")
+    p_ws.add_argument("--gui-max-vram-mib", type=float, default=None, help="Maximum VRAM (MiB) for GUI processes admitted by --allow-gui-procs (default: 1024.0)")
+    p_ws.add_argument("--ignore-process-pattern", action="append", default=[], help="Repeatable validated substring pattern for workstation helper processes to admit (recorded in ignored_gui_procs)")
+    p_ws.add_argument("--host-diagnostics", action="store_true", help="Include read-only host CPU/L3, 64 KiB UVM/buddyinfo, clock-latch, and RTC-sync diagnostics")
     p_ws.add_argument("--reservation-cmd", default=None, help="JSON argv array string for external GPU reservation check hook")
     p_ws.add_argument("--reservation-timeout-s", type=float, default=None, help="Timeout in seconds for external reservation hook (default: 10.0)")
     p_ws.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON output (default)")
@@ -1205,6 +1220,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_an = sub.add_parser("analyze", help="Offline compiler/SASS/PTX analysis for .cu, .ptx, or .cubin")
     p_an.add_argument("input", help="Path to .cu, .ptx, or .cubin file")
     p_an.add_argument("--arch", default="sm_120", choices=TARGET_ARCHS)
+    p_an.add_argument("--chip", default=None, help="Optional curated GPU SKU for L2/memory-model heuristics")
     p_an.add_argument("--block-threads", type=int, default=256)
     p_an.add_argument("--dynamic-smem", type=int, default=0)
     p_an.add_argument("--kernel", default=None, help="Regex filter for kernel names")
@@ -1234,6 +1250,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_pr.add_argument("--launch-skip", type=int, default=0, help="Number of Nsight Compute launches to skip (default: 0)")
     p_pr.add_argument("--launch-count", type=int, default=10, help="Max Nsight Compute launches to profile (default: 10; 0 = unbounded)")
     p_pr.add_argument("--chip", default=None)
+    p_pr.add_argument("--arch", default=None, choices=TARGET_ARCHS, help="Optional target SM architecture (selects unified sysmem NCU counters on sm_121/sm_121a)")
     p_pr.add_argument("--ideal-bytes", type=float, default=None)
     p_pr.add_argument("--top-n", type=int, default=10)
     p_pr.add_argument("--ncu", default=None)
@@ -1536,6 +1553,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_arch.add_argument("--resident-ctas-per-sm", type=int, default=None, help="Resident CTAs per SM for wave quantization modeling")
     p_arch.add_argument("--dynamic-smem-bytes", type=int, default=None, help="Dynamic shared memory bytes per CTA for launch feasibility check")
     p_arch.add_argument("--mem-pressure-json", default=None, help="Optional host memory/cgroup pressure JSON snapshot (e.g. GB10 unified memory)")
+    p_arch.add_argument("--host-diagnostics", action="store_true", help="Include read-only host CPU/L3, 64 KiB UVM/buddyinfo, clock-latch, and RTC-sync diagnostics")
     p_arch.add_argument("--out", default=None, help="Write full JSON report to file and print concise summary to stdout")
     p_arch.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON output (default)")
     p_arch.set_defaults(func=_cmd_arch_check)

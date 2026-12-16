@@ -1,4 +1,4 @@
-# CUDA X-Ray Distributed RoCEv2 / RDMA / NCCL & Fleet Reference (v0.3.0)
+# CUDA X-Ray Distributed RoCEv2 / RDMA / NCCL & Fleet Reference (v0.3.1)
 
 Fail-closed fabric preflight, communication roofline benchmarking, multi-rank overlap & straggler attribution, and multi-host SSH fleet orchestration. All probes and parsers are pure Python stdlib and offline-testable.
 
@@ -24,6 +24,26 @@ Inspect local RDMA HCAs, active RoCEv2 Ethernet links, GID v2 entries, PFC/ECN c
 - `--policy-mode auto|lossless_pfc|lossy_ecn`: Validate lossless PFC vs. explicitly approved lossy ECN congestion control.
 
 **Health verdicts (`fabric_health`):** `HEALTHY` (exit `0`), `DEGRADED` or `UNAVAILABLE` (exit `2`).
+
+### Universal RoCEv2, Dual-Path & NCCL Preflight Checks (v0.3.1)
+
+`fabric-info` and `analyze-comm` also run read-only, injectable host and collective preflight checks (gracefully skipping unavailable procfs/sysctl paths in containers):
+
+- **Bursty incast error counters:** `_ERROR_COUNTER_NAMES` tracks `roce_adp_retrans` and `rx_out_of_buffer` alongside `out_of_sequence` and `packet_seq_err` so bursty prefill drops are caught even when steady-state `perftest` looks healthy.
+- **Shared-physical-port multi-function HCAs:** When a physical QSFP port exposes two PCIe functions (e.g., `rocep1s0f0` + `roceP2p1s0f0` sharing port/slot suffix `p1s0f0`), `fabric-info` records `shared_physical_port_groups`, emits `SINGLE_PATH_HALF_BW_RISK` if only one sibling function is active or configured (`--hca` / `NCCL_IB_HCA`), and warns **not** to sum duplicated physical-port wire byte counters (`port_rcv_data` / `port_xmit_data`) across sibling functions (`rx_out_of_buffer` remains per-function).
+- **Linux `>= 7.0` Kexec Handover (`KHO_MISSING_OFF_RISK`):** Flags active RDMA hosts running Linux `>= 7.0` without `kho=off` in `/proc/cmdline` (`CONFIG_KEXEC_HANDOVER_ENABLE_DEFAULT=y` with `CMA=0` risks `ibv_reg_mr` `ENOMEM`).
+- **NCCL & QoS preflight advisories:**
+  - `CX7_PREPOST_WORK_REQUEST_HAZARD` (degrades `fabric_health`): flags `NCCL_IB_PREPOST_RECEIVE_WORK_REQUESTS=1` (fatal on ConnectX-7 HCAs).
+  - `NCCL_PROTO_LL128_ROCE_RISK`: flags `NCCL_PROTO` allowing `LL128` without `^LL128` on RoCEv2/ring fabrics.
+  - `NCCL_BUFFER_EXCEEDS_L2_WARNING`: warns when `nChannels * NCCL_BUFFSIZE` exceeds target GPU L2 capacity (e.g., `> 24 MiB` on unified small-L2 SoCs).
+  - `PINNED_GID_INDEX_DRIFT_RISK`: warns when `NCCL_IB_GID_INDEX` / `NCCL_GID_INDEX` pins a static slot that can drift after peer reboots (prefer subnet auto-discovery).
+  - `CONTROL_PLANE_WIFI_RISK`: warns when `NCCL_SOCKET_IFNAME`, `GLOO_SOCKET_IFNAME`, or `TP_SOCKET_IFNAME` selects a wireless (`wl*`/`wlan*`/`wifi*`) interface.
+  - `ROCE_TC_DSCP_MISALIGNMENT`: warns under `lossless_pfc` when `NCCL_IB_TC` is unset/0 or mismatched with `trust_mode` (e.g., use DSCP-aligned TC such as `106 = (26 << 2) | ECT(0)` for lossless PFC queues).
+
+### Multi-Rank Collective Diagnostics (`analyze-comm`, `comm_diagnostics`)
+
+- **`TINY_COLLECTIVE_FUSION_OPPORTUNITY` (`comm_opt`):** Flags excessive per-step tiny collectives (`<= 4 KiB` or frequent micro-collectives) and advises fusing verification, sampling, or metadata collectives into a single bucketed collective.
+- **`PROXY_WAKEUP_GAP_SUSPECTED` (`comm_opt`):** Flags inter-collective idle gaps (`> 20 ms`) paired with elevated launch/host-wake tail latency, advising spin-hold window tuning (`20–200 ms`) and selective poll-busy mode during long prefill compute spans vs. futex parking during true idle.
 
 ---
 

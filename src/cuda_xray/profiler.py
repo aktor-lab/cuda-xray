@@ -233,7 +233,7 @@ def emit_app_wall_receipt(
     return verified
 
 
-# Chip-safe core Nsight Compute metrics (dram__bytes.sum works across sm_86, sm_89, sm_120/gb202, sm_121)
+# Discrete GPU core Nsight Compute metrics (sm_86, sm_89, sm_120/gb202 and discrete HBM/GDDR targets)
 NCU_CORE_METRICS: tuple[str, ...] = (
     "gpu__compute_memory_throughput.avg.pct_of_peak_sustained_elapsed",
     "gpu__dram_throughput.avg.pct_of_peak_sustained_elapsed",
@@ -255,6 +255,92 @@ NCU_CORE_METRICS: tuple[str, ...] = (
     "smsp__warp_issue_stalled_drain_per_warp_active.pct",
     "smsp__warp_issue_stalled_sleeping_per_warp_active.pct",
 )
+
+# Unified-memory SoC Nsight Compute metrics (e.g., sm_121/gb10/gb20b where dram__* returns 0 or n/a)
+NCU_UNIFIED_SYSMEM_EXTRA_METRICS: tuple[str, ...] = (
+    "lts__d_sectors_fill_sysmem.sum",
+    "lts__t_sectors_op_write.sum",
+    "lts__t_sectors_evict_first.sum",
+    "lts__t_sectors_evict_last.sum",
+    "lts__t_sectors_evict_normal.sum",
+    "lts__t_sectors_srcunit_tma_op_read.sum",
+)
+
+NCU_UNIFIED_SYSMEM_METRICS: tuple[str, ...] = (
+    "gpu__compute_memory_throughput.avg.pct_of_peak_sustained_elapsed",
+    "sm__throughput.avg.pct_of_peak_sustained_elapsed",
+    "sm__warps_active.avg.pct_of_peak_sustained_active",
+    "l1tex__t_sector_hit_rate.pct",
+    "lts__t_sector_hit_rate.pct",
+    *NCU_UNIFIED_SYSMEM_EXTRA_METRICS,
+    "gpu__time_duration.sum",
+    "smsp__warp_issue_stalled_long_scoreboard_per_warp_active.pct",
+    "smsp__warp_issue_stalled_short_scoreboard_per_warp_active.pct",
+    "smsp__warp_issue_stalled_barrier_per_warp_active.pct",
+    "smsp__warp_issue_stalled_mio_throttle_per_warp_active.pct",
+    "smsp__warp_issue_stalled_lg_throttle_per_warp_active.pct",
+    "smsp__warp_issue_stalled_wait_per_warp_active.pct",
+    "smsp__warp_issue_stalled_not_selected_per_warp_active.pct",
+    "smsp__warp_issue_stalled_math_pipe_throttle_per_warp_active.pct",
+    "smsp__warp_issue_stalled_drain_per_warp_active.pct",
+    "smsp__warp_issue_stalled_sleeping_per_warp_active.pct",
+)
+
+_UNIFIED_TARGET_NAME_RE = re.compile(
+    r"\b(?:gb10|gb20b|sm_121a?|grace\s+blackwell\s+gb10)\b",
+    re.IGNORECASE,
+)
+
+
+def is_unified_memory_target(
+    *,
+    chip: str | None = None,
+    chip_profile: ChipProfile | Mapping[str, Any] | None = None,
+    arch: str | None = None,
+    device_name: str | None = None,
+    cc: str | None = None,
+) -> bool:
+    """Return True when target GPU uses coherent unified sysmem (where NCU `dram__*` is 0/n/a)."""
+    if chip_profile is not None:
+        if isinstance(chip_profile, Mapping):
+            if chip_profile.get("unified_memory") is True:
+                return True
+            if str(chip_profile.get("memory_model") or "").strip().lower() == "unified_coherent":
+                return True
+            if str(chip_profile.get("arch") or "").strip().lower() in ("sm_121", "sm_121a"):
+                return True
+        else:
+            if bool(getattr(chip_profile, "unified_memory", False)):
+                return True
+            if str(getattr(chip_profile, "arch", "") or "").strip().lower() in ("sm_121", "sm_121a"):
+                return True
+    if arch is not None and str(arch).strip().lower() in ("sm_121", "sm_121a", "compute_121", "compute_121a"):
+        return True
+    if cc is not None and str(cc).strip().startswith("12.1"):
+        return True
+    for raw in (chip, device_name):
+        if raw and _UNIFIED_TARGET_NAME_RE.search(str(raw)):
+            return True
+    if chip and chip_profile is None:
+        try:
+            prof = resolve_chip_profile(chip)
+            return bool(prof.unified_memory)
+        except ValueError:
+            pass
+    return False
+
+
+def select_ncu_metrics(
+    *,
+    chip: str | None = None,
+    chip_profile: ChipProfile | Mapping[str, Any] | None = None,
+    arch: str | None = None,
+    device_name: str | None = None,
+) -> tuple[str, ...]:
+    """Select NCU metric set: unified sysmem/L2 counters for unified SoCs, exact `dram__*` for discrete GPUs."""
+    if is_unified_memory_target(chip=chip, chip_profile=chip_profile, arch=arch, device_name=device_name):
+        return NCU_UNIFIED_SYSMEM_METRICS
+    return NCU_CORE_METRICS
 
 EXPECTED_NCU_METRICS: tuple[str, ...] = (
     "sol_bw_pct",
@@ -477,6 +563,18 @@ _EXACT_DRAM_BYTES_TOTAL = ("dram__bytes.sum", "DRAM Bytes", "dram_bytes")
 _EXACT_DRAM_BYTES_READ = ("dram__bytes_read.sum",)
 _EXACT_DRAM_BYTES_WRITE = ("dram__bytes_write.sum",)
 _EXACT_DRAM_BW_BPS = ("dram__bytes.sum.per_second",)
+_EXACT_LTS_SYSMEM_READ_SECTORS = ("lts__d_sectors_fill_sysmem.sum",)
+_EXACT_LTS_WRITE_SECTORS = ("lts__t_sectors_op_write.sum",)
+_EXACT_LTS_EVICT_FIRST = ("lts__t_sectors_evict_first.sum",)
+_EXACT_LTS_EVICT_LAST = ("lts__t_sectors_evict_last.sum",)
+_EXACT_LTS_EVICT_NORMAL = ("lts__t_sectors_evict_normal.sum",)
+_EXACT_TMA_BULK_READ_SECTORS = (
+    "lts__t_sectors_srcunit_tma_op_read.sum",
+    "lts__d_sectors_fill_sysmem_tma.sum",
+    "l1tex__t_sectors_pipe_tma_op_ld.sum",
+    "tma_bulk_read_sectors",
+)
+_SECTOR_BYTES = 32.0
 
 
 def _is_raw_units_row(row: dict[str, Any]) -> bool:
@@ -509,9 +607,18 @@ def parse_ncu_csv(
     peak_bw_gbs: float | None = None,
     ideal_bytes: float | None = None,
     is_wsl2: bool | None = None,
+    chip: str | None = None,
+    arch: str | None = None,
+    unified_memory: bool | None = None,
 ) -> dict[str, Any]:
     """Parse Nsight Compute CSV (default label, metric-name long, or raw-page wide format)."""
     eff_wsl2 = detect_wsl2()["is_wsl2"] if is_wsl2 is None else bool(is_wsl2)
+    req_unified = (
+        bool(unified_memory)
+        if unified_memory is not None
+        else is_unified_memory_target(chip=chip, arch=arch)
+    )
+    default_counter_source = "lts_sysmem" if req_unified else "dram"
     warnings: list[str] = []
     permission_error: str | None = None
     for line in (text or "").splitlines():
@@ -534,6 +641,7 @@ def parse_ncu_csv(
         out_empty: dict[str, Any] = {
             "ok": False,
             "permission_error": permission_error,
+            "memory_counter_source": default_counter_source,
             "kernels": [],
             "sol_bw_pct": None,
             "sol_memory_pct": None,
@@ -542,6 +650,7 @@ def parse_ncu_csv(
             "l1_hit_pct": None,
             "l2_hit_pct": None,
             "dram_bytes": None,
+            "hbm_or_dram_bytes_read": None,
             "duration_us": None,
             "top_stalls": [],
             "roofline": compute_roofline_floor(
@@ -658,6 +767,58 @@ def parse_ncu_csv(
                     scale = 1e3
                 dram_bytes = bps_v * scale * (dur_us / 1e6)
 
+        # Unified-memory LTS/sysmem counters (e.g., sm_121 / GB10 where dram__* returns 0 or n/a)
+        sysmem_read_sectors, _ = _pick_exact(_EXACT_LTS_SYSMEM_READ_SECTORS, unit_filter=_is_not_rate)
+        lts_write_sectors, _ = _pick_exact(_EXACT_LTS_WRITE_SECTORS, unit_filter=_is_not_rate)
+        evict_first_sec, _ = _pick_exact(_EXACT_LTS_EVICT_FIRST, unit_filter=_is_not_rate)
+        evict_last_sec, _ = _pick_exact(_EXACT_LTS_EVICT_LAST, unit_filter=_is_not_rate)
+        evict_normal_sec, _ = _pick_exact(_EXACT_LTS_EVICT_NORMAL, unit_filter=_is_not_rate)
+        tma_read_sec, _ = _pick_exact(_EXACT_TMA_BULK_READ_SECTORS, unit_filter=_is_not_rate)
+
+        row_is_unified = req_unified or is_unified_memory_target(device_name=dev, cc=cc)
+        has_lts_sysmem = sysmem_read_sectors is not None or lts_write_sectors is not None
+        dram_missing_or_zero = dram_bytes is None or (row_is_unified and dram_bytes == 0.0)
+        use_lts_sysmem = bool(has_lts_sysmem and (row_is_unified or dram_missing_or_zero))
+
+        memory_counter_source = "lts_sysmem" if (use_lts_sysmem or (row_is_unified and dram_missing_or_zero)) else "dram"
+        hbm_or_dram_bytes_read: float | None = dram_read_bytes
+        l2_evict_sectors: dict[str, float | None] | None = None
+        if any(v is not None for v in (evict_first_sec, evict_last_sec, evict_normal_sec)):
+            l2_evict_sectors = {
+                "evict_first": round(evict_first_sec, 1) if evict_first_sec is not None else None,
+                "evict_last": round(evict_last_sec, 1) if evict_last_sec is not None else None,
+                "evict_normal": round(evict_normal_sec, 1) if evict_normal_sec is not None else None,
+            }
+
+        if use_lts_sysmem:
+            sysmem_read_b = (sysmem_read_sectors * _SECTOR_BYTES) if sysmem_read_sectors is not None else None
+            lts_write_b = (lts_write_sectors * _SECTOR_BYTES) if lts_write_sectors is not None else None
+            if sysmem_read_b is not None:
+                hbm_or_dram_bytes_read = sysmem_read_b
+                dram_read_bytes = sysmem_read_b
+            if lts_write_b is not None:
+                dram_write_bytes = lts_write_b
+            if sysmem_read_b is not None and lts_write_b is not None:
+                dram_bytes = sysmem_read_b + lts_write_b
+            elif sysmem_read_b is not None:
+                dram_bytes = sysmem_read_b
+            elif lts_write_b is not None:
+                dram_bytes = lts_write_b
+            # Compute unified SOL BW% from sysmem traffic if NCU dram__* throughput was absent/0
+            if (sol_dram is None or (row_is_unified and sol_dram == 0.0)) and peak_bw_gbs and peak_bw_gbs > 0 and dur_us is not None and dur_us > 0:
+                if dram_bytes is not None:
+                    est_bw_gbs = (dram_bytes / 1e9) / (dur_us / 1e6)
+                    est_sol = 100.0 * est_bw_gbs / float(peak_bw_gbs)
+                    if est_sol > 100.0 and sysmem_read_b is not None:
+                        # lts__t_sectors_op_write includes L2-absorbed writes; fall back to off-L2 sysmem reads
+                        read_bw_gbs = (sysmem_read_b / 1e9) / (dur_us / 1e6)
+                        est_sol = 100.0 * read_bw_gbs / float(peak_bw_gbs)
+                        warnings.append(
+                            "Unified-memory L2 write sectors exceeded peak off-L2 bandwidth; "
+                            "computed sol_bw_pct from off-L2 lts__d_sectors_fill_sysmem reads."
+                        )
+                    sol_dram = round(est_sol, 3)
+
         stalls: list[dict[str, Any]] = []
         seen_stalls: set[tuple[str, str]] = set()
         for mname, entries in metrics.items():
@@ -692,6 +853,7 @@ def parse_ncu_csv(
             "cc": cc or None,
             "kernel": kname,
             "short_name": short,
+            "memory_counter_source": memory_counter_source,
             "sol_bw_pct": float(sol_dram) if sol_dram is not None else None,
             "sol_memory_pct": float(sol_mem) if sol_mem is not None else None,
             "sol_compute_pct": float(sol_sm) if sol_sm is not None else None,
@@ -699,12 +861,18 @@ def parse_ncu_csv(
             "l1_hit_pct": float(l1) if l1 is not None else None,
             "l2_hit_pct": float(l2) if l2 is not None else None,
             "dram_bytes": round(dram_bytes, 1) if dram_bytes is not None else None,
+            "hbm_or_dram_bytes_read": round(hbm_or_dram_bytes_read, 1) if hbm_or_dram_bytes_read is not None else None,
             "dram_read_bytes": round(dram_read_bytes, 1) if dram_read_bytes is not None else None,
             "dram_write_bytes": round(dram_write_bytes, 1) if dram_write_bytes is not None else None,
             "duration_us": dur_us,
             "top_stalls": stalls[:5],
             "roofline": roof,
         }
+        if l2_evict_sectors is not None:
+            rec["l2_evict_sectors"] = l2_evict_sectors
+        if tma_read_sec is not None:
+            rec["tma_bulk_read_sectors"] = round(tma_read_sec, 1)
+            rec["tma_bulk_read_bytes"] = round(tma_read_sec * _SECTOR_BYTES, 1)
         k_missing: list[str] = []
         for mk in EXPECTED_NCU_METRICS:
             mv = rec.get(mk)
@@ -737,6 +905,7 @@ def parse_ncu_csv(
     out_parsed: dict[str, Any] = {
         "ok": bool(parsed_kernels) and has_any_core and permission_error is None,
         "permission_error": permission_error,
+        "memory_counter_source": primary.get("memory_counter_source", default_counter_source),
         "kernels": parsed_kernels,
         "sol_bw_pct": primary.get("sol_bw_pct"),
         "sol_memory_pct": primary.get("sol_memory_pct"),
@@ -745,6 +914,7 @@ def parse_ncu_csv(
         "l1_hit_pct": primary.get("l1_hit_pct"),
         "l2_hit_pct": primary.get("l2_hit_pct"),
         "dram_bytes": primary.get("dram_bytes"),
+        "hbm_or_dram_bytes_read": primary.get("hbm_or_dram_bytes_read"),
         "duration_us": primary.get("duration_us"),
         "top_stalls": primary.get("top_stalls", []),
         "roofline": primary.get("roofline") or compute_roofline_floor(
@@ -2277,6 +2447,7 @@ def run_profile(
     launch_skip: int = 0,
     launch_count: int = 10,
     chip: str | None = None,
+    arch: str | None = None,
     ideal_bytes: float | None = None,
     top_n: int = 10,
     ncu_path: str | None = None,
@@ -2306,6 +2477,8 @@ def run_profile(
 
     chip_prof: ChipProfile | None = resolve_chip_profile(chip) if chip else None
     peak_bw_gbs = chip_prof.peak_dram_bw_gbs if chip_prof else None
+    target_unified = is_unified_memory_target(chip=chip, chip_profile=chip_prof, arch=arch)
+    selected_ncu_metrics = select_ncu_metrics(chip=chip, chip_profile=chip_prof, arch=arch)
     app_wall_us = (float(app_wall_ms) * 1000.0) if app_wall_ms is not None else None
 
     discovered_ncu = discover_ncu(explicit=ncu_path, opt_root=opt_root)
@@ -2487,6 +2660,9 @@ def run_profile(
             peak_bw_gbs=peak_bw_gbs,
             ideal_bytes=ideal_bytes,
             is_wsl2=eff_wsl2,
+            chip=chip,
+            arch=arch,
+            unified_memory=target_unified,
         )
     elif cmd:
         if discovered_ncu:
@@ -2502,7 +2678,7 @@ def run_profile(
             ]
             if launch_count > 0:
                 ncu_cmd.extend(["--launch-count", str(launch_count)])
-            ncu_cmd.extend(["--metrics", ",".join(NCU_CORE_METRICS)])
+            ncu_cmd.extend(["--metrics", ",".join(selected_ncu_metrics)])
             if kernel_filter:
                 ncu_cmd.extend(["-k", kernel_filter])
             ncu_cmd.extend(list(cmd))
@@ -2521,6 +2697,9 @@ def run_profile(
                     peak_bw_gbs=peak_bw_gbs,
                     ideal_bytes=ideal_bytes,
                     is_wsl2=eff_wsl2,
+                    chip=chip,
+                    arch=arch,
+                    unified_memory=target_unified,
                 )
                 ncu_data["probe_classification"] = p_cls
                 ncu_data["probe_reason"] = probe["reason"]
@@ -2729,7 +2908,8 @@ def classify_ncu_probe_output(
     metric_token_re = re.compile(
         r'(?i)(?:"Metric Name"|Metric Name\s*,|"Metric Value"|Metric Value\s*,|'
         r'gpu__compute_memory_throughput|dram__throughput|sm__throughput|gpu__time_duration|'
-        r'sm__warps_active|lts__t_sector_hit_rate|l1tex__t_sector_hit_rate)'
+        r'sm__warps_active|lts__t_sector_hit_rate|l1tex__t_sector_hit_rate|'
+        r'lts__d_sectors_fill_sysmem|lts__t_sectors_op_write)'
     )
     has_stdout_metric_tokens = bool(metric_token_re.search(csv_s))
     has_stderr_metric_tokens = bool(metric_token_re.search(err_s))
