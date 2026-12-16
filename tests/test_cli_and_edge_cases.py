@@ -21,8 +21,8 @@ WRAPPER = REPO_ROOT / "skills" / "cuda-xray" / "scripts" / "cuda-xray"
 
 
 def _make_simple_spec(tmp: Path, *, dtype: str = "f16", atol: float = 0.0, rtol: float = 0.0) -> dict:
-    b0 = tmp / "v0.cubin"
-    b1 = tmp / "v1.cubin"
+    b0 = tmp / "v0.bin"
+    b1 = tmp / "v1.bin"
     b0.write_bytes(b"BIN_V0")
     b1.write_bytes(b"BIN_V1")
     return {
@@ -164,7 +164,7 @@ class TestAdditionalNegativePaths(unittest.TestCase):
             self.assertEqual(r_tdrift["status"], "REJECTED_DRIFT")
 
             # 3-variant palindromic order & PRO 6000 Blackwell L2=128 MiB requiring flush > 128 MiB
-            b2 = tmp / "v2.cubin"
+            b2 = tmp / "v2.bin"
             b2.write_bytes(b"BIN_V2")
             spec3 = dict(spec)
             spec3["variants"] = [*spec["variants"], {"label": "v2", "binary": str(b2), "function_name": "k2"}]

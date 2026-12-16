@@ -222,15 +222,31 @@ _PAIRED_COMM_TOOLS = frozenset({
 })
 
 
-def _extract_flag_value(args: Sequence[str], names: tuple[str, ...]) -> str | None:
-    for idx, tok in enumerate(args):
-        if tok in names and idx + 1 < len(args):
-            return str(args[idx + 1])
+def _extract_all_flag_values(args: Sequence[str], names: tuple[str, ...]) -> list[str]:
+    vals: list[str] = []
+    idx = 0
+    while idx < len(args):
+        tok = str(args[idx])
+        if tok in names:
+            if idx + 1 < len(args):
+                vals.append(str(args[idx + 1]))
+                idx += 2
+                continue
+            vals.append("")
+            idx += 1
+            continue
         for name in names:
             prefix = f"{name}="
             if tok.startswith(prefix):
-                return tok[len(prefix):]
-    return None
+                vals.append(tok[len(prefix):])
+                break
+        idx += 1
+    return vals
+
+
+def _extract_flag_value(args: Sequence[str], names: tuple[str, ...]) -> str | None:
+    vals = _extract_all_flag_values(args, names)
+    return vals[0] if vals else None
 
 
 def _has_flag(args: Sequence[str], names: tuple[str, ...]) -> bool:
@@ -300,12 +316,18 @@ def _build_comm_bench_node_args(
     has_port = _has_flag(base_args, ("--port",))
     has_hca = _has_flag(base_args, ("--hca",))
 
-    if port is not None and has_port:
-        existing_port = (_extract_flag_value(base_args, ("--port",)) or "").strip()
-        if existing_port != str(int(port)):
+    if has_port:
+        existing_ports = [v.strip() for v in _extract_all_flag_values(base_args, ("--port",))]
+        if len(set(existing_ports)) > 1:
             raise ValueError(
-                f"conflicting --port values: base args specify --port {existing_port!r} while port={int(port)} was passed"
+                f"conflicting --port values in base args: {existing_ports!r}"
             )
+        if port is not None:
+            for existing_port in existing_ports:
+                if existing_port != str(int(port)):
+                    raise ValueError(
+                        f"conflicting --port values: base args specify --port {existing_port!r} while port={int(port)} was passed"
+                    )
     if len(targets) > 1 and has_role:
         raise ValueError(
             "contradictory shared --role flag cannot be applied to all fleet nodes; use --server-node for paired runs"

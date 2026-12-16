@@ -148,15 +148,26 @@ class TestPass4P01DiffTestClosure(unittest.TestCase):
                 baseline={"binary": str(ok_ptx), "diff_cmd": [sys.executable, "-c", "pass"]},
                 candidate={"binary": str(fatbin_p), "diff_cmd": [sys.executable, "-c", "pass"]},
             )
-            fake_incompat = {
-                "ok": False,
-                "findings": [{"severity": "ERROR", "code": "ARCH_INCOMPATIBLE", "message": "sm_86 fatbin incompatible with sm_120a"}],
-            }
-            with mock.patch("cuda_xray.diff_tester.check_arch_portability", return_value=fake_incompat), \
+            real_check = arch_check.check_arch_portability
+            inspected_paths: list[str] = []
+
+            def _path_specific_fb(**kw):
+                ip = Path(str(kw.get("input_path") or "")).resolve()
+                inspected_paths.append(str(ip))
+                if ip == fatbin_p.resolve():
+                    return {
+                        "ok": False,
+                        "findings": [{"severity": "ERROR", "code": "ARCH_INCOMPATIBLE", "message": "sm_86 fatbin incompatible with sm_120a"}],
+                    }
+                return real_check(**kw)
+
+            with mock.patch("cuda_xray.diff_tester.check_arch_portability", side_effect=_path_specific_fb), \
                  mock.patch("subprocess.run", side_effect=AssertionError("runner must not launch")):
                 res_fb = diff_tester.run_diff_test(spec_fb)
             self.assertFalse(res_fb["ok"])
             self.assertTrue(res_fb["pre_exec_blocked"])
+            self.assertIn(str(fatbin_p.resolve()), inspected_paths)
+            self.assertIn("variant 'candidate'", res_fb["error"])
             self.assertIn("ARCH_INCOMPATIBLE", res_fb["error"])
 
     def test_missing_requested_device_entry_blocked_pre_exec(self) -> None:
@@ -202,11 +213,23 @@ class TestPass4P01DiffTestClosure(unittest.TestCase):
                     {"severity": "ERROR", "code": "IMAGE_INVENTORY_INCOMPLETE", "message": "Cannot inventory host ELF."},
                 ],
             }
-            with mock.patch("cuda_xray.diff_tester.check_arch_portability", return_value=cuobjdump_missing), \
+            real_check = arch_check.check_arch_portability
+            inspected_paths: list[str] = []
+
+            def _path_specific_missing_dump(**kw):
+                ip = Path(str(kw.get("input_path") or "")).resolve()
+                inspected_paths.append(str(ip))
+                if ip == cuda_obj.resolve():
+                    return cuobjdump_missing
+                return real_check(**kw)
+
+            with mock.patch("cuda_xray.diff_tester.check_arch_portability", side_effect=_path_specific_missing_dump), \
                  mock.patch("subprocess.run", side_effect=AssertionError("runner must not launch")):
                 res_cuda = diff_tester.run_diff_test(spec_cuda)
             self.assertFalse(res_cuda["ok"])
             self.assertTrue(res_cuda["pre_exec_blocked"])
+            self.assertIn(str(cuda_obj.resolve()), inspected_paths)
+            self.assertIn("variant 'candidate'", res_cuda["error"])
             self.assertIn("CUOBJDUMP_UNAVAILABLE", res_cuda["error"])
 
             # Plain host ELF without CUDA sections is NOT blocked by missing cuobjdump

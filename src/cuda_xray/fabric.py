@@ -1769,6 +1769,16 @@ def probe_fabric(
 
         pre_state = s_rec.get("state") or i_rec.get("state") or r_rec.get("state")
         eff_board_id = s_rec.get("board_id") or i_rec.get("board_id")
+        eff_phys_port_id = s_rec.get("phys_port_id")
+        if eff_phys_port_id is None and netdev:
+            _npid = read_file_fn(f"/sys/class/net/{netdev}/phys_port_id")
+            if _npid is not None and _npid.strip():
+                eff_phys_port_id = _npid.strip()
+        eff_phys_switch_id = s_rec.get("phys_switch_id")
+        if eff_phys_switch_id is None and netdev:
+            _nswid = read_file_fn(f"/sys/class/net/{netdev}/phys_switch_id")
+            if _nswid is not None and _nswid.strip():
+                eff_phys_switch_id = _nswid.strip()
         eff_hca_type = s_rec.get("hca_type")
         eff_vendor_part_id = i_rec.get("vendor_part_id")
         all_port_summaries.append({
@@ -1776,8 +1786,8 @@ def probe_fabric(
             "port": port_num,
             "netdev": netdev,
             "state": pre_state,
-            "phys_port_id": s_rec.get("phys_port_id"),
-            "phys_switch_id": s_rec.get("phys_switch_id"),
+            "phys_port_id": eff_phys_port_id,
+            "phys_switch_id": eff_phys_switch_id,
             "board_id": eff_board_id,
         })
 
@@ -2567,6 +2577,8 @@ def parse_nccl_debug_transport(
     declared_totals: list[int] = []
     declared_channels: set[int] = set()
     observed_channels: set[int] = set()
+    observed_net_ib_dev_indices: set[int] = set()
+    observed_ib_dev_map: dict[int, str] = {}
     using_networks: list[str] = []
     reasons: list[str] = []
 
@@ -2583,6 +2595,9 @@ def parse_nccl_debug_transport(
             "declared_channels": [],
             "observed_channels": [],
             "missing_channels": [],
+            "observed_net_ib_dev_indices": [],
+            "observed_ib_hca_names": [],
+            "observed_ib_dev_map": {},
             "edge_coverage": {
                 "total_edges": 0,
                 "rdma_edges": 0,
@@ -2612,6 +2627,12 @@ def parse_nccl_debug_transport(
         ):
             forced_socket_env = True
 
+        # Capture NCCL NET/IB active HCA inventory lines, e.g.:
+        # `NCCL INFO NET/IB : Using [0]mlx5_0:1/RoCE [1]mlx5_1:1/RoCE`
+        if re.search(r"NET/IB\s*:\s*Using\b", line, re.IGNORECASE):
+            for dev_idx_s, dev_name in re.findall(r"\[(\d+)\]([A-Za-z0-9._-]+):\d+", line):
+                observed_ib_dev_map[int(dev_idx_s)] = dev_name
+
         m_boot = _NCCL_BOOTSTRAP_RE.search(line)
         if m_boot:
             bootstrap_transports.append(m_boot.group(0))
@@ -2635,6 +2656,10 @@ def parse_nccl_debug_transport(
                 direction = "receive"
             via = m_edge.group("via")
             category, gdr = _classify_nccl_via(via)
+            if category == "rdma":
+                m_ib_idx = re.match(r"^(?:NET/(?:IB|RDMA|RoCE)|IB|RDMA|RoCE)/(\d+)(?:/|$)", via.strip(), re.IGNORECASE)
+                if m_ib_idx:
+                    observed_net_ib_dev_indices.add(int(m_ib_idx.group(1)))
             observed_channels.add(ch_id)
 
             prefix_m = _NCCL_RANK_PREFIX_RE.match(line)
@@ -2755,6 +2780,9 @@ def parse_nccl_debug_transport(
         "declared_channels": sorted(expected_channels),
         "observed_channels": sorted(observed_channels),
         "missing_channels": missing_channels,
+        "observed_net_ib_dev_indices": sorted(observed_net_ib_dev_indices),
+        "observed_ib_hca_names": sorted(set(observed_ib_dev_map.values())),
+        "observed_ib_dev_map": dict(observed_ib_dev_map),
         "edge_coverage": {
             "total_edges": len(edges),
             "rdma_edges": rdma_edges,
@@ -3136,14 +3164,14 @@ def _detect_log_tool_family(text: str) -> str | None:
     ))
     has_generic_perftest = bool(
         re.search(r"\b(?:RDMA[\s_]+(?:Write|Read|Send)[\s_]+(?:BW|Lat)|Send[\s_]+(?:BW|Lat))\b", text, re.IGNORECASE)
-        or re.search(r"#bytes\s+#iterations\s+(?:BW|t_min|t_avg)", text, re.IGNORECASE)
+        or re.search(r"#bytes\s+#iterations\s+(?:BW|MsgRate|t_min|t_avg)", text, re.IGNORECASE)
     )
     if has_explicit_ib_bin or (has_generic_perftest and not is_doca):
         found.add("rdma_perftest")
     _nccl_row_re = re.compile(
         r"(?m)^\s*\d+\s+\d+\s+"
         r"(?:char|int8|uint8|int32|uint32|int64|uint64|half|float|double|bf16|fp16|fp32|fp64|fp8_e4m3|fp8_e5m2|float8_e4m3|float8_e5m2)\s+"
-        r"(?:sum|prod|min|max|avg|none|n/a|-)\b",
+        r"(?:sum|prod|min|max|avg|none|n/a|-)(?:\s|$)",
         re.IGNORECASE,
     )
     if (
@@ -3398,45 +3426,104 @@ def _parse_rdma_perftest_detailed(
         except ValueError:
             pass
 
-    # Tabular text parsing (normalize each bandwidth column independently by its own header unit!)
+    # Tabular text parsing: map BW peak, BW average, and MsgRate by EXACT parsed header column position
+    # and require explicit recognized bracketed units on every marked bandwidth column!
     bw_peak_unit = "MB/sec"
     bw_avg_unit = "MB/sec"
+    peak_col_idx = 0
+    avg_col_idx = 1
+    msgrate_col_idx: int | None = 2
     layout_unsupported = False
     detected_mode = mode.lower()
+    _perftest_col_re = re.compile(
+        r"(?P<col>BW\s+peak(?:\s*[\[\(](?P<pk_u>[^\]\)]+)[\]\)])?"
+        r"|BW\s+(?:average|avg)(?:\s*[\[\(](?P<av_u>[^\]\)]+)[\]\)])?"
+        r"|BW(?:\s*[\[\(](?P<gen_u>[^\]\)]+)[\]\)])?"
+        r"|MsgRate(?:\s*[\[\(](?P<mr_u>[^\]\)]+)[\]\)])?)",
+        re.IGNORECASE,
+    )
     for raw_line in text.splitlines():
         line = raw_line.strip()
         if not line:
             continue
 
-        # Header detection for per-column units, column ordering, and bw vs lat mode
+        # Header detection for exact column positions, bracketed units, and bw vs lat mode
         if line.startswith("#bytes") or ("bytes" in line.lower() and ("bw" in line.lower() or "t_avg" in line.lower() or "lat" in line.lower())):
             if "t_avg" in line.lower() or "t_typical" in line.lower() or "lat" in line.lower():
                 detected_mode = "lat"
             elif "bw" in line.lower():
                 detected_mode = "bw"
                 layout_unsupported = False
-                m_pk = re.search(r"BW\s*peak\s*[\[\(]([^\]\)]+)[\]\)]", line, re.IGNORECASE)
-                m_av = re.search(r"BW\s*(?:average|avg)\s*[\[\(]([^\]\)]+)[\]\)]", line, re.IGNORECASE)
-                m_gen = re.search(r"BW\s*(?:average|avg|peak)?\s*[\[\(]([^\]\)]+)[\]\)]", line, re.IGNORECASE)
-                if m_pk and m_av and m_av.start() < m_pk.start():
+                # Strip leading #bytes and #iterations columns and pipes
+                hdr_rest = re.sub(r"^\s*#?bytes\s+#?iterations\b", "", line.replace("|", " "), flags=re.IGNORECASE).strip()
+                cols_parsed: list[tuple[str, str | None]] = []
+                cursor = 0
+                unknown_tokens = False
+                for m_col in _perftest_col_re.finditer(hdr_rest):
+                    gap = hdr_rest[cursor : m_col.start()].strip()
+                    if gap:
+                        unknown_tokens = True
+                    cursor = m_col.end()
+                    raw_col = m_col.group("col")
+                    low_col = raw_col.lower()
+                    if re.match(r"^bw\s+peak\b", low_col):
+                        cols_parsed.append(("peak", (m_col.group("pk_u") or "").strip() or None))
+                    elif re.match(r"^bw\s+(?:average|avg)\b", low_col):
+                        cols_parsed.append(("avg", (m_col.group("av_u") or "").strip() or None))
+                    elif low_col.startswith("bw"):
+                        cols_parsed.append(("gen", (m_col.group("gen_u") or "").strip() or None))
+                    elif low_col.startswith("msgrate"):
+                        cols_parsed.append(("msgrate", (m_col.group("mr_u") or "").strip() or None))
+                if hdr_rest[cursor:].strip():
+                    unknown_tokens = True
+
+                pk_indices = [i for i, (k, _) in enumerate(cols_parsed) if k == "peak"]
+                av_indices = [i for i, (k, _) in enumerate(cols_parsed) if k == "avg"]
+                gen_indices = [i for i, (k, _) in enumerate(cols_parsed) if k == "gen"]
+                mr_indices = [i for i, (k, _) in enumerate(cols_parsed) if k == "msgrate"]
+
+                if unknown_tokens or not cols_parsed:
                     layout_unsupported = True
-                    parse_errors.append(
-                        f"Unsupported reversed perftest header column order (expected BW peak before BW average): {line!r}"
-                    )
-                if m_pk:
-                    bw_peak_unit = m_pk.group(1).strip()
-                elif m_gen:
-                    bw_peak_unit = m_gen.group(1).strip()
-                if m_av:
-                    bw_avg_unit = m_av.group(1).strip()
-                elif m_gen:
-                    bw_avg_unit = m_gen.group(1).strip()
-                if _bw_to_decimal_gbs(1.0, bw_peak_unit) is None:
+                    parse_errors.append(f"Unsupported or unrecognized perftest header columns: {line!r}")
+                elif len(pk_indices) > 1 or len(av_indices) > 1 or len(mr_indices) > 1:
                     layout_unsupported = True
-                    parse_errors.append(f"Unsupported perftest BW peak unit {bw_peak_unit!r} in header: {line!r}")
-                if _bw_to_decimal_gbs(1.0, bw_avg_unit) is None:
+                    parse_errors.append(f"Ambiguous duplicate columns in perftest header: {line!r}")
+                elif pk_indices and av_indices:
+                    if av_indices[0] < pk_indices[0]:
+                        layout_unsupported = True
+                        parse_errors.append(
+                            f"Unsupported reversed perftest header column order (expected BW peak before BW average): {line!r}"
+                        )
+                    else:
+                        peak_col_idx = pk_indices[0]
+                        avg_col_idx = av_indices[0]
+                        msgrate_col_idx = mr_indices[0] if mr_indices else None
+                        pk_u = cols_parsed[peak_col_idx][1]
+                        av_u = cols_parsed[avg_col_idx][1]
+                        if pk_u is None or _bw_to_decimal_gbs(1.0, pk_u) is None:
+                            layout_unsupported = True
+                            parse_errors.append(f"Missing or unsupported perftest BW peak unit {pk_u!r} in header: {line!r}")
+                        else:
+                            bw_peak_unit = pk_u
+                        if av_u is None or _bw_to_decimal_gbs(1.0, av_u) is None:
+                            layout_unsupported = True
+                            parse_errors.append(f"Missing or unsupported perftest BW average unit {av_u!r} in header: {line!r}")
+                        else:
+                            bw_avg_unit = av_u
+                elif gen_indices and not pk_indices and not av_indices:
+                    peak_col_idx = gen_indices[0]
+                    avg_col_idx = gen_indices[0]
+                    msgrate_col_idx = mr_indices[0] if mr_indices else None
+                    gu = cols_parsed[gen_indices[0]][1]
+                    if gu is None or _bw_to_decimal_gbs(1.0, gu) is None:
+                        layout_unsupported = True
+                        parse_errors.append(f"Missing or unsupported perftest BW unit {gu!r} in header: {line!r}")
+                    else:
+                        bw_peak_unit = gu
+                        bw_avg_unit = gu
+                else:
                     layout_unsupported = True
-                    parse_errors.append(f"Unsupported perftest BW average unit {bw_avg_unit!r} in header: {line!r}")
+                    parse_errors.append(f"Incomplete perftest bandwidth header layout: {line!r}")
             continue
 
         # Data rows start with integer byte size
@@ -3506,11 +3593,19 @@ def _parse_rdma_perftest_detailed(
         else:
             if layout_unsupported:
                 continue
-            # Standard ib_write_bw / doca_perftest bw:
-            # bytes iterations bw_peak bw_avg [msg_rate]
-            bw_peak_raw = nums[0]
-            bw_avg_raw = nums[1]
-            msg_rate_mpps = nums[2] if len(nums) >= 3 else None
+            need_cols = max(peak_col_idx, avg_col_idx) + 1
+            if len(nums) < need_cols:
+                parse_errors.append(
+                    f"Perftest row has {len(nums)} numeric columns, expected at least {need_cols}: {line!r}"
+                )
+                continue
+            bw_peak_raw = nums[peak_col_idx]
+            bw_avg_raw = nums[avg_col_idx]
+            msg_rate_mpps = (
+                nums[msgrate_col_idx]
+                if (msgrate_col_idx is not None and len(nums) > msgrate_col_idx)
+                else None
+            )
             bw_peak_gbs = _bw_to_decimal_gbs(bw_peak_raw, bw_peak_unit)
             bw_avg_gbs = _bw_to_decimal_gbs(bw_avg_raw, bw_avg_unit)
             if bw_peak_gbs is None or bw_avg_gbs is None:
@@ -3862,13 +3957,14 @@ def _resolve_fabric_line_rate(
     fabric_info: Mapping[str, Any] | None,
     hca: str | Sequence[str] | None = None,
     *,
-    allow_multi_rail_sum: bool = True,
+    allow_multi_rail_sum: bool = False,
 ) -> tuple[float | None, bool]:
     """Return ``(line_rate_gbs, fabric_degraded)`` from a ``fabric_info`` dict.
 
-    Never falls back to a DOWN HCA when no explicit HCA is specified, never sums
-    multiple rails unless ``allow_multi_rail_sum=True``, and only deduplicates
-    shared-port groups that are corroborated by hardware identifiers.
+    Never falls back to a DOWN HCA when no explicit HCA is specified, and NEVER sums
+    multiple rails unless ``allow_multi_rail_sum=True`` with proven hardware-independent
+    active rails (any shared-port group — hardware or tentative naming heuristic — is
+    conservatively treated as non-summable).
     """
     if not isinstance(fabric_info, Mapping):
         return None, False
@@ -3895,13 +3991,12 @@ def _resolve_fabric_line_rate(
             return round(float(sp) / 8.0, 6)
         return None
 
-    # Only deduplicate shared-port rails when corroborated by hardware port/board IDs
-    # (never divide or alter hard ceiling math from uncorroborated naming heuristics alone).
+    # Conservatively group ANY declared shared_physical_port_groups (hardware OR tentative naming
+    # heuristic) when evaluating multi-rail sums so uncorroborated sibling names can NEVER inflate
+    # a single physical port's ceiling to 2x!
     shared_groups: dict[str, str] = {}
     for grp in fabric_info.get("shared_physical_port_groups") or []:
-        if isinstance(grp, Mapping) and (
-            grp.get("hardware_corroborated") is True or grp.get("grouping_basis") == "hardware_id"
-        ):
+        if isinstance(grp, Mapping):
             pkey = str(grp.get("physical_port_key") or "")
             for hname in grp.get("hcas") or []:
                 shared_groups[str(hname)] = pkey
@@ -4431,12 +4526,12 @@ def run_comm_bench(
     codes: list[str] = []
 
     fabric_attached = isinstance(fabric_info, Mapping) and bool(fabric_info)
-    # Never sum multi-rail ceilings on single-process perftest tools!
-    allow_multi_rail = tool_family not in ("rdma_perftest", "doca_perftest")
+    # Default conservatively to single-rail physical ceiling; multi-rail aggregation is enabled
+    # ONLY AFTER parsing captures affirmative evidence of >= 2 distinct independent active rails!
     fabric_line_rate_gbs, fabric_degraded = _resolve_fabric_line_rate(
         fabric_info,
         hca=selected_hcas,
-        allow_multi_rail_sum=allow_multi_rail,
+        allow_multi_rail_sum=False,
     )
     if not fabric_attached:
         codes.append("FABRIC_REPORT_MISSING")
@@ -4445,12 +4540,15 @@ def run_comm_bench(
         unavailable_fields.append("roofline.line_rate_efficiency_pct")
 
     # P0-3: Require affirmative schema, ok=True, fabric_health="HEALTHY", zero hard failures,
-    # active selected link(s), and verified host congestion policy INDEPENDENTLY for every selected HCA!
+    # active selected link(s), and verified host congestion policy INDEPENDENTLY for every selected HCA,
+    # regardless of whether optional `diagnostics` block is present or empty!
     fabric_hard_failures: list[str] = []
     fabric_policy_unverified = False
     if fabric_attached:
         diag_fb = fabric_info.get("diagnostics")
         unavail_fb = {str(x) for x in (fabric_info.get("unavailable_fields") or [])}
+        puf_list: list[str] = []
+        flag_unavail = False
         if isinstance(diag_fb, Mapping):
             hlf = diag_fb.get("hard_link_failures")
             if isinstance(hlf, list) and hlf:
@@ -4458,49 +4556,52 @@ def run_comm_bench(
                 fabric_degraded = True
             puf_raw = diag_fb.get("policy_unavailable_fields")
             puf_list = [str(f) for f in puf_raw] if isinstance(puf_raw, list) else []
-            host_puf = [f for f in puf_list if f != "switch_policy_verified"]
-            puf_and_unavail = set(puf_list) | unavail_fb
             diag_codes_fb = diag_fb.get("codes") if isinstance(diag_fb.get("codes"), list) else []
             flag_unavail = bool(diag_fb.get("policy_visibility_unavailable") is True) or (
                 "POLICY_VISIBILITY_UNAVAILABLE" in diag_codes_fb
             )
 
-            # Standalone policy_visibility_unavailable flag with no field breakdown MUST withhold auth
-            if flag_unavail and not puf_list:
-                fabric_policy_unverified = True
-            else:
-                pol_mode = str(fabric_info.get("policy_mode") or "auto").lower()
-                fb_active = [
-                    h for h in (fabric_info.get("hcas") or [])
-                    if isinstance(h, Mapping) and h.get("state") == "ACTIVE"
+        puf_and_unavail = set(puf_list) | unavail_fb
+        # Standalone policy_visibility_unavailable flag with no field breakdown MUST withhold auth
+        if flag_unavail and not puf_list:
+            fabric_policy_unverified = True
+        else:
+            pol_mode = str(fabric_info.get("policy_mode") or "auto").lower()
+            fb_active = [
+                h for h in (fabric_info.get("hcas") or [])
+                if isinstance(h, Mapping) and h.get("state") == "ACTIVE"
+            ]
+            if selected_hcas:
+                target_hcas = [
+                    h for h in fb_active
+                    if (h.get("name") in selected_hcas) or (h.get("netdev") in selected_hcas)
                 ]
-                if selected_hcas:
-                    target_hcas = [
-                        h for h in fb_active
-                        if (h.get("name") in selected_hcas) or (h.get("netdev") in selected_hcas)
-                    ]
+            else:
+                target_hcas = fb_active
+            for h_item in target_hcas:
+                if str(h_item.get("link_layer") or "Ethernet").lower() == "infiniband":
+                    continue
+                hname = str(h_item.get("name") or "")
+                if pol_mode == "lossless_pfc":
+                    if h_item.get("pfc_enabled") is None:
+                        fabric_policy_unverified = True
+                        break
+                elif pol_mode == "lossy_ecn":
+                    if h_item.get("ecn_enabled") is None:
+                        fabric_policy_unverified = True
+                        break
                 else:
-                    target_hcas = fb_active
-                for h_item in target_hcas:
-                    if str(h_item.get("link_layer") or "Ethernet").lower() == "infiniband":
-                        continue
-                    hname = str(h_item.get("name") or "")
-                    if pol_mode == "lossless_pfc":
-                        if h_item.get("pfc_enabled") is None:
+                    # Auto mode: require affirmative PFC or ECN visibility independently on THIS selected HCA
+                    if h_item.get("pfc_enabled") is None and h_item.get("ecn_enabled") is None:
+                        h_pfc_unavail = f"hca.{hname}.pfc_enabled" in puf_and_unavail
+                        h_ecn_unavail = f"hca.{hname}.ecn_enabled" in puf_and_unavail
+                        has_explicit_null_policy = (
+                            ("pfc_enabled" in h_item and h_item.get("pfc_enabled") is None)
+                            or ("ecn_enabled" in h_item and h_item.get("ecn_enabled") is None)
+                        )
+                        if h_pfc_unavail or h_ecn_unavail or has_explicit_null_policy:
                             fabric_policy_unverified = True
                             break
-                    elif pol_mode == "lossy_ecn":
-                        if h_item.get("ecn_enabled") is None:
-                            fabric_policy_unverified = True
-                            break
-                    else:
-                        # Auto mode: require affirmative PFC or ECN visibility independently on THIS selected HCA
-                        if h_item.get("pfc_enabled") is None and h_item.get("ecn_enabled") is None:
-                            h_pfc_unavail = f"hca.{hname}.pfc_enabled" in puf_and_unavail
-                            h_ecn_unavail = f"hca.{hname}.ecn_enabled" in puf_and_unavail
-                            if h_pfc_unavail or h_ecn_unavail or (host_puf and ("pfc_enabled" in h_item or "ecn_enabled" in h_item)):
-                                fabric_policy_unverified = True
-                                break
         if fabric_policy_unverified:
             codes.append("POLICY_VISIBILITY_UNAVAILABLE")
 
@@ -4765,6 +4866,46 @@ def run_comm_bench(
                     )
                     codes.extend(pt_codes)
                     errors.extend(pt_errors)
+
+    # Post-parse multi-rail ceiling upgrade: ONLY sum multiple independent rails for NCCL
+    # when the captured transport log affirmatively proves >= 2 distinct active RDMA devices
+    # AND those HCAs are proven independent (not in any shared-port group, including tentative).
+    if tool_family == "nccl_tests" and isinstance(transport_detail, Mapping):
+        obs_ib_names = list(transport_detail.get("observed_ib_hca_names") or [])
+        obs_ib_map = transport_detail.get("observed_ib_dev_map") or {}
+        obs_dev_idxs = list(transport_detail.get("observed_net_ib_dev_indices") or [])
+        active_mapped_hcas = [
+            str(obs_ib_map[didx])
+            for didx in obs_dev_idxs
+            if isinstance(obs_ib_map, Mapping) and didx in obs_ib_map
+        ]
+        if active_mapped_hcas:
+            executed_hcas = _dedupe_preserve(active_mapped_hcas)
+        elif obs_ib_names:
+            executed_hcas = obs_ib_names
+        if fabric_attached and len(obs_dev_idxs) >= 2:
+            proven_rails: list[str] = []
+            if isinstance(obs_ib_map, Mapping) and obs_ib_map:
+                for didx in obs_dev_idxs:
+                    dname = obs_ib_map.get(didx)
+                    if dname and (selected_hcas is None or dname in selected_hcas):
+                        if dname not in proven_rails:
+                            proven_rails.append(str(dname))
+            elif selected_hcas and len(selected_hcas) >= 2:
+                proven_rails = list(selected_hcas[: len(obs_dev_idxs)])
+            if len(proven_rails) >= 2:
+                # Require distinct hardware port/board evidence when multiple HCAs are summed;
+                # never assume independence for HCAs in any shared_physical_port_groups.
+                multi_rate, multi_deg = _resolve_fabric_line_rate(
+                    fabric_info,
+                    hca=proven_rails,
+                    allow_multi_rail_sum=True,
+                )
+                if multi_rate is not None:
+                    fabric_line_rate_gbs = multi_rate
+                    if multi_deg:
+                        fabric_degraded = True
+                        degraded_link_detected = True
 
     # Roofline & OLS alpha-beta fit
     fit = fit_alpha_beta(points)

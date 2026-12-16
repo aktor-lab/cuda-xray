@@ -34,11 +34,13 @@ from typing import Any, Callable, Sequence
 
 from .arch_check import (
     _incompatible as _arch_image_incompatible,
+    ar_archive_has_cuda_device_sections,
     binding_errors,
     check_arch_portability,
     elf_has_cuda_device_sections,
     inspect_cuda_artifact,
     inspect_host_elf,
+    is_ar_archive,
     is_fatbin_magic,
     normalize_host_isa,
 )
@@ -1559,25 +1561,33 @@ def _pre_exec_validate_diff_test(
                 ):
                     _add(out_code, f"variant {vlabel!r} {msg}")
 
-        # Inspect ALL declared variant binary/cubin/source artifacts (including non-ELF fatbins & explicit cubins)
-        declared_artifacts: list[tuple[Path, str]] = []
-        seen_art_paths: set[str] = set()
+        # Inspect ALL declared variant binary/cubin/source artifacts, merging requirements by resolved path
+        # so a generic `binary` field NEVER erases a stricter `cubin` declaration for the same path.
+        merged_artifacts: dict[str, tuple[Path, set[str]]] = {}
         for kind_key in ("binary", "cubin", "source"):
             raw_art = v.get(kind_key)
             if not raw_art:
                 continue
             ap = Path(str(raw_art)).resolve()
-            if str(ap) not in seen_art_paths:
-                seen_art_paths.add(str(ap))
-                declared_artifacts.append((ap, kind_key))
-        if bin_path is not None and str(bin_path) not in seen_art_paths:
-            seen_art_paths.add(str(bin_path))
-            declared_artifacts.append((bin_path, "binary"))
-
-        for art_path, declared_kind in declared_artifacts:
-            if not art_path.is_file():
+            if not ap.is_file():
+                _add("BINARY_NOT_FOUND", f"variant {vlabel!r} declared {kind_key!r} artifact not found on disk: {ap}")
                 continue
-            key = (vlabel, str(art_path), False)
+            s_ap = str(ap)
+            if s_ap not in merged_artifacts:
+                merged_artifacts[s_ap] = (ap, {kind_key})
+            else:
+                merged_artifacts[s_ap][1].add(kind_key)
+        if bin_path is not None and bin_path.is_file():
+            s_bp = str(bin_path)
+            if s_bp not in merged_artifacts:
+                merged_artifacts[s_bp] = (bin_path, {"binary"})
+            else:
+                merged_artifacts[s_bp][1].add("binary")
+
+        for s_ap, (art_path, declared_kinds) in merged_artifacts.items():
+            explicit_cubin = "cubin" in declared_kinds
+            suf_l = art_path.suffix.lower()
+            key = (vlabel, s_ap, explicit_cubin)
             if key in checked_paths:
                 continue
             checked_paths.add(key)
@@ -1587,7 +1597,12 @@ def _pre_exec_validate_diff_test(
                     _add("HOST_ELF_UNVERIFIED", f"variant {vlabel!r} binary has invalid ELF header: {art_path}")
                 else:
                     is_raw_cubin = elf["e_machine"] == 190
-                    is_dev_art = is_raw_cubin or (declared_kind == "cubin") or elf_has_cuda_device_sections(art_path)
+                    is_dev_art = (
+                        is_raw_cubin
+                        or explicit_cubin
+                        or (suf_l == ".cubin")
+                        or elf_has_cuda_device_sections(art_path)
+                    )
                     isa_ok = True
                     if not is_raw_cubin:
                         bin_isa = normalize_host_isa(elf.get("host_isa"))
@@ -1612,9 +1627,19 @@ def _pre_exec_validate_diff_test(
                             is_device_artifact=is_dev_art,
                         ):
                             _add(out_code, f"variant {vlabel!r} {msg}")
+            elif is_ar_archive(art_path):
+                ar_has_cuda = ar_archive_has_cuda_device_sections(art_path)
+                is_dev_art = explicit_cubin or ar_has_cuda
+                for out_code, msg in _check_artifact_portability_errors(
+                    art_path,
+                    sm_arch=sm_arch,
+                    target_host_isa=None,
+                    function_name=fn_name,
+                    is_device_artifact=is_dev_art,
+                ):
+                    _add(out_code, f"variant {vlabel!r} {msg}")
             else:
-                suf_l = art_path.suffix.lower()
-                if declared_kind == "cubin" or suf_l in (".ptx", ".fatbin") or is_fatbin_magic(art_path):
+                if explicit_cubin or suf_l in (".ptx", ".cubin", ".fatbin") or is_fatbin_magic(art_path):
                     for out_code, msg in _check_artifact_portability_errors(
                         art_path,
                         sm_arch=sm_arch,

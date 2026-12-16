@@ -75,6 +75,90 @@ def is_fatbin_magic(path) -> bool:
         return False
 
 
+def is_ar_archive(path) -> bool:
+    """Return True when ``path`` begins with the UNIX static archive magic (``!<arch>\\n``)."""
+    try:
+        with Path(path).open("rb") as stream:
+            head = stream.read(8)
+        return head == b"!<arch>\n"
+    except OSError:
+        return False
+
+
+def _elf_buffer_has_cuda_device_sections(data: bytes) -> bool:
+    """Pure-Python check for embedded CUDA device sections/fatbins inside an ELF64 LE byte buffer."""
+    file_size = len(data)
+    if file_size < 64 or not data.startswith(b"\x7fELF") or data[4:6] != b"\x02\x01":
+        return False
+    e_machine = int.from_bytes(data[18:20], "little")
+    if e_machine == 190:
+        return True
+    e_shoff = int.from_bytes(data[40:48], "little")
+    e_shentsize = int.from_bytes(data[58:60], "little")
+    e_shnum = int.from_bytes(data[60:62], "little")
+    e_shstrndx = int.from_bytes(data[62:64], "little")
+    if (
+        e_shoff > 0
+        and e_shnum > 0
+        and e_shentsize >= 64
+        and e_shstrndx < e_shnum
+        and e_shoff + e_shnum * e_shentsize <= file_size
+    ):
+        str_hdr_off = e_shoff + e_shstrndx * e_shentsize
+        str_off = int.from_bytes(data[str_hdr_off + 24 : str_hdr_off + 32], "little")
+        str_sz = int.from_bytes(data[str_hdr_off + 32 : str_hdr_off + 40], "little")
+        if str_sz > 0 and str_off + str_sz <= file_size and str_sz <= 4 * 1024 * 1024:
+            shstrtab = data[str_off : str_off + str_sz]
+            for idx in range(e_shnum):
+                sh_off = e_shoff + idx * e_shentsize
+                name_off = int.from_bytes(data[sh_off : sh_off + 4], "little")
+                if name_off >= len(shstrtab):
+                    continue
+                end = shstrtab.find(b"\x00", name_off)
+                if end == -1:
+                    end = len(shstrtab)
+                sec_name = shstrtab[name_off:end].decode("ascii", errors="ignore")
+                if sec_name in _CUDA_ELF_SECTION_EXACT or sec_name.startswith(_CUDA_ELF_SECTION_PREFIXES):
+                    return True
+            return False
+    return _FATBIN_HEADER_SIG in data
+
+
+def ar_archive_has_cuda_device_sections(path) -> bool:
+    """Pure-Python offline check for CUDA-bearing ELF members inside a UNIX ``ar`` static archive."""
+    p = Path(path)
+    try:
+        file_size = p.stat().st_size
+        if file_size > 128 * 1024 * 1024:
+            return True  # conservatively inspect oversized archives with cuobjdump
+        with p.open("rb") as stream:
+            magic = stream.read(8)
+            if magic != b"!<arch>\n":
+                return False
+            pos = 8
+            while pos + 60 <= file_size:
+                stream.seek(pos)
+                hdr = stream.read(60)
+                if len(hdr) < 60 or hdr[58:60] != b"\x60\n":
+                    break
+                size_txt = hdr[48:58].decode("ascii", errors="ignore").strip()
+                try:
+                    m_size = int(size_txt)
+                except ValueError:
+                    break
+                if m_size < 0 or pos + 60 + m_size > file_size:
+                    break
+                m_data = stream.read(m_size)
+                if m_data.startswith(b"\x7fELF") and _elf_buffer_has_cuda_device_sections(m_data):
+                    return True
+                if m_data[:4] in _FATBIN_MAGIC_BYTES:
+                    return True
+                pos += 60 + m_size + (m_size & 1)
+    except OSError:
+        return False
+    return False
+
+
 def elf_has_cuda_device_sections(path) -> bool:
     """Pure-Python offline check for embedded CUDA device sections/fatbins inside a host ELF.
 
@@ -214,8 +298,8 @@ def inspect_cuda_artifact(path, *, run_fn=None) -> dict:
             "Compile and inspect native images. Source indicators: " + ", ".join(features), "WARN"))
     elif not elf["is_elf"] and suffix_l == ".ptx":
         images = _ptx_images(path.read_text(), path.name, findings)
-    elif not elf["is_elf"] and not is_fatbin_magic(path) and suffix_l != ".fatbin":
-        # Non-ELF, non-fatbin, non-PTX/CU file cannot contain verifiable CUDA images (avoid unnecessary cuobjdump spawn)
+    elif not elf["is_elf"] and not is_fatbin_magic(path) and suffix_l != ".fatbin" and not is_ar_archive(path):
+        # Non-ELF, non-fatbin, non-archive, non-PTX/CU file cannot contain verifiable CUDA images
         pass
     else:
         try:

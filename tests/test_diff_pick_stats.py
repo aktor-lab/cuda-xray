@@ -23,8 +23,8 @@ from cuda_xray.stats import paired_speedup_stats, required_reps_for_mde, student
 
 
 def _make_spec(tmp: Path, *, dtype: str = "f32", atol: float = 0.0, rtol: float = 0.0) -> dict:
-    b0 = tmp / "base.cubin"
-    b1 = tmp / "cand.cubin"
+    b0 = tmp / "base.bin"
+    b1 = tmp / "cand.bin"
     b0.write_bytes(b"FAKE_BASE_CUBIN_V1")
     b1.write_bytes(b"FAKE_CAND_CUBIN_V1")
     return {
@@ -246,12 +246,12 @@ class TestPickABBAAndCache(unittest.TestCase):
             self.assertEqual(r_tamp["status"], "REFUSED_DIFF_TEST")
 
             # Negative 3: binary mutated after diff-test -> refused
-            (tmp / "cand.cubin").write_bytes(b"MODIFIED_AFTER_DIFF_TEST")
+            (tmp / "cand.bin").write_bytes(b"MODIFIED_AFTER_DIFF_TEST")
             r_stale = run_pick(spec, diff_receipt=receipt, bench_fn=steady_bench, cache_path=cache_file)
             self.assertFalse(r_stale["ok"])
             self.assertEqual(r_stale["status"], "REFUSED_DIFF_TEST")
             # Restore original binary bytes
-            (tmp / "cand.cubin").write_bytes(b"FAKE_CAND_CUBIN_V1")
+            (tmp / "cand.bin").write_bytes(b"FAKE_CAND_CUBIN_V1")
 
             # Negative 4: L2 flush <= 128 MiB -> refused
             r_small_l2 = run_pick(spec, diff_receipt=receipt, l2_flush_mib=128, bench_fn=steady_bench, cache_path=cache_file)

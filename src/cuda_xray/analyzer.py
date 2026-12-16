@@ -538,11 +538,19 @@ def _ptx_width_bucket(op: str) -> str:
     return "other"
 
 
+_RE_PTX_COMMENTS = re.compile(r"//[^\n]*|/\*.*?\*/", re.DOTALL)
 _RE_PTX_TARGET = re.compile(r"^\s*\.target\s+(sm_\d+[a-z]?)", re.IGNORECASE)
 _RE_PTX_ENTRY = re.compile(r"^\s*(?:\.visible\s+)?\.entry\s+([A-Za-z0-9_$]+)")
 # Include `:` and uppercase letters in PTX opcodes so modifiers like
 # `kind::mxf4nvf4`, `scale_vec::4X`, `shared::cta` parse completely.
 _RE_PTX_OP = re.compile(r"^\s*(?:@!?%p\d+\s+)?([A-Za-z][A-Za-z0-9_.:]+)(?:\s+(.*))?$")
+
+
+def _strip_ptx_comments(text: str) -> str:
+    return _RE_PTX_COMMENTS.sub(
+        lambda m: ("\n" * m.group(0).count("\n") + " ") if m.group(0).startswith("/*") else "",
+        text or "",
+    )
 
 
 def parse_ptx(text: str) -> tuple[str | None, dict[str, dict[str, Any]]]:
@@ -554,8 +562,8 @@ def parse_ptx(text: str) -> tuple[str | None, dict[str, dict[str, Any]]]:
     in_body = False
     brace_depth = 0
 
-    for raw_line in (text or "").splitlines():
-        line = raw_line.split("//", 1)[0].strip()
+    for raw_line in _strip_ptx_comments(text or "").splitlines():
+        line = raw_line.strip()
         if not line:
             continue
         m_tgt = _RE_PTX_TARGET.match(line)

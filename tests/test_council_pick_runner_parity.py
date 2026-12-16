@@ -152,11 +152,11 @@ class _FakeNvmlLib:
 
 def _make_pick_spec(tmp: Path, *, num_cands: int = 1) -> dict:
     variants = []
-    b0 = tmp / "base.cubin"
+    b0 = tmp / "base.bin"
     b0.write_bytes(b"BASE_BIN_PAYLOAD_V1")
     variants.append({"label": "base", "binary": str(b0), "function_name": "k_base"})
     for idx in range(num_cands):
-        bc = tmp / f"cand{idx}.cubin"
+        bc = tmp / f"cand{idx}.bin"
         bc.write_bytes(f"CAND_{idx}_BIN_PAYLOAD_V1".encode("ascii"))
         variants.append({"label": f"c{idx + 1}", "binary": str(bc), "function_name": f"k_c{idx + 1}"})
     return {
