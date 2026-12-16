@@ -36,8 +36,10 @@ from .arch_check import (
     _incompatible as _arch_image_incompatible,
     binding_errors,
     check_arch_portability,
+    elf_has_cuda_device_sections,
     inspect_cuda_artifact,
     inspect_host_elf,
+    is_fatbin_magic,
     normalize_host_isa,
 )
 from .chip_profiles import base_arch, normalize_arch, resolve_chip_profile
@@ -1320,13 +1322,11 @@ def _check_artifact_portability_errors(
 
     - Never blocks on WARN-only findings (e.g., CUBIN_MINOR_MISMATCH_RECOMPILE warning when
       another compatible PTX/cubin image covers the requested symbol).
-    - Uses requested ``entry=function_name`` when the inspected artifact defines that symbol
-      (avoiding false blocks from unrelated symbols in multi-arch fatbins).
+    - Enforces explicit ``entry=function_name`` on device artifacts so missing device entries
+      fail closed with ``ENTRY_NOT_FOUND`` before launching any runner.
     - Distinguishes uninspectable CUDA device artifacts from plain host adapters without device code.
     """
-    art = inspect_cuda_artifact(path)
-    all_entries = {e for img in (art.get("images") or []) for e in (img.get("entries") or [])}
-    eff_entry = function_name if (function_name and function_name in all_entries) else None
+    eff_entry = (function_name or None) if is_device_artifact else None
 
     port = check_arch_portability(
         input_path=path,
@@ -1515,12 +1515,13 @@ def _pre_exec_validate_diff_test(
                                     )
                                     exe_ok = False
                                 if exe_ok and not _is_generic_interpreter(exe_resolved):
+                                    exe_has_cuda = elf_has_cuda_device_sections(exe_resolved)
                                     for out_code, msg in _check_artifact_portability_errors(
                                         exe_resolved,
                                         sm_arch=sm_arch,
                                         target_host_isa=target_host_isa,
                                         function_name=fn_name,
-                                        is_device_artifact=False,
+                                        is_device_artifact=exe_has_cuda,
                                     ):
                                         _add(out_code, f"variant {vlabel!r} {msg}")
 
@@ -1539,8 +1540,9 @@ def _pre_exec_validate_diff_test(
                 if not elf["ok"]:
                     _add("HOST_ELF_UNVERIFIED", f"variant {vlabel!r} runner artifact has invalid ELF header: {rp}")
                     continue
-                is_dev_art = elf["e_machine"] == 190
-                if not is_dev_art:
+                is_raw_cubin = elf["e_machine"] == 190
+                is_dev_art = is_raw_cubin or elf_has_cuda_device_sections(rp)
+                if not is_raw_cubin:
                     rp_isa = normalize_host_isa(elf.get("host_isa"))
                     if host_platform and rp_isa != host_platform:
                         _add("HOST_ISA_MISMATCH", f"variant {vlabel!r} runner ELF ISA {rp_isa} does not match host {host_platform}: {rp}")
@@ -1551,50 +1553,70 @@ def _pre_exec_validate_diff_test(
                 for out_code, msg in _check_artifact_portability_errors(
                     rp,
                     sm_arch=sm_arch,
-                    target_host_isa=(None if is_dev_art else target_host_isa),
+                    target_host_isa=(None if is_raw_cubin else target_host_isa),
                     function_name=fn_name,
                     is_device_artifact=is_dev_art,
                 ):
                     _add(out_code, f"variant {vlabel!r} {msg}")
 
-        # Inspect canonical variant binary/cubin/source artifact
-        if bin_path is not None and bin_path.is_file():
-            key = (vlabel, str(bin_path), False)
-            if key not in checked_paths:
-                checked_paths.add(key)
-                elf = inspect_host_elf(bin_path)
-                if elf["is_elf"]:
-                    if not elf["ok"]:
-                        _add("HOST_ELF_UNVERIFIED", f"variant {vlabel!r} binary has invalid ELF header: {bin_path}")
-                    else:
-                        is_dev_art = elf["e_machine"] == 190
-                        isa_ok = True
-                        if not is_dev_art:
-                            bin_isa = normalize_host_isa(elf.get("host_isa"))
-                            if target_host_isa and bin_isa != target_host_isa:
-                                _add(
-                                    "HOST_ISA_MISMATCH",
-                                    f"variant {vlabel!r} ELF binary ISA {bin_isa} does not match target {target_host_isa}: {bin_path}",
-                                )
-                                isa_ok = False
-                            elif exec_fn is None and host_platform and bin_isa != host_platform:
-                                _add(
-                                    "HOST_ISA_MISMATCH",
-                                    f"variant {vlabel!r} ELF binary ISA {bin_isa} does not match host {host_platform}: {bin_path}",
-                                )
-                                isa_ok = False
-                        if isa_ok:
-                            for out_code, msg in _check_artifact_portability_errors(
-                                bin_path,
-                                sm_arch=sm_arch,
-                                target_host_isa=(None if is_dev_art else target_host_isa),
-                                function_name=fn_name,
-                                is_device_artifact=is_dev_art,
-                            ):
-                                _add(out_code, f"variant {vlabel!r} {msg}")
-                elif bin_path.suffix == ".ptx":
+        # Inspect ALL declared variant binary/cubin/source artifacts (including non-ELF fatbins & explicit cubins)
+        declared_artifacts: list[tuple[Path, str]] = []
+        seen_art_paths: set[str] = set()
+        for kind_key in ("binary", "cubin", "source"):
+            raw_art = v.get(kind_key)
+            if not raw_art:
+                continue
+            ap = Path(str(raw_art)).resolve()
+            if str(ap) not in seen_art_paths:
+                seen_art_paths.add(str(ap))
+                declared_artifacts.append((ap, kind_key))
+        if bin_path is not None and str(bin_path) not in seen_art_paths:
+            seen_art_paths.add(str(bin_path))
+            declared_artifacts.append((bin_path, "binary"))
+
+        for art_path, declared_kind in declared_artifacts:
+            if not art_path.is_file():
+                continue
+            key = (vlabel, str(art_path), False)
+            if key in checked_paths:
+                continue
+            checked_paths.add(key)
+            elf = inspect_host_elf(art_path)
+            if elf["is_elf"]:
+                if not elf["ok"]:
+                    _add("HOST_ELF_UNVERIFIED", f"variant {vlabel!r} binary has invalid ELF header: {art_path}")
+                else:
+                    is_raw_cubin = elf["e_machine"] == 190
+                    is_dev_art = is_raw_cubin or (declared_kind == "cubin") or elf_has_cuda_device_sections(art_path)
+                    isa_ok = True
+                    if not is_raw_cubin:
+                        bin_isa = normalize_host_isa(elf.get("host_isa"))
+                        if target_host_isa and bin_isa != target_host_isa:
+                            _add(
+                                "HOST_ISA_MISMATCH",
+                                f"variant {vlabel!r} ELF binary ISA {bin_isa} does not match target {target_host_isa}: {art_path}",
+                            )
+                            isa_ok = False
+                        elif exec_fn is None and host_platform and bin_isa != host_platform:
+                            _add(
+                                "HOST_ISA_MISMATCH",
+                                f"variant {vlabel!r} ELF binary ISA {bin_isa} does not match host {host_platform}: {art_path}",
+                            )
+                            isa_ok = False
+                    if isa_ok:
+                        for out_code, msg in _check_artifact_portability_errors(
+                            art_path,
+                            sm_arch=sm_arch,
+                            target_host_isa=(None if is_raw_cubin else target_host_isa),
+                            function_name=fn_name,
+                            is_device_artifact=is_dev_art,
+                        ):
+                            _add(out_code, f"variant {vlabel!r} {msg}")
+            else:
+                suf_l = art_path.suffix.lower()
+                if declared_kind == "cubin" or suf_l in (".ptx", ".fatbin") or is_fatbin_magic(art_path):
                     for out_code, msg in _check_artifact_portability_errors(
-                        bin_path,
+                        art_path,
                         sm_arch=sm_arch,
                         target_host_isa=None,
                         function_name=fn_name,
@@ -2044,21 +2066,53 @@ def run_diff_test(
         and obs_dev_uuid is not None
     )
 
+    cases_attempted = sum(len(vr.get("cases") or []) for vr in variant_reports)
+    cases_executed = sum(
+        1
+        for vr in variant_reports
+        for c in (vr.get("cases") or [])
+        if isinstance(c, dict) and c.get("comparison_executed") is True
+    )
+    cases_total = cases_executed
+    cases_passed = sum(
+        1
+        for vr in variant_reports
+        for c in (vr.get("cases") or [])
+        if isinstance(c, dict) and c.get("ok") is True
+    )
+
     dev = manifest["device"]
-    host, chip = observed_bindings[0] if observed_bindings else (
-        normalize_host_isa(platform.machine()), dev.get("chip"))
-    binding_issues = binding_errors(host, chip, dev["sm_arch"],
-        expected_host_isa=dev.get("host_isa"), expected_chip=dev.get("chip"))
-    if expected_host_isa is not None or expected_chip is not None:
-        binding_issues.extend(binding_errors(
-            host, chip, dev["sm_arch"],
-            expected_host_isa=expected_host_isa, expected_chip=expected_chip,
-        ))
-        binding_issues = list(dict.fromkeys(binding_issues))
-    if not host or any(h != host for h, _ in observed_bindings):
-        binding_issues.append("HOST_ISA_MISMATCH: inconsistent runner host_isa")
-    if any(c != chip for _, c in observed_bindings) or ("chip" in dev and not chip):
-        binding_issues.append("CHIP_MISMATCH: inconsistent runner chip")
+    # Keep declared vs measured bindings distinct: NEVER fabricate observed_chip or observed_host_isa
+    # from declared manifest metadata when runners failed before reporting any telemetry.
+    if observed_bindings:
+        host, chip = observed_bindings[0]
+    elif exec_fn is not None and cases_executed > 0:
+        host, chip = normalize_host_isa(platform.machine()), dev.get("chip")
+    else:
+        host, chip = None, None
+
+    binding_issues: list[str] = []
+    if observed_bindings or (exec_fn is not None and cases_executed > 0) or overall_ok:
+        binding_issues = binding_errors(
+            host,
+            chip,
+            dev["sm_arch"],
+            expected_host_isa=dev.get("host_isa"),
+            expected_chip=dev.get("chip"),
+        )
+        if expected_host_isa is not None or expected_chip is not None:
+            binding_issues.extend(binding_errors(
+                host,
+                chip,
+                dev["sm_arch"],
+                expected_host_isa=expected_host_isa,
+                expected_chip=expected_chip,
+            ))
+            binding_issues = list(dict.fromkeys(binding_issues))
+        if not host or any(h != host for h, _ in observed_bindings):
+            binding_issues.append("HOST_ISA_MISMATCH: inconsistent runner host_isa")
+        if any(c != chip for _, c in observed_bindings) or ("chip" in dev and not chip):
+            binding_issues.append("CHIP_MISMATCH: inconsistent runner chip")
     if "arch" in dev and dev["arch"] != dev["sm_arch"]:
         binding_issues.append("CHIP_MISMATCH: conflicting device.arch and device.sm_arch")
     if binding_issues:
@@ -2077,21 +2131,6 @@ def run_diff_test(
         }
         for v in manifest["variants"]
     }
-
-    cases_attempted = sum(len(vr.get("cases") or []) for vr in variant_reports)
-    cases_executed = sum(
-        1
-        for vr in variant_reports
-        for c in (vr.get("cases") or [])
-        if isinstance(c, dict) and c.get("comparison_executed") is True
-    )
-    cases_total = cases_executed
-    cases_passed = sum(
-        1
-        for vr in variant_reports
-        for c in (vr.get("cases") or [])
-        if isinstance(c, dict) and c.get("ok") is True
-    )
 
     receipt: dict[str, Any] = {
         "schema": SCHEMA,

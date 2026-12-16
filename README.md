@@ -16,7 +16,7 @@ Built by Lasse ([`@lasse_ai`](https://x.com/lasse_ai) / [`Maxrio9`](https://gith
 
 ### 1. Install (Zero Python Dependencies)
 
-`cuda-xray` requires only Python `>= 3.9` (stdlib only, `dependencies = []`). Offline commands need no GPU; live profiling and picking use your installed NVIDIA driver / CUDA Toolkit (`nvcc`, `ptxas`, `cuobjdump`, optional `nsys` / `ncu`).
+`cuda-xray` requires only Python `>= 3.10` (stdlib only, `dependencies = []`). Offline commands need no GPU; live profiling and picking use your installed NVIDIA driver / CUDA Toolkit (`nvcc`, `ptxas`, `cuobjdump`, optional `nsys` / `ncu`).
 
 ```bash
 pip install -e .

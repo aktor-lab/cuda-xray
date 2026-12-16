@@ -2078,16 +2078,9 @@ def _detect_comm_opt_diagnostics(rank_metrics: Sequence[Mapping[str, Any]]) -> l
             and float(post_d) >= max(2.0 * float(med_d), float(med_d) + 100.0)
         )
         r_post_ld_elev = r_post_ld is not None and float(r_post_ld) >= PROXY_WAKEUP_TAIL_LATENCY_US
-        # Only fall back to same-rank max_launch_delay_us if post-gap-specific fields were not measured
-        # (e.g., compact rank summary without per-collective post-gap breakdown).
-        has_post_gap_telemetry = (r_post_ld is not None) or (post_d is not None)
-        r_fallback_ld_elev = (
-            (not has_post_gap_telemetry)
-            and r_all_ld is not None
-            and float(r_all_ld) >= PROXY_WAKEUP_TAIL_LATENCY_US
-        )
 
-        if r_post_ld_elev or r_dur_spike or r_fallback_ld_elev:
+        # Require direct post-gap correlation (never infer from an unrelated same-rank max_launch_delay_us)
+        if r_post_ld_elev or r_dur_spike:
             affected_ranks.append(str(rm.get("rank") or "unknown"))
             affected_gaps_cnt += r_gaps
             if rm.get("max_inter_collective_gap_ms") is not None:

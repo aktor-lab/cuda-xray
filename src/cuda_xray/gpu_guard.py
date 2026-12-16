@@ -671,34 +671,58 @@ def check_gpu_status(
                 if not raw:
                     continue
                 parts = [p.strip() for p in raw.split(",")]
-                if len(parts) < 3:
+                if len(parts) < 2:
                     incomplete = True
+                    processes.append({
+                        "pid": None,
+                        "process_name": raw,
+                        "used_memory_mib": None,
+                        "process_class": "compute",
+                        "incomplete_row": True,
+                    })
                     continue
                 try:
                     pid_val = int(parts[0])
                 except ValueError:
                     incomplete = True
-                    continue
-                mem_val = _parse_float(parts[2])
-                if strict_inventory and (len(parts) != 3 or pid_val <= 0 or not parts[1]
-                                         or mem_val is None or mem_val < 0):
-                    incomplete = True
-                    continue
-                if pid_val in ignored:
+                    processes.append({
+                        "pid": None,
+                        "process_name": parts[1] or raw,
+                        "used_memory_mib": None,
+                        "process_class": "compute",
+                        "incomplete_row": True,
+                    })
                     continue
                 pname = parts[1]
-                proc_cmdline = cmdline_reader(pid_val) if cmdline_reader is not None else None
-                proc_class = classify_gpu_process(pname, cmdline=proc_cmdline)
-                proc_rec = {
+                mem_val = _parse_float(parts[2]) if len(parts) >= 3 else None
+                row_incomplete = (
+                    len(parts) != 3
+                    or pid_val <= 0
+                    or not pname
+                    or mem_val is None
+                    or mem_val < 0
+                )
+                if row_incomplete:
+                    incomplete = True
+                    if strict_inventory and pid_val in ignored:
+                        continue
+                if pid_val in ignored:
+                    continue
+                proc_cmdline = cmdline_reader(pid_val) if (cmdline_reader is not None and pid_val > 0) else None
+                proc_class = classify_gpu_process(pname, cmdline=proc_cmdline) if pname else "compute"
+                proc_rec: dict[str, Any] = {
                     "pid": pid_val,
-                    "process_name": pname,
+                    "process_name": pname or raw,
                     "used_memory_mib": mem_val,
                     "process_class": proc_class,
                 }
+                if row_incomplete:
+                    proc_rec["incomplete_row"] = True
                 # Single unified bounded GUI exemption rule: NEVER exempt compute processes,
-                # missing/negative/non-finite VRAM, or VRAM exceeding max_gui_proc_mib.
+                # incomplete rows, missing/negative/non-finite VRAM, or VRAM exceeding max_gui_proc_mib.
                 gui_eligible = (
-                    proc_class == "desktop_gui"
+                    (not row_incomplete)
+                    and proc_class == "desktop_gui"
                     and _is_valid_gui_memory_within_cap(mem_val, float(eff_gui_cap))
                 )
                 if gui_eligible and allow_gui_procs:

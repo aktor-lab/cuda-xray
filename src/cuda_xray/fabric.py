@@ -1386,14 +1386,24 @@ def _detect_shared_physical_port_groups(
             else:
                 configured_names = sorted(n for n in unique_names if _nccl_hca_matches(n, nccl_rules))
 
-        counter_warning = (
-            "Physical-port wire byte counters (port_rcv_data/port_xmit_data) are duplicated across "
-            "sibling PCIe functions sharing a physical port; DO NOT sum them across sibling HCAs "
-            "(per-function rx_out_of_buffer remains independent)."
-        )
+        basis = pkey_basis.get(pkey, "naming_heuristic")
+        corroborated = basis == "hardware_id"
+        if corroborated:
+            counter_warning = (
+                "Physical-port wire byte counters (port_rcv_data/port_xmit_data) are duplicated across "
+                "sibling PCIe functions sharing a physical port; DO NOT sum them across sibling HCAs "
+                "(per-function rx_out_of_buffer remains independent)."
+            )
+        else:
+            counter_warning = (
+                "Tentative naming-heuristic sibling group (uncorroborated by phys_port_id/board_id): "
+                "verify whether these PCIe functions share a physical port; if so, DO NOT sum "
+                "duplicated port_rcv_data/port_xmit_data wire byte counters across sibling HCAs."
+            )
         groups.append({
             "physical_port_key": pkey,
-            "grouping_basis": pkey_basis.get(pkey, "naming_heuristic"),
+            "grouping_basis": basis,
+            "hardware_corroborated": corroborated,
             "hcas": unique_names,
             "active_hcas": active_names,
             "configured_hcas": configured_names,
@@ -1404,15 +1414,18 @@ def _detect_shared_physical_port_groups(
             partial_active = len(active_names) < len(unique_names)
             partial_configured = bool(configured_names) and len(configured_names) < len(unique_names)
             if partial_active or partial_configured:
+                qual = "" if corroborated else "Tentative (uncorroborated by hardware port IDs): "
                 advisories.append({
                     "code": "SINGLE_PATH_HALF_BW_RISK",
                     "severity": "WARN",
                     "physical_port_key": pkey,
+                    "grouping_basis": basis,
+                    "hardware_corroborated": corroborated,
                     "hcas": unique_names,
                     "active_hcas": active_names,
                     "configured_hcas": configured_names,
                     "message": (
-                        f"Shared physical port `{pkey}` exposes {len(unique_names)} PCIe functions ({', '.join(unique_names)}), "
+                        f"{qual}Shared physical port `{pkey}` exposes {len(unique_names)} PCIe functions ({', '.join(unique_names)}), "
                         f"but only {len(active_names)} active / {len(configured_names)} configured. "
                         "Using a single PCIe function of a multi-path physical port silently halves peak RDMA bandwidth; "
                         "enable and configure all sibling PCIe functions for full wire rate."
@@ -2772,6 +2785,8 @@ def _parse_nccl_tests_detailed(
 
     declared_has_root: bool | None = None
     declared_cols: int | None = None
+    inferred_cols: int | None = None
+    inferred_has_root: bool | None = None
 
     def _f(tok: str) -> float | None:
         try:
@@ -2844,6 +2859,16 @@ def _parse_nccl_tests_detailed(
                     f"Truncated or invalid column count ({len(parts)}) in nccl-tests row: {line!r}"
                 )
                 continue
+            if inferred_cols is not None and len(parts) != inferred_cols:
+                idx_probe = 5 if inferred_has_root else 4
+                if len(parts) > idx_probe + 3:
+                    w_ok, w_val = _wrong_strict(parts[idx_probe + 3])
+                    if w_ok and (w_val or 0) > 0:
+                        wrong_in_malformed = True
+                malformed_errors.append(
+                    f"Inconsistent column count ({len(parts)} vs table width {inferred_cols}) in headerless nccl-tests row: {line!r}"
+                )
+                continue
             if len(parts) in (9, 13):
                 idx = 5
             else:
@@ -2861,6 +2886,9 @@ def _parse_nccl_tests_detailed(
                 except ValueError:
                     pass
                 idx = 4
+            if inferred_cols is None:
+                inferred_cols = len(parts)
+                inferred_has_root = (idx == 5)
 
         if idx == 5:
             try:
@@ -2899,7 +2927,13 @@ def _parse_nccl_tests_detailed(
             algbw = alg_ip
             busbw = bus_ip
             in_place = True
-            wrong_total = (wrong_oop or 0) + (wrong_ip or 0)
+            # Never collapse unavailable (None / N/A / -) verification counts to 0!
+            if wrong_oop is None or wrong_ip is None:
+                wrong_total: int | None = None
+                if (wrong_oop or 0) > 0 or (wrong_ip or 0) > 0:
+                    wrong_in_malformed = True
+            else:
+                wrong_total = wrong_oop + wrong_ip
             out_of_place = {
                 "time_us": t_oop,
                 "algbw_gbs": alg_oop,
@@ -2911,7 +2945,7 @@ def _parse_nccl_tests_detailed(
             algbw = alg_oop
             busbw = bus_oop
             in_place = False
-            wrong_total = wrong_oop or 0
+            wrong_total = wrong_oop
             out_of_place = None
 
         eff_ranks = ranks if ranks is not None else (len(detected_ranks) if len(detected_ranks) >= 2 else None)
@@ -3106,8 +3140,16 @@ def _detect_log_tool_family(text: str) -> str | None:
     )
     if has_explicit_ib_bin or (has_generic_perftest and not is_doca):
         found.add("rdma_perftest")
-    if re.search(r"\bNCCL\s+INFO\b", text, re.IGNORECASE) or re.search(
-        r"#\s+size\s+count\s+type\s+redop\b", text, re.IGNORECASE
+    _nccl_row_re = re.compile(
+        r"(?m)^\s*\d+\s+\d+\s+"
+        r"(?:char|int8|uint8|int32|uint32|int64|uint64|half|float|double|bf16|fp16|fp32|fp64|fp8_e4m3|fp8_e5m2|float8_e4m3|float8_e5m2)\s+"
+        r"(?:sum|prod|min|max|avg|none|n/a|-)\b",
+        re.IGNORECASE,
+    )
+    if (
+        re.search(r"\bNCCL\s+(?:INFO|WARN)\b", text, re.IGNORECASE)
+        or re.search(r"#\s+size\s+count\s+type\s+redop\b", text, re.IGNORECASE)
+        or _nccl_row_re.search(text)
     ):
         found.add("nccl_tests")
 
@@ -3132,42 +3174,121 @@ def detect_perftest_tool_family(text: str, tool_hint: str | None = None) -> str:
     return "rdma_perftest"
 
 
-def _bw_to_decimal_gbs(val: float, unit_str: str) -> float:
-    u = unit_str.strip().lower()
-    if "gib/s" in u or "gib/sec" in u:
-        return val * (1024.0 ** 3) / 1e9
-    if "gb/s" in u or "gb/sec" in u:
-        # Distinguish Gb/s (gigabits) vs GB/s (gigabytes) using case from original string!
-        if "GB/" in unit_str:
-            return val
-        return val / 8.0
-    if "mib/s" in u or "mib/sec" in u:
-        return val * (1024.0 * 1024.0) / 1e9
-    if "mb/s" in u or "mb/sec" in u:
-        if "Mb/" in unit_str:
-            return val / 8000.0
-        return val / 1000.0
-    if "mbps" in u or "mbits" in u:
-        return val / 8000.0
-    if "gbps" in u or "gbits" in u:
-        return val / 8.0
-    return val / 1000.0
+def _bw_to_decimal_gbs(val: float, unit_str: str) -> float | None:
+    """Convert a bandwidth measurement to decimal GB/s while preserving bit ('b') vs byte ('B') case.
+
+    Returns ``None`` on unrecognized/unsupported unit strings rather than silently defaulting to MB/s.
+    """
+    raw = unit_str.strip()
+    if not raw:
+        return None
+    # Exact case-sensitive prefix+unit matching to preserve GBps (bytes) vs Gbps (bits)
+    exact_map: dict[str, float] = {
+        "GiB/s": (1024.0 ** 3) / 1e9,
+        "GiB/sec": (1024.0 ** 3) / 1e9,
+        "GiBps": (1024.0 ** 3) / 1e9,
+        "GB/s": 1.0,
+        "GB/sec": 1.0,
+        "GBps": 1.0,
+        "Gb/s": 1.0 / 8.0,
+        "Gb/sec": 1.0 / 8.0,
+        "Gbps": 1.0 / 8.0,
+        "Gbit/s": 1.0 / 8.0,
+        "Gbit/sec": 1.0 / 8.0,
+        "Gbits/s": 1.0 / 8.0,
+        "Gbits/sec": 1.0 / 8.0,
+        "gbps": 1.0 / 8.0,
+        "gbit/s": 1.0 / 8.0,
+        "gbits/sec": 1.0 / 8.0,
+        "MiB/s": (1024.0 ** 2) / 1e9,
+        "MiB/sec": (1024.0 ** 2) / 1e9,
+        "MiBps": (1024.0 ** 2) / 1e9,
+        "MB/s": 1.0 / 1000.0,
+        "MB/sec": 1.0 / 1000.0,
+        "MBps": 1.0 / 1000.0,
+        "Mb/s": 1.0 / 8000.0,
+        "Mb/sec": 1.0 / 8000.0,
+        "Mbps": 1.0 / 8000.0,
+        "Mbit/s": 1.0 / 8000.0,
+        "Mbit/sec": 1.0 / 8000.0,
+        "Mbits/s": 1.0 / 8000.0,
+        "Mbits/sec": 1.0 / 8000.0,
+        "mbps": 1.0 / 8000.0,
+        "mbit/s": 1.0 / 8000.0,
+        "mbits/sec": 1.0 / 8000.0,
+        "KiB/s": 1024.0 / 1e9,
+        "KiB/sec": 1024.0 / 1e9,
+        "KB/s": 1.0 / 1e6,
+        "KB/sec": 1.0 / 1e6,
+        "KBps": 1.0 / 1e6,
+        "Kb/s": 1.0 / 8e6,
+        "Kb/sec": 1.0 / 8e6,
+        "Kbps": 1.0 / 8e6,
+        "B/s": 1.0 / 1e9,
+        "B/sec": 1.0 / 1e9,
+        "Bps": 1.0 / 1e9,
+        "b/s": 1.0 / 8e9,
+        "b/sec": 1.0 / 8e9,
+        "bps": 1.0 / 8e9,
+    }
+    scale = exact_map.get(raw)
+    if scale is not None:
+        return val * scale
+    return None
 
 
-def parse_rdma_perftest_output(
+def _collect_mapping_rate_conflicts(
+    mapping: Mapping[str, Any],
+    *,
+    prefix: str = "",
+) -> tuple[list[float], list[float], list[float], dict[str, float], list[str]]:
+    """Extract normalized base/avg/peak rates and detect any conflicting rate aliases within one dict."""
+    obs: dict[str, float] = {}
+    base_rates: list[float] = []
+    for rkey, div in _JSON_BASE_RATE_SPECS:
+        if _is_real_number(mapping.get(rkey)) and float(mapping[rkey]) > 0.0:
+            norm_r = float(mapping[rkey]) / div
+            base_rates.append(norm_r)
+            obs[f"{prefix}{rkey}"] = round(norm_r, 6)
+
+    avg_rates: list[float] = []
+    for rkey, div in _JSON_AVG_RATE_SPECS:
+        if _is_real_number(mapping.get(rkey)) and float(mapping[rkey]) > 0.0:
+            norm_r = float(mapping[rkey]) / div
+            avg_rates.append(norm_r)
+            obs[f"{prefix}{rkey}"] = round(norm_r, 6)
+
+    peak_rates: list[float] = []
+    for rkey, div in _JSON_PEAK_RATE_SPECS:
+        if _is_real_number(mapping.get(rkey)) and float(mapping[rkey]) > 0.0:
+            norm_r = float(mapping[rkey]) / div
+            peak_rates.append(norm_r)
+            obs[f"{prefix}{rkey}"] = round(norm_r, 6)
+
+    conflicts: list[str] = []
+    for grp_name, grp_vals in (
+        ("base", base_rates),
+        ("avg", avg_rates),
+        ("peak", peak_rates),
+        ("base_vs_avg", (base_rates + avg_rates) if (base_rates and avg_rates) else []),
+    ):
+        if len(grp_vals) >= 2:
+            lo_r, hi_r = min(grp_vals), max(grp_vals)
+            if lo_r > 0.0 and (hi_r - lo_r) / hi_r > 0.02:
+                conflicts.append(f"{prefix}{grp_name}:{lo_r:.4f}!={hi_r:.4f}")
+    return base_rates, avg_rates, peak_rates, obs, conflicts
+
+
+def _parse_rdma_perftest_detailed(
     text: str,
     *,
     mode: str = "bw",
     tool_hint: str | None = None,
-) -> list[dict[str, Any]]:
-    """Parse ``ib_write_bw`` / ``ib_write_lat`` and DOCA ``doca_perftest`` outputs.
-
-    Preserves explicit row-level and top-level ``tool_family`` / ``tool`` / ``source``
-    metadata (never erasing conflicting family evidence), supports ``bw_avg_*``
-    fields alongside ``bw_*`` and ``bw_peak_*``, and skips measurement-less JSON rows.
-    """
+) -> tuple[list[dict[str, Any]], list[str]]:
+    """Parse ``ib_write_bw`` / ``ib_write_lat`` and DOCA ``doca_perftest`` outputs with strict error tracking."""
     tool_family = detect_perftest_tool_family(text, tool_hint=tool_hint)
     points: list[dict[str, Any]] = []
+    parse_errors: list[str] = []
 
     # Support JSON output (e.g. doca_perftest --json)
     stripped = text.strip()
@@ -3198,55 +3319,24 @@ def parse_rdma_perftest_output(
                     continue
                 size_b = int(b_val)
 
-                observed_rates_gbs: dict[str, float] = {}
+                base_rates, avg_rates, peak_rates, observed_rates_gbs, rate_conflicts = (
+                    _collect_mapping_rate_conflicts(row, prefix="")
+                )
 
-                base_rates: list[float] = []
-                for rkey, div in _JSON_BASE_RATE_SPECS:
-                    if _is_real_number(row.get(rkey)) and float(row[rkey]) > 0.0:
-                        norm_r = float(row[rkey]) / div
-                        base_rates.append(norm_r)
-                        observed_rates_gbs[rkey] = round(norm_r, 6)
-
-                avg_rates: list[float] = []
-                for rkey, div in _JSON_AVG_RATE_SPECS:
-                    if _is_real_number(row.get(rkey)) and float(row[rkey]) > 0.0:
-                        norm_r = float(row[rkey]) / div
-                        avg_rates.append(norm_r)
-                        observed_rates_gbs[rkey] = round(norm_r, 6)
-
-                peak_rates: list[float] = []
-                for rkey, div in _JSON_PEAK_RATE_SPECS:
-                    if _is_real_number(row.get(rkey)) and float(row[rkey]) > 0.0:
-                        norm_r = float(row[rkey]) / div
-                        peak_rates.append(norm_r)
-                        observed_rates_gbs[rkey] = round(norm_r, 6)
-
-                # Also collect any nested in_place / out_of_place rate or time fields
-                for sub_name in ("in_place", "out_of_place"):
-                    sub = row.get(sub_name)
+                # Also collect and validate EVERY nested measurement dict (in_place / out_of_place / etc.)
+                for sub_name, sub in row.items():
                     if not isinstance(sub, Mapping):
                         continue
-                    for rkey, div in _JSON_ALL_RATE_SPECS:
-                        if _is_real_number(sub.get(rkey)) and float(sub[rkey]) > 0.0:
-                            observed_rates_gbs[f"{sub_name}.{rkey}"] = round(float(sub[rkey]) / div, 6)
+                    _sb, _sa, _sp, sub_obs, sub_conflicts = _collect_mapping_rate_conflicts(
+                        sub, prefix=f"{sub_name}."
+                    )
+                    observed_rates_gbs.update(sub_obs)
+                    rate_conflicts.extend(sub_conflicts)
                     for tkey in _JSON_TIME_KEYS:
                         if _is_real_number(sub.get(tkey)) and float(sub[tkey]) > 0.0:
                             observed_rates_gbs[f"{sub_name}.recomputed_from_{tkey}"] = round(
                                 size_b / (float(sub[tkey]) * 1000.0), 6
                             )
-
-                # Detect conflicting normalized rate aliases within the same measurement group
-                rate_conflicts: list[str] = []
-                for grp_name, grp_vals in (
-                    ("base", base_rates),
-                    ("avg", avg_rates),
-                    ("peak", peak_rates),
-                    ("base_vs_avg", (base_rates + avg_rates) if (base_rates and avg_rates) else []),
-                ):
-                    if len(grp_vals) >= 2:
-                        lo_r, hi_r = min(grp_vals), max(grp_vals)
-                        if lo_r > 0.0 and (hi_r - lo_r) / hi_r > 0.02:
-                            rate_conflicts.append(f"{grp_name}:{lo_r:.4f}!={hi_r:.4f}")
 
                 bw_gbs: float | None = base_rates[0] if base_rates else None
                 bw_avg_gbs: float | None = avg_rates[0] if avg_rates else None
@@ -3304,28 +3394,35 @@ def parse_rdma_perftest_output(
                 if isinstance(row.get("collective"), str) and row["collective"].strip():
                     pt_json["collective"] = normalize_collective_name(row["collective"])
                 points.append(pt_json)
-            return points
+            return points, parse_errors
         except ValueError:
             pass
 
     # Tabular text parsing (normalize each bandwidth column independently by its own header unit!)
     bw_peak_unit = "MB/sec"
     bw_avg_unit = "MB/sec"
+    layout_unsupported = False
     detected_mode = mode.lower()
     for raw_line in text.splitlines():
         line = raw_line.strip()
         if not line:
             continue
 
-        # Header detection for per-column units and bw vs lat mode
+        # Header detection for per-column units, column ordering, and bw vs lat mode
         if line.startswith("#bytes") or ("bytes" in line.lower() and ("bw" in line.lower() or "t_avg" in line.lower() or "lat" in line.lower())):
             if "t_avg" in line.lower() or "t_typical" in line.lower() or "lat" in line.lower():
                 detected_mode = "lat"
             elif "bw" in line.lower():
                 detected_mode = "bw"
+                layout_unsupported = False
                 m_pk = re.search(r"BW\s*peak\s*[\[\(]([^\]\)]+)[\]\)]", line, re.IGNORECASE)
                 m_av = re.search(r"BW\s*(?:average|avg)\s*[\[\(]([^\]\)]+)[\]\)]", line, re.IGNORECASE)
                 m_gen = re.search(r"BW\s*(?:average|avg|peak)?\s*[\[\(]([^\]\)]+)[\]\)]", line, re.IGNORECASE)
+                if m_pk and m_av and m_av.start() < m_pk.start():
+                    layout_unsupported = True
+                    parse_errors.append(
+                        f"Unsupported reversed perftest header column order (expected BW peak before BW average): {line!r}"
+                    )
                 if m_pk:
                     bw_peak_unit = m_pk.group(1).strip()
                 elif m_gen:
@@ -3334,6 +3431,12 @@ def parse_rdma_perftest_output(
                     bw_avg_unit = m_av.group(1).strip()
                 elif m_gen:
                     bw_avg_unit = m_gen.group(1).strip()
+                if _bw_to_decimal_gbs(1.0, bw_peak_unit) is None:
+                    layout_unsupported = True
+                    parse_errors.append(f"Unsupported perftest BW peak unit {bw_peak_unit!r} in header: {line!r}")
+                if _bw_to_decimal_gbs(1.0, bw_avg_unit) is None:
+                    layout_unsupported = True
+                    parse_errors.append(f"Unsupported perftest BW average unit {bw_avg_unit!r} in header: {line!r}")
             continue
 
         # Data rows start with integer byte size
@@ -3401,6 +3504,8 @@ def parse_rdma_perftest_output(
                 "mode": "lat",
             })
         else:
+            if layout_unsupported:
+                continue
             # Standard ib_write_bw / doca_perftest bw:
             # bytes iterations bw_peak bw_avg [msg_rate]
             bw_peak_raw = nums[0]
@@ -3408,6 +3513,11 @@ def parse_rdma_perftest_output(
             msg_rate_mpps = nums[2] if len(nums) >= 3 else None
             bw_peak_gbs = _bw_to_decimal_gbs(bw_peak_raw, bw_peak_unit)
             bw_avg_gbs = _bw_to_decimal_gbs(bw_avg_raw, bw_avg_unit)
+            if bw_peak_gbs is None or bw_avg_gbs is None:
+                parse_errors.append(
+                    f"Unsupported perftest bandwidth unit(s) (peak={bw_peak_unit!r}, avg={bw_avg_unit!r}) on row: {line!r}"
+                )
+                continue
             if bw_avg_gbs <= 0.0:
                 continue
             time_us = size_b / (bw_avg_gbs * 1000.0)
@@ -3423,7 +3533,18 @@ def parse_rdma_perftest_output(
                 "mode": "bw",
             })
 
-    return points
+    return points, parse_errors
+
+
+def parse_rdma_perftest_output(
+    text: str,
+    *,
+    mode: str = "bw",
+    tool_hint: str | None = None,
+) -> list[dict[str, Any]]:
+    """Parse ``ib_write_bw`` / ``ib_write_lat`` and DOCA ``doca_perftest`` outputs."""
+    pts, _errs = _parse_rdma_perftest_detailed(text, mode=mode, tool_hint=tool_hint)
+    return pts
 
 
 def _is_cqe_success(status: Any) -> bool:
@@ -3740,11 +3861,14 @@ def parse_ibverbs_ring_ledger(ledger_obj: Mapping[str, Any] | str) -> dict[str, 
 def _resolve_fabric_line_rate(
     fabric_info: Mapping[str, Any] | None,
     hca: str | Sequence[str] | None = None,
+    *,
+    allow_multi_rail_sum: bool = True,
 ) -> tuple[float | None, bool]:
     """Return ``(line_rate_gbs, fabric_degraded)`` from a ``fabric_info`` dict.
 
-    Never falls back to a DOWN HCA when no explicit HCA is specified, and never
-    blindly computes ``min()`` across independent parallel rails.
+    Never falls back to a DOWN HCA when no explicit HCA is specified, never sums
+    multiple rails unless ``allow_multi_rail_sum=True``, and only deduplicates
+    shared-port groups that are corroborated by hardware identifiers.
     """
     if not isinstance(fabric_info, Mapping):
         return None, False
@@ -3771,11 +3895,13 @@ def _resolve_fabric_line_rate(
             return round(float(sp) / 8.0, 6)
         return None
 
-    # Build lookup of shared-physical-port groups so sibling functions on one physical port
-    # are NOT summed as independent parallel rails.
+    # Only deduplicate shared-port rails when corroborated by hardware port/board IDs
+    # (never divide or alter hard ceiling math from uncorroborated naming heuristics alone).
     shared_groups: dict[str, str] = {}
     for grp in fabric_info.get("shared_physical_port_groups") or []:
-        if isinstance(grp, Mapping):
+        if isinstance(grp, Mapping) and (
+            grp.get("hardware_corroborated") is True or grp.get("grouping_basis") == "hardware_id"
+        ):
             pkey = str(grp.get("physical_port_key") or "")
             for hname in grp.get("hcas") or []:
                 shared_groups[str(hname)] = pkey
@@ -3810,7 +3936,10 @@ def _resolve_fabric_line_rate(
             rail_key = shared_groups.get(cname, f"hca:{cname}")
             prev = rail_rates.get(rail_key)
             rail_rates[rail_key] = r_val if prev is None else max(prev, r_val)
-        return (round(sum(rail_rates.values()), 6) if rail_rates else None), fabric_degraded
+        if not rail_rates:
+            return None, fabric_degraded
+        agg = sum(rail_rates.values()) if allow_multi_rail_sum else max(rail_rates.values())
+        return round(agg, 6), fabric_degraded
 
     # Unfiltered: require at least one ACTIVE HCA; NEVER fall back to a DOWN HCA!
     active_items = [
@@ -4012,17 +4141,26 @@ def _ingest_nccl_output(
     tcp_fallback_detected = bool(transport_detail["tcp_fallback_detected"])
 
     has_wrong = bool(wrong_in_malformed)
+    has_unavail_wrong = False
     for p in points:
-        if (p.get("wrong_count") or 0) > 0:
+        wc = p.get("wrong_count")
+        if wc is None:
+            has_unavail_wrong = True
+        elif wc > 0:
             has_wrong = True
-            break
         oop = p.get("out_of_place")
-        if isinstance(oop, Mapping) and (oop.get("wrong_count") or 0) > 0:
-            has_wrong = True
-            break
+        if isinstance(oop, Mapping):
+            owc = oop.get("wrong_count")
+            if owc is None:
+                has_unavail_wrong = True
+            elif owc > 0:
+                has_wrong = True
     if has_wrong:
         codes.append("COLLECTIVE_VERIFICATION_WRONG")
         errors.append("nccl-tests reported non-zero #wrong verification errors.")
+    if has_unavail_wrong:
+        codes.append("VERIFICATION_UNAVAILABLE")
+        errors.append("nccl-tests verification #wrong count is unavailable (N/A/-); cannot certify collective correctness.")
     if malformed_row_errors:
         codes.append("INVALID_BENCHMARK_ROW")
         errors.extend(malformed_row_errors)
@@ -4075,7 +4213,10 @@ def _ingest_perftest_output(
         return [], "unknown", codes, errors
 
     pt_mode = "lat" if "lat" in tool_key else "bw"
-    points = parse_rdma_perftest_output(text, mode=pt_mode, tool_hint=tool_key)
+    points, perftest_parse_errors = _parse_rdma_perftest_detailed(text, mode=pt_mode, tool_hint=tool_key)
+    if perftest_parse_errors:
+        codes.append("INVALID_BENCHMARK_MEASUREMENT")
+        errors.extend(perftest_parse_errors)
 
     # Preserve and verify per-point tool_family/collective evidence (never blindly overwrite)
     for pt in points:
@@ -4290,7 +4431,13 @@ def run_comm_bench(
     codes: list[str] = []
 
     fabric_attached = isinstance(fabric_info, Mapping) and bool(fabric_info)
-    fabric_line_rate_gbs, fabric_degraded = _resolve_fabric_line_rate(fabric_info, hca=selected_hcas)
+    # Never sum multi-rail ceilings on single-process perftest tools!
+    allow_multi_rail = tool_family not in ("rdma_perftest", "doca_perftest")
+    fabric_line_rate_gbs, fabric_degraded = _resolve_fabric_line_rate(
+        fabric_info,
+        hca=selected_hcas,
+        allow_multi_rail_sum=allow_multi_rail,
+    )
     if not fabric_attached:
         codes.append("FABRIC_REPORT_MISSING")
     if fabric_line_rate_gbs is None:
@@ -4298,35 +4445,62 @@ def run_comm_bench(
         unavailable_fields.append("roofline.line_rate_efficiency_pct")
 
     # P0-3: Require affirmative schema, ok=True, fabric_health="HEALTHY", zero hard failures,
-    # active selected link(s), and verified host congestion policy before authorizing for dossier!
+    # active selected link(s), and verified host congestion policy INDEPENDENTLY for every selected HCA!
     fabric_hard_failures: list[str] = []
     fabric_policy_unverified = False
     if fabric_attached:
         diag_fb = fabric_info.get("diagnostics")
+        unavail_fb = {str(x) for x in (fabric_info.get("unavailable_fields") or [])}
         if isinstance(diag_fb, Mapping):
             hlf = diag_fb.get("hard_link_failures")
             if isinstance(hlf, list) and hlf:
                 fabric_hard_failures = [str(x) for x in hlf]
                 fabric_degraded = True
-            puf = diag_fb.get("policy_unavailable_fields")
-            host_puf = [
-                str(f) for f in (puf or [])
-                if str(f) != "switch_policy_verified"
-            ] if isinstance(puf, list) else []
-            # Check whether host-level congestion policy (PFC/ECN) was unverified
-            pol_mode = str(fabric_info.get("policy_mode") or "auto").lower()
-            fb_hcas = [
-                h for h in (fabric_info.get("hcas") or [])
-                if isinstance(h, Mapping) and h.get("state") == "ACTIVE"
-            ]
-            if pol_mode == "lossless_pfc" and any(h.get("pfc_enabled") is None for h in fb_hcas):
+            puf_raw = diag_fb.get("policy_unavailable_fields")
+            puf_list = [str(f) for f in puf_raw] if isinstance(puf_raw, list) else []
+            host_puf = [f for f in puf_list if f != "switch_policy_verified"]
+            puf_and_unavail = set(puf_list) | unavail_fb
+            diag_codes_fb = diag_fb.get("codes") if isinstance(diag_fb.get("codes"), list) else []
+            flag_unavail = bool(diag_fb.get("policy_visibility_unavailable") is True) or (
+                "POLICY_VISIBILITY_UNAVAILABLE" in diag_codes_fb
+            )
+
+            # Standalone policy_visibility_unavailable flag with no field breakdown MUST withhold auth
+            if flag_unavail and not puf_list:
                 fabric_policy_unverified = True
-            elif pol_mode == "lossy_ecn" and any(h.get("ecn_enabled") is None for h in fb_hcas):
-                fabric_policy_unverified = True
-            elif host_puf and fb_hcas and all(
-                h.get("pfc_enabled") is None and h.get("ecn_enabled") is None for h in fb_hcas
-            ):
-                fabric_policy_unverified = True
+            else:
+                pol_mode = str(fabric_info.get("policy_mode") or "auto").lower()
+                fb_active = [
+                    h for h in (fabric_info.get("hcas") or [])
+                    if isinstance(h, Mapping) and h.get("state") == "ACTIVE"
+                ]
+                if selected_hcas:
+                    target_hcas = [
+                        h for h in fb_active
+                        if (h.get("name") in selected_hcas) or (h.get("netdev") in selected_hcas)
+                    ]
+                else:
+                    target_hcas = fb_active
+                for h_item in target_hcas:
+                    if str(h_item.get("link_layer") or "Ethernet").lower() == "infiniband":
+                        continue
+                    hname = str(h_item.get("name") or "")
+                    if pol_mode == "lossless_pfc":
+                        if h_item.get("pfc_enabled") is None:
+                            fabric_policy_unverified = True
+                            break
+                    elif pol_mode == "lossy_ecn":
+                        if h_item.get("ecn_enabled") is None:
+                            fabric_policy_unverified = True
+                            break
+                    else:
+                        # Auto mode: require affirmative PFC or ECN visibility independently on THIS selected HCA
+                        if h_item.get("pfc_enabled") is None and h_item.get("ecn_enabled") is None:
+                            h_pfc_unavail = f"hca.{hname}.pfc_enabled" in puf_and_unavail
+                            h_ecn_unavail = f"hca.{hname}.ecn_enabled" in puf_and_unavail
+                            if h_pfc_unavail or h_ecn_unavail or (host_puf and ("pfc_enabled" in h_item or "ecn_enabled" in h_item)):
+                                fabric_policy_unverified = True
+                                break
         if fabric_policy_unverified:
             codes.append("POLICY_VISIBILITY_UNAVAILABLE")
 
@@ -4433,7 +4607,36 @@ def run_comm_bench(
             f"perftest_log_text input is incompatible with requested tool {tool!r} ({tool_family!r})."
         )
 
-    if input_source_mismatch:
+    executed_hcas: list[str] | None = None
+    configured_hca_filter: list[str] | None = list(selected_hcas) if selected_hcas else None
+
+    # Enforce option/rail constraints uniformly across BOTH offline imports and live launches
+    options_unsupported = False
+    if tool_family in ("rdma_perftest", "doca_perftest") and selected_hcas and len(selected_hcas) > 1:
+        options_unsupported = True
+        cmd_failed = True
+        codes.append("UNSUPPORTED_COMM_BENCH_OPTIONS")
+        errors.append(
+            f"Single-process {tool!r} ({tool_family}) accepts at most one HCA per invocation, "
+            f"got {selected_hcas!r}; launch one process per rail or pass a single --hca."
+        )
+    elif norm_role == "server" and eff_peer is not None:
+        options_unsupported = True
+        cmd_failed = True
+        codes.append("UNSUPPORTED_COMM_BENCH_OPTIONS")
+        errors.append(
+            f"Contradictory options for {tool!r}: role='server' does not accept --peer / --peer-host ({eff_peer!r})."
+        )
+    elif tool_family == "nccl_tests" and (norm_role is not None or eff_peer is not None or eff_port is not None):
+        options_unsupported = True
+        cmd_failed = True
+        codes.append("UNSUPPORTED_COMM_BENCH_OPTIONS")
+        errors.append(
+            f"nccl-tests tool {tool!r} does not accept point-to-point --role/--peer/--port flags; "
+            "configure collectives via launcher_cmd / NCCL env vars."
+        )
+
+    if input_source_mismatch or options_unsupported:
         pass
     # Mode 1: Raw ibverbs ring ledger (no NCCL required)
     elif ledger_obj is not None:
@@ -4477,32 +4680,18 @@ def run_comm_bench(
 
     # Mode 4: Injectable live command invocation (uses the EXACT same post-parse verifiers as offline modes)
     else:
-        executed_hcas: list[str] | None = None
         if default_binary is None:
             errors.append(f"Tool {tool!r} requires ledger_obj input.")
             codes.append("MISSING_LEDGER_INPUT")
             cmd_failed = True
-        elif tool_family in ("rdma_perftest", "doca_perftest") and selected_hcas and len(selected_hcas) > 1:
-            cmd_failed = True
-            codes.append("UNSUPPORTED_COMM_BENCH_OPTIONS")
-            errors.append(
-                f"Single-process {tool!r} ({tool_family}) accepts at most one HCA per invocation, "
-                f"got {selected_hcas!r}; launch one process per rail or pass a single --hca."
-            )
-        elif tool_family == "nccl_tests" and (norm_role is not None or eff_peer is not None or eff_port is not None):
-            cmd_failed = True
-            codes.append("UNSUPPORTED_COMM_BENCH_OPTIONS")
-            errors.append(
-                f"nccl-tests tool {tool!r} does not accept point-to-point --role/--peer/--port flags; "
-                "configure collectives via launcher_cmd / NCCL env vars."
-            )
         else:
             runner = run_fn or _default_run_fn
             argv: list[str] = list(launcher_cmd) if launcher_cmd else []
             if tool_family == "nccl_tests":
                 if selected_hcas:
                     argv.extend(["env", f"NCCL_IB_HCA={','.join(selected_hcas)}"])
-                    executed_hcas = list(selected_hcas)
+                    # NCCL_IB_HCA is a candidate prefix/filter list, NOT proven active rails
+                    configured_hca_filter = list(selected_hcas)
                 argv.extend([
                     default_binary,
                     "-b", str(int(min_bytes)),
@@ -4776,7 +4965,8 @@ def run_comm_bench(
             "peer": eff_peer,
             "port": eff_port,
             "requested_hcas": selected_hcas,
-            "executed_hcas": locals().get("executed_hcas"),
+            "configured_hca_filter": configured_hca_filter,
+            "executed_hcas": executed_hcas,
             "hcas": selected_hcas,
         }
     return result

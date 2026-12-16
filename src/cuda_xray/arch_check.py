@@ -44,6 +44,104 @@ def inspect_host_elf(path) -> dict:
     return dict(is_elf=elf, e_machine=machine, host_isa=isa, ok=isa is not None)
 
 
+_CUDA_ELF_SECTION_EXACT: frozenset[str] = frozenset({
+    ".nv_fatbin",
+    "__nv_relfatbin",
+    ".nvFatBinSegment",
+    ".nv_debug_info_ptx",
+    ".nv_debug_line_sass",
+})
+_CUDA_ELF_SECTION_PREFIXES: tuple[str, ...] = (
+    ".nv_fatbin",
+    "__nv_relfatbin",
+    ".nv.info",
+    ".nv.constant",
+    ".nv.shared",
+    ".nv.global",
+    ".nv.local",
+)
+# CUDA fatbin header: magic 0xBA55ED50 (LE), version 1, headerSize 16
+_FATBIN_MAGIC_BYTES: tuple[bytes, ...] = (b"\x50\xed\x55\xba", b"\xba\x55\xed\x50")
+_FATBIN_HEADER_SIG: bytes = b"\x50\xed\x55\xba\x01\x00\x10\x00"
+
+
+def is_fatbin_magic(path) -> bool:
+    """Return True when ``path`` begins with the NVIDIA CUDA fatbin container magic (0xBA55ED50)."""
+    try:
+        with Path(path).open("rb") as stream:
+            head = stream.read(4)
+        return head in _FATBIN_MAGIC_BYTES
+    except OSError:
+        return False
+
+
+def elf_has_cuda_device_sections(path) -> bool:
+    """Pure-Python offline check for embedded CUDA device sections/fatbins inside a host ELF.
+
+    Works even when ``cuobjdump`` is absent so CUDA-bearing host objects/binaries (``.o``,
+    ``.so``, linked CUDA executables) are never misclassified as plain host-only adapters.
+    """
+    p = Path(path)
+    try:
+        file_size = p.stat().st_size
+        with p.open("rb") as stream:
+            ehdr = stream.read(64)
+            if len(ehdr) < 64 or not ehdr.startswith(b"\x7fELF") or ehdr[4:6] != b"\x02\x01":
+                return False
+            e_machine = int.from_bytes(ehdr[18:20], "little")
+            if e_machine == 190:
+                return True
+            e_shoff = int.from_bytes(ehdr[40:48], "little")
+            e_shentsize = int.from_bytes(ehdr[58:60], "little")
+            e_shnum = int.from_bytes(ehdr[60:62], "little")
+            e_shstrndx = int.from_bytes(ehdr[62:64], "little")
+            if (
+                e_shoff > 0
+                and e_shnum > 0
+                and e_shentsize >= 64
+                and e_shstrndx < e_shnum
+                and e_shoff + e_shnum * e_shentsize <= file_size
+            ):
+                stream.seek(e_shoff + e_shstrndx * e_shentsize)
+                str_shdr = stream.read(64)
+                if len(str_shdr) == 64:
+                    str_off = int.from_bytes(str_shdr[24:32], "little")
+                    str_sz = int.from_bytes(str_shdr[32:40], "little")
+                    if str_sz > 0 and str_off + str_sz <= file_size and str_sz <= 4 * 1024 * 1024:
+                        stream.seek(str_off)
+                        shstrtab = stream.read(str_sz)
+                        for idx in range(e_shnum):
+                            stream.seek(e_shoff + idx * e_shentsize)
+                            sh_name_raw = stream.read(4)
+                            if len(sh_name_raw) < 4:
+                                break
+                            name_off = int.from_bytes(sh_name_raw, "little")
+                            if name_off >= len(shstrtab):
+                                continue
+                            end = shstrtab.find(b"\x00", name_off)
+                            if end == -1:
+                                end = len(shstrtab)
+                            sec_name = shstrtab[name_off:end].decode("ascii", errors="ignore")
+                            if sec_name in _CUDA_ELF_SECTION_EXACT or sec_name.startswith(_CUDA_ELF_SECTION_PREFIXES):
+                                return True
+                        return False
+            # Fallback for stripped ELFs (no section headers): scan for exact fatbin v1 header signature
+            if file_size <= 64 * 1024 * 1024:
+                stream.seek(0)
+                overlap = b""
+                while True:
+                    chunk = stream.read(1024 * 1024)
+                    if not chunk:
+                        break
+                    window = overlap + chunk
+                    if _FATBIN_HEADER_SIG in window:
+                        return True
+                    overlap = window[-len(_FATBIN_HEADER_SIG):]
+    except OSError:
+        return False
+    return False
+
+
 def _uncomment(text):
     return re.sub(r"/\*.*?\*/|//[^\n]*", " ", text, flags=re.S)
 
@@ -103,9 +201,10 @@ def inspect_cuda_artifact(path, *, run_fn=None) -> dict:
     elf = inspect_host_elf(path)
     findings, images, features = [], [], []
     host = elf["host_isa"] if elf["e_machine"] != 190 else None
+    suffix_l = path.suffix.lower()
     if elf["is_elf"] and not elf["ok"]:
         findings.append(_finding("HOST_ELF_UNVERIFIED", "Unsupported or truncated ELF header."))
-    elif not elf["is_elf"] and path.suffix == ".cu":
+    elif not elf["is_elf"] and suffix_l == ".cu":
         source = _uncomment(path.read_text())
         patterns = {"sm_120a": "sm_120a", "sm_121a": "sm_121a", "tcgen05": "tcgen05",
                     "nvfp4": r"nvfp4|mxf4nvf4|block_scale|kind::mxf4", "x86_intrinsics": r"immintrin\.h|__rdtsc",
@@ -113,8 +212,11 @@ def inspect_cuda_artifact(path, *, run_fn=None) -> dict:
         features = [name for name, pattern in patterns.items() if re.search(pattern, source, re.I)]
         findings.append(_finding("SOURCE_REBUILD_REQUIRED",
             "Compile and inspect native images. Source indicators: " + ", ".join(features), "WARN"))
-    elif not elf["is_elf"] and path.suffix == ".ptx":
+    elif not elf["is_elf"] and suffix_l == ".ptx":
         images = _ptx_images(path.read_text(), path.name, findings)
+    elif not elf["is_elf"] and not is_fatbin_magic(path) and suffix_l != ".fatbin":
+        # Non-ELF, non-fatbin, non-PTX/CU file cannot contain verifiable CUDA images (avoid unnecessary cuobjdump spawn)
+        pass
     else:
         try:
             listing = _dump(path, ["-lelf", "-lptx"], run_fn)
@@ -139,7 +241,7 @@ def inspect_cuda_artifact(path, *, run_fn=None) -> dict:
                 findings.append(_finding("IMAGE_INVENTORY_INCOMPLETE", f"Missing {kind} metadata."))
         if host and listing is None:
             findings.append(_finding("IMAGE_INVENTORY_INCOMPLETE", "Cannot inventory host ELF."))
-    if not images and not host and (elf["is_elf"] or path.suffix != ".cu"):
+    if not images and not host and (elf["is_elf"] or suffix_l != ".cu"):
         findings.append(_finding("NO_CUDA_IMAGE", "No verifiable CUDA image."))
     return dict(images=images, host_isa=host, features=features, findings=findings)
 
@@ -180,8 +282,10 @@ def compute_hardware_shifts(source_chip_or_arch, target_chip_or_arch, *, grid_ct
     if l2 and l2 <= 0.5:
         findings.append(_finding("L2_WORKING_SET_CLIFF", f"Target L2 capacity is {l2:.2f}x source.", "WARN"))
     if tgt["unified_memory"]:
+        bw_note = f" (~{tgt['peak_dram_bw_gbs']:g} GB/s)" if tgt.get("peak_dram_bw_gbs") else ""
+        chip_note = f" on {tgt['chip']}" if tgt.get("chip") else ""
         findings.append(_finding("UNIFIED_MEMORY_CONTENTION",
-            "CPU, GPU and NIC share 273 GB/s LPDDR5X on GB10. Swap or reclaim invalidates timing.", "WARN"))
+            f"CPU, GPU and NIC share unified system memory bandwidth{bw_note}{chip_note}. Swap or reclaim invalidates timing.", "WARN"))
     wave = {"grid_ctas": grid_ctas}
     spec = ARCH_SPECS.get((tgt["arch"] or "").rstrip("af"))
     if type(dynamic_smem_bytes) is not int or dynamic_smem_bytes < 0 or (

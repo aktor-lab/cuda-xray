@@ -333,6 +333,11 @@ def is_unified_memory_target(
             if p_arch:
                 return False
         else:
+            mm = str(getattr(chip_profile, "memory_model", "") or "").strip().lower()
+            if mm in ("unified_coherent", "unified"):
+                return True
+            if mm and mm.startswith("discrete"):
+                return False
             um = getattr(chip_profile, "unified_memory", None)
             if isinstance(um, bool):
                 return um
@@ -853,16 +858,24 @@ def parse_ncu_csv(
         )
 
         # Require affirmative unified-memory evidence before classifying as lts_sysmem:
-        # L2 writes alone on a discrete GPU MUST NOT overwrite discrete DRAM counters!
-        row_is_unified = req_unified or is_unified_memory_target(
-            chip=chip, arch=arch, device_name=dev, cc=cc
-        )
+        # An explicit unified_memory=False MUST NEVER be overridden by L2/sysmem fill counters!
+        if unified_memory is False:
+            row_is_unified = False
+        elif unified_memory is True:
+            row_is_unified = True
+        else:
+            row_is_unified = req_unified or is_unified_memory_target(
+                chip=chip, arch=arch, device_name=dev, cc=cc
+            )
         has_any_discrete_dram = any(v is not None for v in (dram_bytes, dram_read_bytes, dram_write_bytes))
         dram_missing_or_zero = (not has_any_discrete_dram) or (row_is_unified and (dram_bytes is None or dram_bytes == 0.0))
         has_coherent_sysmem_counter = sysmem_read_sectors is not None
         use_lts_sysmem = bool(
-            (row_is_unified and (sysmem_read_sectors is not None or lts_write_sectors is not None) and dram_missing_or_zero)
-            or (has_coherent_sysmem_counter and not has_any_discrete_dram)
+            (unified_memory is not False)
+            and (
+                (row_is_unified and (sysmem_read_sectors is not None or lts_write_sectors is not None) and dram_missing_or_zero)
+                or (unified_memory is None and has_coherent_sysmem_counter and not has_any_discrete_dram)
+            )
         )
 
         memory_counter_source = "lts_sysmem" if (use_lts_sysmem or (row_is_unified and dram_missing_or_zero)) else "dram"

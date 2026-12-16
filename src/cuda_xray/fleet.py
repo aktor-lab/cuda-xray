@@ -300,6 +300,12 @@ def _build_comm_bench_node_args(
     has_port = _has_flag(base_args, ("--port",))
     has_hca = _has_flag(base_args, ("--hca",))
 
+    if port is not None and has_port:
+        existing_port = (_extract_flag_value(base_args, ("--port",)) or "").strip()
+        if existing_port != str(int(port)):
+            raise ValueError(
+                f"conflicting --port values: base args specify --port {existing_port!r} while port={int(port)} was passed"
+            )
     if len(targets) > 1 and has_role:
         raise ValueError(
             "contradictory shared --role flag cannot be applied to all fleet nodes; use --server-node for paired runs"

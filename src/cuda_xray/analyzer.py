@@ -1217,9 +1217,23 @@ def analyze_file(
                         limitations.append(f"nvcc -ptx failed (rc={rc_p}): {err_p.strip()}")
 
         elif ext == ".ptx":
-            ptx_text = ptx_text or path.read_text(encoding="utf-8", errors="replace")
+            primary_ptx_text = path.read_text(encoding="utf-8", errors="replace")
+            # Always validate primary .ptx .target even when a sidecar ptx_file is also supplied!
+            primary_arch_pre, _ = parse_ptx(primary_ptx_text) if primary_ptx_text.strip() else (None, {})
+            if primary_arch_pre is not None:
+                try:
+                    norm_primary_ptx = normalize_arch(primary_arch_pre)
+                except ValueError as exc:
+                    raise ValueError(
+                        f"Unsupported PTX .target architecture {primary_arch_pre!r} in {path}: {exc}"
+                    ) from exc
+                if norm_primary_ptx != norm_arch:
+                    return _fail(
+                        f"Primary PTX target mismatch: {path.name} targets `{norm_primary_ptx}` vs requested `{norm_arch}`."
+                    )
+            ptx_text = ptx_text or primary_ptx_text
             ptx_available = bool(ptx_text.strip())
-            # Fail closed on unsupported .target sm_* BEFORE invoking ptxas or emitting metrics!
+            # Fail closed on unsupported .target sm_* in sidecar PTX too BEFORE invoking ptxas!
             ptx_arch_pre, _ = parse_ptx(ptx_text) if ptx_available else (None, {})
             if ptx_arch_pre is not None:
                 try:
