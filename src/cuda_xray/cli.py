@@ -10,6 +10,7 @@ from typing import Any, Sequence
 
 from . import __version__
 from .analyzer import analyze_file
+from .arch_check import check_arch_portability
 from .capture import (
     capture_from_command,
     capture_from_jsonl_file,
@@ -24,14 +25,40 @@ from .chip_profiles import (
     resolve_chip_profile,
     validate_chip_arch,
 )
+from .comm_analyzer import (
+    DEFAULT_COMM_NVTX_REGEX,
+    DEFAULT_MAX_SKEW_US,
+    analyze_comm,
+)
 from .diff_tester import run_diff_test
 from .dossier import (
+    ALLOWED_HYPOTHESIS_CLASSES,
     STRICT_MAX_DOSSIER_BYTES,
+    VALID_ATTEMPT_KINDS,
     _resolve_query_against_sources,
     build_dossier,
     count_failed_structural_attempts,
     load_world_model,
     record_attempt,
+)
+from .fabric import (
+    VALID_POLICY_MODES,
+    compare_comm_benches,
+    exit_code_for_comm_bench,
+    exit_code_for_fabric,
+    probe_fabric,
+    run_comm_bench,
+)
+from .fleet import (
+    FLEET_SCHEMA,
+    _BlockedTransport,
+    load_fleet_config,
+    plan_fleet_action,
+    run_fleet_comm_bench,
+    run_fleet_fabric,
+    run_fleet_pick,
+    run_fleet_profile,
+    run_fleet_status,
 )
 from .gpu_guard import check_gpu_status
 from .llmprobe import run_llmprobe
@@ -197,6 +224,94 @@ def _summarize_for_out(kind: str, res: dict[str, Any], out_path: str) -> dict[st
             "blocks": res.get("blocks"),
             "geom_speedup_pct": ps.get("geom_speedup_pct"),
             "holm_significant": ps.get("holm_significant"),
+            "errors": res.get("errors") or [],
+        }
+    if kind == "fabric-info":
+        hcas = res.get("hcas") or []
+        return {
+            "schema": res.get("schema"),
+            "ok": bool(res.get("ok")),
+            "out": str(out_path),
+            "host_isa": res.get("host_isa"),
+            "chip": res.get("chip"),
+            "memory_model": res.get("memory_model"),
+            "fabric_health": res.get("fabric_health"),
+            "hca_count": len(hcas),
+            "unavailable_fields": res.get("unavailable_fields") or [],
+            "errors": res.get("errors") or [],
+        }
+    if kind == "comm-bench":
+        roof = res.get("roofline") if isinstance(res.get("roofline"), dict) else {}
+        diag = res.get("diagnostics") if isinstance(res.get("diagnostics"), dict) else {}
+        if "comparable" in res:
+            return {
+                "ok": bool(res.get("ok")),
+                "comparable": bool(res.get("comparable")),
+                "code": res.get("code"),
+                "out": str(out_path),
+                "tool_family": res.get("tool_family"),
+                "collective": res.get("collective"),
+                "ranks": res.get("ranks"),
+                "beta_speedup_x": res.get("beta_speedup_x"),
+                "peak_busbw_ratio": res.get("peak_busbw_ratio"),
+                "errors": res.get("errors") or [],
+            }
+        return {
+            "schema": res.get("schema"),
+            "ok": bool(res.get("ok")),
+            "out": str(out_path),
+            "tool_family": res.get("tool_family"),
+            "collective": res.get("collective"),
+            "ranks": res.get("ranks"),
+            "transport_status": res.get("transport_status"),
+            "point_count": len(res.get("points") or []),
+            "peak_busbw_gbs": roof.get("peak_busbw_gbs"),
+            "beta_gbs": roof.get("beta_gbs"),
+            "alpha_us": roof.get("alpha_us"),
+            "line_rate_efficiency_pct": roof.get("line_rate_efficiency_pct"),
+            "diagnostic_codes": diag.get("codes") or [],
+            "errors": res.get("errors") or [],
+        }
+    if kind == "analyze-comm":
+        summ = res.get("summary") if isinstance(res.get("summary"), dict) else {}
+        cs = res.get("clock_sync") if isinstance(res.get("clock_sync"), dict) else {}
+        return {
+            "schema": res.get("schema"),
+            "ok": bool(res.get("ok")),
+            "authorized_for_dossier": bool(res.get("authorized_for_dossier", False)),
+            "out": str(out_path),
+            "ranks": res.get("ranks"),
+            "comm_regime": res.get("comm_regime"),
+            "clock_sync_verified": bool(cs.get("verified", False)),
+            "exposed_comm_pct": summ.get("exposed_comm_pct"),
+            "comm_compute_overlap_pct": summ.get("comm_compute_overlap_pct"),
+            "straggler_rank": summ.get("straggler_rank"),
+            "straggler_imbalance_pct": summ.get("straggler_imbalance_pct"),
+            "errors": res.get("errors") or [],
+        }
+    if kind == "fleet":
+        nodes_obj = res.get("nodes")
+        return {
+            "schema": res.get("schema"),
+            "ok": bool(res.get("ok")),
+            "action": res.get("action"),
+            "code": res.get("code"),
+            "exit_code": res.get("exit_code"),
+            "out": str(out_path),
+            "targets": res.get("targets"),
+            "node_count": len(nodes_obj) if isinstance(nodes_obj, dict) else None,
+            "plan_sha256": res.get("plan_sha256"),
+            "error": res.get("error"),
+        }
+    if kind == "arch-check":
+        return {
+            "schema": res.get("schema"),
+            "ok": bool(res.get("ok")),
+            "portable": bool(res.get("portable")),
+            "requires_target_reverification": bool(res.get("requires_target_reverification")),
+            "runtime_verified": bool(res.get("runtime_verified", False)),
+            "out": str(out_path),
+            "finding_count": len(res.get("findings") or []),
             "errors": res.get("errors") or [],
         }
     return {"schema": res.get("schema"), "ok": bool(res.get("ok")), "out": str(out_path)}
@@ -434,6 +549,8 @@ def _parse_required_geometry(raw: str) -> dict[str, Any]:
 def _cmd_dossier(args: argparse.Namespace) -> int:
     analysis = json.loads(Path(args.analysis_json).read_text(encoding="utf-8")) if args.analysis_json else None
     profile = json.loads(Path(args.profile_json).read_text(encoding="utf-8")) if args.profile_json else None
+    comm_analysis = json.loads(Path(args.comm_json).read_text(encoding="utf-8")) if args.comm_json else None
+    fabric_info = json.loads(Path(args.fabric_json).read_text(encoding="utf-8")) if args.fabric_json else None
     req_geoms = [_parse_required_geometry(g) for g in (args.required_geometry or [])]
     res = build_dossier(
         kernel_name=args.kernel,
@@ -462,6 +579,10 @@ def _cmd_dossier(args: argparse.Namespace) -> int:
         target_calls=args.target_calls,
         required_geometries=req_geoms or None,
         max_bytes=args.max_bytes,
+        comm_analysis=comm_analysis,
+        fabric_info=fabric_info,
+        expected_host_isa=args.expected_host_isa,
+        observed_host_isa=args.observed_host_isa,
     )
     # --force may print/write diagnostics even when blocked, but NEVER authorizes exit code 0!
     if args.out and (res["ok"] or args.force):
@@ -527,7 +648,12 @@ def _cmd_world_model(args: argparse.Namespace) -> int:
 
 def _cmd_diff_test(args: argparse.Namespace) -> int:
     spec = json.loads(Path(args.spec).read_text(encoding="utf-8"))
-    res = run_diff_test(spec, out_path=args.out)
+    res = run_diff_test(
+        spec,
+        out_path=args.out,
+        expected_host_isa=args.expected_host_isa,
+        expected_chip=args.expected_chip,
+    )
     _emit_json(_summarize_for_out("diff-test", res, args.out) if args.out else res)
     return 0 if res["ok"] else 2
 
@@ -537,6 +663,10 @@ def _cmd_pick(args: argparse.Namespace) -> int:
     res = run_pick(
         spec,
         diff_receipt=args.diff_receipt,
+        expected_host_isa=args.expected_host_isa,
+        expected_chip=args.expected_chip,
+        expected_arch=args.expected_arch,
+        expected_device_uuid=args.expected_device_uuid,
         rounds=args.rounds,
         warmup=args.warmup,
         l2_flush_mib=args.l2_flush_mib,
@@ -572,6 +702,10 @@ def _cmd_read_pick(args: argparse.Namespace) -> int:
         expected_winner_sha256=args.expected_sha256,
         manifest_sha256=args.manifest_sha256,
         spec=spec_obj,
+        expected_host_isa=args.expected_host_isa,
+        expected_chip=args.expected_chip,
+        expected_arch=args.expected_arch,
+        expected_device_uuid=args.expected_device_uuid,
         expected_device_name=args.device_name,
         cache_path=args.cache,
     )
@@ -580,12 +714,23 @@ def _cmd_read_pick(args: argparse.Namespace) -> int:
 
 
 def _cmd_worker_status(args: argparse.Namespace) -> int:
-    res = check_gpu_status(
-        device_index=args.device_index,
-        device_uuid=args.device_uuid,
-        lock_path=args.lock_path,
-        max_util_pct=args.max_util_pct,
-    )
+    kwargs: dict[str, Any] = {
+        "device_index": args.device_index,
+        "device_uuid": args.device_uuid,
+        "lock_path": args.lock_path,
+        "max_util_pct": args.max_util_pct,
+    }
+    if args.strict_inventory:
+        kwargs["strict_inventory"] = True
+    if args.reservation_cmd is not None:
+        try:
+            kwargs["reservation_check_cmd"] = json.loads(args.reservation_cmd)
+        except ValueError:
+            # Pass raw invalid value through so check_gpu_status fails closed with JSON receipt
+            kwargs["reservation_check_cmd"] = args.reservation_cmd
+    if args.reservation_timeout_s is not None:
+        kwargs["reservation_timeout_s"] = args.reservation_timeout_s
+    res = check_gpu_status(**kwargs)
     _emit_json(res)
     return 0 if res.get("safe_to_benchmark") else 2
 
@@ -675,10 +820,346 @@ def _cmd_llmprobe(args: argparse.Namespace) -> int:
     return 0 if res.get("ok") else 2
 
 
+def _parse_byte_size(raw: str | int) -> int:
+    if isinstance(raw, int) and not isinstance(raw, bool):
+        if raw <= 0:
+            raise ValueError(f"byte size must be positive, got {raw!r}")
+        return raw
+    s = str(raw).strip()
+    if not s:
+        raise ValueError("byte size cannot be empty")
+    suffixes = (
+        ("gib", 1024 ** 3),
+        ("gb", 1024 ** 3),
+        ("g", 1024 ** 3),
+        ("mib", 1024 ** 2),
+        ("mb", 1024 ** 2),
+        ("m", 1024 ** 2),
+        ("kib", 1024),
+        ("kb", 1024),
+        ("k", 1024),
+        ("b", 1),
+    )
+    low = s.lower()
+    mult = 1
+    num_s = low
+    for suf, factor in suffixes:
+        if low.endswith(suf) and len(low) > len(suf) and low[:-len(suf)].strip().isdigit():
+            mult = factor
+            num_s = low[:-len(suf)].strip()
+            break
+    if not num_s.isdigit():
+        raise ValueError(f"invalid byte size {raw!r}; expected positive integer or suffix like 64K/256M")
+    val = int(num_s) * mult
+    if val <= 0:
+        raise ValueError(f"byte size must be positive, got {raw!r}")
+    return val
+
+
+def _load_json_object(path: str, label: str) -> dict[str, Any]:
+    p = Path(path)
+    if not p.is_file():
+        raise FileNotFoundError(f"{label} file not found: {p}")
+    obj = json.loads(p.read_text(encoding="utf-8"))
+    if not isinstance(obj, dict):
+        raise ValueError(f"{label} JSON must be an object: {p}")
+    return obj
+
+
+def _parse_nic_counters_arg(items: Sequence[str] | None) -> dict[str, Any] | None:
+    if not items:
+        return None
+    out: dict[str, Any] = {}
+    for raw in items:
+        if "=" not in str(raw):
+            raise ValueError(f"--nic-counters entry must be 'rank_id=path', got {raw!r}")
+        rk, path_s = str(raw).split("=", 1)
+        rk = rk.strip()
+        path_s = path_s.strip()
+        if not rk or not path_s:
+            raise ValueError(f"--nic-counters entry must be 'rank_id=path', got {raw!r}")
+        p = Path(path_s)
+        if p.suffix.lower() == ".json" and p.is_file():
+            out[rk] = _load_json_object(path_s, f"nic-counters ({rk})")
+        else:
+            out[rk] = path_s
+    return out
+
+
+def _cmd_fabric_info(args: argparse.Namespace) -> int:
+    res = probe_fabric(
+        hca_filter=args.hca,
+        chip=args.chip,
+        require_roce=args.require_roce,
+        require_gdr=args.require_gdr,
+        policy_mode=args.policy_mode,
+    )
+    if args.out:
+        Path(args.out).parent.mkdir(parents=True, exist_ok=True)
+        Path(args.out).write_text(json.dumps(res, indent=2) + "\n", encoding="utf-8")
+        _emit_json(_summarize_for_out("fabric-info", res, args.out))
+    else:
+        _emit_json(res)
+    return exit_code_for_fabric(res)
+
+
+def _cmd_comm_bench(args: argparse.Namespace) -> int:
+    if args.compare_parent is not None or args.compare_candidate is not None:
+        if not (args.compare_parent and args.compare_candidate):
+            _emit_error("Both --compare-parent and --compare-candidate are required together.")
+            return 1
+        parent = _load_json_object(args.compare_parent, "compare-parent")
+        candidate = _load_json_object(args.compare_candidate, "compare-candidate")
+        res = compare_comm_benches(parent, candidate)
+        if args.out:
+            Path(args.out).parent.mkdir(parents=True, exist_ok=True)
+            Path(args.out).write_text(json.dumps(res, indent=2) + "\n", encoding="utf-8")
+            _emit_json(_summarize_for_out("comm-bench", res, args.out))
+        else:
+            _emit_json(res)
+        return exit_code_for_comm_bench(res)
+
+    tool = args.tool or ("ibverbs-ring" if args.ledger_json else None)
+    if not tool:
+        _emit_error("comm-bench requires --tool (or --ledger-json, or --compare-parent with --compare-candidate).")
+        return 1
+
+    fabric_info = _load_json_object(args.fabric_json, "fabric-json") if args.fabric_json else None
+    nccl_log_text = Path(args.nccl_log).read_text(encoding="utf-8") if args.nccl_log else None
+    perftest_log_text = Path(args.perftest_log).read_text(encoding="utf-8") if args.perftest_log else None
+    ledger_obj = _load_json_object(args.ledger_json, "ledger-json") if args.ledger_json else None
+
+    res = run_comm_bench(
+        tool=tool,
+        fabric_info=fabric_info,
+        min_bytes=_parse_byte_size(args.min_bytes),
+        max_bytes=_parse_byte_size(args.max_bytes),
+        iters=args.iters,
+        warmup=args.warmup,
+        hca=args.hca,
+        gid_index=args.gid_index,
+        peer_host=args.peer_host,
+        ranks=args.ranks,
+        nccl_log_text=nccl_log_text,
+        perftest_log_text=perftest_log_text,
+        ledger_obj=ledger_obj,
+        allow_tcp=args.allow_tcp,
+    )
+    if args.out:
+        Path(args.out).parent.mkdir(parents=True, exist_ok=True)
+        Path(args.out).write_text(json.dumps(res, indent=2) + "\n", encoding="utf-8")
+        _emit_json(_summarize_for_out("comm-bench", res, args.out))
+    else:
+        _emit_json(res)
+    return exit_code_for_comm_bench(res)
+
+
+def _cmd_analyze_comm(args: argparse.Namespace) -> int:
+    nic_counters = _parse_nic_counters_arg(args.nic_counters)
+    res = analyze_comm(
+        args.rank_trace or [],
+        clock_sync_receipt=args.clock_sync_receipt,
+        max_skew_us=args.max_skew_us,
+        allow_unverified_skew=args.allow_unverified_skew,
+        comm_nvtx_regex=args.comm_nvtx_regex,
+        nic_counters=nic_counters,
+        fabric_info=args.fabric_json,
+        comm_bench=args.comm_bench_json,
+        barrier_nvtx=args.barrier_nvtx,
+        out_path=args.out,
+    )
+    _emit_json(_summarize_for_out("analyze-comm", res, args.out) if args.out else res)
+    return int(res.get("exit_code", 0 if res.get("ok") else 2))
+
+
+def _strip_single_separator(extra: Sequence[str] | None) -> list[str]:
+    out = list(extra or [])
+    if out and out[0] == "--":
+        out = out[1:]
+    return out
+
+
+def _write_fleet_outputs(res: dict[str, Any], args: argparse.Namespace, subcmd: str) -> None:
+    out_dir = getattr(args, "out_dir", None)
+    out_path = getattr(args, "out", None)
+    written_ref: str | None = None
+    if out_dir:
+        d = Path(out_dir)
+        d.mkdir(parents=True, exist_ok=True)
+        main_file = d / f"fleet_{subcmd}.json"
+        main_file.write_text(json.dumps(res, indent=2) + "\n", encoding="utf-8")
+        written_ref = str(main_file)
+        nodes_obj = res.get("nodes")
+        if isinstance(nodes_obj, dict):
+            for node_id, row in nodes_obj.items():
+                if isinstance(row, dict) and "receipt" in row:
+                    (d / f"{node_id}.json").write_text(
+                        json.dumps(row["receipt"], indent=2) + "\n", encoding="utf-8"
+                    )
+    if out_path:
+        p = Path(out_path)
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(json.dumps(res, indent=2) + "\n", encoding="utf-8")
+        written_ref = str(p)
+    if written_ref is not None:
+        _emit_json(_summarize_for_out("fleet", res, written_ref))
+    else:
+        _emit_json(res)
+
+
+def _build_fleet_remote_args(action: str, args: argparse.Namespace) -> list[str]:
+    extra = _strip_single_separator(getattr(args, "extra_args", None))
+    remote_args: list[str] = []
+    if action == "pick":
+        if args.spec:
+            remote_args.extend(["--spec", args.spec])
+        if args.diff_receipt:
+            remote_args.extend(["--diff-receipt", args.diff_receipt])
+    elif action == "comm-bench":
+        if args.tool:
+            remote_args.extend(["--tool", args.tool])
+    remote_args.extend(extra)
+    return remote_args
+
+
+def _cmd_fleet(args: argparse.Namespace) -> int:
+    subcmd = args.fleet_cmd
+    if subcmd == "validate":
+        try:
+            cfg = load_fleet_config(args.fleet)
+        except _BlockedTransport as exc:
+            res = {
+                "schema": FLEET_SCHEMA,
+                "ok": False,
+                "action": "validate",
+                "code": "CROSS_SITE_COLLECTIVE_BLOCKED",
+                "exit_code": 3,
+                "error": str(exc),
+            }
+            _write_fleet_outputs(res, args, "validate")
+            return 3
+        res = {
+            **cfg,
+            "ok": True,
+            "action": "validate",
+            "exit_code": 0,
+            "site_count": len(cfg["sites"]),
+            "node_count": len(cfg["nodes"]),
+            "cluster_count": len(cfg["clusters"]),
+        }
+        _write_fleet_outputs(res, args, "validate")
+        return 0
+
+    if subcmd == "plan":
+        extra = _strip_single_separator(getattr(args, "extra_args", None))
+        action = args.action
+        if not action:
+            if args.cluster and not args.node:
+                action = "comm-bench"
+            elif args.spec or args.diff_receipt:
+                action = "pick"
+            elif extra:
+                action = "profile"
+            else:
+                action = "status"
+        remote_args = _build_fleet_remote_args(action, args)
+        res = plan_fleet_action(
+            args.fleet,
+            action,
+            site=args.site,
+            node=args.node,
+            cluster=args.cluster,
+            probed_rtt_ms=args.probed_rtt_ms,
+            args=remote_args,
+        )
+        _write_fleet_outputs(res, args, "plan")
+        return int(res.get("exit_code", 0 if res.get("ok") else 2))
+
+    if subcmd == "status":
+        res = run_fleet_status(args.fleet, site=args.site, node=args.node, cluster=args.cluster)
+    elif subcmd == "fabric":
+        res = run_fleet_fabric(args.fleet, site=args.site, node=args.node, cluster=args.cluster)
+    elif subcmd == "profile":
+        if not args.node:
+            _emit_error("fleet profile requires --node.")
+            return 1
+        remote_args = _build_fleet_remote_args("profile", args)
+        res = run_fleet_profile(args.fleet, args.node, site=args.site, args=remote_args)
+    elif subcmd == "pick":
+        if not args.node:
+            _emit_error("fleet pick requires --node.")
+            return 1
+        remote_args = _build_fleet_remote_args("pick", args)
+        res = run_fleet_pick(args.fleet, args.node, site=args.site, args=remote_args)
+    elif subcmd == "comm-bench":
+        if not args.cluster:
+            _emit_error("fleet comm-bench requires --cluster.")
+            return 1
+        remote_args = _build_fleet_remote_args("comm-bench", args)
+        res = run_fleet_comm_bench(
+            args.fleet,
+            args.cluster,
+            probed_rtt_ms=args.probed_rtt_ms,
+            args=remote_args,
+        )
+    else:
+        _emit_error(f"Unknown fleet subcommand: {subcmd!r}")
+        return 1
+
+    _write_fleet_outputs(res, args, subcmd)
+    return int(res.get("exit_code", 0 if res.get("ok") else 2))
+
+
+def _cmd_arch_check(args: argparse.Namespace) -> int:
+    mem_pressure = (
+        _load_json_object(args.mem_pressure_json, "mem-pressure-json")
+        if args.mem_pressure_json
+        else None
+    )
+    res = check_arch_portability(
+        input_path=args.input,
+        entry=args.entry,
+        analyze_json=args.analyze_json,
+        receipt_json=args.receipt,
+        source_chip=args.source_chip,
+        source_arch=args.source_arch,
+        source_host_isa=args.source_host_isa,
+        target_chip=args.target_chip,
+        target_arch=args.target_arch,
+        target_host_isa=args.target_host_isa,
+        target_device_uuid=args.target_device_uuid,
+        grid_ctas=args.grid_ctas,
+        resident_ctas_per_sm=args.resident_ctas_per_sm,
+        dynamic_smem_bytes=args.dynamic_smem_bytes,
+        mem_pressure=mem_pressure,
+    )
+    if args.out:
+        Path(args.out).parent.mkdir(parents=True, exist_ok=True)
+        Path(args.out).write_text(json.dumps(res, indent=2) + "\n", encoding="utf-8")
+        _emit_json(_summarize_for_out("arch-check", res, args.out))
+    else:
+        _emit_json(res)
+    return int(res.get("exit_code", 0 if res.get("ok") else 2))
+
+
+def _add_fleet_common_args(p: argparse.ArgumentParser) -> None:
+    p.add_argument("--fleet", required=True, help="Path to cuda-xray-fleet/1 JSON configuration")
+    p.add_argument("--site", default=None, help="Optional site ID filter")
+    p.add_argument("--node", default=None, help="Optional node ID selector")
+    p.add_argument("--cluster", default=None, help="Optional intra-site cluster ID selector")
+    p.add_argument("--tool", default=None, help="Optional comm-bench tool name")
+    p.add_argument("--spec", default=None, help="Optional diff/pick spec JSON path for remote pick")
+    p.add_argument("--diff-receipt", default=None, help="Optional diff-test receipt JSON path for remote pick")
+    p.add_argument("--probed-rtt-ms", type=float, default=None, help="Optional probed inter-node RTT in ms")
+    p.add_argument("--out", default=None, help="Write full JSON output to file and print concise summary to stdout")
+    p.add_argument("--out-dir", default=None, help="Write fleet report and per-node receipts into directory")
+    p.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON output (default)")
+
+
 def build_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(
         prog="cuda-xray",
-        description="CUDA X-Ray: offline compiler forensics, Nsight profiling, hotspot tracing, diff-testing, ABBA picking, and E2E engine benchmarking.",
+        description="CUDA X-Ray: offline compiler forensics, Nsight profiling, RoCEv2/RDMA/NCCL fabric & comm analysis, fleet orchestration, cross-arch portability, diff-testing, ABBA picking, and E2E engine benchmarking.",
     )
     ap.add_argument("--version", action="version", version=f"cuda-xray {__version__}")
     sub = ap.add_subparsers(dest="command", required=True)
@@ -689,6 +1170,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_ws.add_argument("--device-uuid", default=None, help="Target GPU UUID")
     p_ws.add_argument("--lock-path", default=None, help="Optional GPU lockfile path")
     p_ws.add_argument("--max-util-pct", type=float, default=15.0, help="Maximum idle GPU utilization threshold in percent (default: 15.0)")
+    p_ws.add_argument("--strict-inventory", action="store_true", help="Fail closed if GPU/process inventory rows are missing or malformed")
+    p_ws.add_argument("--reservation-cmd", default=None, help="JSON argv array string for external GPU reservation check hook")
+    p_ws.add_argument("--reservation-timeout-s", type=float, default=None, help="Timeout in seconds for external reservation hook (default: 10.0)")
     p_ws.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON output (default)")
     p_ws.set_defaults(func=_cmd_worker_status)
 
@@ -808,6 +1292,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_dos.add_argument("--source", default=None)
     p_dos.add_argument("--analysis-json", default=None)
     p_dos.add_argument("--profile-json", default=None)
+    p_dos.add_argument("--comm-json", default=None, help="Optional cuda-xray-comm-analysis/1 JSON report")
+    p_dos.add_argument("--fabric-json", default=None, help="Optional cuda-xray-fabric/1 JSON report")
+    p_dos.add_argument("--expected-host-isa", default=None, help="Expected host ISA (x86_64 or aarch64) for identity binding")
+    p_dos.add_argument("--observed-host-isa", default=None, help="Observed host ISA for identity binding")
     p_dos.add_argument("--sol-bw-pct", type=float, default=None)
     p_dos.add_argument("--sol-memory-pct", type=float, default=None)
     p_dos.add_argument("--sol-compute-pct", type=float, default=None)
@@ -817,7 +1305,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_dos.add_argument("--host-gap-pct", type=float, default=None)
     p_dos.add_argument("--world-model", required=True, help="Required persistent world-model JSON path (enforces hard 2-attempt cap)")
     p_dos.add_argument("--hypothesis", default="")
-    p_dos.add_argument("--hypothesis-class", default="structural", choices=("structural", "byte_volume", "algorithmic", "fusion"))
+    p_dos.add_argument("--hypothesis-class", default="structural", choices=tuple(sorted(ALLOWED_HYPOTHESIS_CLASSES)))
     p_dos.add_argument("--strict-sol-headroom", action="store_true", help="Require strict >15%% SOL headroom (campaign policy) instead of general >=15%% threshold")
     p_dos.add_argument("--require-same-run-e2e", action="store_true", help="Require verified same-run SQLite whole-application E2E share with bound external wall receipt (rejects manual overrides and bare denominators)")
     p_dos.add_argument("--ncu-launch-id", default=None, help="Select a specific Nsight Compute launch ID when a kernel has repeated launches")
@@ -850,7 +1338,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_wadd.add_argument("--file", required=True)
     p_wadd.add_argument("--target", required=True)
     p_wadd.add_argument("--id", required=True)
-    p_wadd.add_argument("--kind", required=True, choices=("structural", "param", "byte_volume", "algorithmic", "fusion"))
+    p_wadd.add_argument("--kind", required=True, choices=tuple(sorted(VALID_ATTEMPT_KINDS)))
     p_wadd.add_argument("--hypothesis", required=True)
     p_wadd.add_argument("--status", required=True, choices=("KEEP", "REJECT", "FAIL", "FAILED", "REVERT", "CONDITIONAL", "PENDING"))
     p_wadd.add_argument("--arch", default="")
@@ -866,6 +1354,8 @@ def build_parser() -> argparse.ArgumentParser:
     # diff-test
     p_dt = sub.add_parser("diff-test", help="Mandatory deployment + aligned + odd-tail differential test with dual-side canaries")
     p_dt.add_argument("--spec", required=True, help="Path to diff-test spec JSON")
+    p_dt.add_argument("--expected-host-isa", default=None, help="Optional expected host ISA binding (x86_64/aarch64)")
+    p_dt.add_argument("--expected-chip", default=None, help="Optional expected curated chip SKU binding")
     p_dt.add_argument("--out", default=None, help="Write diff-test integrity receipt JSON (unkeyed SHA-256 manifest checksum)")
     p_dt.set_defaults(func=_cmd_diff_test)
 
@@ -873,6 +1363,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_pk = sub.add_parser("pick", help="Warm palindromic ABBA variant picker with cold-L2 flush, telemetry & drift guard")
     p_pk.add_argument("--spec", required=True)
     p_pk.add_argument("--diff-receipt", required=True, help="Path to verified diff-test receipt JSON")
+    p_pk.add_argument("--expected-host-isa", default=None, help="Optional expected host ISA binding (x86_64/aarch64)")
+    p_pk.add_argument("--expected-chip", default=None, help="Optional expected curated chip SKU binding")
+    p_pk.add_argument("--expected-arch", default=None, help="Optional expected SM architecture binding")
+    p_pk.add_argument("--expected-device-uuid", default=None, help="Optional expected GPU UUID binding")
     p_pk.add_argument("--rounds", type=int, default=3)
     p_pk.add_argument("--warmup", type=int, default=2)
     p_pk.add_argument("--l2-flush-mib", type=int, default=None)
@@ -900,6 +1394,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_rp.add_argument("--expected-sha256", required=True)
     p_rp.add_argument("--manifest-sha256", default=None)
     p_rp.add_argument("--spec", default=None, help="Optional spec JSON to compute canonical manifest_sha256")
+    p_rp.add_argument("--expected-host-isa", default=None, help="Optional expected host ISA binding (x86_64/aarch64)")
+    p_rp.add_argument("--expected-chip", default=None, help="Optional expected curated chip SKU binding")
+    p_rp.add_argument("--expected-arch", default=None, help="Optional expected SM architecture binding")
+    p_rp.add_argument("--expected-device-uuid", default=None, help="Optional expected GPU UUID binding")
     p_rp.add_argument("--device-name", default=None)
     p_rp.add_argument("--cache", default=None)
     p_rp.set_defaults(func=_cmd_read_pick)
@@ -937,6 +1435,107 @@ def build_parser() -> argparse.ArgumentParser:
     p_lp.add_argument("--out", default=None, help="Write full JSON report to file and print concise summary to stdout")
     p_lp.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON output (default)")
     p_lp.set_defaults(func=_cmd_llmprobe)
+
+    # fabric-info
+    p_fi = sub.add_parser("fabric-info", help="Probe RoCEv2 / RDMA HCA, GPUDirect RDMA, PFC/ECN, and NCCL fabric configuration")
+    p_fi.add_argument("--hca", default=None, help="Optional RDMA HCA filter (e.g. mlx5_0)")
+    p_fi.add_argument("--chip", default=None, help="Optional curated GPU SKU (e.g. gb10, rtx_5090)")
+    p_fi.add_argument("--require-roce", action="store_true", help="Fail closed (exit 2) unless an active RoCEv2 Ethernet RDMA port is verified")
+    p_fi.add_argument("--require-gdr", action="store_true", help="Fail closed (exit 2) unless GPUDirect RDMA or verified unified memory is available")
+    p_fi.add_argument("--policy-mode", default="auto", choices=VALID_POLICY_MODES, help="Congestion policy mode: auto, lossless_pfc, or lossy_ecn (default: auto)")
+    p_fi.add_argument("--out", default=None, help="Write full JSON report to file and print concise summary to stdout")
+    p_fi.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON output (default)")
+    p_fi.set_defaults(func=_cmd_fabric_info)
+
+    # comm-bench
+    p_cb = sub.add_parser("comm-bench", help="Run or parse NCCL / rdma-perftest / DOCA / raw ibverbs ring benchmarks and alpha-beta roofline")
+    p_cb.add_argument("--tool", default=None, help="Benchmark tool (e.g. nccl-allreduce, ib_write_bw, doca_perftest, ibverbs-ring)")
+    p_cb.add_argument("--fabric-json", default=None, help="Optional cuda-xray-fabric/1 JSON report for line-rate efficiency")
+    p_cb.add_argument("--min-bytes", default="8", help="Minimum message size in bytes or suffix like 64K (default: 8)")
+    p_cb.add_argument("--max-bytes", default="268435456", help="Maximum message size in bytes or suffix like 256M (default: 268435456)")
+    p_cb.add_argument("--iters", type=int, default=20, help="Benchmark iterations per message size (default: 20)")
+    p_cb.add_argument("--warmup", type=int, default=5, help="Warmup iterations per message size (default: 5)")
+    p_cb.add_argument("--hca", default=None, help="Target RDMA HCA device name")
+    p_cb.add_argument("--gid-index", type=int, default=None, help="RoCEv2 GID table index")
+    p_cb.add_argument("--peer-host", default=None, help="Peer hostname/IP for point-to-point perftest")
+    p_cb.add_argument("--ranks", type=int, default=2, help="Number of collective ranks (default: 2)")
+    p_cb.add_argument("--nccl-log", default=None, help="Offline NCCL test + NCCL_DEBUG=INFO log file to parse")
+    p_cb.add_argument("--perftest-log", default=None, help="Offline rdma-perftest / doca_perftest log file to parse")
+    p_cb.add_argument("--ledger-json", default=None, help="Offline cuda-xray-ibverbs-ledger/1 JSON file to parse")
+    p_cb.add_argument("--allow-tcp", action="store_true", help="Allow TCP/Socket transport without failing closed (still marked socket)")
+    p_cb.add_argument("--compare-parent", default=None, help="Parent cuda-xray-comm-bench/1 JSON for fail-closed A/B comparison")
+    p_cb.add_argument("--compare-candidate", default=None, help="Candidate cuda-xray-comm-bench/1 JSON for fail-closed A/B comparison")
+    p_cb.add_argument("--out", default=None, help="Write full JSON report to file and print concise summary to stdout")
+    p_cb.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON output (default)")
+    p_cb.set_defaults(func=_cmd_comm_bench)
+
+    # analyze-comm
+    p_ac = sub.add_parser("analyze-comm", help="Analyze multi-rank comm/compute overlap, stragglers, and fail-closed clock sync")
+    p_ac.add_argument("--rank-trace", action="append", default=[], help="Repeatable per-rank trace input: rank0=path (SQLite/CSV/JSON)")
+    p_ac.add_argument("--clock-sync-receipt", default=None, help="Optional cuda-xray-clock-sync/1 receipt JSON")
+    p_ac.add_argument("--max-skew-us", type=float, default=DEFAULT_MAX_SKEW_US, help="Maximum allowed cross-rank clock skew in microseconds (default: 500.0)")
+    p_ac.add_argument("--allow-unverified-skew", action="store_true", help="Emit diagnostic exit 0 without verified clock sync (still unauthorized for dossier)")
+    p_ac.add_argument("--comm-nvtx-regex", default=DEFAULT_COMM_NVTX_REGEX, help="Regex classifying communication NVTX ranges")
+    p_ac.add_argument("--barrier-nvtx", default=None, help="Optional NVTX barrier range name for causal inversion checks")
+    p_ac.add_argument("--nic-counters", action="append", default=[], help="Repeatable per-rank NIC counter delta snapshot: rank0=path (CSV or JSON)")
+    p_ac.add_argument("--fabric-json", default=None, help="Optional cuda-xray-fabric/1 JSON report")
+    p_ac.add_argument("--comm-bench-json", default=None, help="Optional cuda-xray-comm-bench/1 JSON report")
+    p_ac.add_argument("--out", default=None, help="Write full JSON report to file and print concise summary to stdout")
+    p_ac.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON output (default)")
+    p_ac.set_defaults(func=_cmd_analyze_comm)
+
+    # fleet
+    p_fl = sub.add_parser("fleet", help="Multi-host fleet validation, planning, status, fabric, profile, pick, and intra-site comm-bench orchestration")
+    fl_sub = p_fl.add_subparsers(dest="fleet_cmd", required=True)
+
+    p_fl_val = fl_sub.add_parser("validate", help="Validate cuda-xray-fleet/1 configuration fail-closed")
+    _add_fleet_common_args(p_fl_val)
+
+    p_fl_plan = fl_sub.add_parser("plan", help="Produce deterministic canonical fleet execution plan and locality pre-gate")
+    _add_fleet_common_args(p_fl_plan)
+    p_fl_plan.add_argument("--action", default=None, choices=("status", "fabric", "profile", "pick", "comm-bench"), help="Fleet action to plan")
+    p_fl_plan.add_argument("extra_args", nargs=argparse.REMAINDER, help="Optional remote passthrough arguments after --")
+
+    p_fl_st = fl_sub.add_parser("status", help="Run remote strict worker-status across selected fleet nodes")
+    _add_fleet_common_args(p_fl_st)
+
+    p_fl_fb = fl_sub.add_parser("fabric", help="Run remote fabric-info across selected fleet nodes")
+    _add_fleet_common_args(p_fl_fb)
+
+    p_fl_pr = fl_sub.add_parser("profile", help="Run supervised remote profile on a single fleet node")
+    _add_fleet_common_args(p_fl_pr)
+    p_fl_pr.add_argument("extra_args", nargs=argparse.REMAINDER, help="Remote profile passthrough arguments after --")
+
+    p_fl_pk = fl_sub.add_parser("pick", help="Run supervised remote ABBA pick on a single fleet node")
+    _add_fleet_common_args(p_fl_pk)
+    p_fl_pk.add_argument("extra_args", nargs=argparse.REMAINDER, help="Optional remote pick passthrough arguments after --")
+
+    p_fl_cb = fl_sub.add_parser("comm-bench", help="Run intra-site collective comm-bench across a fleet cluster")
+    _add_fleet_common_args(p_fl_cb)
+    p_fl_cb.add_argument("extra_args", nargs=argparse.REMAINDER, help="Optional remote comm-bench passthrough arguments after --")
+
+    p_fl.set_defaults(func=_cmd_fleet)
+
+    # arch-check
+    p_arch = sub.add_parser("arch-check", help="Offline cross-arch portability check (sm_120/120a/120f <-> sm_121/121a, host ELF ISA, roofline/L2/wave shifts, receipt target binding)")
+    p_arch.add_argument("--input", default=None, help="Path to .cu, .ptx, .cubin, .o, .so, or ELF binary to inspect")
+    p_arch.add_argument("--entry", default=None, help="Optional kernel entry symbol to verify coverage for")
+    p_arch.add_argument("--analyze-json", default=None, help="Optional cuda-xray-analyze/1 JSON report")
+    p_arch.add_argument("--receipt", default=None, help="Optional diff-test/pick/dossier receipt JSON to verify against target")
+    p_arch.add_argument("--source-chip", default=None, help="Source curated GPU SKU (e.g. rtx_5090)")
+    p_arch.add_argument("--source-arch", default=None, help="Source SM architecture (e.g. sm_120, sm_120a, sm_120f, sm_121a)")
+    p_arch.add_argument("--source-host-isa", default=None, help="Source host ISA (x86_64/amd64 or aarch64/arm64)")
+    p_arch.add_argument("--target-chip", default=None, help="Target curated GPU SKU (e.g. gb10)")
+    p_arch.add_argument("--target-arch", default=None, help="Target SM architecture (e.g. sm_121a, sm_120f)")
+    p_arch.add_argument("--target-host-isa", default=None, help="Target host ISA (x86_64/amd64 or aarch64/arm64)")
+    p_arch.add_argument("--target-device-uuid", default=None, help="Target GPU UUID for receipt binding")
+    p_arch.add_argument("--grid-ctas", type=int, default=None, help="Total grid CTAs for wave quantization shift modeling")
+    p_arch.add_argument("--resident-ctas-per-sm", type=int, default=None, help="Resident CTAs per SM for wave quantization modeling")
+    p_arch.add_argument("--dynamic-smem-bytes", type=int, default=None, help="Dynamic shared memory bytes per CTA for launch feasibility check")
+    p_arch.add_argument("--mem-pressure-json", default=None, help="Optional host memory/cgroup pressure JSON snapshot (e.g. GB10 unified memory)")
+    p_arch.add_argument("--out", default=None, help="Write full JSON report to file and print concise summary to stdout")
+    p_arch.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON output (default)")
+    p_arch.set_defaults(func=_cmd_arch_check)
 
     return ap
 

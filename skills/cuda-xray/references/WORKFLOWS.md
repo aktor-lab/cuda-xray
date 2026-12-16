@@ -39,6 +39,22 @@ Never run bare `chip-info --list` or `chip-info --arch <sm>` without `--brief` i
 - `--keep-sqlite` retains the Nsight Systems SQLite export so you can reuse it for `capture --from-nsys-sqlite` or offline `profile` re-runs.
 - `--launch-skip` / `--launch-count` prevent `ncu` from replaying thousands of decode tokens for hours.
 
+**Manual Nsight producer commands (for offline ingestion):**
+
+```bash
+# Nsight Systems timeline (no admin counter privileges required)
+nsys profile -t cuda,nvtx --stats=false -o trace_run -- ./my_engine --bench
+nsys export --type sqlite --force-overwrite true -o trace.sqlite trace_run.nsys-rep
+
+# Nsight Compute CSV (mangled names required for lossless C++ overload matching)
+ncu --csv --kernel-name-base mangled --print-kernel-base mangled --rename-kernels 0 \
+  --launch-skip 10 --launch-count 20 -- ./my_engine --bench > ncu.csv
+
+# Offline ingestion into cuda-xray profile
+./scripts/cuda-xray profile --ncu-csv ncu.csv --nsys-sqlite trace.sqlite \
+  --app-wall-receipt wall_receipt.json --chip rtx_5090 --out artifacts/profile.json
+```
+
 ### Step 2: Bridge Hotspots to Source (`analyze-trace`)
 
 ```bash

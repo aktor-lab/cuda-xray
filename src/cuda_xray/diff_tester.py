@@ -1254,6 +1254,8 @@ def run_diff_test(
     *,
     exec_fn: VariantExecFn | None = None,
     out_path: Path | str | None = None,
+    expected_host_isa: str | None = None,
+    expected_chip: str | None = None,
 ) -> dict[str, Any]:
     """Run mandatory deployment + aligned + odd-tail differential tests with dual-side output poison canaries."""
     manifest = build_canonical_spec_manifest(spec)
@@ -1604,6 +1606,12 @@ def run_diff_test(
         normalize_host_isa(platform.machine()), dev.get("chip"))
     binding_issues = binding_errors(host, chip, dev["sm_arch"],
         expected_host_isa=dev.get("host_isa"), expected_chip=dev.get("chip"))
+    if expected_host_isa is not None or expected_chip is not None:
+        binding_issues.extend(binding_errors(
+            host, chip, dev["sm_arch"],
+            expected_host_isa=expected_host_isa, expected_chip=expected_chip,
+        ))
+        binding_issues = list(dict.fromkeys(binding_issues))
     if not host or any(h != host for h, _ in observed_bindings):
         binding_issues.append("HOST_ISA_MISMATCH: inconsistent runner host_isa")
     if any(c != chip for _, c in observed_bindings) or ("chip" in dev and not chip):

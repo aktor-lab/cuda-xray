@@ -313,7 +313,7 @@ def check_arch_portability(*, input_path=None, entry=None, analyze_json=None, re
                            source_chip=None, source_arch=None, source_host_isa=None,
                            target_chip=None, target_arch=None, target_host_isa=None,
                            target_device_uuid=None, grid_ctas=None, resident_ctas_per_sm=None,
-                           mem_pressure=None, run_fn=None) -> dict:
+                           dynamic_smem_bytes=None, mem_pressure=None, run_fn=None) -> dict:
     analysis = _payload(analyze_json) if analyze_json is not None else {}
     source_arch = source_arch or analysis.get("arch")
     src = _hardware(source_chip or source_arch)
@@ -327,9 +327,10 @@ def check_arch_portability(*, input_path=None, entry=None, analyze_json=None, re
             findings.append(_finding("CHIP_MISMATCH", "Chip conflicts with requested architecture."))
     tgt["device_uuid"] = target_device_uuid
     resident = 1 if resident_ctas_per_sm is None else resident_ctas_per_sm
+    eff_smem = dynamic_smem_bytes if dynamic_smem_bytes is not None else analysis.get("dynamic_smem_bytes", 0)
     shifts = compute_hardware_shifts(source_chip or source_arch, target_chip or target_arch,
         grid_ctas=grid_ctas, resident_ctas_per_sm_source=resident, resident_ctas_per_sm_target=resident,
-        dynamic_smem_bytes=analysis.get("dynamic_smem_bytes", 0))
+        dynamic_smem_bytes=eff_smem)
     findings.extend(shifts.pop("findings"))
     images = []
     if analysis.get("ok") is False:
@@ -353,9 +354,10 @@ def check_arch_portability(*, input_path=None, entry=None, analyze_json=None, re
     elif analysis:
         for kernel in analysis.get("kernels", []):
             arch = kernel.get("arch") or src["arch"]
-            if arch:
+            kname = kernel.get("kernel") or kernel.get("name")
+            if arch and kname:
                 images.append(dict(kind="ptx" if analysis.get("input_kind") == "ptx" else "cubin",
-                                   target=_arch(arch), entries=[kernel["kernel"]],
+                                   target=_arch(arch), entries=[kname],
                                    origin="analysis", ptx_version=None))
     if not tgt["arch"] and not tgt["host_isa"]:
         findings.append(_finding("TARGET_MISSING", "Specify a target chip, architecture or host ISA."))

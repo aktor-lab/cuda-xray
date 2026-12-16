@@ -4,11 +4,11 @@
 
 **Make local AI, inference engines, and CUDA GPU code run faster on NVIDIA Ampere, Ada Lovelace, and Blackwell GPUs.**
 
-Point `cuda-xray` (or your coding agent via the bundled [`skills/cuda-xray`](skills/cuda-xray/SKILL.md) skill) at **`llama.cpp`**, **`vLLM`**, **`SGLang`**, **`PyTorch`**, **`Triton`**, or custom CUDA kernels. It checks GPU contention, profiles real bottlenecks, maps hotspots back to `.cu`/`.cubin`/`.ptx` source, checks register/SMEM/barrier occupancy cliffs offline, enforces differential correctness before timing, picks winning variants with cold-L2 ABBA stats, and verifies real end-to-end speedups on served engines.
+Point `cuda-xray` (or your coding agent via the bundled [`skills/cuda-xray`](skills/cuda-xray/SKILL.md) skill) at **`llama.cpp`**, **`vLLM`**, **`SGLang`**, **`PyTorch`**, **`Triton`**, multi-host **RoCEv2 / NCCL / `ibverbs`** workloads, or custom CUDA kernels. It checks GPU contention and reservation hooks, probes RDMA fabrics and fits communication rooflines, attributes multi-rank overlap/stragglers under a fail-closed clock-sync gate, orchestrates multi-host fleets with cross-site physics guardrails, checks `sm_120` (`x86_64`) <-> `sm_121` (`aarch64` GB10) portability offline, profiles real bottlenecks, maps hotspots back to `.cu`/`.cubin`/`.ptx` source, enforces differential correctness before timing, picks winning variants with cold-L2 ABBA stats, and verifies real end-to-end speedups on served engines.
 
 Built by Lasse ([`@lasse_ai`](https://x.com/lasse_ai) / [`Maxrio9`](https://github.com/Maxrio9)) and Niklas Lenz ([`@niklaslenz_ai`](https://x.com/niklaslenz_ai) / [`Nipale-ai`](https://github.com/Nipale-ai)). Concept, workflow architecture, and MIT license adapted from and crediting [Metal X-Ray (`jasontitus/metal-xray`)](https://github.com/jasontitus/metal-xray) by Jason Titus (`Copyright (c) 2026 Jason Titus`).
 
-> **Supported GPUs & Scope:** Supports **111 primary-source NVIDIA consumer, workstation, PCIe server, laptop, and DGX Spark GPUs** across `sm_86`, `sm_89`, `sm_120`/`sm_120a`, and `sm_121`/`sm_121a` ([full catalog](docs/SKU_CATALOG.md)). Datacenter SXM/PCIe Hopper/B200/A100 (`sm_80`, `sm_90`, `sm_100`, `sm_103`) and Turing (`sm_75`) are rejected fail-closed in `v0.1`/`v0.2`, and `capture`/`replay` is shape-only (no live GPU buffer/KV snapshotting is claimed yet).
+> **Supported GPUs & Scope (v0.3.0):** Supports **111 primary-source NVIDIA consumer, workstation, PCIe server, laptop, and DGX Spark GPUs** across `sm_86`, `sm_89`, `sm_120`/`sm_120a`, and `sm_121`/`sm_121a` ([full catalog](docs/SKU_CATALOG.md)). Datacenter SXM/PCIe Hopper/B200/A100 (`sm_80`, `sm_90`, `sm_100`, `sm_103`) and Turing (`sm_75`) fail closed, `capture`/`replay` is shape-only, and `arch-check` is strictly offline (`runtime_verified: false`).
 
 ---
 
@@ -219,14 +219,46 @@ cuda-xray llmprobe \
   --rounds 3 --out llmprobe.json
 ```
 
+### Distributed RoCEv2 / RDMA / NCCL, Multi-Host Fleet & Cross-Arch Portability (`v0.3.0`)
+
+```bash
+# 1. RoCEv2 / RDMA HCA, GPUDirect RDMA / GB10 unified-memory, PFC/ECN & NCCL preflight
+cuda-xray fabric-info --chip gb10 --require-roce --policy-mode auto --out fabric.json
+
+# 2. Communication roofline & transport verification (NCCL, rdma-perftest, DOCA, raw ibverbs ring)
+cuda-xray comm-bench --tool nccl-allreduce --ranks 2 --fabric-json fabric.json \
+  --nccl-log nccl_run.log --out comm_bench.json
+cuda-xray comm-bench --compare-parent comm_parent.json --compare-candidate comm_cand.json
+
+# 3. Exact integer-ns multi-rank overlap, straggler attribution & fail-closed clock-sync gate
+cuda-xray analyze-comm --rank-trace rank0=r0.sqlite --rank-trace rank1=r1.sqlite \
+  --clock-sync-receipt clock_sync.json --fabric-json fabric.json --comm-bench-json comm_bench.json \
+  --out comm_analysis.json
+
+# 4. Multi-host fleet validation, planning & intra-site collectives (blocks cross-site/WAN before SSH)
+cuda-xray fleet validate --fleet fleet.json
+cuda-xray fleet plan --fleet fleet.json --cluster spark_roce_pair --probed-rtt-ms 0.05
+cuda-xray fleet status --fleet fleet.json --site site_a --out-dir fleet_status
+cuda-xray fleet comm-bench --fleet fleet.json --cluster spark_roce_pair --tool nccl-allreduce --out-dir fleet_comm
+
+# 5. Offline cross-arch & host ISA portability check (sm_120/120a/120f x86_64 <-> sm_121/121a aarch64)
+CUDA_VISIBLE_DEVICES="" cuda-xray arch-check --input build/kernel.ptx --entry my_kernel \
+  --source-chip rtx_5090 --source-host-isa x86_64 \
+  --target-chip gb10 --target-arch sm_121a --target-host-isa aarch64 \
+  --grid-ctas 192 --dynamic-smem-bytes 49152 --out arch_check.json
+```
+
+- **Fail-closed distributed guardrails:** Detects silent TCP/Socket fallback in NCCL, flags impossible directional rates (`>100%` of line rate) without clipping, rejects cross-tool comparisons, blocks cross-site/WAN/high-RTT collectives before opening SSH (`CROSS_SITE_COLLECTIVE_BLOCKED`, exit `3`), enforces remote `worker-status --strict-inventory --reservation-cmd`, and verifies process-group cleanup (`QUARANTINED`, exit `2`, on unconfirmed cleanup).
+- **Cross-arch & receipt binding:** `arch-check` models `rtx_5090` <-> `gb10` roofline ridge-point flips, L2 cliffs, wave quantization, and GB10 unified-memory pressure (`runtime_verified: false`), while `diff-test`, `pick`, `read-pick`, and `dossier` support optional `--expected-host-isa` / `--expected-chip` binding.
+
 ### Exit Codes
 
 | Exit Code | Meaning |
 |---:|---|
-| `0` | Pass / ok / authorized |
+| `0` | Pass / ok / healthy / authorized |
 | `1` | Runtime, argument, usage, or cache-miss error |
-| `2` | Differential test, telemetry, drift, toolchain, or verification gate failure |
-| `3` | Blocked by `dossier` admissibility pre-gate (even with `--force`) |
+| `2` | Differential test, telemetry, drift, toolchain, fabric/TCP-fallback, clock-skew, reservation, quarantine, or cross-arch mismatch |
+| `3` | Policy / physics pre-gate block (`dossier` even with `--force`, or `CROSS_SITE_COLLECTIVE_BLOCKED`) |
 
 ---
 
@@ -235,7 +267,9 @@ cuda-xray llmprobe \
 - [`docs/WORKFLOW_WALKTHROUGH.md`](docs/WORKFLOW_WALKTHROUGH.md) -- Complete end-to-end local inference optimization walkthrough and Linux `ERR_NVGPUCTRPERM` troubleshooting.
 - [`docs/SKU_CATALOG.md`](docs/SKU_CATALOG.md) -- Complete 111-SKU primary-source reference tables, live NVML resolution invariants, and documented catalog gaps.
 - [`skills/cuda-xray/SKILL.md`](skills/cuda-xray/SKILL.md) -- Concise coding-agent runbook (`< 12 KB`).
-- [`skills/cuda-xray/references/WORKFLOWS.md`](skills/cuda-xray/references/WORKFLOWS.md) -- Recipes for `llama.cpp`, `vLLM`, `SGLang`, PyTorch, Triton, and custom CUDA engines.
+- [`skills/cuda-xray/references/WORKFLOWS.md`](skills/cuda-xray/references/WORKFLOWS.md) -- Recipes for `llama.cpp`, `vLLM`, `SGLang`, PyTorch, Triton, WSL2/zero-admin fallback, and custom CUDA engines.
+- [`skills/cuda-xray/references/DISTRIBUTED.md`](skills/cuda-xray/references/DISTRIBUTED.md) -- Complete reference for `fabric-info`, `comm-bench`, `analyze-comm`, `fleet`, `fleet.json`, and RoCEv2/NCCL/`ibverbs` workflows.
+- [`skills/cuda-xray/references/PORTABILITY.md`](skills/cuda-xray/references/PORTABILITY.md) -- Complete reference for `sm_120`/`sm_120a`/`sm_120f` <-> `sm_121`/`sm_121a`, host ELF `x86_64`/`aarch64`, roofline/L2/wave shifts, GB10 unified-memory pressure, and receipt binding.
 - [`skills/cuda-xray/references/PLAYBOOK.md`](skills/cuda-xray/references/PLAYBOOK.md) -- Occupancy cliffs, stall-to-transform menu, saturation-veto pivots, and capture caveats.
 - [`skills/cuda-xray/references/RUNNER_CONTRACT.md`](skills/cuda-xray/references/RUNNER_CONTRACT.md) -- Complete `runner_spec.json` / `diff_spec.json`, `cuda_generic_runner.cu`, `cuda-xray-app-wall-receipt/1`, runner JSON, and telemetry schemas.
 
