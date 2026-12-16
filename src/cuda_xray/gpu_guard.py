@@ -289,12 +289,76 @@ def gpu_lock(
 def _default_run(cmd: Sequence[str], *, env: dict[str, str], timeout: float = 10.0) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
         list(cmd),
+        shell=False,
         capture_output=True,
         text=True,
         timeout=timeout,
         check=False,
         env=env,
     )
+
+
+def validate_reservation_argv(cmd: Sequence[str]) -> list[str]:
+    if not isinstance(cmd, (list, tuple)) or not cmd or any(
+        not isinstance(arg, str) or not arg.strip() or "\0" in arg for arg in cmd
+    ):
+        raise ValueError("reservation_check_cmd requires non-empty argv strings")
+    return list(cmd)
+
+
+def _reservation_reason(cmd, timeout, exec_fn, env) -> str | None:
+    def unique(pairs):
+        obj = dict(pairs)
+        if len(obj) != len(pairs):
+            raise ValueError("duplicate reservation field")
+        return obj
+
+    try:
+        if not math.isfinite(timeout) or timeout <= 0:
+            raise ValueError("invalid reservation timeout")
+        proc = exec_fn(validate_reservation_argv(cmd), env=env, timeout=timeout)
+        if proc.returncode != 0:
+            return f"hook exited with code {proc.returncode}"
+        data = json.loads(proc.stdout, object_pairs_hook=unique)
+        json.dumps(data, allow_nan=False)
+        clear = {"reserved": False, "allowed": True, "safe_to_use": True}
+        if not isinstance(data, dict) or not clear.keys() & data.keys():
+            return "missing reservation decision"
+        for key, expected in clear.items():
+            if key in data and data[key] is not expected:
+                return f"{key}={data[key]!r} {data.get('reason', '')}".strip()
+    except Exception as exc:
+        return f"{type(exc).__name__}: {exc}"
+    return None
+
+
+def _memory_pressure(info: dict[str, int]) -> dict[str, Any]:
+    """Warn on swap use or less than 1 GiB available. Missing readings stay unknown."""
+    result = {}
+    for key, raw in (("mem_available_kib", "MemAvailable"), ("swap_total_kib", "SwapTotal"),
+                     ("swap_free_kib", "SwapFree")):
+        value = info.get(key, info.get(raw))
+        result[key] = value if type(value) is int and value >= 0 else None
+    available, total, free = result.values()
+    used = total - free if total is not None and free is not None and free <= total else None
+    result["swap_used_kib"] = used
+    warning = bool(used) or (available is not None and available < 1024**2)
+    result["memory_pressure_warning"] = warning if warning or None not in (available, used) else None
+    result["unavailable_fields"] = [key for key, value in result.items() if value is None]
+    return result
+
+
+def read_host_memory_pressure(read_file_fn=None) -> dict[str, Any]:
+    info = {}
+    try:
+        text = (read_file_fn or Path.read_text)(Path("/proc/meminfo"))
+        for line in text.splitlines():
+            fields = line.split()
+            if len(fields) == 3 and fields[2] == "kB" and fields[1].isdigit():
+                info[fields[0].rstrip(":")] = int(fields[1])
+    except (OSError, ValueError):
+        pass
+    return _memory_pressure(info)
 
 
 def check_gpu_status(
@@ -311,6 +375,10 @@ def check_gpu_status(
     run_fn: Callable[..., Any] | None = None,
     pid_alive_fn: Callable[[int], bool] | None = None,
     current_pid: int | None = None,
+    reservation_check_cmd: Sequence[str] | None = None,
+    reservation_timeout_s: float = 10.0,
+    strict_inventory: bool = False,
+    mem_info_reader: Callable[[], dict[str, int]] | None = None,
 ) -> dict[str, Any]:
     """Query active GPU compute processes, utilization/VRAM, and lockfile state.
 
@@ -332,6 +400,7 @@ def check_gpu_status(
     gpus: list[dict[str, Any]] = []
     probe_errors: list[str] = []
 
+    incomplete = False
     # 1. Query active compute apps
     apps_cmd = [
         smi,
@@ -351,14 +420,20 @@ def check_gpu_status(
                     continue
                 parts = [p.strip() for p in raw.split(",")]
                 if len(parts) < 3:
+                    incomplete = True
                     continue
                 try:
                     pid_val = int(parts[0])
                 except ValueError:
+                    incomplete = True
+                    continue
+                mem_val = _parse_float(parts[2])
+                if strict_inventory and (len(parts) != 3 or pid_val <= 0 or not parts[1]
+                                         or mem_val is None or mem_val < 0):
+                    incomplete = True
                     continue
                 if pid_val in ignored:
                     continue
-                mem_val = _parse_float(parts[2])
                 processes.append({
                     "pid": pid_val,
                     "process_name": parts[1],
@@ -385,6 +460,9 @@ def check_gpu_status(
                 if not raw:
                     continue
                 parts = [p.strip() for p in raw.split(",")]
+                if strict_inventory and len(parts) != 5:
+                    incomplete = True
+                    continue
                 if len(parts) < 5:
                     continue
                 try:
@@ -400,6 +478,18 @@ def check_gpu_status(
                 })
     except (OSError, subprocess.SubprocessError) as exc:
         probe_errors.append(f"nvidia-smi gpu query unavailable: {exc}")
+
+    if strict_inventory:
+        for gpu in gpus:
+            used, total = gpu["memory_used_mib"], gpu["memory_total_mib"]
+            util = gpu["utilization_gpu_pct"]
+            if (gpu["index"] < 0 or not gpu["uuid"] or util is None or not 0 <= util <= 100
+                    or used is None or total is None or total <= 0 or not 0 <= used <= total
+                    or (device_uuid and gpu["uuid"] != device_uuid)
+                    or (not device_uuid and device_index is not None and gpu["index"] != device_index)):
+                incomplete = True
+        if incomplete or not gpus or probe_errors:
+            probe_errors.append("STRICT_INVENTORY_INCOMPLETE")
 
     # 3. Inspect lockfile state
     eff_device_key = device_key or device_uuid or (str(device_index) if device_index is not None else None)
@@ -443,10 +533,22 @@ def check_gpu_status(
         for g in gpus
     )
 
-    if probe_errors and not allow_probe_failure:
+    if probe_errors and (strict_inventory or not allow_probe_failure):
         reasons.extend(probe_errors)
 
-    safe_to_benchmark = (not busy) and (not lock_blocking) and (allow_probe_failure or not probe_errors)
+    extra = {}
+    if reservation_check_cmd is not None:
+        reason = _reservation_reason(reservation_check_cmd, reservation_timeout_s, exec_fn, env)
+        extra.update(reservation_blocked=reason is not None, reservation_reason=reason)
+        if reason:
+            reasons.append(f"External reservation hook blocked GPU access: {reason}")
+    if mem_info_reader is not None:
+        try:
+            extra.update(_memory_pressure(mem_info_reader()))
+        except (OSError, ValueError):
+            extra.update(_memory_pressure({}))
+
+    safe_to_benchmark = not reasons
     return {
         "schema": GPU_GUARD_SCHEMA,
         "ok": len(probe_errors) == 0,
@@ -458,6 +560,7 @@ def check_gpu_status(
         "lock_stale": bool(lock_state["lock_stale"]),
         "lock_path": lock_state["lock_path"],
         "lock_owner": lock_state.get("lock_owner"),
+        **extra,
         "safe_to_benchmark": safe_to_benchmark,
         "reasons": reasons,
         "probe_error": "; ".join(probe_errors) if probe_errors else None,

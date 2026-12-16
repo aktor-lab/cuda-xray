@@ -431,7 +431,23 @@ def _locked_world_model(path: Path) -> Iterator[None]:
                     msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
 
 
-VALID_ATTEMPT_KINDS: frozenset[str] = frozenset({"structural", "param", "byte_volume", "algorithmic", "fusion"})
+ALLOWED_HYPOTHESIS_CLASSES: frozenset[str] = frozenset({
+    "structural",
+    "byte_volume",
+    "algorithmic",
+    "fusion",
+    "comm_opt",
+    "topology",
+})
+VALID_ATTEMPT_KINDS: frozenset[str] = frozenset({
+    "structural",
+    "param",
+    "byte_volume",
+    "algorithmic",
+    "fusion",
+    "comm_opt",
+    "topology",
+})
 VALID_ATTEMPT_STATUSES: frozenset[str] = frozenset({"KEEP", "REJECT", "FAIL", "FAILED", "REVERT", "CONDITIONAL", "PENDING"})
 
 
@@ -1609,6 +1625,7 @@ def evaluate_pre_gate(
     e2e_share_min_pct: float = DEFAULT_E2E_SHARE_MIN_PCT,
     max_failed_attempts: int = HARD_MAX_FAILED_STRUCTURAL_ATTEMPTS,
     hypothesis_class: str = "structural",
+    comm_regime_active: bool = False,
 ) -> dict[str, Any]:
     """Enforce SOL headroom (>=15% general threshold, or strict >15% when `sol_headroom_strict=True`) OR
     >=2% verified whole-application E2E share, 88% structural saturation veto (across DRAM BW, memory
@@ -1717,10 +1734,15 @@ def evaluate_pre_gate(
         }
 
     # 3. SOL saturation veto for structural micro-tweaks (unrounded exact comparison)
+    non_structural_classes: tuple[str, ...] = (
+        ("byte_volume", "algorithmic", "fusion", "comm_opt", "topology")
+        if comm_regime_active
+        else ("byte_volume", "algorithmic", "fusion")
+    )
     if (
         max_sol is not None
         and max_sol >= sol_saturated_pct
-        and hypothesis_class not in ("byte_volume", "algorithmic", "fusion")
+        and hypothesis_class not in non_structural_classes
     ):
         return {
             **base_out,
@@ -2103,6 +2125,213 @@ def _trim_utf8_bytes(text: str, max_bytes: int) -> str:
     return raw[:keep].decode("utf-8").rstrip() + suffix
 
 
+# --------------------------------------------------------------------------- Comm / Fabric & Identity Binding Helpers
+
+_COMM_ACTIVE_REGIMES: frozenset[str] = frozenset({
+    "ROCE_FABRIC_DEGRADED",
+    "STRAGGLER_BOUND",
+    "COMM_BOUND",
+    "HOST_SYNC_BOUND",
+})
+
+
+def _normalize_host_isa_dossier(raw: str | None) -> str:
+    s = str(raw or "").strip().lower()
+    if s in ("x86_64", "amd64", "x64"):
+        return "x86_64"
+    if s in ("aarch64", "arm64"):
+        return "aarch64"
+    return s
+
+
+def _norm_cuda_uuid_dossier(raw: str | None) -> str | None:
+    s = str(raw or "").strip()
+    if not s:
+        return None
+    up = s.upper()
+    if up.startswith("GPU-"):
+        body = up[4:]
+        if re.fullmatch(r"[0-9A-F]{8}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{12}", body):
+            return f"GPU-{body}"
+        return None
+    if up.startswith("MIG-"):
+        if len(up) >= 12 and re.fullmatch(r"MIG-[0-9A-F-]+", up):
+            return up
+        return None
+    if re.fullmatch(r"[0-9A-F]{8}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{12}", up):
+        return f"GPU-{up}"
+    return None
+
+
+def _extract_profile_device_uuids(profile: dict[str, Any] | None) -> set[str]:
+    if not isinstance(profile, dict):
+        return set()
+    out: set[str] = set()
+    candidates: list[Any] = [
+        profile.get("device_uuid"),
+        profile.get("profile_uuid"),
+    ]
+    dev = profile.get("device")
+    if isinstance(dev, dict):
+        candidates.extend([dev.get("uuid"), dev.get("device_uuid")])
+    tl = profile.get("timeline")
+    if isinstance(tl, dict):
+        candidates.extend([
+            tl.get("attributed_device_uuid"),
+            tl.get("device_uuid"),
+        ])
+        for u in tl.get("observed_device_uuids") or []:
+            candidates.append(u)
+    km = profile.get("kernel_metrics")
+    if isinstance(km, dict):
+        candidates.append(km.get("device_uuid"))
+    for cand in candidates:
+        if cand is not None:
+            nu = _norm_cuda_uuid_dossier(str(cand))
+            if nu is not None:
+                out.add(nu)
+    return out
+
+
+def _validate_comm_fabric_and_identity(
+    *,
+    profile: dict[str, Any] | None,
+    comm_analysis: dict[str, Any] | None,
+    fabric_info: dict[str, Any] | None,
+    expected_host_isa: str | None,
+    observed_host_isa: str | None,
+) -> dict[str, Any]:
+    """Fail-closed validation for optional `comm_analysis`, `fabric_info`, UUID binding, and host ISA identity.
+
+    NEVER injects normalized busbw into SOL% or comm-bench duration into profile wall.
+    """
+    identity_errors: list[str] = []
+    comm_errors: list[str] = []
+    comm_regime: str | None = None
+    comm_valid = False
+    comm_summary: dict[str, Any] | None = None
+    fabric_summary: dict[str, Any] | None = None
+
+    # 1. Host ISA identity binding
+    isa_sources: list[tuple[str, str]] = []
+    if observed_host_isa is not None and str(observed_host_isa).strip():
+        isa_sources.append(("observed_host_isa", _normalize_host_isa_dossier(observed_host_isa)))
+    if isinstance(comm_analysis, dict) and comm_analysis.get("host_isa"):
+        isa_sources.append(("comm_analysis.host_isa", _normalize_host_isa_dossier(str(comm_analysis["host_isa"]))))
+    if isinstance(fabric_info, dict) and fabric_info.get("host_isa"):
+        isa_sources.append(("fabric_info.host_isa", _normalize_host_isa_dossier(str(fabric_info["host_isa"]))))
+    if isinstance(profile, dict) and profile.get("host_isa"):
+        isa_sources.append(("profile.host_isa", _normalize_host_isa_dossier(str(profile["host_isa"]))))
+
+    if expected_host_isa is not None and str(expected_host_isa).strip():
+        exp_isa = _normalize_host_isa_dossier(expected_host_isa)
+        if not isa_sources:
+            identity_errors.append(
+                f"Expected host_isa={exp_isa!r} but no observed_host_isa was supplied in arguments/profile/comm/fabric."
+            )
+        else:
+            for src_lbl, src_isa in isa_sources:
+                if src_isa != exp_isa:
+                    identity_errors.append(
+                        f"Host ISA mismatch: expected {exp_isa!r} != {src_lbl}={src_isa!r}."
+                    )
+    elif len({v for _, v in isa_sources}) > 1:
+        desc = ", ".join(f"{k}={v!r}" for k, v in isa_sources)
+        identity_errors.append(f"Conflicting observed host_isa values across inputs: {desc}.")
+
+    # 2. Device / profile UUID identity binding (comm_analysis vs profile)
+    prof_uuids = _extract_profile_device_uuids(profile)
+    if isinstance(comm_analysis, dict):
+        for fld in ("profile_uuid", "device_uuid"):
+            raw_u = comm_analysis.get(fld)
+            if raw_u is not None and str(raw_u).strip():
+                nu = _norm_cuda_uuid_dossier(str(raw_u))
+                if nu is None:
+                    identity_errors.append(f"Malformed CUDA UUID in comm_analysis.{fld}={raw_u!r}.")
+                elif prof_uuids and nu not in prof_uuids:
+                    identity_errors.append(
+                        f"Device UUID mismatch: comm_analysis.{fld}={nu!r} disagrees with profile UUID(s) {sorted(prof_uuids)}."
+                    )
+        raw_u_list = comm_analysis.get("device_uuids")
+        if isinstance(raw_u_list, list) and raw_u_list:
+            comm_uuids: set[str] = set()
+            for item in raw_u_list:
+                nu = _norm_cuda_uuid_dossier(str(item))
+                if nu is None:
+                    identity_errors.append(f"Malformed CUDA UUID in comm_analysis.device_uuids: {item!r}.")
+                else:
+                    comm_uuids.add(nu)
+            if prof_uuids and comm_uuids and not (prof_uuids & comm_uuids):
+                identity_errors.append(
+                    f"Device UUID mismatch: profile UUID(s) {sorted(prof_uuids)} not present in comm_analysis.device_uuids {sorted(comm_uuids)}."
+                )
+
+    # 3. Validate comm_analysis evidence contract (fail closed on authorized_for_dossier=False or ok=False)
+    if comm_analysis is not None:
+        if not isinstance(comm_analysis, dict):
+            comm_errors.append("comm_analysis must be a JSON object (cuda-xray-comm-analysis/1).")
+        else:
+            c_schema = comm_analysis.get("schema")
+            if c_schema != "cuda-xray-comm-analysis/1":
+                comm_errors.append(
+                    f"Invalid comm_analysis schema {c_schema!r}; expected 'cuda-xray-comm-analysis/1'."
+                )
+            comm_regime = str(comm_analysis.get("comm_regime") or "UNVERIFIED")
+            if comm_analysis.get("authorized_for_dossier") is not True:
+                cs = comm_analysis.get("clock_sync") if isinstance(comm_analysis.get("clock_sync"), dict) else {}
+                c_reason = str(cs.get("reason") or "comm_analysis.authorized_for_dossier is not True")
+                comm_errors.append(f"comm_analysis is not authorized for dossier: {c_reason}")
+            if comm_analysis.get("ok") is not True:
+                c_errs = comm_analysis.get("errors") if isinstance(comm_analysis.get("errors"), list) else []
+                err_txt = "; ".join(str(e) for e in c_errs[:3]) if c_errs else "comm_analysis.ok is False"
+                comm_errors.append(f"comm_analysis failed verification: {err_txt}")
+            if comm_regime == "UNVERIFIED":
+                comm_errors.append("comm_analysis.comm_regime is UNVERIFIED.")
+
+            cs = comm_analysis.get("clock_sync") if isinstance(comm_analysis.get("clock_sync"), dict) else {}
+            sm = comm_analysis.get("summary") if isinstance(comm_analysis.get("summary"), dict) else {}
+            comm_summary = {
+                "comm_regime": comm_regime,
+                "ranks": comm_analysis.get("ranks"),
+                "authorized_for_dossier": bool(comm_analysis.get("authorized_for_dossier") is True),
+                "clock_sync_verified": bool(cs.get("verified") is True),
+                "clock_sync_method": cs.get("method"),
+                "max_skew_us": cs.get("max_skew_us"),
+                "comm_compute_overlap_pct": sm.get("comm_compute_overlap_pct"),
+                "exposed_comm_pct": sm.get("exposed_comm_pct"),
+                "exposed_comm_ms": sm.get("exposed_comm_ms"),
+                "host_sync_exposed_pct": sm.get("host_sync_exposed_pct"),
+                "straggler_imbalance_pct": sm.get("straggler_imbalance_pct"),
+                "straggler_rank": sm.get("straggler_rank"),
+                "straggler_cause": sm.get("straggler_cause"),
+                "transform_hints": list(comm_analysis.get("transform_hints") or [])[:2],
+            }
+            comm_valid = not comm_errors
+
+    # 4. Compact fabric_info summary (purely diagnostic unless degraded)
+    if isinstance(fabric_info, dict):
+        f_health = str(fabric_info.get("fabric_health") or "UNKNOWN")
+        fabric_summary = {
+            "fabric_health": f_health,
+            "host_isa": fabric_info.get("host_isa"),
+            "chip": fabric_info.get("chip"),
+            "memory_model": fabric_info.get("memory_model"),
+            "hca_count": len(fabric_info.get("hcas") or []) if isinstance(fabric_info.get("hcas"), list) else 0,
+        }
+        if comm_regime is None and f_health.upper() not in ("HEALTHY", "UNKNOWN", ""):
+            comm_regime = "ROCE_FABRIC_DEGRADED"
+
+    return {
+        "identity_errors": identity_errors,
+        "comm_errors": comm_errors,
+        "comm_valid": comm_valid,
+        "comm_regime": comm_regime,
+        "comm_regime_active": bool(comm_valid and comm_regime in _COMM_ACTIVE_REGIMES),
+        "comm_summary": comm_summary,
+        "fabric_summary": fabric_summary,
+    }
+
+
 # --------------------------------------------------------------------------- Dossier Assembly
 
 def build_dossier(
@@ -2134,6 +2363,10 @@ def build_dossier(
     required_geometries: Sequence[dict[str, Any]] | None = None,
     max_bytes: int = STRICT_MAX_DOSSIER_BYTES,
     is_wsl2: bool | None = None,
+    comm_analysis: dict[str, Any] | None = None,
+    fabric_info: dict[str, Any] | None = None,
+    expected_host_isa: str | None = None,
+    observed_host_isa: str | None = None,
 ) -> dict[str, Any]:
     """Combine matched SASS/PTX analysis, matched profiler stalls/SOL, arch menu, and hard pre-gate into a <15 KB dossier."""
     chip_prof = resolve_chip_profile(chip) if chip else None
@@ -2610,6 +2843,14 @@ def build_dossier(
                 "pass diagnostic_manual_override=True (--diagnostic-manual-override) for a non-authorizing diagnostic dossier."
             )
 
+    comm_ctx = _validate_comm_fabric_and_identity(
+        profile=profile,
+        comm_analysis=comm_analysis,
+        fabric_info=fabric_info,
+        expected_host_isa=expected_host_isa,
+        observed_host_isa=observed_host_isa,
+    )
+
     if (
         ncu_match_status == "ambiguous"
         or tl_match_status == "ambiguous"
@@ -2666,6 +2907,7 @@ def build_dossier(
             failed_structural_attempts=failed_attempts,
             sol_headroom_strict=sol_headroom_strict,
             hypothesis_class=hypothesis_class,
+            comm_regime_active=bool(comm_ctx["comm_regime_active"]),
         )
         if manual_override_warnings:
             gate["warnings"] = list(gate.get("warnings") or []) + list(manual_override_warnings)
@@ -2689,6 +2931,18 @@ def build_dossier(
                 )
             else:
                 gate["diagnostic_passed"] = False
+
+    # Fail-closed identity & comm evidence enforcement: can ONLY block (never upgrade a blocked legacy dossier!)
+    if comm_ctx["identity_errors"]:
+        gate["passed"] = False
+        gate["status"] = "BLOCK_IDENTITY_MISMATCH"
+        gate["reason"] = "Pre-gate blocked on identity mismatch: " + "; ".join(comm_ctx["identity_errors"])
+        gate["warnings"] = list(gate.get("warnings") or []) + list(comm_ctx["identity_errors"])
+    elif comm_ctx["comm_errors"]:
+        gate["passed"] = False
+        gate["status"] = "BLOCK_COMM_EVIDENCE_INVALID"
+        gate["reason"] = "Pre-gate blocked on invalid/unverified comm_analysis evidence: " + "; ".join(comm_ctx["comm_errors"])
+        gate["warnings"] = list(gate.get("warnings") or []) + list(comm_ctx["comm_errors"])
     if target_geometry_gate is not None:
         gate["target_geometry_gate"] = target_geometry_gate
     gate.setdefault("manual_override_used", bool(manual_override_used))
@@ -2918,6 +3172,37 @@ def build_dossier(
         if missing_metrics and not compact:
             md_lines.append(f"- **Missing Metrics:** `{_cap_field(', '.join(missing_metrics), 200)}`")
 
+        if comm_ctx["comm_summary"] is not None or comm_ctx["fabric_summary"] is not None:
+            md_lines.extend(["", "## 3b. Distributed / Comm Regime"])
+            csum = comm_ctx["comm_summary"]
+            fsum = comm_ctx["fabric_summary"]
+            if csum is not None:
+                if compact:
+                    md_lines.append(
+                        f"- **Comm:** `{csum['comm_regime']}` (ranks=`{csum['ranks']}`, "
+                        f"ov=`{csum['comm_compute_overlap_pct']}`%, exp=`{csum['exposed_comm_pct']}`%, "
+                        f"strag=`{csum['straggler_rank']}`)"
+                    )
+                else:
+                    md_lines.append(
+                        f"- **Comm Regime:** `{csum['comm_regime']}` (ranks=`{csum['ranks']}`, "
+                        f"clock_sync=`{'verified' if csum['clock_sync_verified'] else 'unverified'}`, "
+                        f"max_skew=`{csum['max_skew_us']}` us)"
+                    )
+                    md_lines.append(
+                        f"- **Overlap / Exposure:** overlap=`{csum['comm_compute_overlap_pct']}`% | "
+                        f"exposed_comm=`{csum['exposed_comm_pct']}`% (`{csum['exposed_comm_ms']}` ms) | "
+                        f"host_sync=`{csum['host_sync_exposed_pct']}`% | "
+                        f"straggler=`{csum['straggler_rank']}` ({csum['straggler_cause'] or 'n/a'}, `{csum['straggler_imbalance_pct']}`%)"
+                    )
+                    for chint in csum.get("transform_hints") or []:
+                        md_lines.append(f"- **Comm Action:** {_cap_field(chint, 200)}")
+            if fsum is not None:
+                md_lines.append(
+                    f"- **Fabric:** health=`{fsum['fabric_health']}` | memory_model=`{fsum['memory_model']}` | "
+                    f"host_isa=`{fsum['host_isa']}` | hcas=`{fsum['hca_count']}`"
+                )
+
         md_lines.extend(["", f"## 4. Architecture Transform Menu (`{norm_arch}`)"])
         if hints and max_hints_shown > 0:
             for h in hints[:max_hints_shown]:
@@ -3025,4 +3310,10 @@ def build_dossier(
         out_dossier["fallback_timing"] = fallback_timing_summary
     if unprivileged_guidance is not None:
         out_dossier["unprivileged_guidance"] = unprivileged_guidance
+    if comm_analysis is not None or fabric_info is not None:
+        out_dossier["comm_regime"] = comm_ctx["comm_regime"]
+        if comm_ctx["comm_summary"] is not None:
+            out_dossier["comm_summary"] = comm_ctx["comm_summary"]
+        if comm_ctx["fabric_summary"] is not None:
+            out_dossier["fabric_summary"] = comm_ctx["fabric_summary"]
     return out_dossier

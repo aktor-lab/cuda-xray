@@ -22,6 +22,7 @@ import json
 import math
 import os
 from pathlib import Path
+import platform
 import random
 import re
 import shlex
@@ -31,6 +32,7 @@ import subprocess
 import tempfile
 from typing import Any, Callable, Sequence
 
+from .arch_check import binding_errors, normalize_host_isa
 from .chip_profiles import base_arch, normalize_arch
 
 SCHEMA = "cuda-xray-diff-receipt/3"
@@ -854,6 +856,8 @@ def build_canonical_spec_manifest(
     if not dev.get("sm_arch"):
         raise ValueError("spec must specify device.sm_arch")
     dev["sm_arch"] = normalize_arch(dev["sm_arch"])
+    if "host_isa" in dev:
+        dev["host_isa"] = normalize_host_isa(dev["host_isa"]) or ""
     if "name" in dev and dev["name"] is not None:
         if dev["name"] != "unknown-device":
             dname_ok, dname_err = validate_device_name(dev["name"], "device.name")
@@ -964,6 +968,7 @@ def _subprocess_variant_exec(
     expected_dtype: str | None = None,
     expected_output_elements: int | None = None,
     observed_devices: list[tuple[str, int, str]] | None = None,
+    observed_bindings: list[tuple[str | None, str | None]] | None = None,
     observed_tensor_hashes_out: list[dict[str, str]] | None = None,
 ) -> tuple[bool, bytes, dict[str, bytes] | None, str]:
     """Execute an external diff-runner command, requiring affirmative JSON metadata, exact identity/counts, and ALL input post-images."""
@@ -1095,6 +1100,10 @@ def _subprocess_variant_exec(
             if exp_uuid is not None and got_dev_uuid != exp_uuid:
                 return False, b"", None, f"diff runner device_uuid mismatch: got {got_dev_uuid!r}, expected {exp_uuid!r}"
 
+            if observed_bindings is not None:
+                host = normalize_host_isa(obj.get("host_isa", platform.machine()))
+                chip = obj.get("chip", expected_device.get("chip"))
+                observed_bindings.append((host, chip))
             dev_sig = (got_dev, got_dev_idx, got_dev_uuid)
             if observed_devices is not None:
                 if observed_devices and observed_devices[0] != dev_sig:
@@ -1266,6 +1275,7 @@ def run_diff_test(
     input_specs = manifest["inputs"]
 
     observed_devices: list[tuple[str, int, str]] = []
+    observed_bindings: list[tuple[str | None, str | None]] = []
     last_tensor_hashes: list[dict[str, str]] = []
     deployment_tensor_hashes: dict[str, str] | None = None
 
@@ -1292,6 +1302,7 @@ def run_diff_test(
             expected_dtype=dtype,
             expected_output_elements=oelems,
             observed_devices=observed_devices,
+            observed_bindings=observed_bindings,
             observed_tensor_hashes_out=last_tensor_hashes,
         )
 
@@ -1588,6 +1599,20 @@ def run_diff_test(
         and obs_dev_uuid is not None
     )
 
+    dev = manifest["device"]
+    host, chip = observed_bindings[0] if observed_bindings else (
+        normalize_host_isa(platform.machine()), dev.get("chip"))
+    binding_issues = binding_errors(host, chip, dev["sm_arch"],
+        expected_host_isa=dev.get("host_isa"), expected_chip=dev.get("chip"))
+    if not host or any(h != host for h, _ in observed_bindings):
+        binding_issues.append("HOST_ISA_MISMATCH: inconsistent runner host_isa")
+    if any(c != chip for _, c in observed_bindings) or ("chip" in dev and not chip):
+        binding_issues.append("CHIP_MISMATCH: inconsistent runner chip")
+    if "arch" in dev and dev["arch"] != dev["sm_arch"]:
+        binding_issues.append("CHIP_MISMATCH: conflicting device.arch and device.sm_arch")
+    if binding_issues:
+        overall_ok = False
+
     # Pre-pick eligibility: STRICTLY requires bitwise equality, zero non-finites, and complete validated device identity!
     eligible_for_pick = bool(overall_ok and (not allow_nonfinite) and all_bitwise and has_complete_device_id)
 
@@ -1623,6 +1648,11 @@ def run_diff_test(
         "shapes_digest": _canonical_digest(manifest["cases"]),
         "cases_tested": manifest["cases"],
     }
+    receipt["observed_host_isa"] = host
+    if chip is not None:
+        receipt["observed_chip"] = chip
+    if binding_issues:
+        receipt["errors"] = binding_issues
     if deployment_tensor_hashes:
         receipt["deployment_tensor_hashes"] = deployment_tensor_hashes
     receipt.update({
@@ -1652,6 +1682,8 @@ def verify_diff_receipt(
     spec: dict[str, Any],
     device: dict[str, Any] | None = None,
     require_pick_eligible: bool = True,
+    expected_host_isa: str | None = None,
+    expected_chip: str | None = None,
 ) -> tuple[bool, list[str]]:
     """Verify full receipt integrity and exact canonical manifest agreement (rehashes all on-disk files)."""
     errors: list[str] = []
@@ -1707,6 +1739,10 @@ def verify_diff_receipt(
 
     # Reconcile ALL redundant top-level receipt fields & digests against canonical_manifest BEFORE any calls!
     expected_dev = current_manifest["device"]
+    for host, chip in ((expected_host_isa, expected_chip),
+                       (expected_dev.get("host_isa"), expected_dev.get("chip"))):
+        errors.extend(binding_errors(receipt.get("observed_host_isa"), receipt.get("observed_chip"),
+                                     expected_dev["sm_arch"], expected_host_isa=host, expected_chip=chip))
     if receipt.get("device") != expected_dev:
         errors.append("diff receipt top-level 'device' does not match canonical_manifest['device']")
     if receipt.get("device_digest") != _canonical_digest(expected_dev):
