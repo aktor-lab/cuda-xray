@@ -33,8 +33,10 @@ import tempfile
 from typing import Any, Callable, Sequence
 
 from .arch_check import (
+    _incompatible as _arch_image_incompatible,
     binding_errors,
     check_arch_portability,
+    inspect_cuda_artifact,
     inspect_host_elf,
     normalize_host_isa,
 )
@@ -994,7 +996,7 @@ def _subprocess_variant_exec(
 
         subs = {
             "variant": str(variant.get("label", "")),
-            "binary": str(variant.get("binary") or ""),
+            "binary": str(variant.get("binary") or variant.get("cubin") or variant.get("source") or ""),
             "kernel": str(variant.get("function_name") or variant.get("kernel") or ""),
             "inputs_dir": str(tmp),
             "output_file": str(out_path),
@@ -1258,13 +1260,10 @@ _GENERIC_INTERPRETER_BASENAMES: frozenset[str] = frozenset({
     "env",
 })
 
-_PRE_EXEC_COMPAT_BLOCK_CODES: frozenset[str] = frozenset({
-    "HOST_ISA_MISMATCH",
-    "HOST_ELF_UNVERIFIED",
-    "ARCH_ACCEL_INCOMPATIBLE",
-    "ARCH_DOWNGRADE_INCOMPATIBLE",
-    "CUBIN_MINOR_MISMATCH_RECOMPILE",
-    "PTX_METADATA_UNVERIFIED",
+_HOST_ADAPTER_IGNORED_DEVICE_CODES: frozenset[str] = frozenset({
+    "NO_CUDA_IMAGE",
+    "CUOBJDUMP_UNAVAILABLE",
+    "IMAGE_INVENTORY_INCOMPLETE",
 })
 
 
@@ -1275,29 +1274,101 @@ def _is_generic_interpreter(path: Path) -> bool:
     return bool(re.match(r"^python3(?:\.\d+)*$", name))
 
 
-def _resolve_command_executable(
+def _resolve_expanded_argv0_paths(
     cmd_spec: Any,
-    binary_path: str | None,
-) -> tuple[str | None, Path | None]:
-    """Extract argv[0] from a variant diff_cmd/cmd and resolve its local file path."""
-    if cmd_spec is None:
-        return None, None
-    if isinstance(cmd_spec, str):
-        tokens = shlex.split(cmd_spec)
-    elif isinstance(cmd_spec, (list, tuple)) and cmd_spec:
-        tokens = [str(tok) for tok in cmd_spec]
-    else:
-        return None, None
+    variant: dict[str, Any],
+    case_shapes: Sequence[dict[str, Any]],
+) -> tuple[list[tuple[str, Path | None]], list[str]]:
+    """Expand argv[0] across all shapes using the exact same rules as hashing & execution.
+
+    Uses ``resolve_argv0_executable`` (POSIX PATH lookup for bare names; never silently
+    substituting CWD files when no path separator is present).
+    """
+    tokens = _cmd_tokens(cmd_spec)
     if not tokens:
-        return None, None
+        return [], []
     raw0 = tokens[0]
-    if "{binary}" in raw0 and binary_path:
-        raw0 = raw0.replace("{binary}", str(binary_path))
-    p = Path(raw0)
-    if p.is_absolute() or "/" in raw0 or "\\" in raw0 or p.exists():
-        return raw0, p
-    found = shutil.which(raw0)
-    return raw0, (Path(found) if found else None)
+    shapes = list(case_shapes) or [{}]
+    resolved_list: list[tuple[str, Path | None]] = []
+    seen: set[str] = set()
+    resolve_errors: list[str] = []
+    for shp in shapes:
+        expanded = _expand_static_token(raw0, variant, shp) if ("{" in raw0 or "}" in raw0) else raw0
+        if "{" in expanded or "}" in expanded:
+            resolve_errors.append(f"unresolved executable placeholder in command: {raw0!r} -> {expanded!r}")
+            continue
+        if expanded in seen:
+            continue
+        seen.add(expanded)
+        try:
+            exe = resolve_argv0_executable(expanded)
+            resolved_list.append((expanded, exe))
+        except (ValueError, FileNotFoundError):
+            resolved_list.append((expanded, None))
+    return resolved_list, resolve_errors
+
+
+def _check_artifact_portability_errors(
+    path: Path,
+    *,
+    sm_arch: str,
+    target_host_isa: str | None,
+    function_name: str,
+    is_device_artifact: bool,
+) -> list[tuple[str, str]]:
+    """Return list of ``(out_code, message)`` for all ERROR-severity compatibility findings.
+
+    - Never blocks on WARN-only findings (e.g., CUBIN_MINOR_MISMATCH_RECOMPILE warning when
+      another compatible PTX/cubin image covers the requested symbol).
+    - Uses requested ``entry=function_name`` when the inspected artifact defines that symbol
+      (avoiding false blocks from unrelated symbols in multi-arch fatbins).
+    - Distinguishes uninspectable CUDA device artifacts from plain host adapters without device code.
+    """
+    art = inspect_cuda_artifact(path)
+    all_entries = {e for img in (art.get("images") or []) for e in (img.get("entries") or [])}
+    eff_entry = function_name if (function_name and function_name in all_entries) else None
+
+    port = check_arch_portability(
+        input_path=path,
+        entry=eff_entry,
+        target_arch=sm_arch,
+        target_host_isa=target_host_isa,
+    )
+    blocking: list[tuple[str, str]] = []
+    for fnd in port.get("findings") or []:
+        if str(fnd.get("severity") or "").upper() != "ERROR":
+            continue
+        fcode = str(fnd.get("code") or "")
+        if not is_device_artifact and fcode in _HOST_ADAPTER_IGNORED_DEVICE_CODES:
+            continue
+        out_code = "HOST_ISA_MISMATCH" if fcode == "HOST_ISA_MISMATCH" else "ARCH_COMPAT_BLOCKED"
+        blocking.append((out_code, f"({fcode}): {fnd.get('message')}"))
+    return blocking
+
+
+def _validate_toolchain_sm_arch(
+    tc_obj: Any,
+    sm_arch: str,
+    *,
+    label: str,
+    add_fn: Callable[[str, str], None],
+) -> None:
+    if not isinstance(tc_obj, dict):
+        return
+    raw_tc_arch = tc_obj.get("sm_arch")
+    if not raw_tc_arch:
+        return
+    try:
+        tc_arch = normalize_arch(str(raw_tc_arch))
+    except ValueError as exc:
+        add_fn("ARCH_COMPAT_BLOCKED", f"{label} has invalid toolchain.sm_arch {raw_tc_arch!r}: {exc}")
+        return
+    reason = _arch_image_incompatible({"kind": "cubin", "target": tc_arch}, sm_arch)
+    if reason is not None:
+        add_fn(
+            "ARCH_COMPAT_BLOCKED",
+            f"{label} toolchain.sm_arch ({tc_arch}) is incompatible with device.sm_arch ({sm_arch}): {reason}",
+        )
 
 
 def _pre_exec_validate_diff_test(
@@ -1308,7 +1379,7 @@ def _pre_exec_validate_diff_test(
     expected_host_isa: str | None,
     expected_chip: str | None,
 ) -> tuple[list[str], str]:
-    """Validate host ISA, chip/arch bindings, and local ELF/CUDA executables BEFORE any subprocess runs.
+    """Validate host ISA, chip/arch/toolchain bindings, commands, and local ELF/CUDA artifacts BEFORE any subprocess runs.
 
     Returns ``(errors, primary_bug_category)``. Empty ``errors`` means pre-exec checks passed.
     """
@@ -1329,6 +1400,9 @@ def _pre_exec_validate_diff_test(
 
     if "arch" in dev and dev["arch"] != sm_arch:
         _add("CHIP_MISMATCH", f"conflicting device.arch ({dev['arch']}) and device.sm_arch ({sm_arch})")
+
+    # Validate explicit top-level toolchain.sm_arch against device.sm_arch
+    _validate_toolchain_sm_arch(manifest.get("toolchain"), sm_arch, label="spec", add_fn=_add)
 
     # Validate explicit/declared host ISA and chip bindings before launching any binary
     dev_host = dev.get("host_isa")
@@ -1370,7 +1444,6 @@ def _pre_exec_validate_diff_test(
                 code = issue.split(":", 1)[0].strip() or "CHIP_MISMATCH"
                 _add(code, issue)
         else:
-            # Verify expected_chip's architecture is compatible with manifest sm_arch before exec
             try:
                 exp_prof = resolve_chip_profile(expected_chip)
                 exp_arch = normalize_arch(exp_prof.arch)
@@ -1380,62 +1453,111 @@ def _pre_exec_validate_diff_test(
                 _add("CHIP_MISMATCH", str(exc))
 
     target_host_isa = norm_exp_host or dev_host or host_platform
+    case_shapes = [c["shape"] for c in manifest["cases"]]
+    manifest_variants = list(manifest["variants"])
 
-    # Inspect local executable commands and ELF/PTX artifacts referenced by baseline/candidate variants
+    # Inspect EVERY canonical resolved artifact and EVERY expanded executable for baseline & candidate
     checked_paths: set[tuple[str, str, bool]] = set()
-    for v in variants:
-        vlabel = str(v.get("label") or v.get("role") or "variant")
-        bin_raw = v.get("binary") or v.get("binary_path")
-        bin_path = Path(str(bin_raw)).resolve() if bin_raw else None
+    for v, mv in zip(variants, manifest_variants):
+        vlabel = str(mv.get("label") or v.get("label") or mv.get("role") or "variant")
+        fn_name = str(mv.get("function_name") or "")
+        # Validate per-variant explicit toolchain.sm_arch binding
+        _validate_toolchain_sm_arch(mv.get("toolchain"), sm_arch, label=f"variant {vlabel!r}", add_fn=_add)
+
+        # Canonical resolved artifact path covers binary / binary_path / cubin / source aliases uniformly
+        bin_path = Path(str(mv["binary_path"])).resolve() if mv.get("binary_path") else None
         cmd_raw = v.get("diff_cmd") if v.get("diff_cmd") is not None else v.get("cmd")
 
-        if exec_fn is None and cmd_raw is not None:
-            argv0, exe_path = _resolve_command_executable(cmd_raw, str(bin_raw) if bin_raw else None)
-            if exe_path is None or not exe_path.is_file():
-                _add("BINARY_NOT_FOUND", f"variant {vlabel!r} executable not found: {argv0!r}")
+        if exec_fn is None:
+            if not cmd_raw:
+                _add("MISSING_DIFF_CMD", f"variant {vlabel!r} missing required 'diff_cmd' or 'cmd'")
             else:
-                exe_resolved = exe_path.resolve()
-                exe_ok = True
-                if not os.access(exe_resolved, os.X_OK):
-                    _add("BINARY_NOT_EXECUTABLE", f"variant {vlabel!r} executable lacks execute permission: {exe_resolved}")
-                    exe_ok = False
-                key = (vlabel, str(exe_resolved), True)
-                if key not in checked_paths:
-                    checked_paths.add(key)
-                    elf = inspect_host_elf(exe_resolved)
-                    if elf["is_elf"]:
-                        if not elf["ok"]:
-                            _add("HOST_ELF_UNVERIFIED", f"variant {vlabel!r} executable has invalid ELF header: {exe_resolved}")
-                            exe_ok = False
-                        elif elf["e_machine"] == 190:
-                            _add("HOST_ISA_MISMATCH", f"variant {vlabel!r} executable is a raw CUDA cubin, not a host executable: {exe_resolved}")
-                            exe_ok = False
-                        else:
-                            exe_isa = normalize_host_isa(elf.get("host_isa"))
-                            if host_platform and exe_isa != host_platform:
-                                _add(
-                                    "HOST_ISA_MISMATCH",
-                                    f"variant {vlabel!r} executable ISA {exe_isa} does not match host {host_platform}: {exe_resolved}",
-                                )
+                v_for_expand = dict(v)
+                if bin_path is not None and not v_for_expand.get("binary"):
+                    v_for_expand["binary"] = str(bin_path)
+                resolved_exes, expand_errs = _resolve_expanded_argv0_paths(cmd_raw, v_for_expand, case_shapes)
+                for e_msg in expand_errs:
+                    _add("BINARY_NOT_FOUND", f"variant {vlabel!r}: {e_msg}")
+                if not resolved_exes and not expand_errs:
+                    _add("MISSING_DIFF_CMD", f"variant {vlabel!r} command argv is empty")
+                for argv0, exe_path in resolved_exes:
+                    if exe_path is None or not exe_path.is_file():
+                        _add("BINARY_NOT_FOUND", f"variant {vlabel!r} executable not found: {argv0!r}")
+                        continue
+                    exe_resolved = exe_path.resolve()
+                    exe_ok = True
+                    if not os.access(exe_resolved, os.X_OK):
+                        _add("BINARY_NOT_EXECUTABLE", f"variant {vlabel!r} executable lacks execute permission: {exe_resolved}")
+                        exe_ok = False
+                    key = (vlabel, str(exe_resolved), True)
+                    if key not in checked_paths:
+                        checked_paths.add(key)
+                        elf = inspect_host_elf(exe_resolved)
+                        if elf["is_elf"]:
+                            if not elf["ok"]:
+                                _add("HOST_ELF_UNVERIFIED", f"variant {vlabel!r} executable has invalid ELF header: {exe_resolved}")
                                 exe_ok = False
-                            elif target_host_isa and exe_isa != target_host_isa:
-                                _add(
-                                    "HOST_ISA_MISMATCH",
-                                    f"variant {vlabel!r} executable ISA {exe_isa} does not match target {target_host_isa}: {exe_resolved}",
-                                )
+                            elif elf["e_machine"] == 190:
+                                _add("HOST_ISA_MISMATCH", f"variant {vlabel!r} executable is a raw CUDA cubin, not a host executable: {exe_resolved}")
                                 exe_ok = False
-                            if exe_ok and not _is_generic_interpreter(exe_resolved):
-                                port = check_arch_portability(
-                                    input_path=exe_resolved,
-                                    target_arch=sm_arch,
-                                    target_host_isa=target_host_isa,
-                                )
-                                for fnd in port.get("findings") or []:
-                                    fcode = str(fnd.get("code") or "")
-                                    if fcode in _PRE_EXEC_COMPAT_BLOCK_CODES:
-                                        out_code = "HOST_ISA_MISMATCH" if fcode == "HOST_ISA_MISMATCH" else "ARCH_COMPAT_BLOCKED"
-                                        _add(out_code, f"variant {vlabel!r} ({fcode}): {fnd.get('message')}")
+                            else:
+                                exe_isa = normalize_host_isa(elf.get("host_isa"))
+                                if host_platform and exe_isa != host_platform:
+                                    _add(
+                                        "HOST_ISA_MISMATCH",
+                                        f"variant {vlabel!r} executable ISA {exe_isa} does not match host {host_platform}: {exe_resolved}",
+                                    )
+                                    exe_ok = False
+                                elif target_host_isa and exe_isa != target_host_isa:
+                                    _add(
+                                        "HOST_ISA_MISMATCH",
+                                        f"variant {vlabel!r} executable ISA {exe_isa} does not match target {target_host_isa}: {exe_resolved}",
+                                    )
+                                    exe_ok = False
+                                if exe_ok and not _is_generic_interpreter(exe_resolved):
+                                    for out_code, msg in _check_artifact_portability_errors(
+                                        exe_resolved,
+                                        sm_arch=sm_arch,
+                                        target_host_isa=target_host_isa,
+                                        function_name=fn_name,
+                                        is_device_artifact=False,
+                                    ):
+                                        _add(out_code, f"variant {vlabel!r} {msg}")
 
+            # Also inspect any other ELF runner files hashed in manifest diff_runner_hashes
+            for rh in mv.get("diff_runner_hashes") or []:
+                rp = Path(str(rh.get("path") or "")).resolve()
+                if not rp.is_file() or _is_generic_interpreter(rp):
+                    continue
+                key = (vlabel, str(rp), True)
+                if key in checked_paths:
+                    continue
+                checked_paths.add(key)
+                elf = inspect_host_elf(rp)
+                if not elf["is_elf"]:
+                    continue
+                if not elf["ok"]:
+                    _add("HOST_ELF_UNVERIFIED", f"variant {vlabel!r} runner artifact has invalid ELF header: {rp}")
+                    continue
+                is_dev_art = elf["e_machine"] == 190
+                if not is_dev_art:
+                    rp_isa = normalize_host_isa(elf.get("host_isa"))
+                    if host_platform and rp_isa != host_platform:
+                        _add("HOST_ISA_MISMATCH", f"variant {vlabel!r} runner ELF ISA {rp_isa} does not match host {host_platform}: {rp}")
+                        continue
+                    if target_host_isa and rp_isa != target_host_isa:
+                        _add("HOST_ISA_MISMATCH", f"variant {vlabel!r} runner ELF ISA {rp_isa} does not match target {target_host_isa}: {rp}")
+                        continue
+                for out_code, msg in _check_artifact_portability_errors(
+                    rp,
+                    sm_arch=sm_arch,
+                    target_host_isa=(None if is_dev_art else target_host_isa),
+                    function_name=fn_name,
+                    is_device_artifact=is_dev_art,
+                ):
+                    _add(out_code, f"variant {vlabel!r} {msg}")
+
+        # Inspect canonical variant binary/cubin/source artifact
         if bin_path is not None and bin_path.is_file():
             key = (vlabel, str(bin_path), False)
             if key not in checked_paths:
@@ -1444,34 +1566,41 @@ def _pre_exec_validate_diff_test(
                 if elf["is_elf"]:
                     if not elf["ok"]:
                         _add("HOST_ELF_UNVERIFIED", f"variant {vlabel!r} binary has invalid ELF header: {bin_path}")
-                    elif elf["e_machine"] != 190:
-                        bin_isa = normalize_host_isa(elf.get("host_isa"))
-                        if target_host_isa and bin_isa != target_host_isa:
-                            _add(
-                                "HOST_ISA_MISMATCH",
-                                f"variant {vlabel!r} ELF binary ISA {bin_isa} does not match target {target_host_isa}: {bin_path}",
-                            )
-                        elif exec_fn is None and host_platform and bin_isa != host_platform:
-                            _add(
-                                "HOST_ISA_MISMATCH",
-                                f"variant {vlabel!r} ELF binary ISA {bin_isa} does not match host {host_platform}: {bin_path}",
-                            )
-                    port = check_arch_portability(
-                        input_path=bin_path,
-                        target_arch=sm_arch,
-                        target_host_isa=(target_host_isa if elf["e_machine"] != 190 else None),
-                    )
-                    for fnd in port.get("findings") or []:
-                        fcode = str(fnd.get("code") or "")
-                        if fcode in _PRE_EXEC_COMPAT_BLOCK_CODES:
-                            out_code = "HOST_ISA_MISMATCH" if fcode == "HOST_ISA_MISMATCH" else "ARCH_COMPAT_BLOCKED"
-                            _add(out_code, f"variant {vlabel!r} ({fcode}): {fnd.get('message')}")
+                    else:
+                        is_dev_art = elf["e_machine"] == 190
+                        isa_ok = True
+                        if not is_dev_art:
+                            bin_isa = normalize_host_isa(elf.get("host_isa"))
+                            if target_host_isa and bin_isa != target_host_isa:
+                                _add(
+                                    "HOST_ISA_MISMATCH",
+                                    f"variant {vlabel!r} ELF binary ISA {bin_isa} does not match target {target_host_isa}: {bin_path}",
+                                )
+                                isa_ok = False
+                            elif exec_fn is None and host_platform and bin_isa != host_platform:
+                                _add(
+                                    "HOST_ISA_MISMATCH",
+                                    f"variant {vlabel!r} ELF binary ISA {bin_isa} does not match host {host_platform}: {bin_path}",
+                                )
+                                isa_ok = False
+                        if isa_ok:
+                            for out_code, msg in _check_artifact_portability_errors(
+                                bin_path,
+                                sm_arch=sm_arch,
+                                target_host_isa=(None if is_dev_art else target_host_isa),
+                                function_name=fn_name,
+                                is_device_artifact=is_dev_art,
+                            ):
+                                _add(out_code, f"variant {vlabel!r} {msg}")
                 elif bin_path.suffix == ".ptx":
-                    port = check_arch_portability(input_path=bin_path, target_arch=sm_arch)
-                    for fnd in port.get("findings") or []:
-                        fcode = str(fnd.get("code") or "")
-                        if fcode in _PRE_EXEC_COMPAT_BLOCK_CODES:
-                            _add("ARCH_COMPAT_BLOCKED", f"variant {vlabel!r} ({fcode}): {fnd.get('message')}")
+                    for out_code, msg in _check_artifact_portability_errors(
+                        bin_path,
+                        sm_arch=sm_arch,
+                        target_host_isa=None,
+                        function_name=fn_name,
+                        is_device_artifact=True,
+                    ):
+                        _add(out_code, f"variant {vlabel!r} {msg}")
 
     return errors, primary_code
 
@@ -1554,6 +1683,8 @@ def run_diff_test(
             "parity_mode": parity_mode,
             "all_bitwise_equal": False,
             "bug_category": pre_exec_bug,
+            "cases_attempted": 0,
+            "cases_executed": 0,
             "cases_total": 0,
             "cases_passed": 0,
             "tolerance": manifest["tolerance"],
@@ -1562,11 +1693,11 @@ def run_diff_test(
             "observed_device_name": None,
             "observed_device_index": None,
             "observed_device_uuid": None,
+            "observed_host_isa": None,
             "device_digest": _canonical_digest(dev),
             "workload_digest": manifest["workload_digest"],
             "shapes_digest": _canonical_digest(manifest["cases"]),
-            "cases_tested": manifest["cases"],
-            "observed_host_isa": host_platform,
+            "cases_tested": [],
             "errors": pre_exec_errors,
             "error": "; ".join(pre_exec_errors),
             "has_aligned_case": any(c["kind"] == "aligned" for c in manifest["cases"]),
@@ -1576,8 +1707,6 @@ def run_diff_test(
             "manifest_sha256": manifest_sha256,
             "variants": blocked_variants,
         }
-        if dev.get("chip") is not None:
-            receipt["observed_chip"] = dev["chip"]
         digest = compute_receipt_sha256(receipt)
         receipt["receipt_sha256"] = digest
         receipt["receipt_digest"] = digest
@@ -1859,6 +1988,7 @@ def run_diff_test(
                 "kind": case["kind"],
                 "shape": shape,
                 "ok": case_ok,
+                "comparison_executed": bool(b_ok and c_ok),
                 "error_code": err_code,
                 "message": err_msg,
                 "input_hashes": input_hashes,
@@ -1948,7 +2078,14 @@ def run_diff_test(
         for v in manifest["variants"]
     }
 
-    cases_total = sum(len(vr.get("cases") or []) for vr in variant_reports)
+    cases_attempted = sum(len(vr.get("cases") or []) for vr in variant_reports)
+    cases_executed = sum(
+        1
+        for vr in variant_reports
+        for c in (vr.get("cases") or [])
+        if isinstance(c, dict) and c.get("comparison_executed") is True
+    )
+    cases_total = cases_executed
     cases_passed = sum(
         1
         for vr in variant_reports
@@ -1966,6 +2103,8 @@ def run_diff_test(
         "parity_mode": parity_mode,
         "all_bitwise_equal": all_bitwise,
         "bug_category": top_bug_category,
+        "cases_attempted": cases_attempted,
+        "cases_executed": cases_executed,
         "cases_total": cases_total,
         "cases_passed": cases_passed,
         "tolerance": manifest["tolerance"],

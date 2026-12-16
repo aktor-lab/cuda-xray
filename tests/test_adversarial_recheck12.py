@@ -1,4 +1,4 @@
-"""Permanent adversarial regression tests for Astra recheck #12 findings (689a2306).
+"""Permanent adversarial regression tests for adversarial recheck #12 findings (689a2306).
 
 Covers P0 and P1 together with representation invariance and real offline CUDA analysis:
   - P0: Competing overload reported under a direct or two-link chained proven alias in EITHER row order

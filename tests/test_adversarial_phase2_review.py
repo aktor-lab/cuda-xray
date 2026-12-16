@@ -461,7 +461,7 @@ class TestPhase2Review_P1_TelemetryRetentionAndImmutableDigests(unittest.TestCas
         b1 = tdp / "cand.bin"
         b0.write_bytes(b"BASE_BIN_V2")
         b1.write_bytes(b"CAND_BIN_V2")
-        uuid = "GPU-8990478f-91ee-1f6c-881d-9a42e95fe4c6"
+        uuid = "GPU-11111111-1111-1111-1111-111111111111"
         tc = {"cuda_version": "13.1.115", "sm_arch": "sm_120a", "cxx_id": "GNU", "cxx_version": "15.2.0", "flags": ["-O3"]}
         spec = {
             "id": "p1_audit_spec",

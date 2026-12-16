@@ -191,6 +191,19 @@ def classify_gpu_process(process_name: str, *, cmdline: str | None = None) -> st
     return "compute"
 
 
+def _is_valid_gui_memory_within_cap(
+    used_memory_mib: float | None,
+    max_vram_mib: float,
+) -> bool:
+    """Return True iff ``used_memory_mib`` is a finite non-negative number within ``max_vram_mib``."""
+    if isinstance(used_memory_mib, bool) or not isinstance(used_memory_mib, (int, float)):
+        return False
+    val = float(used_memory_mib)
+    if not math.isfinite(val) or val < 0.0:
+        return False
+    return val <= float(max_vram_mib)
+
+
 def is_known_gui_process(
     process_name: str,
     used_memory_mib: float | None,
@@ -198,12 +211,10 @@ def is_known_gui_process(
     max_vram_mib: float = DEFAULT_GUI_MAX_VRAM_MIB,
     cmdline: str | None = None,
 ) -> bool:
-    """Return True iff `process_name` is a known workstation GUI compositor/browser/Electron helper below `max_vram_mib`."""
+    """Return True iff `process_name` is a recognized workstation GUI helper with verified finite VRAM <= `max_vram_mib`."""
     if classify_gpu_process(process_name, cmdline=cmdline) != "desktop_gui":
         return False
-    if used_memory_mib is not None and used_memory_mib > float(max_vram_mib):
-        return False
-    return True
+    return _is_valid_gui_memory_within_cap(used_memory_mib, float(max_vram_mib))
 
 _UNIFIED_GPU_NAME_RE = re.compile(r"\b(?:gb10|grace|jetson|tegra)\b", re.IGNORECASE)
 _EXPLICIT_NA_VRAM_TOKENS = frozenset({"[n/a]", "n/a", "[not supported]", "not supported"})
@@ -684,28 +695,30 @@ def check_gpu_status(
                     "used_memory_mib": mem_val,
                     "process_class": proc_class,
                 }
-                if allow_gui_procs and is_known_gui_process(
-                    pname,
-                    mem_val,
-                    max_vram_mib=float(eff_gui_cap),
-                    cmdline=proc_cmdline,
-                ):
+                # Single unified bounded GUI exemption rule: NEVER exempt compute processes,
+                # missing/negative/non-finite VRAM, or VRAM exceeding max_gui_proc_mib.
+                gui_eligible = (
+                    proc_class == "desktop_gui"
+                    and _is_valid_gui_memory_within_cap(mem_val, float(eff_gui_cap))
+                )
+                if gui_eligible and allow_gui_procs:
                     ignored_gui_procs.append({
                         **proc_rec,
                         "filter_reason": "allow_gui_procs",
                     })
                     continue
-                matched_pat = next(
-                    (pat for pat in validated_patterns if pat.lower() in pname.lower()),
-                    None,
-                )
-                if matched_pat is not None:
-                    ignored_gui_procs.append({
-                        **proc_rec,
-                        "filter_reason": "ignore_process_pattern",
-                        "matched_pattern": matched_pat,
-                    })
-                    continue
+                if gui_eligible and validated_patterns:
+                    matched_pat = next(
+                        (pat for pat in validated_patterns if pat.lower() in pname.lower()),
+                        None,
+                    )
+                    if matched_pat is not None:
+                        ignored_gui_procs.append({
+                            **proc_rec,
+                            "filter_reason": "ignore_process_pattern",
+                            "matched_pattern": matched_pat,
+                        })
+                        continue
                 processes.append(proc_rec)
     except (OSError, subprocess.SubprocessError) as exc:
         probe_errors.append(f"nvidia-smi compute-apps unavailable: {exc}")

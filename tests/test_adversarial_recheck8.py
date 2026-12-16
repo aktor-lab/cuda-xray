@@ -1,4 +1,4 @@
-"""Permanent adversarial regression tests for Astra recheck #8 findings (a840665a).
+"""Permanent adversarial regression tests for adversarial recheck #8 findings (a840665a).
 
 Covers paired positive and negative controls for every finding at its common source:
   - P0-1 (`bound.log`): Alias linked to a shortened head (`one::foo`, `foo<float>`) reconciles across
@@ -385,7 +385,7 @@ class TestRecheck8_KernelIdentityAndEvidence(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             td_p = Path(td)
             wm_p = td_p / "wm_sat.json"
-            # Seed KEEP for `foo(int*)` just like Astra's reproduction
+            # Seed KEEP for `foo(int*)` just like the adversarial reproduction
             self.assertEqual(
                 _cli([
                     "world-model", "add", "--file", str(wm_p), "--target", "foo(int*)",

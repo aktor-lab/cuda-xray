@@ -399,6 +399,7 @@ class TestPillar3FabricDualPathAndPreflight(unittest.TestCase):
                 extra_files={
                     "/proc/sys/kernel/osrelease": "7.0.0-1019-generic-64k\n",
                     "/proc/cmdline": "BOOT_IMAGE=/vmlinuz root=/dev/nvme0n1p2 quiet\n",
+                    "/sys/class/infiniband/rocep1s0f0/hca_type": "MT4129\n",
                 }
             )
         )
@@ -529,8 +530,8 @@ class TestPillar4GuiAdmissionAndHostUmaDiagnostics(unittest.TestCase):
             self.assertEqual(len(heavy_res["processes"]), 1)
             self.assertEqual(heavy_res["ignored_gui_procs"], [])
 
-            # 5. Repeatable --ignore-process-pattern admits custom workstation helper, rejects wildcards
-            custom_apps = "301, /opt/desktop/custom-compositor-helper, 90\n"
+            # 5. Repeatable --ignore-process-pattern admits recognized GUI helper within cap, rejects wildcards & compute
+            custom_apps = "301, /opt/desktop/custom-compositor-helper --type=gpu-process, 90\n"
             pat_res = check_gpu_status(
                 strict_inventory=True,
                 ignore_process_patterns=["custom-compositor"],

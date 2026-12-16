@@ -58,7 +58,7 @@ def _env_path(name: str) -> Path | None:
 V7_DIR: Path | None = _env_path("CUDA_XRAY_TEST_V7_DIR")
 MANGLED_40 = "_ZN6basalt7kernels46_GLOBAL__N__58495016_13_iq_kernels_cu_ff8f9ae917mmvq_multi_kernelILi40ELi8ELb0EEEvPKhmPK10block_q8_1Pfiii"
 DEMANGLED_40 = "void basalt::kernels::<unnamed>::mmvq_multi_kernel<(int)40, (int)8, (bool)0>(const unsigned char *, unsigned long, const block_q8_1 *, float *, int, int, int)"
-GPU0_UUID = "GPU-8990478f-91ee-1f6c-881d-9a42e95fe4c6"
+GPU0_UUID = "GPU-11111111-1111-1111-1111-111111111111"
 
 
 def _sha256_file(path: Path) -> str:

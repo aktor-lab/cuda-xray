@@ -300,6 +300,16 @@ def _build_comm_bench_node_args(
     has_port = _has_flag(base_args, ("--port",))
     has_hca = _has_flag(base_args, ("--hca",))
 
+    if len(targets) > 1 and has_role:
+        raise ValueError(
+            "contradictory shared --role flag cannot be applied to all fleet nodes; use --server-node for paired runs"
+        )
+    if len(targets) > 1 and has_peer:
+        raise ValueError(
+            "contradictory shared --peer/--peer-host flag cannot be applied to all fleet nodes; use --peer-map"
+        )
+
+    is_single_hca_perftest = tool_val in _PAIRED_COMM_TOOLS
     if paired_mode:
         srv = server_node if server_node is not None else targets[0]
         cli = targets[1] if targets[0] == srv else targets[0]
@@ -309,12 +319,10 @@ def _build_comm_bench_node_args(
             or srv_rdma.get("peer_ip")
             or nodes[srv]["host"]
         )
-        if not has_role:
-            node_args[srv].extend(["--role", "server"])
-            node_args[cli].extend(["--role", "client"])
-        if not has_peer:
-            cli_peer = (peer_map or {}).get(cli) or default_peer
-            node_args[cli].extend(["--peer", _token(cli_peer, r"[A-Za-z0-9.:-]+")])
+        node_args[srv].extend(["--role", "server"])
+        node_args[cli].extend(["--role", "client"])
+        cli_peer = (peer_map or {}).get(cli) or default_peer
+        node_args[cli].extend(["--peer", _token(cli_peer, r"[A-Za-z0-9.:-]+")])
         if port is not None and not has_port:
             for k in targets:
                 node_args[k].extend(["--port", str(int(port))])
@@ -329,14 +337,21 @@ def _build_comm_bench_node_args(
     if not has_hca:
         for k in targets:
             if hca_map and k in hca_map:
-                node_args[k].extend(["--hca", _normalize_hca_spec(hca_map[k])])
+                spec_str = _normalize_hca_spec(hca_map[k])
+                if is_single_hca_perftest and "," in spec_str:
+                    raise ValueError(
+                        f"single-process perftest tool {tool_val!r} accepts one HCA per node in hca_map[{k!r}], got {spec_str!r}"
+                    )
+                node_args[k].extend(["--hca", spec_str])
             elif paired_mode:
                 rdma = nodes[k].get("rdma_fabric")
                 if isinstance(rdma, dict):
-                    if rdma.get("hcas"):
-                        node_args[k].extend(["--hca", _normalize_hca_spec(rdma["hcas"])])
-                    elif rdma.get("hca"):
+                    if rdma.get("hca"):
                         node_args[k].extend(["--hca", _normalize_hca_spec(rdma["hca"])])
+                    elif isinstance(rdma.get("hcas"), list) and len(rdma["hcas"]) == 1:
+                        node_args[k].extend(["--hca", _normalize_hca_spec(rdma["hcas"][0])])
+                    elif isinstance(rdma.get("hcas"), list) and rdma["hcas"] and not is_single_hca_perftest:
+                        node_args[k].extend(["--hca", _normalize_hca_spec(rdma["hcas"])])
 
     return {k: v for k, v in node_args.items() if v}
 

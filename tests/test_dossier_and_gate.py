@@ -26,7 +26,8 @@ class TestDossierAndPreGate(unittest.TestCase):
         self.assertIn("native FP8", m89["math_pipe_throttle"])
         self.assertIn("no native NVFP4", m89["math_pipe_throttle"])
         self.assertIn("nvfp4", m120["math_pipe_throttle"].lower())
-        self.assertIn("273 GB/s", m121["long_scoreboard"])
+        self.assertIn("unified coherent memory", m121["long_scoreboard"].lower())
+        self.assertIn("evict_first", m121["long_scoreboard"])
 
     def test_pre_gate_headroom_or_e2e_share_rules(self) -> None:
         # >=15% SOL headroom passes even with small E2E share

@@ -8,7 +8,7 @@ Point `cuda-xray` (or your coding agent via the bundled [`skills/cuda-xray`](ski
 
 Built by Lasse ([`@lasse_ai`](https://x.com/lasse_ai) / [`Maxrio9`](https://github.com/Maxrio9)) and Niklas Lenz ([`@niklaslenz_ai`](https://x.com/niklaslenz_ai) / [`Nipale-ai`](https://github.com/Nipale-ai)). Concept, workflow architecture, and MIT license adapted from and crediting [Metal X-Ray (`jasontitus/metal-xray`)](https://github.com/jasontitus/metal-xray) by Jason Titus (`Copyright (c) 2026 Jason Titus`).
 
-> **Supported GPUs & Scope (v0.3.0):** Supports **111 primary-source NVIDIA consumer, workstation, PCIe server, laptop, and DGX Spark GPUs** across `sm_86`, `sm_89`, `sm_120`/`sm_120a`, and `sm_121`/`sm_121a` ([full catalog](docs/SKU_CATALOG.md)). Datacenter SXM/PCIe Hopper/B200/A100 (`sm_80`, `sm_90`, `sm_100`, `sm_103`) and Turing (`sm_75`) fail closed, `capture`/`replay` is shape-only, and `arch-check` is strictly offline (`runtime_verified: false`).
+> **Supported GPUs & Scope (v0.3.1):** Supports **111 primary-source NVIDIA consumer, workstation, PCIe server, laptop, and DGX Spark GPUs** across `sm_86`, `sm_89`, `sm_120`/`sm_120a`, and `sm_121`/`sm_121a` ([full catalog](docs/SKU_CATALOG.md)). Datacenter SXM/PCIe Hopper/B200/A100 (`sm_80`, `sm_90`, `sm_100`, `sm_103`) and Turing (`sm_75`) fail closed, `capture`/`replay` is shape-only, and `arch-check` is strictly offline (`runtime_verified: false`).
 
 ---
 
@@ -219,7 +219,7 @@ cuda-xray llmprobe \
   --rounds 3 --out llmprobe.json
 ```
 
-### Distributed RoCEv2 / RDMA / NCCL, Multi-Host Fleet & Cross-Arch Portability (`v0.3.0`)
+### Distributed RoCEv2 / RDMA / NCCL, Multi-Host Fleet & Cross-Arch Portability (`v0.3.1`)
 
 ```bash
 # 1. RoCEv2 / RDMA HCA, GPUDirect RDMA / GB10 unified-memory, PFC/ECN & NCCL preflight

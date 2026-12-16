@@ -40,8 +40,8 @@ def _env_path(name: str) -> Path | None:
 
 
 V4_DIR: Path | None = _env_path("CUDA_XRAY_TEST_V4_DIR")
-GPU0_UUID = "GPU-8990478f-91ee-1f6c-881d-9a42e95fe4c6"
-GPU1_UUID = "GPU-79cc115e-9e78-7d28-ef83-ea91389a769d"
+GPU0_UUID = "GPU-11111111-1111-1111-1111-111111111111"
+GPU1_UUID = "GPU-22222222-2222-2222-2222-222222222222"
 MANGLED_40 = (
     "_ZN6basalt7kernels46_GLOBAL__N__58495016_13_iq_kernels_cu_ff8f9ae9"
     "17mmvq_multi_kernelILi40ELi8ELb0EEEvPKhmPK10block_q8_1Pfiii"
@@ -165,7 +165,7 @@ def _build_synthetic_3003_sqlite(
 
 
 class TestPreflightV4_P0_2_PerLaunchProvenanceAndDualGeometryGate(unittest.TestCase):
-    """P0-2: Reproduces every Astra checks/{good,different_process,different_device,missing_second,stale_3s,missing_all,receipt_wall,probe390} control."""
+    """P0-2: Reproduces every adversarial checks/{good,different_process,different_device,missing_second,stale_3s,missing_all,receipt_wall,probe390} control."""
 
     def test_all_eight_provenance_and_dual_geometry_controls(self) -> None:
         req_geoms = [
@@ -538,7 +538,7 @@ class TestPreflightV4_P1_4_Cta256OccupancyMath(unittest.TestCase):
 
 
 class TestPreflightV4_ExternalV4WorkspaceOrchestrationAndControls(unittest.TestCase):
-    """External v4 workspace integration: reproduces ALL Astra v3-audit controls with launch counters + valid full mock orchestration."""
+    """External v4 workspace integration: reproduces ALL v3-audit controls with launch counters + valid full mock orchestration."""
 
     def test_v4_wrapper_manifest_ncu_parity_loop_and_visibility_controls(self) -> None:
         if V4_DIR is None:

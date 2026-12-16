@@ -7,7 +7,7 @@ name = "cuda-xray"
 version = "0.3.1"
 description = "Offline compiler forensics, Nsight profiling, RoCEv2/NCCL/ibverbs distributed communication analysis, fleet orchestration, cross-arch portability, differential canary verification, and ABBA variant picking for NVIDIA CUDA kernels (sm_86, sm_89, sm_120/120a, sm_121/121a). Concept and MIT license adapted from jasontitus/metal-xray."
 readme = "README.md"
-requires-python = ">=3.9"
+requires-python = ">=3.10"
 license = {text = "MIT"}
 authors = [
   {name = "aktor-lab"},

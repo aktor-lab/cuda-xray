@@ -162,6 +162,8 @@ def _summarize_for_out(kind: str, res: dict[str, Any], out_path: str) -> dict[st
         if isinstance(res.get("cases_total"), int) and isinstance(res.get("cases_passed"), int):
             cases_total = int(res["cases_total"])
             cases_passed = int(res["cases_passed"])
+            cases_attempted = int(res.get("cases_attempted", cases_total))
+            cases_executed = int(res.get("cases_executed", cases_total))
         else:
             variant_cases = [
                 c
@@ -172,7 +174,11 @@ def _summarize_for_out(kind: str, res: dict[str, Any], out_path: str) -> dict[st
             ]
             top_cases = [c for c in (res.get("cases") or []) if isinstance(c, dict)]
             all_cases = variant_cases if variant_cases else top_cases
-            cases_total = len(all_cases)
+            cases_attempted = len(all_cases)
+            cases_executed = sum(
+                1 for c in all_cases if c.get("comparison_executed", True) is True
+            )
+            cases_total = cases_executed
             cases_passed = sum(1 for c in all_cases if c.get("ok") is True)
         err_str = res.get("error")
         if not err_str and res.get("errors"):
@@ -189,6 +195,8 @@ def _summarize_for_out(kind: str, res: dict[str, Any], out_path: str) -> dict[st
             "observed_device_index": res.get("observed_device_index"),
             "observed_device_uuid": res.get("observed_device_uuid"),
             "binaries": res.get("binaries"),
+            "cases_attempted": cases_attempted,
+            "cases_executed": cases_executed,
             "cases_total": cases_total,
             "cases_passed": cases_passed,
             "bug_category": res.get("bug_category"),
@@ -1277,7 +1285,7 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Exact curated SKU key or unambiguous display name (e.g. rtx_5090, rtx_pro_5000_blackwell_72gb, rtx_pro_6000_blackwell_workstation, gb10)",
     )
-    p_ci.add_argument("--arch", default=None, choices=TARGET_ARCHS, help="Target SM architecture (v0.1.0 supports sm_86, sm_89, sm_120/120a, sm_121/121a only)")
+    p_ci.add_argument("--arch", default=None, choices=TARGET_ARCHS, help="Target SM architecture (sm_86, sm_89, sm_120/120a, sm_121/121a)")
     p_ci.add_argument("--list", action="store_true", dest="list_all", help="List all supported curated architectures and chips")
     p_ci.add_argument("--brief", action="store_true", help="Emit compact context-safe summary (<5 KB)")
     p_ci.add_argument("--full", action="store_true", help="Emit full curated catalog/SKU provenance JSON")
@@ -1287,7 +1295,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     # toolchain
     p_tc = sub.add_parser("toolchain", help="Inspect discovered CUDA/Nsight tools or compare A/B toolchains")
-    p_tc.add_argument("--arch", default=None, choices=TARGET_ARCHS, help="Target SM architecture (v0.1.0 supports sm_86, sm_89, sm_120/120a, sm_121/121a only)")
+    p_tc.add_argument("--arch", default=None, choices=TARGET_ARCHS, help="Target SM architecture (sm_86, sm_89, sm_120/120a, sm_121/121a)")
     p_tc.add_argument("--compare-parent", default=None)
     p_tc.add_argument("--compare-candidate", default=None)
     p_tc.add_argument("--allow-mismatch", action="store_true")
@@ -1296,7 +1304,7 @@ def build_parser() -> argparse.ArgumentParser:
     # analyze
     p_an = sub.add_parser("analyze", help="Offline compiler/SASS/PTX analysis for .cu, .ptx, or .cubin")
     p_an.add_argument("input", help="Path to .cu, .ptx, or .cubin file")
-    p_an.add_argument("--arch", default="sm_120", choices=TARGET_ARCHS)
+    p_an.add_argument("--arch", default=None, choices=TARGET_ARCHS, help="Target SM architecture (derived from --chip when omitted, otherwise defaults to sm_120)")
     p_an.add_argument("--chip", default=None, help="Optional curated GPU SKU for L2/memory-model heuristics")
     p_an.add_argument("--block-threads", type=int, default=256)
     p_an.add_argument("--dynamic-smem", type=int, default=0)

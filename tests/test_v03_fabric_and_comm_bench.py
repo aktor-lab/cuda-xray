@@ -246,7 +246,7 @@ class TestHelpersAndMath(unittest.TestCase):
         self.assertIsNone(flat["half_bw_msg_bytes"])
 
     def test_04_compute_collective_rates_all_operations(self) -> None:
-        # Astra C10: 100 MB (decimal 100_000_000 B) in 5 ms (5000 us) -> algbw=20.0 GB/s
+        # Case C10: 100 MB (decimal 100_000_000 B) in 5 ms (5000 us) -> algbw=20.0 GB/s
         r2 = compute_collective_rates("all_reduce", 2, 100_000_000, 5000.0)
         self.assertAlmostEqual(r2["algbw_gbs"], 20.0, places=6)
         self.assertAlmostEqual(r2["busbw_gbs"], 20.0, places=6)
@@ -276,7 +276,7 @@ class TestHelpersAndMath(unittest.TestCase):
             compute_collective_rates("all_reduce", True, 1024, 10.0)  # type: ignore[arg-type]
 
     def test_05_port_counter_delta_4byte_and_boot_reset_rejection(self) -> None:
-        # Astra C5: 25 million 4-byte units over 5 ms -> 100 MB -> 20.0 GB/s
+        # Case C5: 25 million 4-byte units over 5 ms -> 100 MB -> 20.0 GB/s
         ok_res = compute_port_counter_delta(
             {"value": 1000, "boot_id": "boot-a", "reset_epoch": 1},
             {"value": 25_001_000, "boot_id": "boot-a", "reset_epoch": 1},
@@ -560,7 +560,7 @@ class TestProbeFabric(unittest.TestCase):
         self.assertIn("PFC_DISABLED_UNDER_LOSSLESS_POLICY", rep_lossless["hcas"][0]["degraded_reasons"])
 
     def test_12_mtu_and_qp_path_mtu_invariants(self) -> None:
-        # Ethernet 1500 with verbs 4096 -> Astra C3 violation!
+        # Ethernet 1500 with verbs 4096 -> Case C3 violation!
         ip_1500 = json.dumps([
             {
                 "ifname": "enp1s0f0np0",
@@ -698,7 +698,7 @@ class TestProbeFabric(unittest.TestCase):
 
 class TestTransportAndLogParsers(unittest.TestCase):
     def test_15_nccl_socket_bootstrap_with_ib_payload_passes(self) -> None:
-        # Astra C1a: Socket bootstrap + ALL IB payload channels + positive counter delta -> rdma_verified
+        # Case C1a: Socket bootstrap + ALL IB payload channels + positive counter delta -> rdma_verified
         parsed = parse_nccl_debug_transport(
             HEALTHY_NCCL_LOG,
             counter_deltas={"valid": True, "tx_bytes": 67_108_864, "rx_bytes": 67_108_864},
@@ -712,7 +712,7 @@ class TestTransportAndLogParsers(unittest.TestCase):
         self.assertTrue(len(parsed["bootstrap_transports"]) >= 2)
 
     def test_16_nccl_ib_init_with_one_socket_data_edge_fails(self) -> None:
-        # Astra C1b: IB init + Channel 00 IB + ONE Channel 01 Socket payload edge -> mixed + tcp_fallback
+        # Case C1b: IB init + Channel 00 IB + ONE Channel 01 Socket payload edge -> mixed + tcp_fallback
         mixed_log = """\
 node-a1.example.internal:1001:1001 [0] NCCL INFO NET/IB : Using [0]rocep1s0f0:1/RoCE
 node-a1.example.internal:1001:1001 [0] NCCL INFO Channel 00/02 :    0   1
@@ -727,7 +727,7 @@ node-a1.example.internal:1001:1001 [0] NCCL INFO Channel 01 : 0[0] -> 1[0] [send
         self.assertEqual(parsed["edge_coverage"]["socket_edges"], 1)
 
     def test_17_nccl_missing_channel_truncated_and_zero_counter_return_unknown(self) -> None:
-        # Astra C2: Missing channel 01 from Channel 00/02
+        # Case C2: Missing channel 01 from Channel 00/02
         missing_ch_log = """\
 node-a1.example.internal:1001:1001 [0] NCCL INFO Channel 00/02 :    0   1
 node-a1.example.internal:1001:1001 [0] NCCL INFO Channel 00 : 0[0] -> 1[0] [send] via NET/IB/0/GDRDMA
@@ -907,7 +907,7 @@ class TestIbverbsRingLedger(unittest.TestCase):
         }
 
     def test_22_ibverbs_ring_ledger_valid_without_nccl(self) -> None:
-        # Astra C6: valid raw ibverbs ring ledger works without any NCCL logs
+        # Case C6: valid raw ibverbs ring ledger works without any NCCL logs
         res = parse_ibverbs_ring_ledger(self._valid_ledger())
         self.assertTrue(res["ok"])
         self.assertEqual(res["tool_family"], "ibverbs_ring")
@@ -917,7 +917,7 @@ class TestIbverbsRingLedger(unittest.TestCase):
         self.assertAlmostEqual(res["points"][1]["busbw_gbs"], 16777216 / (770.0 * 1000.0), places=4)
 
     def test_23_ibverbs_ring_ledger_missing_receiver_sequence_fails(self) -> None:
-        # Astra C6: remove receiver_wr_seq on one op -> rejected!
+        # Case C6: remove receiver_wr_seq on one op -> rejected!
         bad_seq = self._valid_ledger()
         del bad_seq["operations"][1]["receiver_wr_seq"]
         res = parse_ibverbs_ring_ledger(bad_seq)
@@ -1351,7 +1351,7 @@ DOCA Perftest (doca_perftest) - RDMA Write BW
     def test_37_p0_2_impossible_rate_checked_across_all_series_and_fields(self) -> None:
         fab = self._healthy_fabric_200g()  # 25.0 GB/s line rate
 
-        # 1. Astra P0-2 exact case: out-of-place 32.00 GB/s (128%) masked behind in-place 21.79 GB/s
+        # 1. adversarial P0-2 exact case: out-of-place 32.00 GB/s (128%) masked behind in-place 21.79 GB/s
         oop_impossible = HEALTHY_NCCL_LOG.replace("3120.40   21.51   21.51", "2097.15   32.00   32.00")
         r_oop = run_comm_bench(tool="nccl-allreduce", fabric_info=fab, nccl_log_text=oop_impossible)
         self.assertFalse(r_oop["ok"])
@@ -1744,7 +1744,11 @@ DOCA Perftest (doca_perftest) - RDMA Write BW
         self.assertEqual(rep_pin_down["unused_down_hcas"], [])
 
     def test_comm_bench_explicit_down_or_unknown_hca_fails_closed(self):
-        files = _healthy_200g_sysfs(hca="roceA", netdev="ethA")
+        files = _healthy_200g_sysfs(
+            hca="roceA",
+            netdev="ethA",
+            extra_files={"/sys/class/net/ethA/ecn/roce_np/enable/3": "1"},
+        )
         files.update(_healthy_200g_sysfs(hca="roceB", netdev="ethB", state="1: DOWN", rate="40 Gb/sec (4X QDR)"))
         r_fn, l_fn = _make_sysfs_hooks(files)
         log24 = '[{"bytes": 16777216, "bw_avg_gbs": 24}]'

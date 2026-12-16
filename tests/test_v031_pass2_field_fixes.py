@@ -192,7 +192,7 @@ class TestDiffTestPreExecAndCounts(unittest.TestCase):
         self.assertEqual(summ["cases_total"], expected_cases)
         self.assertEqual(summ["cases_passed"], expected_cases)
 
-        # Partial failure: fail 1 case -> cases_passed == cases_total - 1
+        # Partial comparison failure: corrupt 1 candidate output -> cases_executed == cases_attempted, cases_passed == total - 1
         spec_fail = _make_spec(self.root)
         call_n = {"i": 0}
 
@@ -200,12 +200,16 @@ class TestDiffTestPreExecAndCounts(unittest.TestCase):
             call_n["i"] += 1
             ok, out_buf, post_in, err_s = _good_exec(variant, shape, inputs, guarded_out, canary_bytes, out_bytes)
             if variant["label"] == "vec4" and call_n["i"] == 2:
-                return False, out_buf, post_in, "synthetic single-case failure"
+                # Flip interior payload bytes so both sides execute and comparison fails on this case
+                mut = bytearray(out_buf)
+                mut[canary_bytes] ^= 0xFF
+                return True, bytes(mut), post_in, err_s
             return ok, out_buf, post_in, err_s
 
         res_partial = diff_tester.run_diff_test(spec_fail, exec_fn=_one_bad_cand)
         self.assertFalse(res_partial["ok"])
         self.assertGreaterEqual(res_partial["cases_total"], 3)
+        self.assertEqual(res_partial["cases_attempted"], res_partial["cases_executed"])
         self.assertEqual(res_partial["cases_passed"], res_partial["cases_total"] - 1)
         summ_partial = cli._summarize_for_out("diff-test", res_partial, str(out_path))
         self.assertEqual(summ_partial["cases_total"], res_partial["cases_total"])
@@ -441,7 +445,7 @@ class TestFabricFleetAlphaAndMemlock(unittest.TestCase):
         res_srv = fabric.run_comm_bench(
             tool="ib-write-bw",
             fabric_info=_healthy_200g_fabric(["rocep1s0f0", "roceP2p1s0f0"]),
-            hca="rocep1s0f0,roceP2p1s0f0",
+            hca="rocep1s0f0",
             role="server",
             port=18515,
             run_fn=lambda argv: (srv_cmds.append(list(argv)), (0, ib_out, ""))[1],
@@ -453,7 +457,21 @@ class TestFabricFleetAlphaAndMemlock(unittest.TestCase):
         self.assertNotIn("192.0.2.10", srv_cmds[0])
         self.assertEqual(res_srv["execution_config"]["role"], "server")
         self.assertEqual(res_srv["execution_config"]["port"], 18515)
-        self.assertEqual(res_srv["execution_config"]["hcas"], ["rocep1s0f0", "roceP2p1s0f0"])
+        self.assertEqual(res_srv["execution_config"]["requested_hcas"], ["rocep1s0f0"])
+        self.assertEqual(res_srv["execution_config"]["executed_hcas"], ["rocep1s0f0"])
+
+        # Multi-HCA on single-process ib-write-bw MUST fail closed with UNSUPPORTED_COMM_BENCH_OPTIONS
+        res_multi_ib = fabric.run_comm_bench(
+            tool="ib-write-bw",
+            fabric_info=_healthy_200g_fabric(["rocep1s0f0", "roceP2p1s0f0"]),
+            hca="rocep1s0f0,roceP2p1s0f0",
+            role="server",
+            port=18515,
+            run_fn=lambda argv: (0, ib_out, ""),
+            memlock_limit_fn=lambda: (-1, -1),
+        )
+        self.assertFalse(res_multi_ib["ok"])
+        self.assertIn("UNSUPPORTED_COMM_BENCH_OPTIONS", res_multi_ib["diagnostics"]["codes"])
 
         res_cli = fabric.run_comm_bench(
             tool="ib-write-bw",
@@ -510,6 +528,7 @@ class TestFabricFleetAlphaAndMemlock(unittest.TestCase):
             args=["--tool", "ib-write-bw"],
             server_node="node_a",
             port=18515,
+            hca_map={"node_a": "rocep1s0f0", "node_b": "rocep1s0f0"},
         )
         self.assertTrue(plan["ok"])
         self.assertIn("--role", plan["node_args"]["node_a"])
@@ -517,7 +536,7 @@ class TestFabricFleetAlphaAndMemlock(unittest.TestCase):
         self.assertIn("--port", plan["node_args"]["node_a"])
         self.assertIn("18515", plan["node_args"]["node_a"])
         self.assertIn("--hca", plan["node_args"]["node_a"])
-        self.assertIn("rocep1s0f0,roceP2p1s0f0", plan["node_args"]["node_a"])
+        self.assertIn("rocep1s0f0", plan["node_args"]["node_a"])
         self.assertIn("--role", plan["node_args"]["node_b"])
         self.assertIn("client", plan["node_args"]["node_b"])
         self.assertIn("--peer", plan["node_args"]["node_b"])

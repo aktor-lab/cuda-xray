@@ -198,7 +198,7 @@ class TestRecheck2_P0_3_TiedRawSamplesAndFreshnessCLI(unittest.TestCase):
     def test_tied_raw_samples_with_conflicting_medians_cli_refuses_no_winner_no_cache(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             tmp = Path(td)
-            # 1. Exact Astra counterexample via real CLI: raw=[100,100,100] on both arms, biased reported medians A=100.9, B=99.1!
+            # 1. Exact adversarial counterexample via real CLI: raw=[100,100,100] on both arms, biased reported medians A=100.9, B=99.1!
             bias_runner = _write_cli_runner(
                 tmp / "bias_runner.py",
                 a_samples=[100.0, 100.0, 100.0],

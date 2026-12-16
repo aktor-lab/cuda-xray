@@ -2027,7 +2027,7 @@ def _attribute_cross_rank_collectives(
 
 
 def _detect_comm_opt_diagnostics(rank_metrics: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
-    """Detect universal multi-rank `comm_opt` signals: tiny-collective fusion & proxy wakeup gaps."""
+    """Detect universal multi-rank `comm_opt` signals: tiny-collective fusion & same-rank proxy wakeup gaps."""
     diagnostics: list[dict[str, Any]] = []
     if not rank_metrics:
         return diagnostics
@@ -2048,50 +2048,79 @@ def _detect_comm_opt_diagnostics(rank_metrics: Sequence[Mapping[str, Any]]) -> l
             },
             "message": (
                 f"Detected {max_tiny} tiny collectives/step (<= 4 KiB / micro-collectives out of {max_total}/step). "
-                "Consider fusing adjacent verification, sampling, or metadata collectives into a single collective "
+                "Where adjacent collective operations share compatible communicators and data dependencies, "
+                "consider fusing tiny verification, sampling, or metadata collectives into a single collective "
                 "to eliminate redundant per-step network roundtrips."
             ),
         })
 
-    gaps_cnt = sum(int(rm.get("gaps_over_20ms_count") or 0) for rm in rank_metrics)
-    gap_vals = [float(rm["max_inter_collective_gap_ms"]) for rm in rank_metrics if rm.get("max_inter_collective_gap_ms") is not None]
-    max_gap_ms = max(gap_vals) if gap_vals else None
-    post_ld_vals = [float(rm["max_post_gap_launch_delay_us"]) for rm in rank_metrics if rm.get("max_post_gap_launch_delay_us") is not None]
-    max_post_ld_us = max(post_ld_vals) if post_ld_vals else None
-    all_ld_vals = [float(rm["max_launch_delay_us"]) for rm in rank_metrics if rm.get("max_launch_delay_us") is not None]
-    max_ld_us = max(all_ld_vals) if all_ld_vals else None
-
-    dur_spike = False
+    # Same-rank correlation ONLY: a rank triggers PROXY_WAKEUP_GAP_SUSPECTED only when that same rank
+    # exhibits an inter-collective gap > 20 ms paired with elevated post-gap launch delay or duration spike.
+    affected_ranks: list[str] = []
+    affected_gaps_cnt = 0
+    affected_gap_vals: list[float] = []
+    affected_post_ld_vals: list[float] = []
+    affected_all_ld_vals: list[float] = []
     post_dur_tail_us: float | None = None
+
     for rm in rank_metrics:
+        r_gaps = int(rm.get("gaps_over_20ms_count") or 0)
+        if r_gaps <= 0:
+            continue
+        r_post_ld = rm.get("max_post_gap_launch_delay_us")
+        r_all_ld = rm.get("max_launch_delay_us")
         med_d = rm.get("_median_collective_dur_us")
         post_d = rm.get("_max_post_gap_dur_us")
-        if med_d is not None and post_d is not None and post_d >= max(2.0 * float(med_d), float(med_d) + 100.0):
-            dur_spike = True
-            post_dur_tail_us = max(post_dur_tail_us or 0.0, float(post_d))
 
-    elevated_wake = (
-        (max_post_ld_us is not None and max_post_ld_us >= PROXY_WAKEUP_TAIL_LATENCY_US)
-        or (max_ld_us is not None and max_ld_us >= PROXY_WAKEUP_TAIL_LATENCY_US)
-        or dur_spike
-    )
-    if gaps_cnt > 0 and elevated_wake:
+        r_dur_spike = (
+            med_d is not None
+            and post_d is not None
+            and float(post_d) >= max(2.0 * float(med_d), float(med_d) + 100.0)
+        )
+        r_post_ld_elev = r_post_ld is not None and float(r_post_ld) >= PROXY_WAKEUP_TAIL_LATENCY_US
+        # Only fall back to same-rank max_launch_delay_us if post-gap-specific fields were not measured
+        # (e.g., compact rank summary without per-collective post-gap breakdown).
+        has_post_gap_telemetry = (r_post_ld is not None) or (post_d is not None)
+        r_fallback_ld_elev = (
+            (not has_post_gap_telemetry)
+            and r_all_ld is not None
+            and float(r_all_ld) >= PROXY_WAKEUP_TAIL_LATENCY_US
+        )
+
+        if r_post_ld_elev or r_dur_spike or r_fallback_ld_elev:
+            affected_ranks.append(str(rm.get("rank") or "unknown"))
+            affected_gaps_cnt += r_gaps
+            if rm.get("max_inter_collective_gap_ms") is not None:
+                affected_gap_vals.append(float(rm["max_inter_collective_gap_ms"]))
+            if r_post_ld is not None:
+                affected_post_ld_vals.append(float(r_post_ld))
+            if r_all_ld is not None:
+                affected_all_ld_vals.append(float(r_all_ld))
+            if r_dur_spike and post_d is not None:
+                post_dur_tail_us = max(post_dur_tail_us or 0.0, float(post_d))
+
+    if affected_ranks:
+        max_gap_ms = max(affected_gap_vals) if affected_gap_vals else 20.0
+        max_post_ld_us = max(affected_post_ld_vals) if affected_post_ld_vals else None
+        max_ld_us = max(affected_all_ld_vals) if affected_all_ld_vals else None
         diagnostics.append({
             "code": "PROXY_WAKEUP_GAP_SUSPECTED",
             "category": "comm_opt",
             "severity": "WARN",
             "evidence": {
+                "affected_ranks": affected_ranks,
                 "max_inter_collective_gap_ms": max_gap_ms,
-                "gaps_over_20ms_count": gaps_cnt,
+                "gaps_over_20ms_count": affected_gaps_cnt,
                 "max_launch_delay_us": max_ld_us,
                 "max_post_gap_launch_delay_us": max_post_ld_us,
                 "post_gap_duration_tail_us": round(post_dur_tail_us, 3) if post_dur_tail_us is not None else None,
             },
             "message": (
-                f"Detected inter-collective idle gap(s) > 20 ms (max={max_gap_ms:.2f} ms, count={gaps_cnt}) paired "
-                "with elevated launch/host-wake tail latency. Tune RDMA/collective proxy spin-hold window (20-200 ms) "
-                "to avoid premature mid-burst futex parking, and consider selective poll-busy mode during long prefill "
-                "compute phases vs futex park during true idle."
+                f"Detected same-rank inter-collective idle gap(s) > 20 ms on {', '.join(affected_ranks)} "
+                f"(max={max_gap_ms:.2f} ms, count={affected_gaps_cnt}) paired with elevated post-gap "
+                "launch/host-wake tail latency. Tune RDMA/collective proxy spin-hold window (20-200 ms) "
+                "to avoid premature mid-burst futex parking, and consider selective poll-busy mode during "
+                "long compute phases vs futex park during true idle."
             ),
         })
     return diagnostics

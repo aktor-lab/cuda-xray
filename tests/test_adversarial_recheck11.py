@@ -1,4 +1,4 @@
-"""Permanent adversarial regression tests for Astra recheck #11 findings (c3a3066b).
+"""Permanent adversarial regression tests for adversarial recheck #11 findings (c3a3066b).
 
 Covers paired positive and negative CLI controls for both findings:
   - P0 (`extended.log`): Preserving original requested spelling `bar` through reconciliation against

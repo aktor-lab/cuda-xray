@@ -1,4 +1,4 @@
-"""Permanent adversarial regression tests for Astra recheck #10 findings (a517256a).
+"""Permanent adversarial regression tests for adversarial recheck #10 findings (a517256a).
 
 Covers paired positive/negative controls and table-driven invariants for both P0s:
   - P0-1 (`matrix.log`): ALL 16/16 conflicting `[alias, head]` pairs across global, namespace, template,

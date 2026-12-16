@@ -1,4 +1,4 @@
-"""Permanent adversarial regression tests for Astra recheck #6 findings (8454d862).
+"""Permanent adversarial regression tests for adversarial recheck #6 findings (8454d862).
 
 Covers paired positive and negative controls for every finding at its common source:
   - P0-1: Transactional single-lock world-model initialization & updates (deterministic concurrent init + 2 appends)

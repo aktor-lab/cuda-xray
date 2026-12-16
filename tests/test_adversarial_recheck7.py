@@ -1,4 +1,4 @@
-"""Permanent adversarial regression tests for Astra recheck #7 findings (e2f4a69e).
+"""Permanent adversarial regression tests for adversarial recheck #7 findings (e2f4a69e).
 
 Covers paired positive and negative controls for every finding at its common source:
   - P0-1: Local bare/shorthand dossier queries NEVER persist into `proven_alias_map`; CLI KEEP followed

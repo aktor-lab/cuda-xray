@@ -220,7 +220,7 @@ def _make_passing_profile(
 
 class TestIntervalSweepLineEngine(unittest.TestCase):
     def test_exact_overlapping_intervals_4_over_15(self) -> None:
-        # Astra C7: C = [0,10) U [5,15), K = [8,12) -> |C|=15, |C n K|=4, |C \ K|=11, overlap=4/15
+        # Case C7: C = [0,10) U [5,15), K = [8,12) -> |C|=15, |C n K|=4, |C \ K|=11, overlap=4/15
         c = [(0, 10), (5, 15)]
         k = [(8, 12)]
         self.assertEqual(merge_intervals(c), [(0, 15)])
@@ -358,7 +358,7 @@ class TestTraceExtractionSQLiteAndCSV(unittest.TestCase):
             self.assertTrue(any("wal" in e.lower() for e in r3["errors"]))
 
     def test_context_and_stream_isolation_prevents_false_overlap(self) -> None:
-        # Astra C11: reused streamId=7 in two distinct CUDA contexts MUST NOT overlap!
+        # Case C11: reused streamId=7 in two distinct CUDA contexts MUST NOT overlap!
         with tempfile.TemporaryDirectory() as td:
             db = _create_nsys_sqlite(
                 Path(td) / "ctx_iso.sqlite",
@@ -444,7 +444,7 @@ class TestClockSyncGateAndBarriers(unittest.TestCase):
             self.assertAlmostEqual(res["summary"]["comm_compute_overlap_pct"], 100.0 * 4.0 / 15.0, places=3)
 
     def test_3ms_clock_skew_rejected_preserves_local_4_over_15(self) -> None:
-        # Astra C7: C=[0,10)U[5,15), K=[8,12), clock skew 3 ms -> local overlap 4/15, no uncalibrated global ratio
+        # Case C7: C=[0,10)U[5,15), K=[8,12), clock skew 3 ms -> local overlap 4/15, no uncalibrated global ratio
         with tempfile.TemporaryDirectory() as td:
             r0 = _create_nsys_sqlite(
                 Path(td) / "r0.sqlite",
@@ -490,7 +490,7 @@ class TestClockSyncGateAndBarriers(unittest.TestCase):
             self.assertIsNone(res["summary"]["straggler_rank"])
 
     def test_phase_bound_1us_passes_and_1_001us_rejected(self) -> None:
-        # Astra C8: 20 us phase -> 5% bound = 1.0 us. Pairwise 1.0 us passes; 1.001 us fails!
+        # Case C8: 20 us phase -> 5% bound = 1.0 us. Pairwise 1.0 us passes; 1.001 us fails!
         rec_pass = _make_sync_receipt({
             "rank0": {"half_width_us": 0.5},
             "rank1": {"half_width_us": 0.5},
@@ -622,7 +622,7 @@ class TestClockSyncGateAndBarriers(unittest.TestCase):
 
 class TestAttributionAndRegimes(unittest.TestCase):
     def test_straggler_victim_vs_late_producer_compute_skew(self) -> None:
-        # Astra C9a: Rank 3 producer late by 8 ms due to compute skew; ranks 0-2 poll 9 ms in NCCL (victims!)
+        # Case C9a: Rank 3 producer late by 8 ms due to compute skew; ranks 0-2 poll 9 ms in NCCL (victims!)
         with tempfile.TemporaryDirectory() as td:
             tdp = Path(td)
             traces = {}
@@ -655,7 +655,7 @@ class TestAttributionAndRegimes(unittest.TestCase):
             self.assertAlmostEqual(res["summary"]["straggler_imbalance_pct"], 80.0, places=2)
 
     def test_straggler_host_launch_delay_not_network_or_compute(self) -> None:
-        # Astra C9b: Rank 3 finishes compute at 1 ms, then has 8 ms host-enqueue/sync stall before collective!
+        # Case C9b: Rank 3 finishes compute at 1 ms, then has 8 ms host-enqueue/sync stall before collective!
         with tempfile.TemporaryDirectory() as td:
             tdp = Path(td)
             traces = {}
@@ -912,7 +912,7 @@ class TestDossierCommRegimesAndFailClosed(unittest.TestCase):
             self.assertNotIn("## 3b. Distributed / Comm Regime", d["markdown"])
 
     def test_dossier_never_upgrades_blocked_legacy_dossier_with_comm_json(self) -> None:
-        # Astra C12: Attach valid high-busbw comm_analysis to blocked legacy dossiers -> MUST STAY BLOCKED!
+        # Case C12: Attach valid high-busbw comm_analysis to blocked legacy dossiers -> MUST STAY BLOCKED!
         valid_comm = {
             "schema": COMM_ANALYSIS_SCHEMA,
             "ok": True,

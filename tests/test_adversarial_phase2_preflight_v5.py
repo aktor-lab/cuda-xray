@@ -38,8 +38,8 @@ def _env_path(name: str) -> Path | None:
 
 
 V5_DIR: Path | None = _env_path("CUDA_XRAY_TEST_V5_DIR")
-GPU0_UUID = "GPU-8990478f-91ee-1f6c-881d-9a42e95fe4c6"
-GPU1_UUID = "GPU-79cc115e-9e78-7d28-ef83-ea91389a769d"
+GPU0_UUID = "GPU-11111111-1111-1111-1111-111111111111"
+GPU1_UUID = "GPU-22222222-2222-2222-2222-222222222222"
 MANGLED_40 = (
     "_ZN6basalt7kernels46_GLOBAL__N__58495016_13_iq_kernels_cu_ff8f9ae9"
     "17mmvq_multi_kernelILi40ELi8ELb0EEEvPKhmPK10block_q8_1Pfiii"

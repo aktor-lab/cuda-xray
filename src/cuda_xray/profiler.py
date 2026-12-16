@@ -292,6 +292,18 @@ _UNIFIED_TARGET_NAME_RE = re.compile(
 )
 
 
+_CC_PAIR_RE = re.compile(r"^\s*(\d+)\.(\d+)\s*$")
+
+
+def _parse_cc_pair(cc: str | None) -> tuple[int, int] | None:
+    if cc is None:
+        return None
+    m = _CC_PAIR_RE.match(str(cc))
+    if not m:
+        return None
+    return int(m.group(1)), int(m.group(2))
+
+
 def is_unified_memory_target(
     *,
     chip: str | None = None,
@@ -300,33 +312,51 @@ def is_unified_memory_target(
     device_name: str | None = None,
     cc: str | None = None,
 ) -> bool:
-    """Return True when target GPU uses coherent unified sysmem (where NCU `dram__*` is 0/n/a)."""
+    """Return True when target GPU uses coherent unified sysmem (where NCU `dram__*` is 0/n/a).
+
+    Prioritizes explicit ``memory_model`` / ``unified_memory`` metadata from resolved SKU/hardware
+    BEFORE numeric compute capability parsing or device-name heuristics.
+    """
     if chip_profile is not None:
         if isinstance(chip_profile, Mapping):
-            if chip_profile.get("unified_memory") is True:
+            mm = str(chip_profile.get("memory_model") or "").strip().lower()
+            if mm in ("unified_coherent", "unified"):
                 return True
-            if str(chip_profile.get("memory_model") or "").strip().lower() == "unified_coherent":
+            if mm and mm.startswith("discrete"):
+                return False
+            um = chip_profile.get("unified_memory")
+            if isinstance(um, bool):
+                return um
+            p_arch = str(chip_profile.get("arch") or "").strip().lower()
+            if p_arch in ("sm_121", "sm_121a"):
                 return True
-            if str(chip_profile.get("arch") or "").strip().lower() in ("sm_121", "sm_121a"):
-                return True
+            if p_arch:
+                return False
         else:
-            if bool(getattr(chip_profile, "unified_memory", False)):
+            um = getattr(chip_profile, "unified_memory", None)
+            if isinstance(um, bool):
+                return um
+            p_arch = str(getattr(chip_profile, "arch", "") or "").strip().lower()
+            if p_arch in ("sm_121", "sm_121a"):
                 return True
-            if str(getattr(chip_profile, "arch", "") or "").strip().lower() in ("sm_121", "sm_121a"):
-                return True
-    if arch is not None and str(arch).strip().lower() in ("sm_121", "sm_121a", "compute_121", "compute_121a"):
-        return True
-    if cc is not None and str(cc).strip().startswith("12.1"):
-        return True
-    for raw in (chip, device_name):
-        if raw and _UNIFIED_TARGET_NAME_RE.search(str(raw)):
-            return True
+            if p_arch:
+                return False
     if chip and chip_profile is None:
         try:
             prof = resolve_chip_profile(chip)
             return bool(prof.unified_memory)
         except ValueError:
             pass
+    if arch is not None:
+        norm_a = str(arch).strip().lower()
+        if norm_a in ("sm_121", "sm_121a", "compute_121", "compute_121a"):
+            return True
+    cc_pair = _parse_cc_pair(cc)
+    if cc_pair == (12, 1):
+        return True
+    for raw in (chip, device_name):
+        if raw and _UNIFIED_TARGET_NAME_RE.search(str(raw)):
+            return True
     return False
 
 
@@ -600,6 +630,40 @@ def _is_stall_metric(name: str, unit: str) -> bool:
     return "issue_stalled_" in low
 
 
+def _unit_to_sectors(val: float | None, unit: str | None) -> tuple[float | None, str | None]:
+    """Convert an NCU sector/byte metric value to base 32-byte sectors.
+
+    Handles ``sector``/``Ksector``/``Msector``/``Gsector`` and ``byte``/``Kbyte``/``Mbyte``/``Gbyte``.
+    Rejects unknown units explicitly instead of silently assuming base sectors.
+    """
+    if val is None:
+        return None, None
+    u = str(unit or "").strip().lower()
+    if u in ("", "sector", "sectors", "inst", "count", "1"):
+        return float(val), None
+    if u in ("ksector", "ksectors"):
+        return float(val) * 1e3, None
+    if u in ("msector", "msectors"):
+        return float(val) * 1e6, None
+    if u in ("gsector", "gsectors"):
+        return float(val) * 1e9, None
+    if u in ("byte", "bytes", "b"):
+        return float(val) / float(_SECTOR_BYTES), None
+    if u in ("kbyte", "kbytes", "kb"):
+        return (float(val) * 1e3) / float(_SECTOR_BYTES), None
+    if u in ("mbyte", "mbytes", "mb"):
+        return (float(val) * 1e6) / float(_SECTOR_BYTES), None
+    if u in ("gbyte", "gbytes", "gb"):
+        return (float(val) * 1e9) / float(_SECTOR_BYTES), None
+    if u in ("kibyte", "kib", "kibytes"):
+        return (float(val) * 1024.0) / float(_SECTOR_BYTES), None
+    if u in ("mibyte", "mib", "mibytes"):
+        return (float(val) * 1024.0 * 1024.0) / float(_SECTOR_BYTES), None
+    if u in ("gibyte", "gib", "gibytes"):
+        return (float(val) * 1024.0 * 1024.0 * 1024.0) / float(_SECTOR_BYTES), None
+    return None, f"Unsupported NCU sector/byte unit {unit!r}"
+
+
 def parse_ncu_csv(
     text: str,
     *,
@@ -742,18 +806,17 @@ def parse_ncu_csv(
         dram_read_bytes: float | None = None
         dram_write_bytes: float | None = None
         dt_v, dt_u = _pick_exact(_EXACT_DRAM_BYTES_TOTAL, unit_filter=_is_not_rate)
+        dr_v, dr_u = _pick_exact(_EXACT_DRAM_BYTES_READ, unit_filter=_is_not_rate)
+        dw_v, dw_u = _pick_exact(_EXACT_DRAM_BYTES_WRITE, unit_filter=_is_not_rate)
+        if dr_v is not None:
+            dram_read_bytes = _unit_to_bytes(dr_v, dr_u)
+        if dw_v is not None:
+            dram_write_bytes = _unit_to_bytes(dw_v, dw_u)
         if dt_v is not None:
             dram_bytes = _unit_to_bytes(dt_v, dt_u)
-        else:
-            dr_v, dr_u = _pick_exact(_EXACT_DRAM_BYTES_READ, unit_filter=_is_not_rate)
-            dw_v, dw_u = _pick_exact(_EXACT_DRAM_BYTES_WRITE, unit_filter=_is_not_rate)
-            if dr_v is not None:
-                dram_read_bytes = _unit_to_bytes(dr_v, dr_u)
-            if dw_v is not None:
-                dram_write_bytes = _unit_to_bytes(dw_v, dw_u)
+        elif dram_read_bytes is not None and dram_write_bytes is not None:
             # Only synthesize total dram_bytes when BOTH read and write counters are present!
-            if dram_read_bytes is not None and dram_write_bytes is not None:
-                dram_bytes = dram_read_bytes + dram_write_bytes
+            dram_bytes = dram_read_bytes + dram_write_bytes
         if dram_bytes is None and dur_us is not None:
             bps_v, bps_u = _pick_exact(_EXACT_DRAM_BW_BPS, unit_filter=_is_rate)
             if bps_v is not None:
@@ -767,18 +830,40 @@ def parse_ncu_csv(
                     scale = 1e3
                 dram_bytes = bps_v * scale * (dur_us / 1e6)
 
-        # Unified-memory LTS/sysmem counters (e.g., sm_121 / GB10 where dram__* returns 0 or n/a)
-        sysmem_read_sectors, _ = _pick_exact(_EXACT_LTS_SYSMEM_READ_SECTORS, unit_filter=_is_not_rate)
-        lts_write_sectors, _ = _pick_exact(_EXACT_LTS_WRITE_SECTORS, unit_filter=_is_not_rate)
-        evict_first_sec, _ = _pick_exact(_EXACT_LTS_EVICT_FIRST, unit_filter=_is_not_rate)
-        evict_last_sec, _ = _pick_exact(_EXACT_LTS_EVICT_LAST, unit_filter=_is_not_rate)
-        evict_normal_sec, _ = _pick_exact(_EXACT_LTS_EVICT_NORMAL, unit_filter=_is_not_rate)
-        tma_read_sec, _ = _pick_exact(_EXACT_TMA_BULK_READ_SECTORS, unit_filter=_is_not_rate)
+        # Unified-memory LTS/sysmem counters with explicit NCU sector-unit scaling
+        def _pick_sectors(exact_names: tuple[str, ...]) -> float | None:
+            raw_v, raw_u = _pick_exact(exact_names, unit_filter=_is_not_rate)
+            if raw_v is None:
+                return None
+            conv_v, unit_err = _unit_to_sectors(raw_v, raw_u)
+            if unit_err is not None:
+                warnings.append(f"Kernel {short}: {unit_err} for {exact_names[0]}; value discarded.")
+                return None
+            return conv_v
 
-        row_is_unified = req_unified or is_unified_memory_target(device_name=dev, cc=cc)
-        has_lts_sysmem = sysmem_read_sectors is not None or lts_write_sectors is not None
-        dram_missing_or_zero = dram_bytes is None or (row_is_unified and dram_bytes == 0.0)
-        use_lts_sysmem = bool(has_lts_sysmem and (row_is_unified or dram_missing_or_zero))
+        sysmem_read_sectors = _pick_sectors(_EXACT_LTS_SYSMEM_READ_SECTORS)
+        lts_write_sectors = _pick_sectors(_EXACT_LTS_WRITE_SECTORS)
+        evict_first_sec = _pick_sectors(_EXACT_LTS_EVICT_FIRST)
+        evict_last_sec = _pick_sectors(_EXACT_LTS_EVICT_LAST)
+        evict_normal_sec = _pick_sectors(_EXACT_LTS_EVICT_NORMAL)
+        tma_read_sec = _pick_sectors(_EXACT_TMA_BULK_READ_SECTORS)
+
+        l2_write_bytes: float | None = (
+            (lts_write_sectors * _SECTOR_BYTES) if lts_write_sectors is not None else None
+        )
+
+        # Require affirmative unified-memory evidence before classifying as lts_sysmem:
+        # L2 writes alone on a discrete GPU MUST NOT overwrite discrete DRAM counters!
+        row_is_unified = req_unified or is_unified_memory_target(
+            chip=chip, arch=arch, device_name=dev, cc=cc
+        )
+        has_any_discrete_dram = any(v is not None for v in (dram_bytes, dram_read_bytes, dram_write_bytes))
+        dram_missing_or_zero = (not has_any_discrete_dram) or (row_is_unified and (dram_bytes is None or dram_bytes == 0.0))
+        has_coherent_sysmem_counter = sysmem_read_sectors is not None
+        use_lts_sysmem = bool(
+            (row_is_unified and (sysmem_read_sectors is not None or lts_write_sectors is not None) and dram_missing_or_zero)
+            or (has_coherent_sysmem_counter and not has_any_discrete_dram)
+        )
 
         memory_counter_source = "lts_sysmem" if (use_lts_sysmem or (row_is_unified and dram_missing_or_zero)) else "dram"
         hbm_or_dram_bytes_read: float | None = dram_read_bytes
@@ -792,7 +877,7 @@ def parse_ncu_csv(
 
         if use_lts_sysmem:
             sysmem_read_b = (sysmem_read_sectors * _SECTOR_BYTES) if sysmem_read_sectors is not None else None
-            lts_write_b = (lts_write_sectors * _SECTOR_BYTES) if lts_write_sectors is not None else None
+            lts_write_b = l2_write_bytes
             if sysmem_read_b is not None:
                 hbm_or_dram_bytes_read = sysmem_read_b
                 dram_read_bytes = sysmem_read_b
@@ -868,6 +953,8 @@ def parse_ncu_csv(
             "top_stalls": stalls[:5],
             "roofline": roof,
         }
+        if l2_write_bytes is not None:
+            rec["l2_write_bytes"] = round(l2_write_bytes, 1)
         if l2_evict_sectors is not None:
             rec["l2_evict_sectors"] = l2_evict_sectors
         if tma_read_sec is not None:

@@ -133,9 +133,9 @@ ARCH_STALL_MENUS: dict[str, dict[str, str]] = {
     "sm_120": {
         **STALL_TO_TRANSFORM_MENU,
         "long_scoreboard": (
-            "DRAM/L2 latency exposed (Blackwell sm_120): double-buffer via cp.async/TMA bulk_g2s, hoist weight "
+            "DRAM/L2 latency exposed (Blackwell sm_120): double-buffer via cp.async/TMA bulk_g2s, hoist independent "
             "loads above pdl_wait(), widen to 128-bit ld.global.nc.v4 or 256-bit ld.global.L1::no_allocate.L2::evict_first.v8.u32 "
-            "for cold streaming weights, or raise CTAs/SM with __launch_bounds__(T, minB)."
+            "for cold streaming read-only buffers, or raise CTAs/SM with __launch_bounds__(T, minB)."
         ),
         "lg_throttle": (
             "LSU queue full of narrow global ops (sm_120): coalesce to 128-bit ld.global.nc.v4, Blackwell 256-bit "
@@ -145,18 +145,18 @@ ARCH_STALL_MENUS: dict[str, dict[str, str]] = {
     "sm_121": {
         **STALL_TO_TRANSFORM_MENU,
         "long_scoreboard": (
-            "Unified memory latency/BW exposed (Blackwell unified SoC sm_121, 24 MiB L2, ~273 GB/s LPDDR5X): "
+            "Unified coherent memory latency/BW exposed (Blackwell unified SoC sm_121): "
             "minimize off-L2 bytes (fuse producers/consumers), benchmark 256-bit ld.global.L1::no_allocate.L2::evict_first.v8.u32 "
-            "vs cp.async on cold streaming weights >~67% of L2 (never evict_first on activations/warm intermediates), "
-            "and reset persisting L2 (cuCtxResetPersistingL2Cache) before large prefill GEMMs."
+            "vs cp.async on cold streaming read-only buffers >~67% of L2 (never evict_first on frequently reused inputs or warm intermediates), "
+            "and reset persisting L2 (cuCtxResetPersistingL2Cache) before large compute-bound kernels."
         ),
         "lg_throttle": (
             "LSU queue full of narrow global ops (sm_121): coalesce to 128-bit uint4/float4 (LDG.128) or Blackwell "
             "256-bit v8.u32 (LDG.256) loads; avoid scalar 32b/64b vector loops and per-element atomics."
         ),
         "sm_underfill": (
-            "Grid < 48 SMs on unified Blackwell SoC (sm_121): split-K or row-split to >= 48 CTAs without blowing "
-            "unified-memory working set out of L2."
+            "Grid underfills target SM count on unified Blackwell SoC (sm_121): split-K or row-split to cover all "
+            "device SMs without blowing the unified-memory working set out of L2."
         ),
     },
 }
@@ -172,27 +172,37 @@ def build_sku_roofline_advisories(
     advisories: list[dict[str, Any]] = []
     b_arch = base_arch(arch)
     l2_mib = getattr(chip_prof, "l2_cache_mib", None) if chip_prof is not None else None
+    sm_count = getattr(chip_prof, "sm_count", None) if chip_prof is not None else None
+    peak_bw = getattr(chip_prof, "peak_dram_bw_gbs", None) if chip_prof is not None else None
     is_unified = bool(getattr(chip_prof, "unified_memory", False)) if chip_prof is not None else (b_arch == "sm_121")
-    if l2_mib is None and b_arch == "sm_121":
-        l2_mib = 24.0
 
     inst = (k_analysis or {}).get("instructions") or {}
     gl = inst.get("global_loads") or {}
     cph = inst.get("cache_policy_hints") or {}
 
     if is_unified or (l2_mib is not None and l2_mib <= 32.0):
-        eff_l2 = float(l2_mib) if l2_mib is not None else 24.0
-        cold_thresh = round(eff_l2 * 0.67, 1)
+        eff_l2 = float(l2_mib) if l2_mib is not None else None
+        cold_thresh = round(eff_l2 * 0.67, 1) if eff_l2 is not None else None
+        l2_desc = f"{eff_l2:g} MiB L2" if eff_l2 is not None else "small/unified L2"
+        thresh_desc = f" (>= {cold_thresh:g} MiB)" if cold_thresh is not None else ""
+        trait_bits = [l2_desc]
+        if sm_count is not None:
+            trait_bits.append(f"{int(sm_count)} SMs")
+        if peak_bw is not None:
+            trait_bits.append(f"~{float(peak_bw):g} GB/s")
         advisories.append({
             "code": "SMALL_L2_EVICT_FIRST_ADVISORY",
             "severity": "info",
             "l2_cache_mib": eff_l2,
             "cold_tile_threshold_mib": cold_thresh,
+            "sm_count": int(sm_count) if sm_count is not None else None,
+            "peak_dram_bw_gbs": float(peak_bw) if peak_bw is not None else None,
             "memory_model": "unified_coherent" if is_unified else "discrete",
             "message": (
-                f"Small-L2 / unified target ({eff_l2:g} MiB L2): use weight-only L2::evict_first for cold streaming "
-                f"tiles >~67% of L2 (>= {cold_thresh:g} MiB); avoid evict_first on activations or warm intermediates, "
-                "and call cuCtxResetPersistingL2Cache() before large prefill GEMMs if CU_LIMIT_PERSISTING_L2_CACHE_SIZE is used."
+                f"Small-L2 / unified target ({', '.join(trait_bits)}): use `L2::evict_first` only for cold streaming "
+                f"read-only buffers >~67% of L2{thresh_desc}; avoid `evict_first` on frequently reused inputs or warm "
+                "intermediates, and call `cuCtxResetPersistingL2Cache()` before large compute-bound kernels if "
+                "`CU_LIMIT_PERSISTING_L2_CACHE_SIZE` is used."
             ),
         })
         if b_arch in ("sm_120", "sm_121") and int(gl.get("256b", 0)) == 0:

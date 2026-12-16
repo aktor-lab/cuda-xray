@@ -726,7 +726,20 @@ class TestRecheck1_P1_6_7_8_P2_CaptureCacheLiveAndBudget(unittest.TestCase):
             spec_xsm = copy.deepcopy(spec)
             spec_xsm["toolchain"]["sm_arch"] = "sm_86"
             rc_xsm = run_diff_test(spec_xsm)
-            self.assertEqual(run_pick(spec_xsm, diff_receipt=rc_xsm, write_cache=False, bench_fn=_good_bench_slot)["status"], "REFUSED_TOOLCHAIN_MISMATCH")
+            # Pre-exec compatibility now blocks cross-SM toolchain before any diff runner executes
+            self.assertFalse(rc_xsm["ok"])
+            self.assertTrue(rc_xsm.get("pre_exec_blocked"))
+            self.assertEqual(run_pick(spec_xsm, diff_receipt=rc_xsm, write_cache=False, bench_fn=_good_bench_slot)["status"], "REFUSED_DIFF_TEST")
+            # Defense-in-depth: even if a synthetically re-signed passing diff_receipt were supplied, run_pick still refuses cross-SM toolchain
+            from cuda_xray.diff_tester import compute_receipt_sha256
+            rc_xsm_forged = copy.deepcopy(rc_notc)
+            rc_xsm_forged["manifest_sha256"] = rc_xsm["manifest_sha256"]
+            rc_xsm_forged["canonical_manifest"] = rc_xsm["canonical_manifest"]
+            rc_xsm_forged["workload_digest"] = rc_xsm["workload_digest"]
+            sig = compute_receipt_sha256(rc_xsm_forged)
+            rc_xsm_forged["receipt_sha256"] = sig
+            rc_xsm_forged["receipt_digest"] = sig
+            self.assertEqual(run_pick(spec_xsm, diff_receipt=rc_xsm_forged, write_cache=False, bench_fn=_good_bench_slot)["status"], "REFUSED_TOOLCHAIN_MISMATCH")
 
     def test_live_empty_device_rejected_and_dossier_preserves_all_sections_under_unicode_flood(self) -> None:
         # P1-8: Empty device object [{}] MUST NOT report available=True!

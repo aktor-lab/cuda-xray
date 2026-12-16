@@ -697,6 +697,8 @@ def _parse_ibv_devinfo(text: str) -> dict[tuple[str, int], dict[str, Any]]:
     results: dict[tuple[str, int], dict[str, Any]] = {}
     cur_hca: str | None = None
     cur_transport: str | None = None
+    cur_board_id: str | None = None
+    cur_vendor_part_id: str | None = None
     cur_port: int | None = None
 
     for raw_line in text.splitlines():
@@ -707,6 +709,8 @@ def _parse_ibv_devinfo(text: str) -> dict[tuple[str, int], dict[str, Any]]:
         if m_hca:
             cur_hca = m_hca.group(1)
             cur_transport = None
+            cur_board_id = None
+            cur_vendor_part_id = None
             cur_port = None
             continue
         if cur_hca is None:
@@ -714,6 +718,14 @@ def _parse_ibv_devinfo(text: str) -> dict[tuple[str, int], dict[str, Any]]:
         m_trans = re.match(r"^transport:\s*(.+)$", line)
         if m_trans and cur_port is None:
             cur_transport = m_trans.group(1).strip()
+            continue
+        m_board = re.match(r"^board_id:\s*(.+)$", line)
+        if m_board and cur_port is None:
+            cur_board_id = m_board.group(1).strip()
+            continue
+        m_vpid = re.match(r"^vendor_part_id:\s*(.+)$", line)
+        if m_vpid and cur_port is None:
+            cur_vendor_part_id = m_vpid.group(1).strip()
             continue
         m_port = re.match(r"^port:\s*(\d+)", line)
         if m_port:
@@ -724,11 +736,17 @@ def _parse_ibv_devinfo(text: str) -> dict[tuple[str, int], dict[str, Any]]:
                     "name": cur_hca,
                     "port": cur_port,
                     "ibv_transport": cur_transport,
+                    "board_id": cur_board_id,
+                    "vendor_part_id": cur_vendor_part_id,
                     "gids": {},
                 },
             )
             if cur_transport and not entry.get("ibv_transport"):
                 entry["ibv_transport"] = cur_transport
+            if cur_board_id and not entry.get("board_id"):
+                entry["board_id"] = cur_board_id
+            if cur_vendor_part_id and not entry.get("vendor_part_id"):
+                entry["vendor_part_id"] = cur_vendor_part_id
             continue
         if cur_port is None:
             continue
@@ -1031,6 +1049,18 @@ def _probe_sysfs_infiniband(
             if phys_id_raw is not None and phys_id_raw.strip():
                 entry["phys_port_id"] = phys_id_raw.strip()
 
+            phys_sw_raw = read_file_fn(f"{p_base}/phys_switch_id")
+            if phys_sw_raw is not None and phys_sw_raw.strip():
+                entry["phys_switch_id"] = phys_sw_raw.strip()
+
+            hca_type_raw = read_file_fn(f"{base}/{hca}/hca_type")
+            if hca_type_raw is not None and hca_type_raw.strip():
+                entry["hca_type"] = hca_type_raw.strip()
+
+            board_id_raw = read_file_fn(f"{base}/{hca}/board_id")
+            if board_id_raw is not None and board_id_raw.strip():
+                entry["board_id"] = board_id_raw.strip()
+
             gid_indices = list_dir_fn(f"{p_base}/gids") or []
             for idx_str in sorted(gid_indices, key=lambda x: int(x) if str(x).isdigit() else 999999):
                 if not str(idx_str).isdigit():
@@ -1119,38 +1149,96 @@ _WIFI_IFACE_RE = re.compile(r"^(?:wl[a-z0-9_.-]*|wlan\d*|wifi\d*)$", re.IGNORECA
 _KERNEL_MAJOR_RE = re.compile(r"^(\d+)\.(\d+)")
 
 
-def _physical_port_group_key(hca_name: str, netdev: str | None = None, phys_port_id: str | None = None) -> str | None:
-    """Return canonical physical-port key when an HCA name/netdev/ID indicates a multi-function PCIe port."""
-    if phys_port_id and str(phys_port_id).strip():
-        return f"phys:{str(phys_port_id).strip().lower()}"
+def _physical_port_group_key(
+    hca_name: str,
+    netdev: str | None = None,
+    phys_port_id: str | None = None,
+    *,
+    phys_switch_id: str | None = None,
+    board_id: str | None = None,
+) -> tuple[str | None, str]:
+    """Return ``(canonical_key, basis)`` when an HCA name/netdev/hardware ID indicates a shared physical port.
+
+    Prefers physical hardware identifiers (``phys_port_id``, ``phys_switch_id``, ``board_id``)
+    over PCI naming heuristics alone so independent devices with distinct physical IDs are not
+    falsely merged across domains.
+    """
+    pid_s = str(phys_port_id).strip().lower() if phys_port_id and str(phys_port_id).strip() else None
+    sw_s = str(phys_switch_id).strip().lower() if phys_switch_id and str(phys_switch_id).strip() else None
+    bid_s = str(board_id).strip().lower() if board_id and str(board_id).strip() else None
+    if pid_s:
+        if sw_s:
+            return f"phys:{sw_s}:{pid_s}", "hardware_id"
+        return f"phys:{pid_s}", "hardware_id"
     m_hca = _SHARED_ROCE_PORT_RE.match(str(hca_name or "").strip())
     if m_hca:
-        return m_hca.group(1)
+        suffix = m_hca.group(1)
+        if sw_s:
+            return f"sw:{sw_s}:{suffix}", "hardware_id"
+        if bid_s:
+            return f"board:{bid_s}:{suffix}", "hardware_id"
+        return suffix, "naming_heuristic"
     if netdev:
         m_nd = _SHARED_NETDEV_PORT_RE.match(str(netdev).strip())
         if m_nd:
-            return m_nd.group(1)
-    return None
+            suffix = m_nd.group(1)
+            if sw_s:
+                return f"sw:{sw_s}:{suffix}", "hardware_id"
+            if bid_s:
+                return f"board:{bid_s}:{suffix}", "hardware_id"
+            return suffix, "naming_heuristic"
+    return None, "none"
 
 
-def _parse_nccl_hca_filter_list(raw: str | None) -> tuple[bool, set[str]]:
-    """Parse `NCCL_IB_HCA` into `(is_exclude_mode, hca_names)`."""
+def _parse_nccl_hca_filter_list(raw: str | None) -> tuple[bool, list[tuple[str, str]]]:
+    """Parse ``NCCL_IB_HCA`` into ``(is_exclude_mode, rules)``.
+
+    Follows NCCL semantics:
+      - Leading ``^`` negates the list (exclude mode).
+      - Leading ``=`` on an item requires exact HCA name match; otherwise prefix match.
+      - Optional ``:port`` suffix is stripped for device matching.
+    """
     s = str(raw or "").strip()
     if not s:
-        return False, set()
+        return False, []
     exclude = s.startswith("^")
     if exclude:
         s = s[1:].strip()
-    names: set[str] = set()
+    rules: list[tuple[str, str]] = []
     for tok in s.split(","):
-        t = tok.strip().lstrip("=")
+        t = tok.strip()
         if not t:
             continue
-        # Strip optional `:port` suffix
+        exact = t.startswith("=")
+        if exact:
+            t = t[1:].strip()
         hname = t.split(":", 1)[0].strip()
         if hname:
-            names.add(hname)
-    return exclude, names
+            rules.append(("exact" if exact else "prefix", hname))
+    return exclude, rules
+
+
+def _nccl_hca_matches(hca_name: str, rules: Sequence[tuple[str, str]]) -> bool:
+    for mode, pat in rules:
+        if mode == "exact":
+            if hca_name == pat:
+                return True
+        else:
+            if hca_name.startswith(pat):
+                return True
+    return False
+
+
+_CX7_MODEL_RE = re.compile(r"(?:connectx[\s\-_]?7|\bcx[\-_]?7\b|\bmt4129\b|\b4129\b)", re.IGNORECASE)
+
+
+def _has_connectx7_model_evidence(hcas: Sequence[Mapping[str, Any]]) -> bool:
+    for h in hcas:
+        for k in ("hca_type", "board_id", "vendor_part_id", "model"):
+            val = h.get(k)
+            if val and _CX7_MODEL_RE.search(str(val)):
+                return True
+    return False
 
 
 def _parse_env_byte_size(raw: str | None) -> int | None:
@@ -1261,17 +1349,21 @@ def _detect_shared_physical_port_groups(
     filter_list = _normalize_hca_filter(hca_filter)
     filter_set = set(filter_list) if filter_list is not None else None
     by_pkey: dict[str, list[Mapping[str, Any]]] = {}
+    pkey_basis: dict[str, str] = {}
     for rec in all_port_records:
-        pkey = _physical_port_group_key(
+        pkey, basis = _physical_port_group_key(
             str(rec.get("name") or ""),
             rec.get("netdev"),
             rec.get("phys_port_id"),
+            phys_switch_id=rec.get("phys_switch_id"),
+            board_id=rec.get("board_id"),
         )
         if pkey is None:
             continue
         by_pkey.setdefault(pkey, []).append(rec)
+        pkey_basis[pkey] = basis
 
-    nccl_excl, nccl_names = _parse_nccl_hca_filter_list(nccl_ib_hca)
+    nccl_excl, nccl_rules = _parse_nccl_hca_filter_list(nccl_ib_hca)
     groups: list[dict[str, Any]] = []
     advisories: list[dict[str, Any]] = []
 
@@ -1281,18 +1373,18 @@ def _detect_shared_physical_port_groups(
         if len(unique_names) < 2:
             continue
         active_names = sorted({str(m["name"]) for m in members if m.get("state") == "ACTIVE"})
-        # Determine configured HCAs considering --hca and NCCL_IB_HCA
+        # Determine configured HCAs considering --hca and NCCL_IB_HCA (prefix / exact / exclude)
         configured_names = list(unique_names)
         if filter_set is not None:
             configured_names = sorted({
                 str(m["name"]) for m in members
                 if (m.get("name") in filter_set) or (m.get("netdev") in filter_set)
             })
-        elif nccl_names:
+        elif nccl_rules:
             if nccl_excl:
-                configured_names = sorted(n for n in unique_names if n not in nccl_names)
+                configured_names = sorted(n for n in unique_names if not _nccl_hca_matches(n, nccl_rules))
             else:
-                configured_names = sorted(n for n in unique_names if n in nccl_names)
+                configured_names = sorted(n for n in unique_names if _nccl_hca_matches(n, nccl_rules))
 
         counter_warning = (
             "Physical-port wire byte counters (port_rcv_data/port_xmit_data) are duplicated across "
@@ -1301,6 +1393,7 @@ def _detect_shared_physical_port_groups(
         )
         groups.append({
             "physical_port_key": pkey,
+            "grouping_basis": pkey_basis.get(pkey, "naming_heuristic"),
             "hcas": unique_names,
             "active_hcas": active_names,
             "configured_hcas": configured_names,
@@ -1362,24 +1455,31 @@ def _evaluate_host_and_nccl_preflight(
                         "severity": "WARN",
                         "kernel_release": str(kernel_release).strip(),
                         "message": (
-                            f"Linux {str(kernel_release).strip()} (>= 7.0) with active RDMA HCAs is missing `kho=off` "
-                            "in /proc/cmdline. Kexec Handover (CONFIG_KEXEC_HANDOVER_ENABLE_DEFAULT=y) with CMA=0 can "
-                            "cause `ibv_reg_mr` ENOMEM failures under memory pressure; add `kho=off` to kernel boot parameters."
+                            f"Linux {str(kernel_release).strip()} (>= 7.0) with active RDMA HCAs does not include "
+                            "`kho=off` in /proc/cmdline. Cmdline alone does not confirm kernel KHO/CMA config, "
+                            "but kernels with KHO enabled by default and CMA=0 risk `ibv_reg_mr` ENOMEM failures "
+                            "under memory pressure; verify kernel KHO settings or add `kho=off` if affected."
                         ),
                     })
 
-    # 2. Fatal ConnectX-7 prepost receive work request hazard
+    # 2. ConnectX-7 prepost receive work request hazard (ERROR only when ConnectX-7 model evidence is present; WARN otherwise)
     prepost_raw = str(captured_env.get("NCCL_IB_PREPOST_RECEIVE_WORK_REQUESTS") or "").strip().lower()
     if prepost_raw in ("1", "true", "yes"):
-        hazards.append("CX7_PREPOST_WORK_REQUEST_HAZARD")
+        cx7_confirmed = _has_connectx7_model_evidence(hcas)
+        if cx7_confirmed:
+            hazards.append("CX7_PREPOST_WORK_REQUEST_HAZARD")
         advisories.append({
             "code": "CX7_PREPOST_WORK_REQUEST_HAZARD",
-            "severity": "ERROR",
+            "severity": "ERROR" if cx7_confirmed else "WARN",
+            "cx7_model_confirmed": cx7_confirmed,
             "env_key": "NCCL_IB_PREPOST_RECEIVE_WORK_REQUESTS",
             "env_value": captured_env.get("NCCL_IB_PREPOST_RECEIVE_WORK_REQUESTS"),
             "message": (
-                "NCCL_IB_PREPOST_RECEIVE_WORK_REQUESTS=1 is set: fatal hazard on ConnectX-7 HCAs "
+                "NCCL_IB_PREPOST_RECEIVE_WORK_REQUESTS=1 is set on a confirmed ConnectX-7 HCA: fatal hazard "
                 "(causes CQ completion crash / wc.wr_id=-1). Set NCCL_IB_PREPOST_RECEIVE_WORK_REQUESTS=0 or unset it."
+                if cx7_confirmed
+                else "NCCL_IB_PREPOST_RECEIVE_WORK_REQUESTS=1 is set (HCA model not confirmed as ConnectX-7; "
+                "this setting is fatal on ConnectX-7 HCAs—unset or set to 0 unless explicitly verified safe on your NIC)."
             ),
         })
 
@@ -1655,12 +1755,17 @@ def probe_fabric(
                     break
 
         pre_state = s_rec.get("state") or i_rec.get("state") or r_rec.get("state")
+        eff_board_id = s_rec.get("board_id") or i_rec.get("board_id")
+        eff_hca_type = s_rec.get("hca_type")
+        eff_vendor_part_id = i_rec.get("vendor_part_id")
         all_port_summaries.append({
             "name": hca_name,
             "port": port_num,
             "netdev": netdev,
             "state": pre_state,
             "phys_port_id": s_rec.get("phys_port_id"),
+            "phys_switch_id": s_rec.get("phys_switch_id"),
+            "board_id": eff_board_id,
         })
 
         if hca_filter_set is not None and (hca_name not in hca_filter_set and netdev not in hca_filter_set):
@@ -1754,7 +1859,7 @@ def probe_fabric(
         if ecn_enabled is None:
             unavailable_fields.append(f"hca.{hca_name}.ecn_enabled")
 
-        # Evaluate degraded reasons (Astra invariants)
+        # Evaluate degraded reasons (fail-closed link & policy invariants)
         degraded_reasons: list[str] = []
         if state is None:
             unavailable_fields.append(f"hca.{hca_name}.state")
@@ -1807,7 +1912,7 @@ def probe_fabric(
             if ecn_enabled is False:
                 degraded_reasons.append("ECN_DISABLED_UNDER_LOSSY_ECN_POLICY")
 
-        hcas.append({
+        hca_entry: dict[str, Any] = {
             "name": hca_name,
             "transport": transport,
             "port": port_num,
@@ -1833,7 +1938,14 @@ def probe_fabric(
             "trust_mode": trust_mode,
             "counters": s_rec.get("counters") or {},
             "degraded_reasons": _dedupe_preserve(degraded_reasons),
-        })
+        }
+        if eff_hca_type:
+            hca_entry["hca_type"] = eff_hca_type
+        if eff_board_id:
+            hca_entry["board_id"] = eff_board_id
+        if eff_vendor_part_id:
+            hca_entry["vendor_part_id"] = eff_vendor_part_id
+        hcas.append(hca_entry)
 
     # Switch-side QoS/PFC/ECN proof cannot be established from host-local probes alone.
     switch_policy_verified: bool | None = None
@@ -2008,7 +2120,19 @@ def probe_fabric(
     ]
     evaluated_hcas = active_hcas if (hca_filter_set is None and active_hcas) else hcas
 
+    # Report explicit HCA filter mismatches instead of silently dropping missing requested siblings
+    missing_requested_hcas: list[str] = []
+    if hca_filter_list is not None:
+        matched_tokens = {h["name"] for h in hcas} | {h["netdev"] for h in hcas if h.get("netdev")}
+        missing_requested_hcas = [req for req in hca_filter_list if req not in matched_tokens]
+        if missing_requested_hcas:
+            diag_codes.append("HCA_FILTER_MISMATCH")
+            errors.append(
+                f"HCA_FILTER_MISMATCH: Requested HCA(s) not found on host: {', '.join(missing_requested_hcas)}."
+            )
+
     hard_link_failures: list[str] = []
+    cumulative_error_counters: list[str] = []
     for h in evaluated_hcas:
         for reason in h.get("degraded_reasons") or []:
             hard_link_failures.append(f"{h['name']}:{reason}")
@@ -2017,11 +2141,19 @@ def probe_fabric(
             for err_cnt in _ERROR_COUNTER_NAMES:
                 cv = cnts.get(err_cnt)
                 if _is_real_int(cv) and int(cv) > 0:
-                    hard_link_failures.append(f"{h['name']}:COUNTER_ERROR:{err_cnt}={int(cv)}")
+                    entry = f"{h['name']}:COUNTER_ERROR:{err_cnt}={int(cv)}"
+                    hard_link_failures.append(entry)
+                    cumulative_error_counters.append(entry)
 
     if not hcas:
         fabric_health = "UNAVAILABLE"
-    elif any(h["degraded_reasons"] for h in evaluated_hcas) or tcp_fallback_risk or bool(nccl_hazards):
+    elif (
+        any(h["degraded_reasons"] for h in evaluated_hcas)
+        or bool(hard_link_failures)
+        or bool(missing_requested_hcas)
+        or tcp_fallback_risk
+        or bool(nccl_hazards)
+    ):
         fabric_health = "DEGRADED"
     else:
         fabric_health = "HEALTHY"
@@ -2047,6 +2179,7 @@ def probe_fabric(
 
     ok = fabric_health == "HEALTHY" and len(errors) == 0
     exit_code = 0 if ok else 2
+    memlock_source = "injected" if memlock_limit_fn is not None else "local_process"
 
     return {
         "schema": FABRIC_SCHEMA,
@@ -2059,8 +2192,10 @@ def probe_fabric(
         "memlock_soft_bytes": memlock_info["memlock_soft_bytes"],
         "memlock_hard_bytes": memlock_info["memlock_hard_bytes"],
         "memlock_unlimited": memlock_info["memlock_unlimited"],
+        "memlock_source": memlock_source,
         "hcas": hcas,
         "unused_down_hcas": unused_down_hcas,
+        "missing_requested_hcas": missing_requested_hcas,
         "shared_physical_port_groups": shared_physical_port_groups,
         "gpudirect_rdma": gpudirect_rdma,
         "nccl": nccl_info,
@@ -2071,6 +2206,8 @@ def probe_fabric(
             "policy_visibility_unavailable": bool(policy_unavailable_fields),
             "policy_unavailable_fields": policy_unavailable_fields,
             "hard_link_failures": _dedupe_preserve(hard_link_failures),
+            "cumulative_error_counters": _dedupe_preserve(cumulative_error_counters),
+            "counter_scope": "cumulative_sysfs",
         },
         "fabric_health": fabric_health,
         "unavailable_fields": dedup_unavailable,
@@ -2120,11 +2257,15 @@ _NCCL_RANK_PREFIX_RE = re.compile(
     r"^(?P<host>[A-Za-z0-9._-]+):(?P<pid>\d+):(?P<tid>\d+)\s+\[(?P<gpu>\d+)\]",
 )
 
-_NCCL_INLINE_WS_DIAG_RE = re.compile(
-    r"(?:^|\s+)(?P<diag>(?:[A-Za-z0-9._-]+:\d+:\d+\s+\[\d+\]\s+)?NCCL\s+(?:INFO|WARN)\b.*)$"
+_NCCL_PURE_DIAG_RE = re.compile(
+    r"^(?:[A-Za-z0-9._-]+:\d+:\d+\s+\[\d+\]\s+)?NCCL\s+(?:INFO|WARN)\b.*$"
 )
-_NCCL_INLINE_GLUED_DIAG_RE = re.compile(
-    r"(?<=[0-9A-Za-z_.-])(?P<diag>(?:[A-Za-z][A-Za-z0-9._-]*:\d+:\d+\s+\[\d+\]\s+)?NCCL\s+(?:INFO|WARN)\b.*)$"
+_NCCL_MARKER_RE = re.compile(r"NCCL\s+(?:INFO|WARN)\b")
+_NCCL_TAIL_RANK_PREFIX_RE = re.compile(
+    r"(?P<host>[A-Za-z0-9._-]+):(?P<pid>\d+):(?P<tid>\d+)\s+\[\d+\]\s+$"
+)
+_NCCL_GLUED_NUM_HOST_RE = re.compile(
+    r"^(?P<num>[+-]?(?:\d+\.\d+|\d+))(?P<real_host>[A-Za-z][A-Za-z0-9._-]*)$"
 )
 _NCCL_CONT_METRIC_RE = re.compile(
     r"^(?:[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?|N/A|NA|-)$",
@@ -2138,29 +2279,83 @@ _NCCL_DTYPE_TOKENS: frozenset[str] = frozenset({
 _NCCL_REDOP_TOKENS: frozenset[str] = frozenset({
     "sum", "prod", "min", "max", "avg", "none", "n/a", "-",
 })
+_NCCL_GLUED_WORD_TOKENS: tuple[str, ...] = tuple(
+    sorted((_NCCL_DTYPE_TOKENS | _NCCL_REDOP_TOKENS) - {"-"}, key=len, reverse=True)
+)
 
 
 def _split_inline_nccl_diag(raw_line: str) -> tuple[str, str | None]:
-    """Split a line into ``(non_diag_prefix, nccl_diag_or_None)``."""
+    """Split a line into ``(non_diag_prefix, nccl_diag_or_None)``.
+
+    Never lets a glued ``host:pid:tid [gpu] NCCL INFO`` prefix absorb preceding
+    numeric (e.g. ``15.10node-a:...`` or ``-1node-a:...``) or dtype/redop
+    (e.g. ``floatnode-a:...``) columns from an ``nccl-tests`` data row.
+    """
     stripped = raw_line.strip()
     if not stripped or ("NCCL INFO" not in stripped and "NCCL WARN" not in stripped):
         return stripped, None
-    m = _NCCL_INLINE_WS_DIAG_RE.search(stripped)
-    if m is None:
-        m = _NCCL_INLINE_GLUED_DIAG_RE.search(stripped)
-    if m is None:
+
+    m_marker = _NCCL_MARKER_RE.search(stripped)
+    if m_marker is None:
         return stripped, None
-    diag = m.group("diag").strip()
-    prefix = stripped[: m.start("diag")].strip()
-    return prefix, diag
+
+    before = stripped[: m_marker.start()]
+    if not before.strip():
+        return "", stripped[m_marker.start():].strip()
+
+    m_tail = _NCCL_TAIL_RANK_PREFIX_RE.search(before)
+    if m_tail is not None:
+        host_start = m_tail.start("host")
+        host_tok = m_tail.group("host")
+        pre_host = before[:host_start].strip()
+        # Pure diagnostic line starting at column 0 with host:pid:tid [gpu] NCCL ...
+        # (unless host_tok itself has an unambiguously glued float/signed number like `15.10node-a` or `-1node-a`)
+        if not pre_host:
+            m_num0 = _NCCL_GLUED_NUM_HOST_RE.match(host_tok)
+            if m_num0 is not None and ("." in m_num0.group("num") or m_num0.group("num").startswith(("+", "-"))):
+                diag_start = host_start + m_num0.start("real_host")
+                return m_num0.group("num"), stripped[diag_start:].strip()
+            return "", stripped
+
+        # Check if host_tok was glued directly onto a preceding numeric or dtype/redop token
+        # (either on the start of a data row OR on a continuation fragment of a split data row).
+        pre_parts = pre_host.split()
+        first_tok = pre_parts[0] if pre_parts else ""
+        looks_like_data_frag = bool(
+            pre_parts
+            and (
+                first_tok.isdigit()
+                or _NCCL_CONT_METRIC_RE.match(first_tok)
+                or first_tok.lower() in _NCCL_DTYPE_TOKENS
+                or first_tok.lower() in _NCCL_REDOP_TOKENS
+            )
+        )
+        if looks_like_data_frag:
+            m_num = _NCCL_GLUED_NUM_HOST_RE.match(host_tok)
+            if m_num is not None:
+                prefix = f"{pre_host} {m_num.group('num')}".strip()
+                diag_start = host_start + m_num.start("real_host")
+                return prefix, stripped[diag_start:].strip()
+            h_low = host_tok.lower()
+            for wtok in _NCCL_GLUED_WORD_TOKENS:
+                if h_low.startswith(wtok) and len(host_tok) > len(wtok) and host_tok[len(wtok)].isalpha():
+                    prefix = f"{pre_host} {host_tok[:len(wtok)]}".strip()
+                    diag_start = host_start + len(wtok)
+                    return prefix, stripped[diag_start:].strip()
+
+        return pre_host, stripped[host_start:].strip()
+
+    # No host:pid:tid [gpu] prefix; split right at NCCL INFO/WARN marker
+    return before.strip(), stripped[m_marker.start():].strip()
 
 
-def _is_nccl_partial_row_prefix(prefix: str) -> bool:
-    """Return True if ``prefix`` looks like the start of a split nccl-tests data row."""
+def _is_nccl_partial_row_prefix(prefix: str, *, expected_cols: int | None = None) -> bool:
+    """Return True if ``prefix`` looks like the incomplete start of a split nccl-tests data row."""
     parts = prefix.split()
     if not parts or not parts[0].isdigit():
         return False
-    if len(parts) >= 13:
+    max_partial = (expected_cols - 1) if expected_cols is not None else 12
+    if len(parts) > max_partial:
         return False
     if len(parts) >= 2 and not parts[1].isdigit():
         return False
@@ -2168,20 +2363,22 @@ def _is_nccl_partial_row_prefix(prefix: str) -> bool:
         return False
     if len(parts) >= 4 and parts[3].lower() not in _NCCL_REDOP_TOKENS:
         return False
-    for tok in parts[4:]:
-        if not _NCCL_CONT_METRIC_RE.match(tok):
-            return False
     return True
 
 
 def _is_valid_nccl_row_continuation(prefix_parts: list[str], cont_parts: list[str]) -> bool:
-    """Return True iff ``cont_parts`` are valid remaining columns for ``prefix_parts``."""
+    """Return True iff ``cont_parts`` are plausible remaining columns for ``prefix_parts``.
+
+    Never glues two distinct rows together, while allowing malformed metric tokens
+    (such as ``bad`` in a ``#wrong`` column) to remain attached to their row so the
+    strict row validator rejects them fail-closed rather than dropping them.
+    """
     if not cont_parts:
         return False
     combined = prefix_parts + cont_parts
     if len(combined) > 13:
         return False
-    # Never glue two distinct complete/new rows together
+    # Never glue two distinct rows together
     if (
         len(cont_parts) >= 4
         and cont_parts[0].isdigit()
@@ -2195,23 +2392,42 @@ def _is_valid_nccl_row_continuation(prefix_parts: list[str], cont_parts: list[st
         return False
     if len(combined) >= 4 and combined[3].lower() not in _NCCL_REDOP_TOKENS:
         return False
-    for tok in combined[4:]:
-        if not _NCCL_CONT_METRIC_RE.match(tok):
+    # Require at least one valid numeric metric token in continuation (or dtype/redop if split early)
+    if len(prefix_parts) >= 4:
+        has_metric = any(_NCCL_CONT_METRIC_RE.match(tok) for tok in cont_parts)
+        if not has_metric:
             return False
     return True
+
+
+def _detect_nccl_table_layout(header_line: str) -> tuple[bool | None, int | None]:
+    """Parse ``# size count type redop [root] time algbw busbw #wrong [time algbw busbw #wrong]``."""
+    low = header_line.lstrip("#").strip().lower()
+    toks = low.split()
+    if len(toks) < 8 or toks[0] != "size" or toks[1] != "count" or toks[2] != "type":
+        return None, None
+    has_root = "root" in toks[3:6]
+    time_cols = sum(1 for t in toks if t == "time")
+    if time_cols >= 2:
+        return has_root, (13 if has_root else 12)
+    if time_cols == 1:
+        return has_root, (9 if has_root else 8)
+    return has_root, None
 
 
 def _demux_nccl_tests_lines(text: str) -> tuple[list[str], list[str]]:
     """Demux combined stdout/stderr into ``(table_lines, nccl_diag_lines)``.
 
     Preserves every ``NCCL INFO`` / ``NCCL WARN`` diagnostic line verbatim for
-    transport/channel/env extraction and cleanly rejoins ``nccl-tests`` numeric
-    data rows that were split purely by an interleaved NCCL diagnostic line.
-    Never joins lines that were NOT interrupted by an NCCL diagnostic.
+    transport/channel/env extraction and cleanly rejoins ``nccl-tests`` data rows
+    split either by an inline diagnostic OR by a standalone ``NCCL INFO`` / ``NCCL WARN``
+    line between newline-terminated row fragments. Never joins lines that were NOT
+    separated by an NCCL diagnostic.
     """
     table_lines: list[str] = []
     diag_lines: list[str] = []
 
+    expected_cols: int | None = None
     pending_prefix: str | None = None
     pending_interrupted = False
 
@@ -2227,7 +2443,8 @@ def _demux_nccl_tests_lines(text: str) -> tuple[list[str], list[str]]:
         if diag is not None:
             diag_lines.append(diag)
             if not prefix:
-                # Pure NCCL diagnostic line; if a partial data row is pending, keep waiting
+                # Standalone NCCL diagnostic line: if a partial data row was buffered on the
+                # preceding line, mark it interrupted so its continuation can rejoin cleanly.
                 if pending_prefix is not None:
                     pending_interrupted = True
                 continue
@@ -2240,7 +2457,7 @@ def _demux_nccl_tests_lines(text: str) -> tuple[list[str], list[str]]:
                     pending_interrupted = True
                     continue
                 _flush_pending()
-            if _is_nccl_partial_row_prefix(prefix):
+            if _is_nccl_partial_row_prefix(prefix, expected_cols=expected_cols):
                 pending_prefix = prefix
                 pending_interrupted = True
             else:
@@ -2252,6 +2469,9 @@ def _demux_nccl_tests_lines(text: str) -> tuple[list[str], list[str]]:
             continue
         if prefix.startswith("#"):
             _flush_pending()
+            _has_r, det_cols = _detect_nccl_table_layout(prefix)
+            if det_cols is not None:
+                expected_cols = det_cols
             table_lines.append(prefix)
             continue
 
@@ -2261,54 +2481,53 @@ def _demux_nccl_tests_lines(text: str) -> tuple[list[str], list[str]]:
             if _is_valid_nccl_row_continuation(p_parts, c_parts):
                 combined = f"{pending_prefix} {prefix}"
                 comb_len = len(combined.split())
-                if comb_len >= 12:
+                full_target = expected_cols if expected_cols is not None else 12
+                if comb_len >= full_target:
                     table_lines.append(combined)
                     pending_prefix = None
                     pending_interrupted = False
                 else:
-                    # Wait only if another NCCL diagnostic arrives; otherwise flush on next non-continuation
                     pending_prefix = combined
                     pending_interrupted = False
                 continue
             _flush_pending()
         elif pending_prefix is not None:
+            # Previous partial row was NOT interrupted by an NCCL diagnostic -> flush as-is!
             _flush_pending()
 
-        table_lines.append(prefix)
+        # Buffer an incomplete partial row ONLY so a subsequent standalone NCCL INFO/WARN line
+        # can mark it interrupted; if the next line is non-diagnostic, it flushes unjoined.
+        parts = prefix.split()
+        is_complete_row = (
+            (expected_cols is not None and len(parts) == expected_cols)
+            or (expected_cols is None and len(parts) in (8, 9, 12, 13))
+        )
+        if not is_complete_row and _is_nccl_partial_row_prefix(prefix, expected_cols=expected_cols):
+            pending_prefix = prefix
+            pending_interrupted = False
+        else:
+            table_lines.append(prefix)
 
     _flush_pending()
     return table_lines, diag_lines
 
 
 def _classify_nccl_via(via: str) -> tuple[str, bool]:
-    """Classify an NCCL channel ``via`` transport token into (category, gdr)."""
+    """Classify an NCCL channel ``via`` transport token into ``(category, gdr)`` on strict segment boundaries."""
     low = via.strip().lower()
-    gdr = "gdr" in low
-    if (
-        low.startswith("net/socket")
-        or low.startswith("socket")
-        or low.startswith("net/tcp")
-        or low.startswith("tcp")
-    ):
+    segs = [s for s in low.split("/") if s]
+    if not segs:
+        return "unknown_transport", False
+    gdr = any(s in ("gdr", "gdrdma") or s.startswith("gdrdma") for s in segs[1:]) or ("gdr" in segs)
+    if segs[:2] in (["net", "socket"], ["net", "tcp"]) or segs[:1] in (["socket"], ["tcp"]):
         return "socket", False
-    if (
-        low.startswith("net/ib")
-        or low.startswith("net/rdma")
-        or low.startswith("net/roce")
-        or low.startswith("ib/")
-        or low == "ib"
-        or low.startswith("rdma")
-        or low.startswith("roce")
-        or (low.startswith("net/ofi") and ("rdma" in low or "efa" in low or "ib" in low))
+    if segs[:2] in (["net", "ib"], ["net", "rdma"], ["net", "roce"]) or segs[:1] in (["ib"], ["rdma"], ["roce"]):
+        return "rdma", gdr
+    if segs[:2] == ["net", "ofi"] and any(
+        s in ("rdma", "efa", "ib") or s.startswith(("rdma_", "efa_", "ib_")) for s in segs[2:]
     ):
         return "rdma", gdr
-    if (
-        low.startswith("p2p")
-        or low.startswith("shm")
-        or low.startswith("direct")
-        or low.startswith("nvl")
-        or low.startswith("nvlink")
-    ):
+    if segs[:1] in (["p2p"], ["shm"], ["direct"], ["nvl"], ["nvlink"]):
         return "local", False
     return "unknown_transport", False
 
@@ -2320,7 +2539,7 @@ def parse_nccl_debug_transport(
 ) -> dict[str, Any]:
     """Parse rank-separated NCCL INFO/INIT/NET/GRAPH logs for payload transport proof.
 
-    Key Astra invariants:
+    Key fail-closed invariants:
       - Socket bootstrap (``Bootstrap : Using ...`` or ``NET/Socket : Using ...``)
         alone does NOT trigger ``socket`` when all payload data channels use IB/RDMA.
       - Even ONE payload ``Socket`` data channel invalidates RDMA-only status
@@ -2538,16 +2757,40 @@ def parse_nccl_debug_transport(
     }
 
 
-def parse_nccl_tests_output(
+def _parse_nccl_tests_detailed(
     text: str,
     *,
     collective: str = "all_reduce",
     ranks: int | None = None,
-) -> list[dict[str, Any]]:
-    """Parse ``nccl-tests`` (``all_reduce_perf``, etc.) tabular stdout into points."""
+) -> tuple[list[dict[str, Any]], list[str], bool]:
+    """Parse ``nccl-tests`` tabular output strictly, returning ``(points, malformed_errors, wrong_in_malformed)``."""
     canonical = normalize_collective_name(collective)
     detected_ranks: set[int] = set()
     points: list[dict[str, Any]] = []
+    malformed_errors: list[str] = []
+    wrong_in_malformed = False
+
+    declared_has_root: bool | None = None
+    declared_cols: int | None = None
+
+    def _f(tok: str) -> float | None:
+        try:
+            v = float(tok)
+            return v if math.isfinite(v) else None
+        except ValueError:
+            return None
+
+    def _wrong_strict(tok: str) -> tuple[bool, int | None]:
+        """Parse a #wrong cell strictly: returns (valid, count_or_None). Never coerces invalid strings to 0!"""
+        if tok.upper() in ("N/A", "NA", "-"):
+            return True, None
+        try:
+            iv = int(tok)
+            if iv < 0:
+                return False, None
+            return True, iv
+        except ValueError:
+            return False, None
 
     table_lines, _diag_lines = _demux_nccl_tests_lines(text)
     for line in table_lines:
@@ -2557,74 +2800,105 @@ def parse_nccl_tests_output(
             m_rank = re.search(r"#\s*Rank\s+(\d+)\b", line)
             if m_rank:
                 detected_ranks.add(int(m_rank.group(1)))
+            has_r, det_cols = _detect_nccl_table_layout(line)
+            if det_cols is not None:
+                declared_has_root = has_r
+                declared_cols = det_cols
             continue
 
         parts = line.split()
-        # Standard nccl-tests rows:
-        # 13 cols (with root): size count type redop root t_oop alg_oop bus_oop wrong_oop t_ip alg_ip bus_ip wrong_ip
-        # 12 cols (no root):   size count type redop t_oop alg_oop bus_oop wrong_oop t_ip alg_ip bus_ip wrong_ip
-        # 9 cols (single):     size count type redop root t alg bus wrong
-        # 8 cols (single):     size count type redop t alg bus wrong
+        # Identify whether this non-comment line is an attempted nccl-tests data row (or dangling numeric row)
+        looks_like_row = bool(parts and (parts[0].isdigit() or _f(parts[0]) is not None))
+        if not looks_like_row:
+            continue
+
         if len(parts) < 8 or not parts[0].isdigit() or not parts[1].isdigit():
+            malformed_errors.append(f"Malformed or truncated nccl-tests row ({len(parts)} cols): {line!r}")
             continue
 
         size_b = int(parts[0])
         count = int(parts[1])
         dtype = parts[2]
         redop = parts[3]
-
-        # Determine where numeric timing metrics start (index 5 if root col present, else 4)
-        idx = 4
-        if len(parts) in (9, 13):
-            # parts[4] is root (integer like -1 or 0)
-            try:
-                int(parts[4])
-                idx = 5
-            except ValueError:
-                idx = 4
-
-        rest = parts[idx:]
-        if len(rest) < 4:
+        if size_b <= 0 or count <= 0 or dtype.lower() not in _NCCL_DTYPE_TOKENS or redop.lower() not in _NCCL_REDOP_TOKENS:
+            malformed_errors.append(f"Invalid size/count/dtype/redop in nccl-tests row: {line!r}")
             continue
 
-        def _f(tok: str) -> float | None:
-            try:
-                v = float(tok)
-                return v if math.isfinite(v) else None
-            except ValueError:
-                return None
+        # Validate exact column count against declared table layout (or canonical widths)
+        if declared_cols is not None:
+            if len(parts) != declared_cols:
+                # Preserve any visible non-zero #wrong error in truncated rows
+                idx_probe = 5 if declared_has_root else 4
+                if len(parts) > idx_probe + 3:
+                    w_ok, w_val = _wrong_strict(parts[idx_probe + 3])
+                    if w_ok and (w_val or 0) > 0:
+                        wrong_in_malformed = True
+                malformed_errors.append(
+                    f"Truncated or misaligned nccl-tests row (got {len(parts)} cols, expected {declared_cols}): {line!r}"
+                )
+                continue
+            idx = 5 if declared_has_root else 4
+        else:
+            if len(parts) not in (8, 9, 12, 13):
+                malformed_errors.append(
+                    f"Truncated or invalid column count ({len(parts)}) in nccl-tests row: {line!r}"
+                )
+                continue
+            if len(parts) in (9, 13):
+                idx = 5
+            else:
+                # 12-col or 8-col row MUST NOT have a negative root token at index 4
+                try:
+                    if int(parts[4]) < 0:
+                        if len(parts) > 8:
+                            w_ok, w_val = _wrong_strict(parts[8])
+                            if w_ok and (w_val or 0) > 0:
+                                wrong_in_malformed = True
+                        malformed_errors.append(
+                            f"Truncated root-column nccl-tests row ({len(parts)} cols with root={parts[4]!r}): {line!r}"
+                        )
+                        continue
+                except ValueError:
+                    pass
+                idx = 4
 
-        def _wrong(tok: str) -> int | None:
-            if tok.upper() in ("N/A", "NA", "-"):
-                return None
+        if idx == 5:
             try:
-                return int(tok)
+                int(parts[4])
             except ValueError:
-                return None
+                malformed_errors.append(f"Invalid integer root column {parts[4]!r} in nccl-tests row: {line!r}")
+                continue
+
+        rest = parts[idx:]
+        if len(rest) not in (4, 8):
+            malformed_errors.append(f"Invalid metric column count ({len(rest)}) in nccl-tests row: {line!r}")
+            continue
 
         t_oop = _f(rest[0])
         alg_oop = _f(rest[1])
         bus_oop = _f(rest[2])
-        wrong_oop = _wrong(rest[3])
-        if t_oop is None or t_oop <= 0.0:
+        w_oop_ok, wrong_oop = _wrong_strict(rest[3])
+        if t_oop is None or t_oop <= 0.0 or alg_oop is None or alg_oop < 0.0 or bus_oop is None or bus_oop < 0.0 or not w_oop_ok:
+            if w_oop_ok and (wrong_oop or 0) > 0:
+                wrong_in_malformed = True
+            malformed_errors.append(f"Malformed out-of-place metrics in nccl-tests row: {line!r}")
             continue
 
-        has_in_place = len(rest) >= 8
+        has_in_place = len(rest) == 8
         if has_in_place:
             t_ip = _f(rest[4])
             alg_ip = _f(rest[5])
             bus_ip = _f(rest[6])
-            wrong_ip = _wrong(rest[7])
-            if t_ip is not None and t_ip > 0.0:
-                time_us = t_ip
-                algbw = alg_ip
-                busbw = bus_ip
-                in_place = True
-            else:
-                time_us = t_oop
-                algbw = alg_oop
-                busbw = bus_oop
-                in_place = False
+            w_ip_ok, wrong_ip = _wrong_strict(rest[7])
+            if t_ip is None or t_ip <= 0.0 or alg_ip is None or alg_ip < 0.0 or bus_ip is None or bus_ip < 0.0 or not w_ip_ok:
+                if (wrong_oop or 0) > 0 or (w_ip_ok and (wrong_ip or 0) > 0):
+                    wrong_in_malformed = True
+                malformed_errors.append(f"Malformed in-place metrics in nccl-tests row: {line!r}")
+                continue
+            time_us = t_ip
+            algbw = alg_ip
+            busbw = bus_ip
+            in_place = True
             wrong_total = (wrong_oop or 0) + (wrong_ip or 0)
             out_of_place = {
                 "time_us": t_oop,
@@ -2663,6 +2937,17 @@ def parse_nccl_tests_output(
             pt["out_of_place"] = out_of_place
         points.append(pt)
 
+    return points, malformed_errors, wrong_in_malformed
+
+
+def parse_nccl_tests_output(
+    text: str,
+    *,
+    collective: str = "all_reduce",
+    ranks: int | None = None,
+) -> list[dict[str, Any]]:
+    """Parse ``nccl-tests`` (``all_reduce_perf``, etc.) tabular stdout into points."""
+    points, _malformed, _wrong_m = _parse_nccl_tests_detailed(text, collective=collective, ranks=ranks)
     return points
 
 
@@ -2796,7 +3081,7 @@ def _extract_json_metadata(text: str) -> tuple[bool, set[str], set[str], int]:
 
 
 def _detect_log_tool_family(text: str) -> str | None:
-    """Detect explicit tool family markers in raw benchmark output without fallback guessing."""
+    """Detect explicit tool family markers across the entire benchmark output (rejects mixed families)."""
     is_json, json_fams, _json_colls, _invalid = _extract_json_metadata(text)
     if is_json:
         if len(json_fams) == 1:
@@ -2805,19 +3090,31 @@ def _detect_log_tool_family(text: str) -> str | None:
             return "CONFLICTING_TOOL_FAMILIES"
         return None
 
-    if re.search(r"\bdoca[_\-\s]perftest\b|\bDOCA\s+RDMA\b", text, re.IGNORECASE):
-        return "doca_perftest"
-    if re.search(
-        r"\b(?:RDMA[\s_]+(?:Write|Read|Send)[\s_]+(?:BW|Lat)|Send[\s_]+(?:BW|Lat)|"
+    found: set[str] = set()
+    is_doca = bool(re.search(r"\bdoca[_\-\s]perftest\b|\bDOCA\s+RDMA\b", text, re.IGNORECASE))
+    if is_doca:
+        found.add("doca_perftest")
+    has_explicit_ib_bin = bool(re.search(
+        r"\b(?:RDMA_(?:Write|Read|Send)_(?:BW|Lat)|"
         r"ib_write_bw|ib_write_lat|ib_read_bw|ib_read_lat|ib_send_bw|ib_send_lat)\b",
         text,
         re.IGNORECASE,
-    ) or re.search(r"#bytes\s+#iterations\s+(?:BW|t_min|t_avg)", text, re.IGNORECASE):
-        return "rdma_perftest"
+    ))
+    has_generic_perftest = bool(
+        re.search(r"\b(?:RDMA[\s_]+(?:Write|Read|Send)[\s_]+(?:BW|Lat)|Send[\s_]+(?:BW|Lat))\b", text, re.IGNORECASE)
+        or re.search(r"#bytes\s+#iterations\s+(?:BW|t_min|t_avg)", text, re.IGNORECASE)
+    )
+    if has_explicit_ib_bin or (has_generic_perftest and not is_doca):
+        found.add("rdma_perftest")
     if re.search(r"\bNCCL\s+INFO\b", text, re.IGNORECASE) or re.search(
         r"#\s+size\s+count\s+type\s+redop\b", text, re.IGNORECASE
     ):
-        return "nccl_tests"
+        found.add("nccl_tests")
+
+    if len(found) > 1:
+        return "CONFLICTING_TOOL_FAMILIES"
+    if len(found) == 1:
+        return next(iter(found))
     return None
 
 
@@ -2837,6 +3134,8 @@ def detect_perftest_tool_family(text: str, tool_hint: str | None = None) -> str:
 
 def _bw_to_decimal_gbs(val: float, unit_str: str) -> float:
     u = unit_str.strip().lower()
+    if "gib/s" in u or "gib/sec" in u:
+        return val * (1024.0 ** 3) / 1e9
     if "gb/s" in u or "gb/sec" in u:
         # Distinguish Gb/s (gigabits) vs GB/s (gigabytes) using case from original string!
         if "GB/" in unit_str:
@@ -2845,10 +3144,12 @@ def _bw_to_decimal_gbs(val: float, unit_str: str) -> float:
     if "mib/s" in u or "mib/sec" in u:
         return val * (1024.0 * 1024.0) / 1e9
     if "mb/s" in u or "mb/sec" in u:
+        if "Mb/" in unit_str:
+            return val / 8000.0
         return val / 1000.0
     if "mbps" in u or "mbits" in u:
         return val / 8000.0
-    if "gbps" in u:
+    if "gbps" in u or "gbits" in u:
         return val / 8.0
     return val / 1000.0
 
@@ -2934,6 +3235,19 @@ def parse_rdma_perftest_output(
                                 size_b / (float(sub[tkey]) * 1000.0), 6
                             )
 
+                # Detect conflicting normalized rate aliases within the same measurement group
+                rate_conflicts: list[str] = []
+                for grp_name, grp_vals in (
+                    ("base", base_rates),
+                    ("avg", avg_rates),
+                    ("peak", peak_rates),
+                    ("base_vs_avg", (base_rates + avg_rates) if (base_rates and avg_rates) else []),
+                ):
+                    if len(grp_vals) >= 2:
+                        lo_r, hi_r = min(grp_vals), max(grp_vals)
+                        if lo_r > 0.0 and (hi_r - lo_r) / hi_r > 0.02:
+                            rate_conflicts.append(f"{grp_name}:{lo_r:.4f}!={hi_r:.4f}")
+
                 bw_gbs: float | None = base_rates[0] if base_rates else None
                 bw_avg_gbs: float | None = avg_rates[0] if avg_rates else None
                 if bw_gbs is None and bw_avg_gbs is not None:
@@ -2983,6 +3297,8 @@ def parse_rdma_perftest_output(
                     pt_json["bw_peak_gbs"] = round(bw_peak_gbs, 6)
                 if len(observed_rates_gbs) > 1 or any(k.startswith("recomputed_from_") for k in observed_rates_gbs):
                     pt_json["observed_rates_gbs"] = observed_rates_gbs
+                if rate_conflicts:
+                    pt_json["rate_alias_conflicts"] = rate_conflicts
                 if isinstance(row.get("source"), str) and row["source"].strip():
                     pt_json["source"] = row["source"].strip()
                 if isinstance(row.get("collective"), str) and row["collective"].strip():
@@ -2992,23 +3308,32 @@ def parse_rdma_perftest_output(
         except ValueError:
             pass
 
-    # Tabular text parsing
-    bw_unit = "MB/sec"
+    # Tabular text parsing (normalize each bandwidth column independently by its own header unit!)
+    bw_peak_unit = "MB/sec"
+    bw_avg_unit = "MB/sec"
     detected_mode = mode.lower()
     for raw_line in text.splitlines():
         line = raw_line.strip()
         if not line:
             continue
 
-        # Header detection for units and bw vs lat mode
+        # Header detection for per-column units and bw vs lat mode
         if line.startswith("#bytes") or ("bytes" in line.lower() and ("bw" in line.lower() or "t_avg" in line.lower() or "lat" in line.lower())):
             if "t_avg" in line.lower() or "t_typical" in line.lower() or "lat" in line.lower():
                 detected_mode = "lat"
             elif "bw" in line.lower():
                 detected_mode = "bw"
-                m_u = re.search(r"BW\s*(?:average|avg|peak)?\s*[\[\(]([^\]\)]+)[\]\)]", line, re.IGNORECASE)
-                if m_u:
-                    bw_unit = m_u.group(1).strip()
+                m_pk = re.search(r"BW\s*peak\s*[\[\(]([^\]\)]+)[\]\)]", line, re.IGNORECASE)
+                m_av = re.search(r"BW\s*(?:average|avg)\s*[\[\(]([^\]\)]+)[\]\)]", line, re.IGNORECASE)
+                m_gen = re.search(r"BW\s*(?:average|avg|peak)?\s*[\[\(]([^\]\)]+)[\]\)]", line, re.IGNORECASE)
+                if m_pk:
+                    bw_peak_unit = m_pk.group(1).strip()
+                elif m_gen:
+                    bw_peak_unit = m_gen.group(1).strip()
+                if m_av:
+                    bw_avg_unit = m_av.group(1).strip()
+                elif m_gen:
+                    bw_avg_unit = m_gen.group(1).strip()
             continue
 
         # Data rows start with integer byte size
@@ -3081,8 +3406,8 @@ def parse_rdma_perftest_output(
             bw_peak_raw = nums[0]
             bw_avg_raw = nums[1]
             msg_rate_mpps = nums[2] if len(nums) >= 3 else None
-            bw_peak_gbs = _bw_to_decimal_gbs(bw_peak_raw, bw_unit)
-            bw_avg_gbs = _bw_to_decimal_gbs(bw_avg_raw, bw_unit)
+            bw_peak_gbs = _bw_to_decimal_gbs(bw_peak_raw, bw_peak_unit)
+            bw_avg_gbs = _bw_to_decimal_gbs(bw_avg_raw, bw_avg_unit)
             if bw_avg_gbs <= 0.0:
                 continue
             time_us = size_b / (bw_avg_gbs * 1000.0)
@@ -3416,23 +3741,48 @@ def _resolve_fabric_line_rate(
     fabric_info: Mapping[str, Any] | None,
     hca: str | Sequence[str] | None = None,
 ) -> tuple[float | None, bool]:
-    """Return ``(line_rate_gbs, fabric_degraded)`` from a ``fabric_info`` dict."""
+    """Return ``(line_rate_gbs, fabric_degraded)`` from a ``fabric_info`` dict.
+
+    Never falls back to a DOWN HCA when no explicit HCA is specified, and never
+    blindly computes ``min()`` across independent parallel rails.
+    """
     if not isinstance(fabric_info, Mapping):
         return None, False
 
     health = str(fabric_info.get("fabric_health") or "").upper()
     fabric_degraded = health in ("DEGRADED", "UNAVAILABLE")
+    diag_blk = fabric_info.get("diagnostics")
+    if isinstance(diag_blk, Mapping) and diag_blk.get("hard_link_failures"):
+        fabric_degraded = True
 
     hcas = fabric_info.get("hcas")
     hca_targets = _normalize_hca_filter(hca)
     if not isinstance(hcas, list) or not hcas:
         if hca_targets is not None:
             return None, True
-        return None, fabric_degraded
+        return None, True
+
+    def _item_rate(item: Mapping[str, Any]) -> float | None:
+        lr = item.get("theoretical_line_rate_gbs")
+        if _is_real_number(lr) and float(lr) > 0.0:
+            return float(lr)
+        sp = item.get("active_speed_gbps")
+        if _is_real_number(sp) and float(sp) > 0.0:
+            return round(float(sp) / 8.0, 6)
+        return None
+
+    # Build lookup of shared-physical-port groups so sibling functions on one physical port
+    # are NOT summed as independent parallel rails.
+    shared_groups: dict[str, str] = {}
+    for grp in fabric_info.get("shared_physical_port_groups") or []:
+        if isinstance(grp, Mapping):
+            pkey = str(grp.get("physical_port_key") or "")
+            for hname in grp.get("hcas") or []:
+                shared_groups[str(hname)] = pkey
 
     if hca_targets is not None:
         unused_down = fabric_info.get("unused_down_hcas")
-        rates: list[float] = []
+        rail_rates: dict[str, float] = {}
         for hca_target in hca_targets:
             if isinstance(unused_down, list) and hca_target in unused_down:
                 fabric_degraded = True
@@ -3453,35 +3803,30 @@ def _resolve_fabric_line_rate(
             ):
                 fabric_degraded = True
 
-            lr = chosen.get("theoretical_line_rate_gbs")
-            if _is_real_number(lr) and float(lr) > 0.0:
-                rates.append(float(lr))
-            else:
-                sp = chosen.get("active_speed_gbps")
-                if _is_real_number(sp) and float(sp) > 0.0:
-                    rates.append(round(float(sp) / 8.0, 6))
-                else:
-                    return None, True
-        return (min(rates) if rates else None), fabric_degraded
+            r_val = _item_rate(chosen)
+            if r_val is None:
+                return None, True
+            cname = str(chosen.get("name") or hca_target)
+            rail_key = shared_groups.get(cname, f"hca:{cname}")
+            prev = rail_rates.get(rail_key)
+            rail_rates[rail_key] = r_val if prev is None else max(prev, r_val)
+        return (round(sum(rail_rates.values()), 6) if rail_rates else None), fabric_degraded
 
-    chosen = None
-    for item in hcas:
-        if isinstance(item, Mapping) and item.get("state") == "ACTIVE":
-            chosen = item
-            break
-    if chosen is None and isinstance(hcas[0], Mapping):
-        chosen = hcas[0]
+    # Unfiltered: require at least one ACTIVE HCA; NEVER fall back to a DOWN HCA!
+    active_items = [
+        item for item in hcas
+        if isinstance(item, Mapping) and item.get("state") == "ACTIVE"
+    ]
+    if not active_items:
+        return None, True
 
-    if chosen is None:
-        return None, fabric_degraded
-
-    lr = chosen.get("theoretical_line_rate_gbs")
-    if _is_real_number(lr) and float(lr) > 0.0:
-        return float(lr), fabric_degraded
-    sp = chosen.get("active_speed_gbps")
-    if _is_real_number(sp) and float(sp) > 0.0:
-        return round(float(sp) / 8.0, 6), fabric_degraded
-    return None, fabric_degraded
+    chosen = active_items[0]
+    if isinstance(chosen.get("degraded_reasons"), list) and chosen["degraded_reasons"]:
+        fabric_degraded = True
+    rate = _item_rate(chosen)
+    if rate is None:
+        return None, True
+    return rate, fabric_degraded
 
 
 def _evaluate_counter_snapshots(
@@ -3656,7 +4001,9 @@ def _ingest_nccl_output(
         )
         return [], "unknown", None, False, codes, errors
 
-    points = parse_nccl_tests_output(text, collective=collective, ranks=ranks)
+    points, malformed_row_errors, wrong_in_malformed = _parse_nccl_tests_detailed(
+        text, collective=collective, ranks=ranks
+    )
     transport_detail = parse_nccl_debug_transport(
         text,
         counter_deltas=counter_deltas if counter_deltas else None,
@@ -3664,7 +4011,7 @@ def _ingest_nccl_output(
     transport_status = transport_detail["transport_status"]
     tcp_fallback_detected = bool(transport_detail["tcp_fallback_detected"])
 
-    has_wrong = False
+    has_wrong = bool(wrong_in_malformed)
     for p in points:
         if (p.get("wrong_count") or 0) > 0:
             has_wrong = True
@@ -3676,6 +4023,9 @@ def _ingest_nccl_output(
     if has_wrong:
         codes.append("COLLECTIVE_VERIFICATION_WRONG")
         errors.append("nccl-tests reported non-zero #wrong verification errors.")
+    if malformed_row_errors:
+        codes.append("INVALID_BENCHMARK_ROW")
+        errors.extend(malformed_row_errors)
 
     return points, transport_status, transport_detail, tcp_fallback_detected, codes, errors
 
@@ -3749,6 +4099,14 @@ def _ingest_perftest_output(
         errors.append(
             f"JSON benchmark input contained {invalid_json_rows} row(s) missing usable positive finite bandwidth or elapsed time measurements."
         )
+
+    for pt in points:
+        conflicts = pt.get("rate_alias_conflicts")
+        if isinstance(conflicts, list) and conflicts:
+            codes.append("CONFLICTING_RATE_UNITS")
+            errors.append(
+                f"Benchmark row (bytes={pt.get('bytes')}) has conflicting normalized rate aliases: {', '.join(conflicts)}."
+            )
 
     transport_status = "unknown"
     if points:
@@ -3939,16 +4297,73 @@ def run_comm_bench(
         unavailable_fields.append("roofline.fabric_line_rate_gbs")
         unavailable_fields.append("roofline.line_rate_efficiency_pct")
 
+    # P0-3: Require affirmative schema, ok=True, fabric_health="HEALTHY", zero hard failures,
+    # active selected link(s), and verified host congestion policy before authorizing for dossier!
+    fabric_hard_failures: list[str] = []
+    fabric_policy_unverified = False
+    if fabric_attached:
+        diag_fb = fabric_info.get("diagnostics")
+        if isinstance(diag_fb, Mapping):
+            hlf = diag_fb.get("hard_link_failures")
+            if isinstance(hlf, list) and hlf:
+                fabric_hard_failures = [str(x) for x in hlf]
+                fabric_degraded = True
+            puf = diag_fb.get("policy_unavailable_fields")
+            host_puf = [
+                str(f) for f in (puf or [])
+                if str(f) != "switch_policy_verified"
+            ] if isinstance(puf, list) else []
+            # Check whether host-level congestion policy (PFC/ECN) was unverified
+            pol_mode = str(fabric_info.get("policy_mode") or "auto").lower()
+            fb_hcas = [
+                h for h in (fabric_info.get("hcas") or [])
+                if isinstance(h, Mapping) and h.get("state") == "ACTIVE"
+            ]
+            if pol_mode == "lossless_pfc" and any(h.get("pfc_enabled") is None for h in fb_hcas):
+                fabric_policy_unverified = True
+            elif pol_mode == "lossy_ecn" and any(h.get("ecn_enabled") is None for h in fb_hcas):
+                fabric_policy_unverified = True
+            elif host_puf and fb_hcas and all(
+                h.get("pfc_enabled") is None and h.get("ecn_enabled") is None for h in fb_hcas
+            ):
+                fabric_policy_unverified = True
+        if fabric_policy_unverified:
+            codes.append("POLICY_VISIBILITY_UNAVAILABLE")
+
     fabric_verified = bool(
         fabric_attached
-        and (fabric_info.get("ok") is not False)
-        and str(fabric_info.get("fabric_health") or "HEALTHY").upper() == "HEALTHY"
+        and fabric_info.get("schema") == FABRIC_SCHEMA
+        and fabric_info.get("ok") is True
+        and str(fabric_info.get("fabric_health") or "").upper() == "HEALTHY"
         and fabric_line_rate_gbs is not None
         and not fabric_degraded
+        and not fabric_hard_failures
+        and not fabric_policy_unverified
     )
 
-    # Injectable RLIMIT_MEMLOCK preflight check
-    memlock_info = _probe_memlock_limit(memlock_limit_fn=memlock_limit_fn)
+    # Injectable RLIMIT_MEMLOCK preflight check (prefer capture_host values on offline log import)
+    is_offline_import = any(
+        x is not None for x in (ledger_obj, nccl_log_text, perftest_log_text, doca_log_text)
+    )
+    if (
+        memlock_limit_fn is None
+        and is_offline_import
+        and isinstance(fabric_info, Mapping)
+        and ("memlock_unlimited" in fabric_info or "memlock_soft_bytes" in fabric_info)
+    ):
+        soft_b = fabric_info.get("memlock_soft_bytes")
+        hard_b = fabric_info.get("memlock_hard_bytes")
+        unlim = fabric_info.get("memlock_unlimited")
+        memlock_info = {
+            "memlock_soft_bytes": soft_b,
+            "memlock_hard_bytes": hard_b,
+            "memlock_unlimited": unlim,
+            "low_memlock": bool(unlim is False and _is_real_int(soft_b) and int(soft_b) < MIN_RDMA_MEMLOCK_BYTES),
+        }
+        memlock_source = "capture_host"
+    else:
+        memlock_info = _probe_memlock_limit(memlock_limit_fn=memlock_limit_fn)
+        memlock_source = "injected" if memlock_limit_fn is not None else "local_process"
     fabric_has_active_hca = bool(
         isinstance(fabric_info, Mapping)
         and any(
@@ -4062,14 +4477,32 @@ def run_comm_bench(
 
     # Mode 4: Injectable live command invocation (uses the EXACT same post-parse verifiers as offline modes)
     else:
+        executed_hcas: list[str] | None = None
         if default_binary is None:
             errors.append(f"Tool {tool!r} requires ledger_obj input.")
             codes.append("MISSING_LEDGER_INPUT")
             cmd_failed = True
+        elif tool_family in ("rdma_perftest", "doca_perftest") and selected_hcas and len(selected_hcas) > 1:
+            cmd_failed = True
+            codes.append("UNSUPPORTED_COMM_BENCH_OPTIONS")
+            errors.append(
+                f"Single-process {tool!r} ({tool_family}) accepts at most one HCA per invocation, "
+                f"got {selected_hcas!r}; launch one process per rail or pass a single --hca."
+            )
+        elif tool_family == "nccl_tests" and (norm_role is not None or eff_peer is not None or eff_port is not None):
+            cmd_failed = True
+            codes.append("UNSUPPORTED_COMM_BENCH_OPTIONS")
+            errors.append(
+                f"nccl-tests tool {tool!r} does not accept point-to-point --role/--peer/--port flags; "
+                "configure collectives via launcher_cmd / NCCL env vars."
+            )
         else:
             runner = run_fn or _default_run_fn
             argv: list[str] = list(launcher_cmd) if launcher_cmd else []
             if tool_family == "nccl_tests":
+                if selected_hcas:
+                    argv.extend(["env", f"NCCL_IB_HCA={','.join(selected_hcas)}"])
+                    executed_hcas = list(selected_hcas)
                 argv.extend([
                     default_binary,
                     "-b", str(int(min_bytes)),
@@ -4083,6 +4516,7 @@ def run_comm_bench(
                 argv.extend([default_binary, "--mode", pt_mode, "--iters", str(int(iters))])
                 if primary_hca:
                     argv.extend(["--device", str(primary_hca)])
+                    executed_hcas = [primary_hca]
                 if gid_index is not None:
                     argv.extend(["--gid-index", str(int(gid_index))])
                 if eff_port is not None:
@@ -4099,6 +4533,7 @@ def run_comm_bench(
                 argv.extend([default_binary, "-n", str(int(iters))])
                 if primary_hca:
                     argv.extend(["-d", str(primary_hca)])
+                    executed_hcas = [primary_hca]
                 if gid_index is not None:
                     argv.extend(["-x", str(int(gid_index))])
                 if eff_port is not None:
@@ -4239,6 +4674,9 @@ def run_comm_bench(
         "COMM_TOOL_MISMATCH",
         "COLLECTIVE_VERIFICATION_WRONG",
         "INVALID_BENCHMARK_MEASUREMENT",
+        "INVALID_BENCHMARK_ROW",
+        "CONFLICTING_RATE_UNITS",
+        "UNSUPPORTED_COMM_BENCH_OPTIONS",
         "IBVERBS_FAILED_CQE",
         "IBVERBS_RECEIVER_UNVERIFIED",
         "IBVERBS_RECEIVER_SEQ_MISMATCH",
@@ -4317,6 +4755,7 @@ def run_comm_bench(
         "memlock_soft_bytes": memlock_info["memlock_soft_bytes"],
         "memlock_hard_bytes": memlock_info["memlock_hard_bytes"],
         "memlock_unlimited": memlock_info["memlock_unlimited"],
+        "memlock_source": memlock_source,
         "points": points,
         "roofline": roofline,
         "diagnostics": {
@@ -4336,6 +4775,8 @@ def run_comm_bench(
             "role": norm_role,
             "peer": eff_peer,
             "port": eff_port,
+            "requested_hcas": selected_hcas,
+            "executed_hcas": locals().get("executed_hcas"),
             "hcas": selected_hcas,
         }
     return result

@@ -36,7 +36,7 @@ cuda-xray profile \
   --keep-sqlite work/trace.sqlite \
   --launch-skip 30 --launch-count 40 \
   --out work/profile.json -- \
-  ./build/bin/llama-bench -m models/qwen3-8b-q4_k_m.gguf -p 0 -n 128 -r 1
+  ./build/bin/llama-bench -m models/sample-8b-q4_k_m.gguf -p 0 -n 128 -r 1
 ```
 
 Because `--out` is passed, `profile` writes the full JSON to `work/profile.json` and prints a compact summary to stdout.
@@ -200,8 +200,8 @@ Isolated kernel wins do not guarantee end-to-end token-rate gains (launch gaps, 
 ```bash
 # CLI engine build comparison (e.g., llama-bench baseline vs candidate)
 cuda-xray llmprobe \
-  --baseline-cmd "./build-base/bin/llama-bench -m models/qwen3-8b-q4_k_m.gguf -p 0 -n 128 -r 3 -o json" \
-  --candidate-cmd "./build-cand/bin/llama-bench -m models/qwen3-8b-q4_k_m.gguf -p 0 -n 128 -r 3 -o json" \
+  --baseline-cmd "./build-base/bin/llama-bench -m models/sample-8b-q4_k_m.gguf -p 0 -n 128 -r 3 -o json" \
+  --candidate-cmd "./build-cand/bin/llama-bench -m models/sample-8b-q4_k_m.gguf -p 0 -n 128 -r 3 -o json" \
   --rounds 3 \
   --out work/llmprobe.json
 
@@ -209,7 +209,7 @@ cuda-xray llmprobe \
 cuda-xray llmprobe \
   --baseline-url http://127.0.0.1:8000/v1/chat/completions \
   --candidate-url http://127.0.0.1:8001/v1/chat/completions \
-  --model qwen3-8b \
+  --model sample-8b \
   --rounds 3 \
   --out work/llmprobe_http.json
 ```

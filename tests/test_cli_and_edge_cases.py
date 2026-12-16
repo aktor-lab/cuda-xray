@@ -249,6 +249,8 @@ class TestCLISubprocessEndToEnd(unittest.TestCase):
             self.assertIn("nvcc", tc_json["tools"])
             if discover_cuda_tool("nvcc"):
                 self.assertIsNotNone(tc_json["tools"]["nvcc"])
+            else:
+                self.assertIsNone(tc_json["tools"]["nvcc"])
 
             # 2. diff-test & pick via real subprocess mock runner scripts (no GPU)
             diff_runner = tmp / "mock_diff_runner.py"

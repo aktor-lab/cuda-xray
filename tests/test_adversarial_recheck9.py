@@ -1,4 +1,4 @@
-"""Permanent adversarial regression tests for Astra recheck #9 findings (85db6dc0).
+"""Permanent adversarial regression tests for adversarial recheck #9 findings (85db6dc0).
 
 Covers paired positive and negative controls for every finding at its common source:
   - P0-1 (`shift.log`/`multi.log`): Shifting baseline across multi-arm candidates fails during real CLI

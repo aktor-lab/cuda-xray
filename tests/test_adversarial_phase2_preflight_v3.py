@@ -1,4 +1,4 @@
-"""Permanent offline CPU-only adversarial regressions for Astra Preflight Review (v3).
+"""Permanent offline CPU-only adversarial regressions for adversarial preflight review (v3).
 
 Covers EVERY P0 and P1 finding from /tmp/xray-phase2-prep-review-4qdzWVUc/review.md:
   - P0-1: Explicit two-step nsys profile + nsys export sqlite, external child launch-to-exit
@@ -67,7 +67,7 @@ LEGACY_OLD_CPP = (
     "basalt::kernels::(anonymous namespace)::mmvq_multi_kernel<40,8,false>"
     "(unsigned char const*,unsigned long,block_q8_1 const*,float*,int,int,int)"
 )
-GPU0_UUID = "GPU-8990478f-91ee-1f6c-881d-9a42e95fe4c6"
+GPU0_UUID = "GPU-11111111-1111-1111-1111-111111111111"
 
 
 def _sha256_file(path: Path) -> str:
@@ -285,7 +285,7 @@ class TestPreflightV3_P0_4_LegacyLedgerMigrationAndSeedHistory(unittest.TestCase
     def test_legacy_ledger_with_mangled_requested_target_blocks_all_three_spellings(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             tdp = Path(td)
-            # Replicate exact Astra P0-4 control ledger: pre-TU canonical_target + original mangled requested_target!
+            # Replicate exact adversarial P0-4 control ledger: pre-TU canonical_target + original mangled requested_target!
             legacy_wm = {
                 "schema": "cuda-xray-world-model/1",
                 "target": LEGACY_OLD_CPP,
@@ -643,7 +643,7 @@ class TestPreflightV3_FullOfflineMockOrchestrationAndWrapperControls(unittest.Te
                 "#!/usr/bin/env python3\nimport hashlib, json, os, time\n"
                 "t0=time.monotonic(); time.sleep(0.01); ms=(time.monotonic()-t0)*1000.0\n"
                 "sha = hashlib.sha256(open(__file__,'rb').read()).hexdigest()\n"
-                "print(json.dumps({'ok':True,'pid':os.getpid(),'binary_sha256':sha,'whole_process_wall_ms':ms,'device_uuid':'GPU-8990478f-91ee-1f6c-881d-9a42e95fe4c6'}))\n",
+                "print(json.dumps({'ok':True,'pid':os.getpid(),'binary_sha256':sha,'whole_process_wall_ms':ms,'device_uuid':'GPU-11111111-1111-1111-1111-111111111111'}))\n",
                 encoding="utf-8",
             )
             good.chmod(0o755)

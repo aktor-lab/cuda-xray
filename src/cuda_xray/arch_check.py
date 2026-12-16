@@ -506,6 +506,7 @@ def inspect_host_uma_diagnostics(
     buddy_raw = reader("/proc/buddyinfo")
     order_totals: list[int] = []
     order13_blocks: int | None = None
+    order13_free_ratio: float | None = None
     order13_free_share_pct: float | None = None
     if buddy_raw is not None:
         for line in buddy_raw.splitlines():
@@ -525,11 +526,12 @@ def inspect_host_uma_diagnostics(
                 order13_blocks = order_totals[13]
                 if total_buddy_bytes > 0:
                     o13_bytes = order13_blocks * (page_size << 13)
-                    order13_free_share_pct = round(100.0 * o13_bytes / float(total_buddy_bytes), 2)
+                    order13_free_ratio = o13_bytes / float(total_buddy_bytes)
+                    order13_free_share_pct = round(100.0 * order13_free_ratio, 2)
     else:
         unavailable_fields.append("uma_memory.buddyinfo")
 
-    if page_size == 65536 and order13_free_share_pct is not None and order13_free_share_pct < 50.0:
+    if page_size == 65536 and order13_free_ratio is not None and order13_free_ratio < 0.50:
         findings.append(_finding(
             "O13_FRAGMENTATION_WARNING",
             (
@@ -542,7 +544,7 @@ def inspect_host_uma_diagnostics(
 
     alloc_conf = str(env_map.get("PYTORCH_CUDA_ALLOC_CONF") or env_map.get("PYTORCH_ALLOC_CONF") or "").strip()
     expandable_segments_on = bool(re.search(r"\bexpandable_segments\s*:\s*true\b", alloc_conf, re.IGNORECASE))
-    if uvm_pack_leaf is True and expandable_segments_on:
+    if page_size == 65536 and uvm_pack_leaf is True and expandable_segments_on:
         findings.append(_finding(
             "UVM_LEAF_PACKING_EXPANDABLE_SEGMENTS_WARNING",
             (
@@ -640,7 +642,8 @@ def inspect_host_uma_diagnostics(
     if chrony_rtcsync_enabled is None:
         unavailable_fields.append("rtc_sync.chrony_conf")
 
-    rtc_sync_risk = (sta_unsync is False) or (chrony_rtcsync_enabled is True)
+    is_arm_platform = eff_isa in ("aarch64", "arm64")
+    rtc_sync_risk = is_arm_platform and ((sta_unsync is False) or (chrony_rtcsync_enabled is True))
     if rtc_sync_risk:
         findings.append(_finding(
             "RTC_SYSTOHC_EC_MAILBOX_RISK",

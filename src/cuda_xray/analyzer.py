@@ -25,6 +25,7 @@ from .chip_profiles import (
     get_arch_spec,
     normalize_arch,
     resolve_chip_profile,
+    validate_chip_arch,
 )
 from .toolchain import discover_cuda_tool
 
@@ -690,13 +691,10 @@ def _resolve_heuristic_sku_context(
     """Resolve (l2_mib, memory_model, chip_id) from sku_catalog without hardcoding a single SKU."""
     prof: ChipProfile | None = None
     if chip:
-        try:
-            prof = resolve_chip_profile(chip)
-        except ValueError:
-            prof = None
-    if prof is None and base_arch(arch) == "sm_121":
-        prof = CHIP_PROFILES.get("gb10")
+        prof = resolve_chip_profile(chip)
     if prof is None:
+        if base_arch(arch) == "sm_121":
+            return None, "unified_coherent", None
         return None, None, None
     mem_model = "unified_coherent" if prof.unified_memory else "discrete"
     return prof.l2_cache_mib, mem_model, prof.chip_id
@@ -896,8 +894,8 @@ def build_labeled_heuristics(
     cph = inst.get("cache_policy_hints") or {}
     is_small_l2_or_unified = (memory_model == "unified_coherent") or (l2_mib is not None and l2_mib <= 32.0)
     if is_small_l2_or_unified:
-        eff_l2 = float(l2_mib) if l2_mib is not None else 24.0
-        cold_tile_mib = round(eff_l2 * 0.67, 1)
+        eff_l2 = float(l2_mib) if l2_mib is not None else None
+        cold_tile_mib = round(eff_l2 * 0.67, 1) if eff_l2 is not None else None
         is_blackwell = b_arch in ("sm_120", "sm_121")
         bw_note = (
             " On Blackwell streaming loads, benchmark 256-bit `ld.global.L1::no_allocate.L2::evict_first.v8.u32` "
@@ -905,6 +903,8 @@ def build_labeled_heuristics(
             if is_blackwell
             else ""
         )
+        l2_desc = f", L2={eff_l2:g} MiB" if eff_l2 is not None else ""
+        thresh_desc = f" (>= {cold_tile_mib:g} MiB)" if cold_tile_mib is not None else ""
         heuristics.append({
             "name": "small_l2_cache_policy_advisory",
             "code": "SMALL_L2_CACHE_POLICY_ADVISORY",
@@ -921,12 +921,12 @@ def build_labeled_heuristics(
                 "async_copy_count": int(inst.get("async_copy_count", 0)),
             },
             "message": (
-                f"Heuristic (small-L2 / unified cache policy, L2={eff_l2:g} MiB): "
-                f"Apply weight-only `L2::evict_first` (`createpolicy.fractional.L2::evict_first`) only to cold "
-                f"streaming tiles exceeding ~67% of L2 (>= {cold_tile_mib:g} MiB); do NOT apply `evict_first` to "
-                "activations or warm intermediates. If persisting L2 (`CU_LIMIT_PERSISTING_L2_CACHE_SIZE`) is used, "
-                "call `cuCtxResetPersistingL2Cache()` before large prefill GEMMs to prevent stale `evict_last` lines "
-                f"from starving GEMM working sets.{bw_note}"
+                f"Heuristic (small-L2 / unified cache policy{l2_desc}): "
+                f"Apply `L2::evict_first` (`createpolicy.fractional.L2::evict_first`) only to cold "
+                f"streaming read-only buffers exceeding ~67% of L2{thresh_desc}; do NOT apply `evict_first` to "
+                "frequently reused inputs or warm intermediates. If persisting L2 (`CU_LIMIT_PERSISTING_L2_CACHE_SIZE`) is used, "
+                "call `cuCtxResetPersistingL2Cache()` before large compute-bound kernels to prevent stale `evict_last` lines "
+                f"from starving L2 working sets.{bw_note}"
             ),
         })
 
@@ -1091,7 +1091,7 @@ def _unavailable_occupancy(
 def analyze_file(
     input_path: Path | str,
     *,
-    arch: str = "sm_120",
+    arch: str | None = None,
     chip: str | None = None,
     block_threads: int = 256,
     dynamic_smem_bytes: int = 0,
@@ -1112,7 +1112,17 @@ def analyze_file(
     if not path.is_file():
         raise FileNotFoundError(f"Input file not found: {path}")
 
-    norm_arch = normalize_arch(arch)
+    resolved_chip: ChipProfile | None = None
+    if chip is not None:
+        resolved_chip = resolve_chip_profile(chip)
+        if arch is None:
+            norm_arch = normalize_arch(resolved_chip.arch)
+        else:
+            validate_chip_arch(chip, arch)
+            norm_arch = normalize_arch(arch)
+    else:
+        norm_arch = normalize_arch(arch or "sm_120")
+
     ext = path.suffix.lower()
     if ext not in (".cu", ".ptx", ".cubin"):
         raise ValueError(f"Unsupported input extension {ext!r}; expected .cu, .ptx, or .cubin")
@@ -1310,20 +1320,6 @@ def analyze_file(
             return _fail(
                 f"Cubin ELF target mismatch: cubin targets `{norm_det}` but `--arch {norm_arch}` was requested."
             )
-        if sass_arch:
-            try:
-                norm_sass = normalize_arch(sass_arch)
-            except ValueError:
-                norm_sass = sass_arch
-            if norm_sass != norm_arch:
-                return _fail(f"Sidecar SASS target mismatch: SASS targets `{norm_sass}` vs `{norm_arch}`.")
-        if ptx_arch:
-            try:
-                norm_ptx = normalize_arch(ptx_arch)
-            except ValueError:
-                norm_ptx = ptx_arch
-            if norm_ptx != norm_arch:
-                return _fail(f"Sidecar PTX target mismatch: PTX targets `{norm_ptx}` vs `{norm_arch}`.")
     elif ptx_arch is not None:
         try:
             normalize_arch(ptx_arch)
@@ -1331,6 +1327,32 @@ def analyze_file(
             raise ValueError(
                 f"Unsupported PTX .target architecture {ptx_arch!r} in {path}: {exc}"
             ) from exc
+
+    # Validate sidecar/input SASS and PTX targets consistently across .cu, .ptx, and .cubin (including nvcc-absent mode).
+    if sass_arch:
+        try:
+            norm_sass = normalize_arch(sass_arch)
+        except ValueError:
+            norm_sass = sass_arch
+        if norm_sass != norm_arch:
+            return _fail(f"Sidecar SASS target mismatch: SASS targets `{norm_sass}` vs `{norm_arch}`.")
+    if ptx_arch:
+        try:
+            norm_ptx = normalize_arch(ptx_arch)
+        except ValueError:
+            norm_ptx = ptx_arch
+        if norm_ptx != norm_arch:
+            return _fail(f"Sidecar PTX target mismatch: PTX targets `{norm_ptx}` vs `{norm_arch}`.")
+
+    if ext == ".cu":
+        if nvcc:
+            artifact_provenance = "compiled_cu"
+        else:
+            artifact_provenance = "unverified_sidecar"
+    elif ext == ".cubin":
+        artifact_provenance = "inspected_cubin"
+    else:
+        artifact_provenance = "assembled_ptx" if ptxas else "unverified_ptx_text"
 
     # Verify sidecar ptxas_log, SASS, and PTX target, symbols, registers, normalized SMEM, and ELF barriers agree with cubin!
     cubin_known_symbols = (
@@ -1598,7 +1620,9 @@ def analyze_file(
         "input_kind": ext.lstrip("."),
         "arch": norm_arch,
         "base_arch": base_arch(norm_arch),
+        "chip": resolved_chip.chip_id if resolved_chip is not None else None,
         "elf_arch": verified_elf_arch,
+        "artifact_provenance": artifact_provenance,
         "block_threads": int(block_threads),
         "dynamic_smem_bytes": int(dynamic_smem_bytes),
         "sass_available": sass_available,
