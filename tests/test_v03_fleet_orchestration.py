@@ -244,6 +244,24 @@ class FleetTests(unittest.TestCase):
         self.assertEqual(self.ssh.calls[:2], [("a", "prepare"), ("b", "prepare")])
         self.assertEqual(self.ssh.calls[-2:], [("b", "cleanup"), ("a", "cleanup")])
 
+    def test_fleet_fabric_forwards_chip_and_hca(self):
+        self.a["rdma_fabric"] = {"hca": "rocep1s0f0", "gid_index": 3, "link_gbps": 200}
+        res1 = f.run_fleet_fabric(self.cfg, node="a", exec_fn=self.ssh)
+        self.assertTrue(res1["ok"])
+        cmd1 = shlex.split(self.ssh.argv[-1])
+        self.assertEqual(cmd1, ["cuda-xray", "fabric-info", "--chip", "gb10", "--hca", "rocep1s0f0"])
+
+        self.a["rdma_fabric"] = {"hcas": ["rocep1s0f0", "roceP2p1s0f0"], "link_gbps": 200}
+        res2 = f.run_fleet_fabric(self.cfg, node="a", exec_fn=self.ssh)
+        self.assertTrue(res2["ok"])
+        cmd2 = shlex.split(self.ssh.argv[-1])
+        self.assertEqual(cmd2, ["cuda-xray", "fabric-info", "--chip", "gb10", "--hca", "rocep1s0f0"])
+
+        for bad_rdma in ({"hca": "mlx5_0; id"}, {"hca": "-x"}, {"hcas": []}, {"hcas": ["roce0", "$(id)"]}):
+            self.a["rdma_fabric"] = bad_rdma
+            with self.assertRaises(ValueError):
+                f.load_fleet_config(self.cfg)
+
 
 class GuardTests(unittest.TestCase):
     def probe(self, *, rows="0,GPU-a,0,1,128", apps="", hook=None, **kw):
@@ -299,6 +317,41 @@ class GuardTests(unittest.TestCase):
         self.assertTrue(data["memory_pressure_warning"])
         self.assertEqual(self.probe(mem_info_reader=lambda: data)["mem_available_kib"], 999)
         self.assertIsNone(self.probe(mem_info_reader=dict)["swap_used_kib"])
+
+    def test_gb10_unified_na_strict_inventory_and_host_isa(self):
+        # Real GB10 6-column idle output with [N/A] / [Not Supported] VRAM passes --strict-inventory
+        gb10_uuid = "GPU-00000000-0000-0000-0000-000000000001"
+        for na_pair in ("[N/A], [N/A]", "[Not Supported], [Not Supported]"):
+            row = f"0, NVIDIA GB10, {gb10_uuid}, 0 %, {na_pair}"
+            status = self.probe(rows=row, strict_inventory=True, host_isa="arm64")
+            self.assertTrue(status["ok"], status)
+            self.assertTrue(status["safe_to_benchmark"], status)
+            self.assertEqual(status["host_isa"], "aarch64")
+            self.assertEqual(status["gpus"][0]["memory_model"], "unified")
+            self.assertEqual(status["gpus"][0]["name"], "NVIDIA GB10")
+            self.assertIsNone(status["gpus"][0]["memory_used_mib"])
+            self.assertIsNone(status["gpus"][0]["memory_total_mib"])
+
+        # Discrete GPU with [N/A] VRAM MUST STILL FAIL STRICT_INVENTORY_INCOMPLETE
+        disc_uuid = "GPU-00000000-0000-0000-0000-000000000002"
+        disc_na = f"0, NVIDIA RTX PRO 6000 Blackwell Workstation Edition, {disc_uuid}, 0, [N/A], [N/A]"
+        st_disc = self.probe(rows=disc_na, strict_inventory=True, host_isa="amd64")
+        self.assertFalse(st_disc["ok"])
+        self.assertFalse(st_disc["safe_to_benchmark"])
+        self.assertEqual(st_disc["host_isa"], "x86_64")
+        self.assertEqual(st_disc["gpus"][0]["memory_model"], "discrete")
+        self.assertIn("STRICT_INVENTORY_INCOMPLETE", st_disc["reasons"])
+
+        # Blank VRAM, half-missing VRAM, or truncated rows on GB10 STILL FAIL STRICT_INVENTORY_INCOMPLETE
+        for bad_row in (
+            f"0, NVIDIA GB10, {gb10_uuid}, 0, , ",
+            f"0, NVIDIA GB10, {gb10_uuid}, 0, 128, [N/A]",
+            f"0, NVIDIA GB10, {gb10_uuid}, N/A, [N/A], [N/A]",
+            f"0, NVIDIA GB10, {gb10_uuid}, 0, [N/A]",
+        ):
+            st_bad = self.probe(rows=bad_row, strict_inventory=True)
+            self.assertFalse(st_bad["safe_to_benchmark"], bad_row)
+            self.assertIn("STRICT_INVENTORY_INCOMPLETE", st_bad["reasons"])
 
 
 class WorkerTests(unittest.TestCase):

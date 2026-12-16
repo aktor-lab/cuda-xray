@@ -1276,6 +1276,11 @@ def probe_fabric(
         else:
             transport = i_rec.get("ibv_transport")
 
+        # On non-ACTIVE (e.g., cableless DOWN) ports, Linux sysfs `/ports/1/rate` reports a
+        # kernel placeholder (e.g. 40 Gb/sec 4X QDR); do not treat it as an active link speed.
+        if state is not None and state != "ACTIVE":
+            active_speed_gbps = None
+
         theoretical_line_rate_gbs = (
             round(active_speed_gbps / 8.0, 6) if active_speed_gbps is not None else None
         )
@@ -1299,7 +1304,7 @@ def probe_fabric(
         elif state != "ACTIVE":
             degraded_reasons.append(f"LINK_NOT_ACTIVE:{state}")
 
-        if active_speed_gbps is not None and max_speed_gbps is not None:
+        if state == "ACTIVE" and active_speed_gbps is not None and max_speed_gbps is not None:
             if active_speed_gbps < max_speed_gbps * (1.0 - 1e-6):
                 degraded_reasons.append(
                     f"LINK_DOWN_SPEED:{active_speed_gbps:g}Gbps<{max_speed_gbps:g}Gbps"
@@ -1472,9 +1477,17 @@ def probe_fabric(
     }
 
     # 4. Determine fabric_health & requirements
+    active_hcas = [h for h in hcas if h.get("state") == "ACTIVE"]
+    unused_down_hcas = [
+        h["name"]
+        for h in hcas
+        if hca_filter is None and active_hcas and h.get("state") is not None and h.get("state") != "ACTIVE"
+    ]
+    evaluated_hcas = active_hcas if (hca_filter is None and active_hcas) else hcas
+
     if not hcas:
         fabric_health = "UNAVAILABLE"
-    elif any(h["degraded_reasons"] for h in hcas) or tcp_fallback_risk:
+    elif any(h["degraded_reasons"] for h in evaluated_hcas) or tcp_fallback_risk:
         fabric_health = "DEGRADED"
     else:
         fabric_health = "HEALTHY"
@@ -1510,6 +1523,7 @@ def probe_fabric(
         "policy_mode": policy_mode,
         "switch_policy_verified": switch_policy_verified,
         "hcas": hcas,
+        "unused_down_hcas": unused_down_hcas,
         "gpudirect_rdma": gpudirect_rdma,
         "nccl": nccl_info,
         "fabric_health": fabric_health,
@@ -1978,6 +1992,31 @@ def _normalize_tool_family_tag(raw: Any) -> str | None:
     return s
 
 
+_JSON_BASE_RATE_SPECS: tuple[tuple[str, float], ...] = (
+    ("bw_gbs", 1.0),
+    ("bw_gbps", 8.0),
+    ("bw_mbs", 1000.0),
+    ("busbw_gbs", 1.0),
+    ("algbw_gbs", 1.0),
+)
+_JSON_AVG_RATE_SPECS: tuple[tuple[str, float], ...] = (
+    ("bw_avg_gbs", 1.0),
+    ("bw_avg_gbps", 8.0),
+    ("bw_avg_mbs", 1000.0),
+)
+_JSON_PEAK_RATE_SPECS: tuple[tuple[str, float], ...] = (
+    ("bw_peak_gbs", 1.0),
+    ("bw_peak_gbps", 8.0),
+    ("bw_peak_mbs", 1000.0),
+)
+_JSON_ALL_RATE_SPECS: tuple[tuple[str, float], ...] = (
+    *_JSON_BASE_RATE_SPECS,
+    *_JSON_AVG_RATE_SPECS,
+    *_JSON_PEAK_RATE_SPECS,
+)
+_JSON_TIME_KEYS: tuple[str, ...] = ("time_us", "t_avg_us", "avg_lat_us", "lat_us")
+
+
 def _extract_json_metadata(text: str) -> tuple[bool, set[str], set[str], int]:
     """Inspect JSON benchmark output for explicit tool families, collectives, and invalid rows.
 
@@ -2029,19 +2068,22 @@ def _extract_json_metadata(text: str) -> tuple[bool, set[str], set[str], int]:
         _collect_tags(row)
         b_val = row.get("bytes", row.get("msg_size", row.get("size")))
         has_bytes = _is_real_int(b_val) and int(b_val) > 0
-        has_bw = any(
-            _is_real_number(row.get(k)) and float(row[k]) > 0.0
-            for k in (
-                "bw_gbs", "bw_gbps", "bw_mbs",
-                "bw_avg_gbs", "bw_avg_gbps", "bw_avg_mbs",
-                "bw_peak_gbs", "bw_peak_gbps", "bw_peak_mbs",
-            )
-        )
-        has_time = any(
-            _is_real_number(row.get(k)) and float(row[k]) > 0.0
-            for k in ("time_us", "t_avg_us", "avg_lat_us", "lat_us")
-        )
-        if not (has_bytes and (has_bw or has_time)):
+        has_bw = False
+        has_time = False
+        has_bad_metric = False
+        for k, _div in _JSON_ALL_RATE_SPECS:
+            if k in row and row[k] is not None:
+                if _is_real_number(row[k]) and float(row[k]) > 0.0:
+                    has_bw = True
+                else:
+                    has_bad_metric = True
+        for k in _JSON_TIME_KEYS:
+            if k in row and row[k] is not None:
+                if _is_real_number(row[k]) and float(row[k]) > 0.0:
+                    has_time = True
+                else:
+                    has_bad_metric = True
+        if has_bad_metric or not (has_bytes and (has_bw or has_time)):
             invalid_rows += 1
 
     return True, families, collectives, invalid_rows
@@ -2149,46 +2191,67 @@ def parse_rdma_perftest_output(
                     continue
                 size_b = int(b_val)
 
-                bw_gbs: float | None = None
-                if _is_real_number(row.get("bw_gbs")) and float(row["bw_gbs"]) > 0.0:
-                    bw_gbs = float(row["bw_gbs"])
-                elif _is_real_number(row.get("bw_gbps")) and float(row["bw_gbps"]) > 0.0:
-                    bw_gbs = float(row["bw_gbps"]) / 8.0
-                elif _is_real_number(row.get("bw_mbs")) and float(row["bw_mbs"]) > 0.0:
-                    bw_gbs = float(row["bw_mbs"]) / 1000.0
+                observed_rates_gbs: dict[str, float] = {}
 
-                bw_avg_gbs: float | None = None
-                if _is_real_number(row.get("bw_avg_gbs")) and float(row["bw_avg_gbs"]) > 0.0:
-                    bw_avg_gbs = float(row["bw_avg_gbs"])
-                elif _is_real_number(row.get("bw_avg_gbps")) and float(row["bw_avg_gbps"]) > 0.0:
-                    bw_avg_gbs = float(row["bw_avg_gbps"]) / 8.0
-                elif _is_real_number(row.get("bw_avg_mbs")) and float(row["bw_avg_mbs"]) > 0.0:
-                    bw_avg_gbs = float(row["bw_avg_mbs"]) / 1000.0
+                base_rates: list[float] = []
+                for rkey, div in _JSON_BASE_RATE_SPECS:
+                    if _is_real_number(row.get(rkey)) and float(row[rkey]) > 0.0:
+                        norm_r = float(row[rkey]) / div
+                        base_rates.append(norm_r)
+                        observed_rates_gbs[rkey] = round(norm_r, 6)
 
+                avg_rates: list[float] = []
+                for rkey, div in _JSON_AVG_RATE_SPECS:
+                    if _is_real_number(row.get(rkey)) and float(row[rkey]) > 0.0:
+                        norm_r = float(row[rkey]) / div
+                        avg_rates.append(norm_r)
+                        observed_rates_gbs[rkey] = round(norm_r, 6)
+
+                peak_rates: list[float] = []
+                for rkey, div in _JSON_PEAK_RATE_SPECS:
+                    if _is_real_number(row.get(rkey)) and float(row[rkey]) > 0.0:
+                        norm_r = float(row[rkey]) / div
+                        peak_rates.append(norm_r)
+                        observed_rates_gbs[rkey] = round(norm_r, 6)
+
+                # Also collect any nested in_place / out_of_place rate or time fields
+                for sub_name in ("in_place", "out_of_place"):
+                    sub = row.get(sub_name)
+                    if not isinstance(sub, Mapping):
+                        continue
+                    for rkey, div in _JSON_ALL_RATE_SPECS:
+                        if _is_real_number(sub.get(rkey)) and float(sub[rkey]) > 0.0:
+                            observed_rates_gbs[f"{sub_name}.{rkey}"] = round(float(sub[rkey]) / div, 6)
+                    for tkey in _JSON_TIME_KEYS:
+                        if _is_real_number(sub.get(tkey)) and float(sub[tkey]) > 0.0:
+                            observed_rates_gbs[f"{sub_name}.recomputed_from_{tkey}"] = round(
+                                size_b / (float(sub[tkey]) * 1000.0), 6
+                            )
+
+                bw_gbs: float | None = base_rates[0] if base_rates else None
+                bw_avg_gbs: float | None = avg_rates[0] if avg_rates else None
                 if bw_gbs is None and bw_avg_gbs is not None:
                     bw_gbs = bw_avg_gbs
 
                 time_us: float | None = None
-                for tkey in ("time_us", "t_avg_us", "avg_lat_us", "lat_us"):
+                for tkey in _JSON_TIME_KEYS:
                     if _is_real_number(row.get(tkey)) and float(row[tkey]) > 0.0:
-                        time_us = float(row[tkey])
-                        break
+                        t_val = float(row[tkey])
+                        if time_us is None:
+                            time_us = t_val
+                        observed_rates_gbs[f"recomputed_from_{tkey}"] = round(
+                            size_b / (t_val * 1000.0), 6
+                        )
 
                 if time_us is None and bw_gbs is not None and bw_gbs > 0.0:
                     time_us = size_b / (bw_gbs * 1000.0)
                 if bw_gbs is None and time_us is not None and time_us > 0.0:
                     bw_gbs = size_b / (time_us * 1000.0)
 
-                bw_peak_gbs: float | None = None
-                if _is_real_number(row.get("bw_peak_gbs")) and float(row["bw_peak_gbs"]) > 0.0:
-                    bw_peak_gbs = float(row["bw_peak_gbs"])
-                elif _is_real_number(row.get("bw_peak_gbps")) and float(row["bw_peak_gbps"]) > 0.0:
-                    bw_peak_gbs = float(row["bw_peak_gbps"]) / 8.0
-                elif _is_real_number(row.get("bw_peak_mbs")) and float(row["bw_peak_mbs"]) > 0.0:
-                    bw_peak_gbs = float(row["bw_peak_mbs"]) / 1000.0
+                bw_peak_gbs: float | None = max(peak_rates) if peak_rates else None
 
                 # Reject measurement-less rows (must have at least one positive finite bw or time)
-                if bw_gbs is None and time_us is None and bw_peak_gbs is None:
+                if bw_gbs is None and time_us is None and bw_peak_gbs is None and not observed_rates_gbs:
                     continue
 
                 row_family: str | None = None
@@ -2212,6 +2275,8 @@ def parse_rdma_perftest_output(
                     pt_json["bw_avg_gbs"] = round(bw_avg_gbs, 6)
                 if bw_peak_gbs is not None:
                     pt_json["bw_peak_gbs"] = round(bw_peak_gbs, 6)
+                if len(observed_rates_gbs) > 1 or any(k.startswith("recomputed_from_") for k in observed_rates_gbs):
+                    pt_json["observed_rates_gbs"] = observed_rates_gbs
                 if isinstance(row.get("source"), str) and row["source"].strip():
                     pt_json["source"] = row["source"].strip()
                 if isinstance(row.get("collective"), str) and row["collective"].strip():
@@ -3003,10 +3068,20 @@ def _collect_measured_directional_rates(
             val = float(pt["busbw_gbs"])
             series_busbws.append(val)
             _add(val, "busbw_gbs")
-        elif not is_lat_only and _is_real_int(size_b) and int(size_b) > 0 and _is_real_number(pt.get("time_us")) and float(pt["time_us"]) > 0.0:
+        if not is_lat_only and _is_real_int(size_b) and int(size_b) > 0 and _is_real_number(pt.get("time_us")) and float(pt["time_us"]) > 0.0:
             recomp = compute_collective_rates(canonical, ranks, int(size_b), float(pt["time_us"]))
-            series_busbws.append(recomp["busbw_gbs"])
-            _add(recomp["busbw_gbs"], "recomputed_busbw_gbs")
+            if not _is_real_number(pt.get("busbw_gbs")):
+                series_busbws.append(recomp["busbw_gbs"])
+                _add(recomp["busbw_gbs"], "recomputed_busbw_gbs")
+            elif canonical == "send_recv" or abs(factor - 1.0) <= 1e-12:
+                _add(recomp["busbw_gbs"], "recomputed_busbw_gbs")
+            else:
+                raw_alg = recomp["algbw_gbs"]
+                rep_alg = float(pt["algbw_gbs"]) if _is_real_number(pt.get("algbw_gbs")) else None
+                if factor >= 1.0 - 1e-12:
+                    _add(raw_alg, "recomputed_algbw_gbs")
+                if rep_alg is None or abs(raw_alg - rep_alg) > 0.05 * max(raw_alg, rep_alg):
+                    _add(recomp["busbw_gbs"], "recomputed_busbw_gbs")
         if _is_real_number(pt.get("bw_avg_gbs")):
             _add(pt["bw_avg_gbs"], "bw_avg_gbs")
         if _is_real_number(pt.get("bw_peak_gbs")):
@@ -3014,16 +3089,32 @@ def _collect_measured_directional_rates(
         if factor >= 1.0 - 1e-12 and _is_real_number(pt.get("algbw_gbs")):
             _add(pt["algbw_gbs"], "algbw_gbs")
 
+        obs_rates = pt.get("observed_rates_gbs")
+        if isinstance(obs_rates, Mapping):
+            for rk, rv in obs_rates.items():
+                if _is_real_number(rv) and float(rv) > 0.0:
+                    _add(rv, f"observed_rates_gbs.{rk}")
+
         oop = pt.get("out_of_place")
         if isinstance(oop, Mapping):
             if _is_real_number(oop.get("busbw_gbs")):
                 oval = float(oop["busbw_gbs"])
                 series_busbws.append(oval)
                 _add(oval, "out_of_place.busbw_gbs")
-            elif _is_real_int(size_b) and int(size_b) > 0 and _is_real_number(oop.get("time_us")) and float(oop["time_us"]) > 0.0:
+            if _is_real_int(size_b) and int(size_b) > 0 and _is_real_number(oop.get("time_us")) and float(oop["time_us"]) > 0.0:
                 recomp_oop = compute_collective_rates(canonical, ranks, int(size_b), float(oop["time_us"]))
-                series_busbws.append(recomp_oop["busbw_gbs"])
-                _add(recomp_oop["busbw_gbs"], "out_of_place.recomputed_busbw_gbs")
+                if not _is_real_number(oop.get("busbw_gbs")):
+                    series_busbws.append(recomp_oop["busbw_gbs"])
+                    _add(recomp_oop["busbw_gbs"], "out_of_place.recomputed_busbw_gbs")
+                elif canonical == "send_recv" or abs(factor - 1.0) <= 1e-12:
+                    _add(recomp_oop["busbw_gbs"], "out_of_place.recomputed_busbw_gbs")
+                else:
+                    raw_oop_alg = recomp_oop["algbw_gbs"]
+                    rep_oop_alg = float(oop["algbw_gbs"]) if _is_real_number(oop.get("algbw_gbs")) else None
+                    if factor >= 1.0 - 1e-12:
+                        _add(raw_oop_alg, "out_of_place.recomputed_algbw_gbs")
+                    if rep_oop_alg is None or abs(raw_oop_alg - rep_oop_alg) > 0.05 * max(raw_oop_alg, rep_oop_alg):
+                        _add(recomp_oop["busbw_gbs"], "out_of_place.recomputed_busbw_gbs")
             if factor >= 1.0 - 1e-12 and _is_real_number(oop.get("algbw_gbs")):
                 _add(oop["algbw_gbs"], "out_of_place.algbw_gbs")
 

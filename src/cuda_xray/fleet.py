@@ -157,7 +157,15 @@ def load_fleet_config(path_or_dict) -> dict[str, Any]:
         if "reservation_check_cmd" in node:
             validate_reservation_argv(node["reservation_check_cmd"])
         if node.get("rdma_fabric") is not None:
-            _fields(node["rdma_fabric"], ("hca", "gid_index", "link_gbps"))
+            rdma = node["rdma_fabric"]
+            _fields(rdma, ("hca", "hcas", "gid_index", "link_gbps"))
+            if "hca" in rdma and rdma["hca"] is not None:
+                _token(rdma["hca"], r"[A-Za-z0-9_.-]+")
+            if "hcas" in rdma and rdma["hcas"] is not None:
+                if not isinstance(rdma["hcas"], list) or not rdma["hcas"]:
+                    raise ValueError("rdma_fabric.hcas must be a non-empty list")
+                for hca_item in rdma["hcas"]:
+                    _token(hca_item, r"[A-Za-z0-9_.-]+")
     for cluster in clusters.values():
         _fields(cluster, ("site", "nodes", "transport", "expected_rtt_ms"), ("site", "nodes", "transport"))
         members = cluster["nodes"]
@@ -327,6 +335,21 @@ def _status_command(node):
     return cmd
 
 
+def _fabric_command(node, extra_args=()):
+    cmd = [node.get("cuda_xray_bin", "cuda-xray"), "fabric-info"]
+    if "chip" in node:
+        cmd.extend(["--chip", _token(node["chip"], r"[a-zA-Z0-9_. -]+")])
+    rdma = node.get("rdma_fabric")
+    if isinstance(rdma, dict):
+        hca = rdma.get("hca")
+        if hca is None and isinstance(rdma.get("hcas"), list) and rdma["hcas"]:
+            hca = rdma["hcas"][0]
+        if hca is not None:
+            cmd.extend(["--hca", _token(hca, r"[A-Za-z0-9_.-]+")])
+    cmd.extend(extra_args)
+    return cmd
+
+
 def _authorized(status, hook):
     return (status.get("ok", True) is True and status.get("safe_to_benchmark") is True
             and status.get("reservation_blocked", None if hook else False) is False)
@@ -364,6 +387,8 @@ def _run(fleet, action, *, exec_fn=None, transport=None, **options):
             cmd = _status_command(host)
         elif phase == "cleanup":
             cmd = []
+        elif action == "fabric":
+            cmd = _fabric_command(host, plan["args"])
         else:
             cmd = [host.get("cuda_xray_bin", "cuda-xray"), _ACTIONS[action], *plan["args"]]
         if managed:

@@ -622,6 +622,58 @@ class TestV03CliEndToEnd(unittest.TestCase):
             self.assertEqual(rc_cmp, 2)
             self.assertFalse(json.loads(out_cmp)["comparable"])
 
+    def test_cli_comm_bench_pass3_conflicting_units_and_time_repro(self) -> None:
+        fab_path = self.root / "fab_p3.json"
+        fab_path.write_text(json.dumps({
+            "schema": "cuda-xray-fabric/1",
+            "ok": True,
+            "fabric_health": "HEALTHY",
+            "hcas": [{"name": "roce0", "state": "ACTIVE", "active_speed_gbps": 200, "theoretical_line_rate_gbs": 25}],
+        }), encoding="utf-8")
+        cases = {
+            "control": [{"bytes": 16777216, "bw_avg_gbs": 24, "bw_avg_gbps": 192}],
+            "solo": [{"bytes": 16777216, "bw_avg_gbps": 256}],
+            "both": [{"bytes": 16777216, "bw_avg_gbs": 24, "bw_avg_gbps": 256}],
+            "time": [{"bytes": 16777216, "bw_avg_gbs": 24, "time_us": 524.288}],
+        }
+        rep_files: dict[str, Path] = {}
+        for name, payload in cases.items():
+            in_p = self.root / f"p3_{name}.json"
+            in_p.write_text(json.dumps(payload), encoding="utf-8")
+            rc, out, _ = _run_cli([
+                "comm-bench", "--tool", "doca-perftest", "--doca-log", str(in_p), "--fabric-json", str(fab_path)
+            ])
+            rep_p = self.root / f"p3_{name}_rep.json"
+            rep_p.write_text(out, encoding="utf-8")
+            rep_files[name] = rep_p
+            d = json.loads(out)
+            if name == "control":
+                self.assertEqual(rc, 0)
+                self.assertTrue(d["ok"] and d["authorized_for_dossier"])
+                self.assertAlmostEqual(d["roofline"]["peak_busbw_gbs"], 24.0, places=4)
+                self.assertAlmostEqual(d["roofline"]["line_rate_efficiency_pct"], 96.0, places=2)
+            else:
+                self.assertEqual(rc, 2, name)
+                self.assertFalse(d["ok"] or d["authorized_for_dossier"], name)
+                self.assertIn("IMPOSSIBLE_DIRECTIONAL_RATE", d["diagnostics"]["codes"], name)
+                self.assertAlmostEqual(d["roofline"]["peak_busbw_gbs"], 32.0, places=2)
+                self.assertAlmostEqual(d["roofline"]["line_rate_efficiency_pct"], 128.0, places=2)
+
+        rc_self, out_self, _ = _run_cli([
+            "comm-bench", "--compare-parent", str(rep_files["control"]), "--compare-candidate", str(rep_files["control"])
+        ])
+        self.assertEqual(rc_self, 0)
+        self.assertTrue(json.loads(out_self)["comparable"])
+        self.assertAlmostEqual(json.loads(out_self)["peak_busbw_ratio"], 1.0, places=6)
+
+        for bad_name in ("solo", "both", "time"):
+            rc_c, out_c, _ = _run_cli([
+                "comm-bench", "--compare-parent", str(rep_files["control"]),
+                "--compare-candidate", str(rep_files[bad_name]),
+            ])
+            self.assertEqual(rc_c, 2, bad_name)
+            self.assertFalse(json.loads(out_c)["comparable"], bad_name)
+
     def test_cli_analyze_comm_verified_unverified_and_nic_counters(self) -> None:
         r0 = self.root / "rank0.csv"
         r1 = self.root / "rank1.csv"

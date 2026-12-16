@@ -1593,6 +1593,156 @@ DOCA Perftest (doca_perftest) - RDMA Write BW
         self.assertEqual(cmp_null["exit_code"], 2)
         self.assertEqual(cmp_null["code"], "INVALID_BENCHMARK_MEASUREMENT")
 
+    def test_40_fix_a_conflicting_json_units_and_recomputed_time_rate(self) -> None:
+        fab = self._healthy_fabric_200g()  # 25.0 GB/s line rate
+
+        # Matching multi-unit control passes (24 GB/s == 192 Gb/s -> 96%)
+        ctrl_payload = json.dumps([{"bytes": 16777216, "bw_avg_gbs": 24, "bw_avg_gbps": 192}])
+        ctrl = run_comm_bench(tool="doca-perftest", fabric_info=fab, doca_log_text=ctrl_payload)
+        self.assertTrue(ctrl["ok"])
+        self.assertEqual(ctrl["exit_code"], 0)
+        self.assertTrue(ctrl["authorized_for_dossier"])
+        self.assertAlmostEqual(ctrl["roofline"]["peak_busbw_gbs"], 24.0, places=4)
+        self.assertAlmostEqual(ctrl["roofline"]["line_rate_efficiency_pct"], 96.0, places=2)
+        cmp_self = compare_comm_benches(ctrl, ctrl)
+        self.assertTrue(cmp_self["comparable"])
+        self.assertEqual(cmp_self["exit_code"], 0)
+        self.assertAlmostEqual(cmp_self["peak_busbw_ratio"], 1.0, places=6)
+
+        # Every conflicting multi-unit or conflicting time_us row fails closed at 32.0 GB/s (128%)
+        impossible_rows = [
+            [{"bytes": 16777216, "bw_avg_gbps": 256}],
+            [{"bytes": 16777216, "bw_avg_gbs": 24, "bw_avg_gbps": 256}],
+            [{"bytes": 16777216, "bw_avg_gbps": 256, "bw_avg_gbs": 24}],
+            [{"bytes": 16777216, "bw_avg_gbs": 24, "bw_avg_mbs": 32000}],
+            [{"bytes": 16777216, "bw_gbs": 24, "bw_gbps": 256}],
+            [{"bytes": 16777216, "bw_peak_gbs": 24, "bw_peak_gbps": 256}],
+            [{"bytes": 16777216, "bw_avg_gbs": 24, "time_us": 524.288}],
+        ]
+        for row_list in impossible_rows:
+            raw_json = json.dumps(row_list)
+            for kw in (
+                dict(tool="doca-perftest", doca_log_text=raw_json),
+                dict(tool="ib-write-bw", perftest_log_text=raw_json),
+                dict(tool="doca-perftest", run_fn=lambda _a, txt=raw_json: (0, txt, "")),
+            ):
+                res = run_comm_bench(fabric_info=fab, **kw)
+                self.assertFalse(res["ok"], row_list)
+                self.assertEqual(res["exit_code"], 2, row_list)
+                self.assertFalse(res["authorized_for_dossier"], row_list)
+                self.assertIn("IMPOSSIBLE_DIRECTIONAL_RATE", res["diagnostics"]["codes"])
+                self.assertAlmostEqual(res["roofline"]["peak_busbw_gbs"], 32.0, places=2)
+                self.assertAlmostEqual(res["roofline"]["line_rate_efficiency_pct"], 128.0, places=2)
+                cmp_res = compare_comm_benches(ctrl, res)
+                self.assertFalse(cmp_res["comparable"])
+                self.assertEqual(cmp_res["exit_code"], 2)
+
+    def test_41_fix_c_connectx7_four_port_down_siblings_and_explicit_hca_filter(self) -> None:
+        # Synthetic 4-port ConnectX-7: 2 ACTIVE 200Gb/s ports + 2 cableless DOWN ports reporting 40 Gb/s placeholder
+        def _four_port_sysfs(*, active_mtu: str = "4096") -> dict[str, str]:
+            files: dict[str, str] = {"/proc/modules": "mlx5_ib 500000 0 - Live 0x0\n"}
+            for hca, ndev, state, rate, mtu, ip_last in (
+                ("rocep1s0f0", "enp1s0f0np0", "4: ACTIVE", "200 Gb/sec (4X HDR)", active_mtu, "10"),
+                ("rocep1s0f1", "enp1s0f1np1", "1: DOWN", "40 Gb/sec (4X QDR)", "4096", None),
+                ("roceP2p1s0f0", "enP2p1s0f0np0", "4: ACTIVE", "200 Gb/sec (4X HDR)", active_mtu, "11"),
+                ("roceP2p1s0f1", "enP2p1s0f1np1", "1: DOWN", "40 Gb/sec (4X QDR)", "4096", None),
+            ):
+                base = f"/sys/class/infiniband/{hca}/ports/1"
+                files[f"{base}/state"] = f"{state}\n"
+                files[f"{base}/rate"] = f"{rate}\n"
+                files[f"{base}/link_layer"] = "Ethernet\n"
+                files[f"{base}/active_mtu"] = f"{mtu}\n"
+                files[f"{base}/max_mtu"] = "4096\n"
+                files[f"{base}/gids/3"] = (
+                    f"0000:0000:0000:0000:0000:ffff:c000:020{ip_last[-1]}\n"
+                    if ip_last else "0000:0000:0000:0000:0000:0000:0000:0000\n"
+                )
+                files[f"{base}/gid_attrs/types/3"] = "RoCE v2\n"
+                files[f"{base}/gid_attrs/ndevs/3"] = f"{ndev}\n"
+                files[f"/sys/class/net/{ndev}/mtu"] = "4200\n" if active_mtu == "4096" else "1500\n"
+            return files
+
+        ibv_4p = "\n".join(
+            f"hca_id:\t{hca}\n\tport:\t1\n\t\tstate:\t\t\t{'PORT_ACTIVE (4)' if active else 'PORT_DOWN (1)'}\n"
+            f"\t\tmax_mtu:\t\t4096 (5)\n\t\tactive_mtu:\t\t{'4096 (5)' if active else '4096 (5)'}\n"
+            f"\t\tlink_layer:\t\tEthernet\n"
+            for hca, active in (
+                ("rocep1s0f0", True),
+                ("rocep1s0f1", False),
+                ("roceP2p1s0f0", True),
+                ("roceP2p1s0f1", False),
+            )
+        )
+        rdma_4p = json.dumps([
+            {"ifname": "rocep1s0f0", "port": 1, "state": "ACTIVE", "netdev": "enp1s0f0np0"},
+            {"ifname": "rocep1s0f1", "port": 1, "state": "DOWN", "netdev": "enp1s0f1np1"},
+            {"ifname": "roceP2p1s0f0", "port": 1, "state": "ACTIVE", "netdev": "enP2p1s0f0np0"},
+            {"ifname": "roceP2p1s0f1", "port": 1, "state": "DOWN", "netdev": "enP2p1s0f1np1"},
+        ])
+        ethtool_down = "Settings for enp1s0f1np1:\n\tSupported link modes: 200000baseCR4/Full\n\tSpeed: Unknown!\n\tLink detected: no\n"
+        run_fn = _make_run_fn({
+            ("ibv_devinfo", "-v"): (0, ibv_4p, ""),
+            ("rdma", "link", "show", "-j"): (0, rdma_4p, ""),
+            ("ip", "-j", "addr"): (0, HEALTHY_IP_ADDR_JSON, ""),
+            ("ethtool", "enp1s0f0np0"): (0, HEALTHY_ETHTOOL_200G, ""),
+            ("ethtool", "enP2p1s0f0np0"): (0, HEALTHY_ETHTOOL_200G, ""),
+            ("ethtool", "enp1s0f1np1"): (0, ethtool_down, ""),
+            ("ethtool", "enP2p1s0f1np1"): (0, ethtool_down, ""),
+        })
+
+        # 1. Healthy active ports + 2 cableless DOWN ports -> HEALTHY, unused_down_hcas populated, no LINK_DOWN_SPEED
+        r_fn, l_fn = _make_sysfs_hooks(_four_port_sysfs(active_mtu="4096"))
+        rep = probe_fabric(
+            chip="gb10",
+            run_fn=run_fn, read_file_fn=r_fn, list_dir_fn=l_fn,
+            env={}, find_library_fn=lambda _: None, host_isa="aarch64",
+        )
+        self.assertTrue(rep["ok"], rep)
+        self.assertEqual(rep["fabric_health"], "HEALTHY")
+        self.assertEqual(rep["exit_code"], 0)
+        self.assertEqual(set(rep["unused_down_hcas"]), {"rocep1s0f1", "roceP2p1s0f1"})
+        by_name = {h["name"]: h for h in rep["hcas"]}
+        for down_name in ("rocep1s0f1", "roceP2p1s0f1"):
+            self.assertIsNone(by_name[down_name]["active_speed_gbps"])
+            self.assertIsNone(by_name[down_name]["theoretical_line_rate_gbs"])
+            self.assertFalse(any("LINK_DOWN_SPEED" in r for r in by_name[down_name]["degraded_reasons"]))
+
+        # 2. Real active-port MTU issue (1024 < 4096) STILL marks DEGRADED
+        r_mtu, l_mtu = _make_sysfs_hooks(_four_port_sysfs(active_mtu="1024"))
+        ibv_mtu = ibv_4p.replace("active_mtu:\t\t4096 (5)", "active_mtu:\t\t1024 (3)")
+        run_fn_mtu = _make_run_fn({
+            ("ibv_devinfo", "-v"): (0, ibv_mtu, ""),
+            ("rdma", "link", "show", "-j"): (0, rdma_4p, ""),
+            ("ip", "-j", "addr"): (0, HEALTHY_IP_ADDR_JSON, ""),
+            ("ethtool", "enp1s0f0np0"): (0, HEALTHY_ETHTOOL_200G, ""),
+            ("ethtool", "enP2p1s0f0np0"): (0, HEALTHY_ETHTOOL_200G, ""),
+            ("ethtool", "enp1s0f1np1"): (0, ethtool_down, ""),
+            ("ethtool", "enP2p1s0f1np1"): (0, ethtool_down, ""),
+        })
+        rep_mtu = probe_fabric(
+            chip="gb10",
+            run_fn=run_fn_mtu, read_file_fn=r_mtu, list_dir_fn=l_mtu,
+            env={}, find_library_fn=lambda _: None, host_isa="aarch64",
+        )
+        self.assertFalse(rep_mtu["ok"])
+        self.assertEqual(rep_mtu["fabric_health"], "DEGRADED")
+        self.assertEqual(rep_mtu["exit_code"], 2)
+        self.assertTrue(
+            any("ACTIVE_MTU_SUBOPTIMAL" in r for r in next(h for h in rep_mtu["hcas"] if h["name"] == "rocep1s0f0")["degraded_reasons"])
+        )
+
+        # 3. Explicit --hca targeting a DOWN port STILL fails closed as DEGRADED
+        rep_pin_down = probe_fabric(
+            chip="gb10",
+            hca_filter="rocep1s0f1",
+            run_fn=run_fn, read_file_fn=r_fn, list_dir_fn=l_fn,
+            env={}, find_library_fn=lambda _: None, host_isa="aarch64",
+        )
+        self.assertFalse(rep_pin_down["ok"])
+        self.assertEqual(rep_pin_down["fabric_health"], "DEGRADED")
+        self.assertEqual(rep_pin_down["exit_code"], 2)
+        self.assertEqual(rep_pin_down["unused_down_hcas"], [])
+
 
 if __name__ == "__main__":
     unittest.main()

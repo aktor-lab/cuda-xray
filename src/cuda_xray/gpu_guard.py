@@ -16,6 +16,8 @@ import json
 import math
 import os
 from pathlib import Path
+import platform
+import re
 import shutil
 import subprocess
 import sys
@@ -27,11 +29,47 @@ try:
 except ImportError:
     fcntl = None  # type: ignore[assignment]
 
+from .chip_profiles import resolve_chip_profile
 from .telemetry_collector import ensure_pci_bus_id_env
 
 GPU_GUARD_SCHEMA = "cuda-xray-gpu-guard/1"
 LOCK_ENV = "CUDA_XRAY_GPU_LOCK"
 DEFAULT_LOCK_PATH = "~/.cuda-xray/gpu.lock"
+
+_UNIFIED_GPU_NAME_RE = re.compile(r"\b(?:gb10|grace|jetson|tegra)\b", re.IGNORECASE)
+_EXPLICIT_NA_VRAM_TOKENS = frozenset({"[n/a]", "n/a", "[not supported]", "not supported"})
+
+
+def _normalize_host_isa(raw: str | None) -> str:
+    s = str(raw or "").strip().lower()
+    if s in ("x86_64", "amd64", "x64"):
+        return "x86_64"
+    if s in ("aarch64", "arm64"):
+        return "aarch64"
+    return s
+
+
+def _is_unified_memory_gpu_name(name: str | None) -> bool:
+    if not isinstance(name, str) or not name.strip():
+        return False
+    if _UNIFIED_GPU_NAME_RE.search(name):
+        return True
+    try:
+        prof = resolve_chip_profile(name)
+        return bool(prof.unified_memory)
+    except ValueError:
+        return False
+
+
+def _is_explicit_na_vram(raw: str) -> bool:
+    return raw.strip().lower() in _EXPLICIT_NA_VRAM_TOKENS
+
+
+def _parse_util_pct(raw: str) -> float | None:
+    s = raw.strip()
+    if s.endswith("%"):
+        s = s[:-1].strip()
+    return _parse_float(s)
 
 
 def resolve_gpu_lock_path(lock_path: Path | str | None = None, *, device_key: str | None = None) -> Path:
@@ -379,6 +417,7 @@ def check_gpu_status(
     reservation_timeout_s: float = 10.0,
     strict_inventory: bool = False,
     mem_info_reader: Callable[[], dict[str, int]] | None = None,
+    host_isa: str | None = None,
 ) -> dict[str, Any]:
     """Query active GPU compute processes, utilization/VRAM, and lockfile state.
 
@@ -442,13 +481,14 @@ def check_gpu_status(
     except (OSError, subprocess.SubprocessError) as exc:
         probe_errors.append(f"nvidia-smi compute-apps unavailable: {exc}")
 
-    # 2. Query GPU utilization & VRAM
+    # 2. Query GPU name, utilization & VRAM (supports both 6-column live output and legacy 5-column mocks)
     gpu_cmd = [
         smi,
-        "--query-gpu=index,uuid,utilization.gpu,memory.used,memory.total",
+        "--query-gpu=index,name,uuid,utilization.gpu,memory.used,memory.total",
         "--format=csv,noheader,nounits",
         *target_selector,
     ]
+    gpu_raw_vram: list[tuple[str, str, bool]] = []
     try:
         p_gpu = exec_fn(gpu_cmd, env=env, timeout=10.0)
         if int(getattr(p_gpu, "returncode", 1)) != 0:
@@ -460,31 +500,54 @@ def check_gpu_status(
                 if not raw:
                     continue
                 parts = [p.strip() for p in raw.split(",")]
-                if strict_inventory and len(parts) != 5:
-                    incomplete = True
-                    continue
-                if len(parts) < 5:
+                if len(parts) == 6:
+                    idx_raw, name_raw, uuid_raw, util_raw, mem_used_raw, mem_total_raw = parts
+                    has_name_col = bool(name_raw)
+                elif len(parts) == 5:
+                    idx_raw, uuid_raw, util_raw, mem_used_raw, mem_total_raw = parts
+                    name_raw = None
+                    has_name_col = False
+                else:
+                    if strict_inventory:
+                        incomplete = True
                     continue
                 try:
-                    idx_val = int(parts[0])
+                    idx_val = int(idx_raw)
                 except ValueError:
                     idx_val = -1
-                gpus.append({
+                is_unified = _is_unified_memory_gpu_name(name_raw) if has_name_col else False
+                gpu_entry: dict[str, Any] = {
                     "index": idx_val,
-                    "uuid": parts[1],
-                    "utilization_gpu_pct": _parse_float(parts[2]),
-                    "memory_used_mib": _parse_float(parts[3]),
-                    "memory_total_mib": _parse_float(parts[4]),
-                })
+                    "uuid": uuid_raw,
+                    "utilization_gpu_pct": _parse_util_pct(util_raw),
+                    "memory_used_mib": _parse_float(mem_used_raw),
+                    "memory_total_mib": _parse_float(mem_total_raw),
+                    "memory_model": "unified" if is_unified else "discrete",
+                }
+                if name_raw is not None:
+                    gpu_entry["name"] = name_raw
+                gpus.append(gpu_entry)
+                gpu_raw_vram.append((mem_used_raw, mem_total_raw, has_name_col))
     except (OSError, subprocess.SubprocessError) as exc:
         probe_errors.append(f"nvidia-smi gpu query unavailable: {exc}")
 
     if strict_inventory:
-        for gpu in gpus:
+        for gpu, (used_raw, total_raw, has_name_col) in zip(gpus, gpu_raw_vram):
             used, total = gpu["memory_used_mib"], gpu["memory_total_mib"]
             util = gpu["utilization_gpu_pct"]
+            unified_na_ok = (
+                has_name_col
+                and gpu.get("memory_model") == "unified"
+                and used is None
+                and total is None
+                and _is_explicit_na_vram(used_raw)
+                and _is_explicit_na_vram(total_raw)
+            )
+            vram_valid = unified_na_ok or (
+                used is not None and total is not None and total > 0 and 0 <= used <= total
+            )
             if (gpu["index"] < 0 or not gpu["uuid"] or util is None or not 0 <= util <= 100
-                    or used is None or total is None or total <= 0 or not 0 <= used <= total
+                    or not vram_valid
                     or (device_uuid and gpu["uuid"] != device_uuid)
                     or (not device_uuid and device_index is not None and gpu["index"] != device_index)):
                 incomplete = True
@@ -548,10 +611,12 @@ def check_gpu_status(
         except (OSError, ValueError):
             extra.update(_memory_pressure({}))
 
+    resolved_host_isa = _normalize_host_isa(host_isa if host_isa is not None else platform.machine())
     safe_to_benchmark = not reasons
     return {
         "schema": GPU_GUARD_SCHEMA,
         "ok": len(probe_errors) == 0,
+        "host_isa": resolved_host_isa,
         "busy": busy,
         "processes": processes,
         "gpus": gpus,
