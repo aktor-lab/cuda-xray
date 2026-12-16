@@ -1276,9 +1276,10 @@ def probe_fabric(
         else:
             transport = i_rec.get("ibv_transport")
 
-        # On non-ACTIVE (e.g., cableless DOWN) ports, Linux sysfs `/ports/1/rate` reports a
-        # kernel placeholder (e.g. 40 Gb/sec 4X QDR); do not treat it as an active link speed.
-        if state is not None and state != "ACTIVE":
+        # On non-ACTIVE (e.g., cableless DOWN or missing state) ports, Linux sysfs
+        # `/ports/1/rate` can report a kernel placeholder (e.g. 40 Gb/sec 4X QDR);
+        # do not treat it as an active link speed unless the port is confirmed ACTIVE.
+        if state != "ACTIVE":
             active_speed_gbps = None
 
         theoretical_line_rate_gbs = (
@@ -2719,19 +2720,45 @@ def _resolve_fabric_line_rate(
 
     hcas = fabric_info.get("hcas")
     if not isinstance(hcas, list) or not hcas:
+        if hca is not None:
+            return None, True
         return None, fabric_degraded
 
-    chosen: Mapping[str, Any] | None = None
     if hca is not None:
+        hca_target = str(hca).strip()
+        unused_down = fabric_info.get("unused_down_hcas")
+        if isinstance(unused_down, list) and hca_target in unused_down:
+            fabric_degraded = True
+
+        chosen: Mapping[str, Any] | None = None
         for item in hcas:
-            if isinstance(item, Mapping) and hca in (item.get("name"), item.get("netdev")):
+            if isinstance(item, Mapping) and hca_target in (item.get("name"), item.get("netdev")):
                 chosen = item
                 break
-    if chosen is None:
-        for item in hcas:
-            if isinstance(item, Mapping) and item.get("state") == "ACTIVE":
-                chosen = item
-                break
+
+        if chosen is None:
+            return None, True
+
+        chosen_state = chosen.get("state")
+        chosen_degraded_reasons = chosen.get("degraded_reasons")
+        if chosen_state != "ACTIVE" or (
+            isinstance(chosen_degraded_reasons, list) and len(chosen_degraded_reasons) > 0
+        ):
+            fabric_degraded = True
+
+        lr = chosen.get("theoretical_line_rate_gbs")
+        if _is_real_number(lr) and float(lr) > 0.0:
+            return float(lr), fabric_degraded
+        sp = chosen.get("active_speed_gbps")
+        if _is_real_number(sp) and float(sp) > 0.0:
+            return round(float(sp) / 8.0, 6), fabric_degraded
+        return None, True
+
+    chosen = None
+    for item in hcas:
+        if isinstance(item, Mapping) and item.get("state") == "ACTIVE":
+            chosen = item
+            break
     if chosen is None and isinstance(hcas[0], Mapping):
         chosen = hcas[0]
 

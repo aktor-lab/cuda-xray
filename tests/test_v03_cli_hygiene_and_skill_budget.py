@@ -91,6 +91,11 @@ def _sample_fabric_json(rate_gbs: float = 25.0) -> dict:
         "hcas": [
             {
                 "name": "mlx5_0",
+                "netdev": "eth0",
+                "state": "ACTIVE",
+                "active_speed_gbps": rate_gbs * 8.0,
+                "theoretical_line_rate_gbs": rate_gbs,
+                "degraded_reasons": [],
                 "ports": [
                     {
                         "port": 1,

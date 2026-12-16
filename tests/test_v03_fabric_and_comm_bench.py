@@ -1743,6 +1743,75 @@ DOCA Perftest (doca_perftest) - RDMA Write BW
         self.assertEqual(rep_pin_down["exit_code"], 2)
         self.assertEqual(rep_pin_down["unused_down_hcas"], [])
 
+    def test_comm_bench_explicit_down_or_unknown_hca_fails_closed(self):
+        files = _healthy_200g_sysfs(hca="roceA", netdev="ethA")
+        files.update(_healthy_200g_sysfs(hca="roceB", netdev="ethB", state="1: DOWN", rate="40 Gb/sec (4X QDR)"))
+        r_fn, l_fn = _make_sysfs_hooks(files)
+        log24 = '[{"bytes": 16777216, "bw_avg_gbs": 24}]'
+        log32 = '[{"bytes": 16777216, "bw_avg_gbs": 32}]'
+
+        fab_unfiltered = probe_fabric(
+            chip="gb10", hca_filter=None, run_fn=_make_run_fn({}),
+            read_file_fn=r_fn, list_dir_fn=l_fn, env={},
+            find_library_fn=lambda _: None, host_isa="aarch64",
+        )
+        self.assertEqual(fab_unfiltered["fabric_health"], "HEALTHY")
+        self.assertEqual(fab_unfiltered["unused_down_hcas"], ["roceB"])
+
+        fab_pinned_down = probe_fabric(
+            chip="gb10", hca_filter="roceB", run_fn=_make_run_fn({}),
+            read_file_fn=r_fn, list_dir_fn=l_fn, env={},
+            find_library_fn=lambda _: None, host_isa="aarch64",
+        )
+        self.assertEqual(fab_pinned_down["fabric_health"], "DEGRADED")
+
+        # Control: active sibling passes at 24 GB/s and fails rate cap at 32 GB/s
+        ok_active = run_comm_bench(
+            tool="doca-perftest", doca_log_text=log24, fabric_info=fab_unfiltered, hca="roceA",
+        )
+        self.assertEqual(ok_active["exit_code"], 0, ok_active)
+        self.assertTrue(ok_active["ok"])
+        self.assertTrue(ok_active["authorized_for_dossier"])
+        bad_active_rate = run_comm_bench(
+            tool="doca-perftest", doca_log_text=log32, fabric_info=fab_unfiltered, hca="ethA",
+        )
+        self.assertEqual(bad_active_rate["exit_code"], 2)
+        self.assertIn("IMPOSSIBLE_DIRECTIONAL_RATE", bad_active_rate["diagnostics"]["codes"])
+
+        # Explicit DOWN HCA name, DOWN netdev, or unknown HCA MUST fail closed
+        for fab in (fab_unfiltered, fab_pinned_down):
+            for target_hca in ("roceB", "ethB", "roceZ"):
+                for log_txt in (log24, log32):
+                    res = run_comm_bench(
+                        tool="doca-perftest", doca_log_text=log_txt, fabric_info=fab, hca=target_hca,
+                    )
+                    self.assertEqual(res["exit_code"], 2, (fab["fabric_health"], target_hca, res))
+                    self.assertFalse(res["ok"])
+                    self.assertFalse(res["authorized_for_dossier"])
+                    self.assertIn("ROCE_FABRIC_DEGRADED", res["diagnostics"]["codes"])
+                    cmp = compare_comm_benches(ok_active, res)
+                    self.assertEqual(cmp["exit_code"], 2)
+                    self.assertFalse(cmp["comparable"])
+
+    def test_missing_port_state_clears_placeholder_rate(self):
+        files = _healthy_200g_sysfs(hca="roceU", netdev="ethU", rate="40 Gb/sec (4X QDR)")
+        files.pop("/sys/class/infiniband/roceU/ports/1/state")
+        r_fn, l_fn = _make_sysfs_hooks(files)
+        rep = probe_fabric(
+            chip="gb10", run_fn=_make_run_fn({}),
+            read_file_fn=r_fn, list_dir_fn=l_fn, env={},
+            find_library_fn=lambda _: None, host_isa="aarch64",
+        )
+        self.assertFalse(rep["ok"])
+        self.assertEqual(rep["fabric_health"], "DEGRADED")
+        self.assertEqual(rep["exit_code"], 2)
+        hca = rep["hcas"][0]
+        self.assertIsNone(hca["state"])
+        self.assertIsNone(hca["active_speed_gbps"])
+        self.assertIsNone(hca["theoretical_line_rate_gbs"])
+        self.assertIn("LINK_STATE_UNKNOWN", hca["degraded_reasons"])
+        self.assertFalse(any("LINK_DOWN_SPEED" in r for r in hca["degraded_reasons"]))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -353,6 +353,37 @@ class GuardTests(unittest.TestCase):
             self.assertFalse(st_bad["safe_to_benchmark"], bad_row)
             self.assertIn("STRICT_INVENTORY_INCOMPLETE", st_bad["reasons"])
 
+    def test_strict_inventory_rejects_unavailable_uuid_and_name_on_gb10(self):
+        valid_uuid = "GPU-00000000-0000-0000-0000-000000000001"
+        ok_status = self.probe(
+            rows=f"0, NVIDIA GB10, {valid_uuid}, 0, [N/A], [N/A]",
+            strict_inventory=True,
+            host_isa="aarch64",
+        )
+        self.assertTrue(ok_status["ok"])
+        self.assertTrue(ok_status["safe_to_benchmark"])
+        self.assertEqual(ok_status["reasons"], [])
+
+        for bad_uuid in ("", "[N/A]", "N/A", "[Not Supported]", "Not Supported", "unknown", "none", "-"):
+            st = self.probe(
+                rows=f"0, NVIDIA GB10, {bad_uuid}, 0, [N/A], [N/A]",
+                strict_inventory=True,
+                host_isa="aarch64",
+            )
+            self.assertFalse(st["ok"], f"uuid={bad_uuid!r}")
+            self.assertFalse(st["safe_to_benchmark"], f"uuid={bad_uuid!r}")
+            self.assertEqual(st["reasons"], ["STRICT_INVENTORY_INCOMPLETE"], f"uuid={bad_uuid!r}")
+
+        for bad_name in ("", "[N/A]", "N/A", "[Not Supported]", "unknown"):
+            st = self.probe(
+                rows=f"0, {bad_name}, {valid_uuid}, 0, 100, 1024",
+                strict_inventory=True,
+                host_isa="x86_64",
+            )
+            self.assertFalse(st["ok"], f"name={bad_name!r}")
+            self.assertFalse(st["safe_to_benchmark"], f"name={bad_name!r}")
+            self.assertEqual(st["reasons"], ["STRICT_INVENTORY_INCOMPLETE"], f"name={bad_name!r}")
+
 
 class WorkerTests(unittest.TestCase):
     def setUp(self):

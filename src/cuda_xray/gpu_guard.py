@@ -38,6 +38,25 @@ DEFAULT_LOCK_PATH = "~/.cuda-xray/gpu.lock"
 
 _UNIFIED_GPU_NAME_RE = re.compile(r"\b(?:gb10|grace|jetson|tegra)\b", re.IGNORECASE)
 _EXPLICIT_NA_VRAM_TOKENS = frozenset({"[n/a]", "n/a", "[not supported]", "not supported"})
+_UNAVAILABLE_IDENTITY_TOKENS = frozenset({
+    "",
+    "[n/a]",
+    "n/a",
+    "[not supported]",
+    "not supported",
+    "unknown",
+    "[unknown]",
+    "none",
+    "null",
+    "-",
+    "--",
+})
+
+
+def _is_valid_identity_token(raw: str | None) -> bool:
+    if not isinstance(raw, str):
+        return False
+    return raw.strip().lower() not in _UNAVAILABLE_IDENTITY_TOKENS
 
 
 def _normalize_host_isa(raw: str | None) -> str:
@@ -502,11 +521,11 @@ def check_gpu_status(
                 parts = [p.strip() for p in raw.split(",")]
                 if len(parts) == 6:
                     idx_raw, name_raw, uuid_raw, util_raw, mem_used_raw, mem_total_raw = parts
-                    has_name_col = bool(name_raw)
+                    is_six_col = True
                 elif len(parts) == 5:
                     idx_raw, uuid_raw, util_raw, mem_used_raw, mem_total_raw = parts
                     name_raw = None
-                    has_name_col = False
+                    is_six_col = False
                 else:
                     if strict_inventory:
                         incomplete = True
@@ -515,7 +534,11 @@ def check_gpu_status(
                     idx_val = int(idx_raw)
                 except ValueError:
                     idx_val = -1
-                is_unified = _is_unified_memory_gpu_name(name_raw) if has_name_col else False
+                is_unified = (
+                    _is_unified_memory_gpu_name(name_raw)
+                    if (is_six_col and _is_valid_identity_token(name_raw))
+                    else False
+                )
                 gpu_entry: dict[str, Any] = {
                     "index": idx_val,
                     "uuid": uuid_raw,
@@ -527,16 +550,19 @@ def check_gpu_status(
                 if name_raw is not None:
                     gpu_entry["name"] = name_raw
                 gpus.append(gpu_entry)
-                gpu_raw_vram.append((mem_used_raw, mem_total_raw, has_name_col))
+                gpu_raw_vram.append((mem_used_raw, mem_total_raw, is_six_col))
     except (OSError, subprocess.SubprocessError) as exc:
         probe_errors.append(f"nvidia-smi gpu query unavailable: {exc}")
 
     if strict_inventory:
-        for gpu, (used_raw, total_raw, has_name_col) in zip(gpus, gpu_raw_vram):
+        for gpu, (used_raw, total_raw, is_six_col) in zip(gpus, gpu_raw_vram):
             used, total = gpu["memory_used_mib"], gpu["memory_total_mib"]
             util = gpu["utilization_gpu_pct"]
+            uuid_ok = _is_valid_identity_token(gpu.get("uuid"))
+            name_ok = (not is_six_col) or _is_valid_identity_token(gpu.get("name"))
             unified_na_ok = (
-                has_name_col
+                is_six_col
+                and name_ok
                 and gpu.get("memory_model") == "unified"
                 and used is None
                 and total is None
@@ -546,7 +572,7 @@ def check_gpu_status(
             vram_valid = unified_na_ok or (
                 used is not None and total is not None and total > 0 and 0 <= used <= total
             )
-            if (gpu["index"] < 0 or not gpu["uuid"] or util is None or not 0 <= util <= 100
+            if (gpu["index"] < 0 or not uuid_ok or not name_ok or util is None or not 0 <= util <= 100
                     or not vram_valid
                     or (device_uuid and gpu["uuid"] != device_uuid)
                     or (not device_uuid and device_index is not None and gpu["index"] != device_index)):
