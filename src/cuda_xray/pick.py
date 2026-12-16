@@ -22,6 +22,7 @@ import json
 import math
 import os
 from pathlib import Path
+import platform
 import secrets
 import shlex
 import statistics
@@ -34,6 +35,7 @@ try:
 except ImportError:
     fcntl = None  # type: ignore[assignment]
 
+from .arch_check import binding_errors, memory_pressure_error, normalize_host_isa
 from .chip_profiles import ChipProfile, base_arch, normalize_arch, required_l2_flush_mib, resolve_chip_profile
 from .diff_tester import (
     TENSOR_HASH_KEYS,
@@ -237,6 +239,13 @@ def _validate_cache_entry(entry: Any) -> bool:
     return True
 
 
+def _matches_arch(expected: str | None, actual: str) -> bool:
+    try:
+        return expected is None or normalize_arch(expected) == actual
+    except ValueError:
+        return False
+
+
 def read_pick(
     *,
     spec_id: str,
@@ -245,6 +254,10 @@ def read_pick(
     expected_winner_sha256: str,
     manifest_sha256: str | None = None,
     spec: dict[str, Any] | None = None,
+    expected_host_isa: str | None = None,
+    expected_chip: str | None = None,
+    expected_arch: str | None = None,
+    expected_device_uuid: str | None = None,
     expected_device_name: str | None = None,
     expected_toolchain: dict[str, Any] | None = None,
     cache_path: Path | str | None = None,
@@ -297,6 +310,20 @@ def read_pick(
     if not _validate_cache_entry(entry):
         return None
 
+    if not _matches_arch(expected_arch, norm_sm):
+        return None
+    if expected_device_uuid is not None and entry.get("observed_device_uuid") != expected_device_uuid:
+        return None
+    # Legacy v3 entries can have a declared device.chip but no observations.
+    # Explicit expectations always require the new top-level bindings.
+    if binding_errors(entry.get("host_isa"), entry.get("chip"), norm_sm,
+                      expected_host_isa=expected_host_isa, expected_chip=expected_chip):
+        return None
+    if "host_isa" in entry or "chip" in entry:
+        for dev in (entry["device"], spec_manifest["device"] if spec is not None else {}):
+            if binding_errors(entry.get("host_isa"), entry.get("chip"), norm_sm,
+                              expected_host_isa=dev.get("host_isa"), expected_chip=dev.get("chip")):
+                return None
     if entry.get("spec_id") != spec_id:
         return None
     if normalize_arch(str(entry.get("sm_arch"))) != norm_sm:
@@ -1083,6 +1110,11 @@ def run_pick(
     spec: dict[str, Any],
     *,
     diff_receipt: dict[str, Any] | Path | str | None,
+    expected_host_isa: str | None = None,
+    expected_chip: str | None = None,
+    expected_arch: str | None = None,
+    expected_device_uuid: str | None = None,
+    mem_pressure_check: Callable[[], dict[str, Any] | bool] | None = None,
     rounds: int = 3,
     warmup: int = 2,
     l2_flush_mib: int | None = None,
@@ -1106,6 +1138,9 @@ def run_pick(
     telemetry_fn: TelemetryFn | None = None,
 ) -> dict[str, Any]:
     """Verify diff receipt, run warm palindromic ABBA with cold-L2 & drift guard, and persist per-SM winner.
+
+    Optional mem_pressure_check runs before warmup and after each slot. Return
+    True for a quiet interval or a dict of swap/reclaim deltas and MiB headroom.
 
     Multi-candidate tie policy:
       - `NO_WINNER` protects against ties or inconclusive margins *against baseline* (never defaults to
@@ -1133,6 +1168,7 @@ def run_pick(
     prov_variant_labels: list[str] | None = None
     prov_variant_hashes: dict[str, str] | None = None
     prov_obs_dev: tuple[str, int, str] | None = None
+    bindings: dict[str, Any] = {}
     prov_run_nonce: str | None = None
     owned_collector: TelemetryCollector | None = None
 
@@ -1148,6 +1184,7 @@ def run_pick(
         _stop_owned_collector()
         c_after_exists, c_after_sha = _snapshot_file_sha256(eff_cache_path)
         out = dict(payload)
+        out.update(bindings)
         if prov_manifest_sha256 is not None:
             out.setdefault("manifest_sha256", prov_manifest_sha256)
         if prov_workload_digest is not None:
@@ -1228,8 +1265,13 @@ def run_pick(
         if receipt_obj.get("shapes_digest"):
             prov_shapes_digest = str(receipt_obj["shapes_digest"])
 
-    diff_ok, diff_errors = verify_diff_receipt(receipt_obj, spec=spec, device=device, require_pick_eligible=True)
-    if not diff_ok:
+    diff_ok, diff_errors = verify_diff_receipt(receipt_obj, spec=spec, device=device,
+        expected_host_isa=expected_host_isa, expected_chip=expected_chip)
+    if not _matches_arch(expected_arch, norm_sm):
+        diff_errors.append("CROSS_ARCH_RECEIPT_REJECTED: architecture mismatch")
+    if diff_ok and expected_device_uuid is not None and receipt_obj.get("observed_device_uuid") != expected_device_uuid:
+        diff_errors.append("CROSS_ARCH_RECEIPT_REJECTED: device_uuid mismatch")
+    if not diff_ok or diff_errors:
         return _finalize({
             "schema": PICK_SCHEMA,
             "ok": False,
@@ -1239,6 +1281,8 @@ def run_pick(
             "errors": diff_errors,
         })
 
+    if receipt_obj.get("observed_chip") is not None:
+        bindings["chip"] = receipt_obj["observed_chip"]
     manifest = build_canonical_spec_manifest(spec, device=device)
     manifest_sha256 = _canonical_digest(manifest)
     workload_digest = manifest["workload_digest"]
@@ -1516,6 +1560,33 @@ def run_pick(
             if sha_err is None and resolved_sha is not None:
                 slot_res["binary_sha256"] = resolved_sha
 
+    def _pressure_errors() -> list[str]:
+        if mem_pressure_check is None:
+            return []
+        try:
+            error = memory_pressure_error(mem_pressure_check(), eff_flush_mib)
+        except Exception as exc:
+            error = f"Memory pressure check failed: {exc}"
+        return [error] if error else []
+
+    def _binding_errors(res: dict[str, Any]) -> list[str]:
+        host = normalize_host_isa(res.get("host_isa", platform.machine()))
+        chip = res.get("chip", bindings.get("chip"))
+        errors = binding_errors(host, chip, norm_sm, expected_host_isa=bindings.get(
+            "host_isa", receipt_obj.get("observed_host_isa")), expected_chip=bindings.get("chip"))
+        if not host:
+            errors.append("HOST_ISA_MISMATCH: invalid runner host_isa")
+        if not errors:
+            bindings["host_isa"] = host
+            if chip is not None:
+                bindings["chip"] = chip
+        return errors + _pressure_errors()
+
+    pressure_errors = _pressure_errors()
+    if pressure_errors:
+        return _finalize(dict(schema=PICK_SCHEMA, ok=False, status="REFUSED_MEMORY_PRESSURE",
+                              spec_id=spec_id, sm_arch=norm_sm, errors=pressure_errors))
+
     # 4. Warmup phase (every warmup slot gets its own fresh per-slot nonce, verified diff expectations,
     #    and strict identity/binary/device/tensor-hash validation BEFORE advancing to timed rounds!)
     req_warmup = max(1, int(warmup))
@@ -1566,7 +1637,7 @@ def run_pick(
                 })
 
             # Strict warmup identity, binary_sha256, device_uuid, and tensor/Q8_1 hash validation BEFORE timing!
-            w_errs: list[str] = []
+            w_errs = _binding_errors(res)
             if res.get("variant") is not None and str(res.get("variant")) != lbl:
                 w_errs.append(f"{w_slot}: warmup variant={res.get('variant')!r} != expected {lbl!r}")
             if res.get("slot") is not None and str(res.get("slot")) != w_slot:
@@ -1706,6 +1777,7 @@ def run_pick(
                 prev_timestamp=prev_timestamp,
                 require_raw_telemetry=require_raw_telemetry,
             )
+            slot_errs.extend(_binding_errors(res))
             if slot_errs or recomputed_med is None or got_dev_sig is None:
                 final_slot_errs = slot_errs or [f"{slot}: unable to recompute median from raw_samples_us"]
                 return _finalize({
@@ -2065,6 +2137,7 @@ def run_pick(
         eff_cached_dev.setdefault("device_index", observed_dev_sig[1])
         eff_cached_dev.setdefault("device_uuid", observed_dev_sig[2])
     cache_entry = {
+        **bindings,
         "schema": PICK_SCHEMA,
         "spec_id": spec_id,
         "sm_arch": norm_sm,
