@@ -255,7 +255,12 @@ class FleetTests(unittest.TestCase):
         res2 = f.run_fleet_fabric(self.cfg, node="a", exec_fn=self.ssh)
         self.assertTrue(res2["ok"])
         cmd2 = shlex.split(self.ssh.argv[-1])
-        self.assertEqual(cmd2, ["cuda-xray", "fabric-info", "--chip", "gb10", "--hca", "rocep1s0f0"])
+        self.assertEqual(cmd2, ["cuda-xray", "fabric-info", "--chip", "gb10"])
+
+        res3 = f.run_fleet_fabric(self.cfg, node="a", hca="roceP2p1s0f0", exec_fn=self.ssh)
+        self.assertTrue(res3["ok"])
+        cmd3 = shlex.split(self.ssh.argv[-1])
+        self.assertEqual(cmd3, ["cuda-xray", "fabric-info", "--chip", "gb10", "--hca", "roceP2p1s0f0"])
 
         for bad_rdma in ({"hca": "mlx5_0; id"}, {"hca": "-x"}, {"hcas": []}, {"hcas": ["roce0", "$(id)"]}):
             self.a["rdma_fabric"] = bad_rdma

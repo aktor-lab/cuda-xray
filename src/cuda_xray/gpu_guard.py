@@ -36,7 +36,8 @@ from .telemetry_collector import ensure_pci_bus_id_env
 GPU_GUARD_SCHEMA = "cuda-xray-gpu-guard/1"
 LOCK_ENV = "CUDA_XRAY_GPU_LOCK"
 DEFAULT_LOCK_PATH = "~/.cuda-xray/gpu.lock"
-DEFAULT_GUI_MAX_VRAM_MIB = 1024.0
+DEFAULT_GUI_MAX_VRAM_MIB = 2048.0
+DEFAULT_MAX_GUI_PROC_MIB = DEFAULT_GUI_MAX_VRAM_MIB
 
 KNOWN_GUI_PROCESS_NAMES: frozenset[str] = frozenset({
     # Display servers & Wayland/X11 compositors
@@ -70,7 +71,7 @@ KNOWN_GUI_PROCESS_NAMES: frozenset[str] = frozenset({
     "xdg-desktop-portal-kde",
     "xdg-desktop-portal-wlr",
     "xdg-desktop-portal-hyprland",
-    # Desktop browsers, WebEngine & GPU-accelerated terminals/editors
+    # Desktop browsers, WebEngine, generic Electron/Chromium & GPU-accelerated terminals
     "chrome",
     "chromium",
     "chromium-browser",
@@ -82,12 +83,9 @@ KNOWN_GUI_PROCESS_NAMES: frozenset[str] = frozenset({
     "firefox-bin",
     "firefox-esr",
     "librewolf",
-    "zen-bin",
-    "vivaldi-bin",
-    "opera",
-    "msedge",
     "webkitwebprocess",
     "qtwebengineprocess",
+    "electron",
     "alacritty",
     "kitty",
     "wezterm-gui",
@@ -95,13 +93,6 @@ KNOWN_GUI_PROCESS_NAMES: frozenset[str] = frozenset({
     "foot",
     "konsole",
     "gnome-terminal-server",
-    "code",
-    "electron",
-    "obsidian",
-    "slack",
-    "discord",
-    "spotify",
-    "signal-desktop",
     "dwm.exe",
     "explorer.exe",
 })
@@ -116,6 +107,11 @@ _KNOWN_GUI_PREFIXES: tuple[str, ...] = (
     "google-chrome",
     "firefox",
     "cosmic-",
+    "electron",
+)
+
+_GUI_CMDLINE_MARKERS: tuple[str, ...] = (
+    "--type=gpu-process",
 )
 
 _COMPUTE_DENY_PREFIXES: tuple[str, ...] = (
@@ -170,20 +166,40 @@ def validate_ignore_process_patterns(patterns: Sequence[str] | None) -> list[str
     return validated
 
 
+def _read_proc_cmdline(pid: int) -> str | None:
+    try:
+        raw = Path(f"/proc/{int(pid)}/cmdline").read_bytes()
+    except OSError:
+        return None
+    if not raw:
+        return None
+    return raw.replace(b"\x00", b" ").decode("utf-8", errors="replace").strip()
+
+
+def classify_gpu_process(process_name: str, *, cmdline: str | None = None) -> str:
+    """Classify an observed GPU process as ``'desktop_gui'`` or ``'compute'``."""
+    base = _process_basename(process_name)
+    if not base:
+        return "compute"
+    if any(base.startswith(deny) for deny in _COMPUTE_DENY_PREFIXES):
+        return "compute"
+    if (base in KNOWN_GUI_PROCESS_NAMES) or any(base.startswith(pref) for pref in _KNOWN_GUI_PREFIXES):
+        return "desktop_gui"
+    combined = f"{process_name or ''} {cmdline or ''}".lower()
+    if any(marker in combined for marker in _GUI_CMDLINE_MARKERS):
+        return "desktop_gui"
+    return "compute"
+
+
 def is_known_gui_process(
     process_name: str,
     used_memory_mib: float | None,
     *,
     max_vram_mib: float = DEFAULT_GUI_MAX_VRAM_MIB,
+    cmdline: str | None = None,
 ) -> bool:
-    """Return True iff `process_name` is a known workstation GUI compositor/browser helper below `max_vram_mib`."""
-    base = _process_basename(process_name)
-    if not base:
-        return False
-    if any(base.startswith(deny) for deny in _COMPUTE_DENY_PREFIXES):
-        return False
-    matched = (base in KNOWN_GUI_PROCESS_NAMES) or any(base.startswith(pref) for pref in _KNOWN_GUI_PREFIXES)
-    if not matched:
+    """Return True iff `process_name` is a known workstation GUI compositor/browser/Electron helper below `max_vram_mib`."""
+    if classify_gpu_process(process_name, cmdline=cmdline) != "desktop_gui":
         return False
     if used_memory_mib is not None and used_memory_mib > float(max_vram_mib):
         return False
@@ -592,7 +608,9 @@ def check_gpu_status(
     host_isa: str | None = None,
     allow_gui_procs: bool = False,
     gui_max_vram_mib: float = DEFAULT_GUI_MAX_VRAM_MIB,
+    max_gui_proc_mib: float | None = None,
     ignore_process_patterns: Sequence[str] | None = None,
+    proc_cmdline_fn: Callable[[int], str | None] | None = None,
     include_host_diagnostics: bool = False,
     host_diagnostics_kwargs: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
@@ -600,9 +618,11 @@ def check_gpu_status(
 
     Returns structured status including `{busy, processes, ignored_gui_procs, lock_held, safe_to_benchmark}`.
     """
-    if isinstance(gui_max_vram_mib, bool) or not isinstance(gui_max_vram_mib, (int, float)) or not math.isfinite(float(gui_max_vram_mib)) or float(gui_max_vram_mib) < 0:
-        raise ValueError(f"gui_max_vram_mib must be a finite non-negative number, got {gui_max_vram_mib!r}")
+    eff_gui_cap = gui_max_vram_mib if max_gui_proc_mib is None else max_gui_proc_mib
+    if isinstance(eff_gui_cap, bool) or not isinstance(eff_gui_cap, (int, float)) or not math.isfinite(float(eff_gui_cap)) or float(eff_gui_cap) < 0:
+        raise ValueError(f"max_gui_proc_mib must be a finite non-negative number, got {eff_gui_cap!r}")
     validated_patterns = validate_ignore_process_patterns(ignore_process_patterns)
+    cmdline_reader = proc_cmdline_fn if proc_cmdline_fn is not None else (_read_proc_cmdline if run_fn is None else None)
 
     exec_fn = run_fn or _default_run
     env = ensure_pci_bus_id_env()
@@ -656,12 +676,20 @@ def check_gpu_status(
                 if pid_val in ignored:
                     continue
                 pname = parts[1]
+                proc_cmdline = cmdline_reader(pid_val) if cmdline_reader is not None else None
+                proc_class = classify_gpu_process(pname, cmdline=proc_cmdline)
                 proc_rec = {
                     "pid": pid_val,
                     "process_name": pname,
                     "used_memory_mib": mem_val,
+                    "process_class": proc_class,
                 }
-                if allow_gui_procs and is_known_gui_process(pname, mem_val, max_vram_mib=gui_max_vram_mib):
+                if allow_gui_procs and is_known_gui_process(
+                    pname,
+                    mem_val,
+                    max_vram_mib=float(eff_gui_cap),
+                    cmdline=proc_cmdline,
+                ):
                     ignored_gui_procs.append({
                         **proc_rec,
                         "filter_reason": "allow_gui_procs",
@@ -775,8 +803,14 @@ def check_gpu_status(
 
     reasons: list[str] = []
     if processes:
-        names = ", ".join(f"{p['process_name']}(pid={p['pid']})" for p in processes[:5])
-        reasons.append(f"Active GPU compute processes detected: {names}")
+        compute_procs = [p for p in processes if p.get("process_class") != "desktop_gui"]
+        gui_procs = [p for p in processes if p.get("process_class") == "desktop_gui"]
+        if compute_procs:
+            names = ", ".join(f"{p['process_name']}(pid={p['pid']})" for p in compute_procs[:5])
+            reasons.append(f"ACTIVE_COMPUTE_PROCESSES_DETECTED: Active GPU compute processes detected: {names}")
+        if gui_procs:
+            names = ", ".join(f"{p['process_name']}(pid={p['pid']})" for p in gui_procs[:5])
+            reasons.append(f"DESKTOP_GUI_PROCESSES_DETECTED: Desktop GUI GPU processes detected: {names}")
 
     for g in gpus:
         util = g.get("utilization_gpu_pct")

@@ -454,6 +454,7 @@ class TestPillar3FabricDualPathAndPreflight(unittest.TestCase):
                 "NCCL_IB_TC": "106",
             },
             find_library_fn=lambda name: None,
+            memlock_limit_fn=lambda: (-1, -1),
         )
         self.assertEqual(rep_clean["preflight_advisories"], [])
         self.assertEqual(rep_clean["fabric_health"], "HEALTHY")

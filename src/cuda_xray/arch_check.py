@@ -6,11 +6,13 @@ import math
 import os
 import platform
 import re
+import shutil
 import subprocess
 from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
 
 from .chip_profiles import ARCH_SPECS, normalize_arch, resolve_chip_profile
+from . import toolchain as _toolchain
 
 ARCH_CHECK_SCHEMA = "cuda-xray-arch-check/1"
 HOST_UMA_DIAGNOSTICS_SCHEMA = "cuda-xray-host-uma-diagnostics/1"
@@ -67,8 +69,24 @@ def _ptx_images(text, origin, findings):
     return images
 
 
+def _resolve_cuobjdump_bin() -> str:
+    """Resolve ``cuobjdump`` from PATH, falling back to standard CUDA toolkit bin dirs (e.g. /usr/local/cuda/bin)."""
+    found = shutil.which("cuobjdump")
+    if found:
+        return found
+    for bin_dir in _toolchain.discover_cuda_bin_dirs():
+        cand = Path(bin_dir) / "cuobjdump"
+        try:
+            if cand.is_file() and os.access(cand, os.X_OK):
+                return str(cand)
+        except OSError:
+            continue
+    return "cuobjdump"
+
+
 def _dump(path, flags, run_fn):
-    command = ["cuobjdump", *flags, str(path.resolve())]
+    exe = "cuobjdump" if run_fn else _resolve_cuobjdump_bin()
+    command = [exe, *flags, str(path.resolve())]
     result = (run_fn(command) if run_fn else
               subprocess.run(command, capture_output=True, text=True, timeout=60))
     if isinstance(result, tuple):

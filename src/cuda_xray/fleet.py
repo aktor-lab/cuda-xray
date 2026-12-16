@@ -158,7 +158,7 @@ def load_fleet_config(path_or_dict) -> dict[str, Any]:
             validate_reservation_argv(node["reservation_check_cmd"])
         if node.get("rdma_fabric") is not None:
             rdma = node["rdma_fabric"]
-            _fields(rdma, ("hca", "hcas", "gid_index", "link_gbps"))
+            _fields(rdma, ("hca", "hcas", "gid_index", "link_gbps", "ip", "peer_ip"))
             if "hca" in rdma and rdma["hca"] is not None:
                 _token(rdma["hca"], r"[A-Za-z0-9_.-]+")
             if "hcas" in rdma and rdma["hcas"] is not None:
@@ -166,6 +166,9 @@ def load_fleet_config(path_or_dict) -> dict[str, Any]:
                     raise ValueError("rdma_fabric.hcas must be a non-empty list")
                 for hca_item in rdma["hcas"]:
                     _token(hca_item, r"[A-Za-z0-9_.-]+")
+            for ip_key in ("ip", "peer_ip"):
+                if ip_key in rdma and rdma[ip_key] is not None:
+                    _token(rdma[ip_key], r"[A-Za-z0-9.:-]+")
     for cluster in clusters.values():
         _fields(cluster, ("site", "nodes", "transport", "expected_rtt_ms"), ("site", "nodes", "transport"))
         members = cluster["nodes"]
@@ -208,14 +211,164 @@ def validate_cluster_locality(fleet, cluster_id, *, probed_rtt_ms=None):
     return dict(ok=True, code="OK", exit_code=0)
 
 
+_PAIRED_COMM_TOOLS = frozenset({
+    "ib-write-bw", "ib_write_bw",
+    "ib-read-bw", "ib_read_bw",
+    "ib-send-bw", "ib_send_bw",
+    "ib-write-lat", "ib_write_lat",
+    "ib-read-lat", "ib_read_lat",
+    "ib-send-lat", "ib_send_lat",
+    "doca-perftest", "doca_perftest",
+})
+
+
+def _extract_flag_value(args: Sequence[str], names: tuple[str, ...]) -> str | None:
+    for idx, tok in enumerate(args):
+        if tok in names and idx + 1 < len(args):
+            return str(args[idx + 1])
+        for name in names:
+            prefix = f"{name}="
+            if tok.startswith(prefix):
+                return tok[len(prefix):]
+    return None
+
+
+def _has_flag(args: Sequence[str], names: tuple[str, ...]) -> bool:
+    return any(
+        tok in names or any(tok.startswith(f"{name}=") for name in names)
+        for tok in args
+    )
+
+
+def _normalize_hca_spec(raw: Any) -> str:
+    if isinstance(raw, str):
+        items = [p.strip() for p in raw.split(",") if p.strip()]
+    elif isinstance(raw, (list, tuple)):
+        items = [str(p).strip() for p in raw if str(p).strip()]
+    else:
+        raise ValueError("invalid HCA specification")
+    if not items:
+        raise ValueError("HCA specification cannot be empty")
+    for item in items:
+        _token(item, r"[A-Za-z0-9_.-]+")
+    return ",".join(items)
+
+
+def _build_comm_bench_node_args(
+    targets: Sequence[str],
+    nodes: dict[str, dict[str, Any]],
+    base_args: Sequence[str],
+    *,
+    server_node: str | None = None,
+    port: int | None = None,
+    peer_map: dict[str, str] | None = None,
+    hca_map: dict[str, Any] | None = None,
+) -> dict[str, list[str]]:
+    if port is not None:
+        _integer(port, 65535)
+    if server_node is not None and server_node not in targets:
+        raise ValueError(f"server_node {server_node!r} is not a member of selected targets")
+    if peer_map is not None:
+        if not isinstance(peer_map, dict):
+            raise ValueError("peer_map must be a dict mapping node_id -> peer")
+        for nk, pv in peer_map.items():
+            if nk not in targets:
+                raise ValueError(f"peer_map key {nk!r} is not a member of selected targets")
+            _token(pv, r"[A-Za-z0-9.:-]+")
+    if hca_map is not None:
+        if not isinstance(hca_map, dict):
+            raise ValueError("hca_map must be a dict mapping node_id -> hca(s)")
+        for nk, hv in hca_map.items():
+            if nk not in targets:
+                raise ValueError(f"hca_map key {nk!r} is not a member of selected targets")
+            _normalize_hca_spec(hv)
+
+    tool_val = (_extract_flag_value(base_args, ("--tool",)) or "").strip().lower()
+    paired_mode = (
+        len(targets) == 2
+        and (
+            tool_val in _PAIRED_COMM_TOOLS
+            or server_node is not None
+            or port is not None
+            or bool(peer_map)
+        )
+    )
+
+    node_args: dict[str, list[str]] = {k: [] for k in targets}
+    has_role = _has_flag(base_args, ("--role",))
+    has_peer = _has_flag(base_args, ("--peer", "--peer-host"))
+    has_port = _has_flag(base_args, ("--port",))
+    has_hca = _has_flag(base_args, ("--hca",))
+
+    if paired_mode:
+        srv = server_node if server_node is not None else targets[0]
+        cli = targets[1] if targets[0] == srv else targets[0]
+        srv_rdma = nodes[srv].get("rdma_fabric") if isinstance(nodes[srv].get("rdma_fabric"), dict) else {}
+        default_peer = (
+            srv_rdma.get("ip")
+            or srv_rdma.get("peer_ip")
+            or nodes[srv]["host"]
+        )
+        if not has_role:
+            node_args[srv].extend(["--role", "server"])
+            node_args[cli].extend(["--role", "client"])
+        if not has_peer:
+            cli_peer = (peer_map or {}).get(cli) or default_peer
+            node_args[cli].extend(["--peer", _token(cli_peer, r"[A-Za-z0-9.:-]+")])
+        if port is not None and not has_port:
+            for k in targets:
+                node_args[k].extend(["--port", str(int(port))])
+    else:
+        if port is not None and not has_port:
+            for k in targets:
+                node_args[k].extend(["--port", str(int(port))])
+        if peer_map and not has_peer:
+            for nk, pv in peer_map.items():
+                node_args[nk].extend(["--peer", _token(pv, r"[A-Za-z0-9.:-]+")])
+
+    if not has_hca:
+        for k in targets:
+            if hca_map and k in hca_map:
+                node_args[k].extend(["--hca", _normalize_hca_spec(hca_map[k])])
+            elif paired_mode:
+                rdma = nodes[k].get("rdma_fabric")
+                if isinstance(rdma, dict):
+                    if rdma.get("hcas"):
+                        node_args[k].extend(["--hca", _normalize_hca_spec(rdma["hcas"])])
+                    elif rdma.get("hca"):
+                        node_args[k].extend(["--hca", _normalize_hca_spec(rdma["hca"])])
+
+    return {k: v for k, v in node_args.items() if v}
+
+
 def plan_fleet_action(fleet, action, *, site=None, node=None, cluster=None, probed_rtt_ms=None,
-                      args: Sequence[str] = ()):
+                      args: Sequence[str] = (), hca: str | None = None,
+                      server_node: str | None = None, port: int | None = None,
+                      peer_map: dict[str, str] | None = None,
+                      hca_map: dict[str, Any] | None = None):
     if action not in _ACTIONS or not isinstance(args, (list, tuple)) or any(
         not isinstance(arg, str) or "\0" in arg for arg in args
     ):
         raise ValueError("invalid action or arguments")
-    if action in ("status", "fabric") and args:
+    if action == "status" and args:
         raise ValueError("read-only actions take no extra arguments")
+    if action == "fabric" and args:
+        # Allow validated --hca passthrough on fabric; reject arbitrary extra args
+        i = 0
+        while i < len(args):
+            if args[i] == "--hca" and i + 1 < len(args):
+                _normalize_hca_spec(args[i + 1])
+                i += 2
+            elif args[i].startswith("--hca="):
+                _normalize_hca_spec(args[i].split("=", 1)[1])
+                i += 1
+            else:
+                raise ValueError("read-only actions take no extra arguments")
+    eff_args = list(args)
+    if hca is not None:
+        norm_hca = _normalize_hca_spec(hca)
+        if not _has_flag(eff_args, ("--hca",)):
+            eff_args.extend(["--hca", norm_hca])
     try:
         fleet = load_fleet_config(fleet)
     except _BlockedTransport as exc:
@@ -240,7 +393,19 @@ def plan_fleet_action(fleet, action, *, site=None, node=None, cluster=None, prob
         raise ValueError("empty fleet selection")
     targets.sort(key=lambda k: (nodes[k]["site"], k))
     plan = dict(schema=FLEET_PLAN_SCHEMA, action=action, targets=targets, cluster=cluster,
-                args=list(args), probed_rtt_ms=probed_rtt_ms, ok=True, exit_code=0)
+                args=eff_args, probed_rtt_ms=probed_rtt_ms, ok=True, exit_code=0)
+    if action == "comm-bench":
+        node_args = _build_comm_bench_node_args(
+            targets,
+            nodes,
+            eff_args,
+            server_node=server_node,
+            port=port,
+            peer_map=peer_map,
+            hca_map=hca_map,
+        )
+        if node_args:
+            plan["node_args"] = node_args
     plan["plan_sha256"] = hashlib.sha256(_canonical([fleet, plan])).hexdigest()
     return plan
 
@@ -337,15 +502,19 @@ def _status_command(node):
 
 def _fabric_command(node, extra_args=()):
     cmd = [node.get("cuda_xray_bin", "cuda-xray"), "fabric-info"]
-    if "chip" in node:
+    if "chip" in node and not _has_flag(extra_args, ("--chip",)):
         cmd.extend(["--chip", _token(node["chip"], r"[a-zA-Z0-9_. -]+")])
+    has_explicit_hca = _has_flag(extra_args, ("--hca",))
     rdma = node.get("rdma_fabric")
-    if isinstance(rdma, dict):
+    if not has_explicit_hca and isinstance(rdma, dict):
         hca = rdma.get("hca")
-        if hca is None and isinstance(rdma.get("hcas"), list) and rdma["hcas"]:
-            hca = rdma["hcas"][0]
+        hcas = rdma.get("hcas")
         if hca is not None:
             cmd.extend(["--hca", _token(hca, r"[A-Za-z0-9_.-]+")])
+        elif isinstance(hcas, list) and len(hcas) == 1:
+            cmd.extend(["--hca", _token(hcas[0], r"[A-Za-z0-9_.-]+")])
+        # When multiple HCAs exist in rdma_fabric["hcas"], omit --hca so fabric-info
+        # inspects and reports all active HCAs by default instead of picking only hcas[0].
     cmd.extend(extra_args)
     return cmd
 
@@ -390,7 +559,8 @@ def _run(fleet, action, *, exec_fn=None, transport=None, **options):
         elif action == "fabric":
             cmd = _fabric_command(host, plan["args"])
         else:
-            cmd = [host.get("cuda_xray_bin", "cuda-xray"), _ACTIONS[action], *plan["args"]]
+            node_extra = (plan.get("node_args") or {}).get(key, ())
+            cmd = [host.get("cuda_xray_bin", "cuda-xray"), _ACTIONS[action], *plan["args"], *node_extra]
         if managed:
             cmd = ["python3", "-m", "cuda_xray.fleet", phase, run_id,
                    host.get("gpu_lock_path", DEFAULT_LOCK_PATH), str(timeout),

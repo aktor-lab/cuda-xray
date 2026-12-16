@@ -159,8 +159,25 @@ def _summarize_for_out(kind: str, res: dict[str, Any], out_path: str) -> dict[st
             "error": res.get("error"),
         }
     if kind == "diff-test":
-        cases = res.get("cases") or []
-        return {
+        if isinstance(res.get("cases_total"), int) and isinstance(res.get("cases_passed"), int):
+            cases_total = int(res["cases_total"])
+            cases_passed = int(res["cases_passed"])
+        else:
+            variant_cases = [
+                c
+                for vr in (res.get("variants") or [])
+                if isinstance(vr, dict)
+                for c in (vr.get("cases") or [])
+                if isinstance(c, dict)
+            ]
+            top_cases = [c for c in (res.get("cases") or []) if isinstance(c, dict)]
+            all_cases = variant_cases if variant_cases else top_cases
+            cases_total = len(all_cases)
+            cases_passed = sum(1 for c in all_cases if c.get("ok") is True)
+        err_str = res.get("error")
+        if not err_str and res.get("errors"):
+            err_str = "; ".join(str(e) for e in res["errors"])
+        summary_dt = {
             "schema": res.get("schema"),
             "ok": bool(res.get("ok")),
             "eligible_for_pick": bool(res.get("eligible_for_pick")),
@@ -172,11 +189,14 @@ def _summarize_for_out(kind: str, res: dict[str, Any], out_path: str) -> dict[st
             "observed_device_index": res.get("observed_device_index"),
             "observed_device_uuid": res.get("observed_device_uuid"),
             "binaries": res.get("binaries"),
-            "cases_total": len(cases),
-            "cases_passed": sum(1 for c in cases if isinstance(c, dict) and c.get("ok")),
+            "cases_total": cases_total,
+            "cases_passed": cases_passed,
             "bug_category": res.get("bug_category"),
-            "error": res.get("error"),
+            "error": err_str,
         }
+        if res.get("pre_exec_blocked"):
+            summary_dt["pre_exec_blocked"] = True
+        return summary_dt
     if kind == "pick":
         return {
             "schema": res.get("schema"),
@@ -228,6 +248,7 @@ def _summarize_for_out(kind: str, res: dict[str, Any], out_path: str) -> dict[st
         }
     if kind == "fabric-info":
         hcas = res.get("hcas") or []
+        diag = res.get("diagnostics") if isinstance(res.get("diagnostics"), dict) else {}
         return {
             "schema": res.get("schema"),
             "ok": bool(res.get("ok")),
@@ -237,6 +258,10 @@ def _summarize_for_out(kind: str, res: dict[str, Any], out_path: str) -> dict[st
             "memory_model": res.get("memory_model"),
             "fabric_health": res.get("fabric_health"),
             "hca_count": len(hcas),
+            "memlock_soft_bytes": res.get("memlock_soft_bytes"),
+            "memlock_hard_bytes": res.get("memlock_hard_bytes"),
+            "memlock_unlimited": res.get("memlock_unlimited"),
+            "diagnostic_codes": diag.get("codes") or [],
             "unavailable_fields": res.get("unavailable_fields") or [],
             "errors": res.get("errors") or [],
         }
@@ -259,6 +284,8 @@ def _summarize_for_out(kind: str, res: dict[str, Any], out_path: str) -> dict[st
         return {
             "schema": res.get("schema"),
             "ok": bool(res.get("ok")),
+            "fabric_attached": bool(res.get("fabric_attached", False)),
+            "authorized_for_dossier": bool(res.get("authorized_for_dossier", False)),
             "out": str(out_path),
             "tool_family": res.get("tool_family"),
             "collective": res.get("collective"),
@@ -268,7 +295,10 @@ def _summarize_for_out(kind: str, res: dict[str, Any], out_path: str) -> dict[st
             "peak_busbw_gbs": roof.get("peak_busbw_gbs"),
             "beta_gbs": roof.get("beta_gbs"),
             "alpha_us": roof.get("alpha_us"),
+            "alpha_physical_valid": roof.get("alpha_physical_valid"),
             "line_rate_efficiency_pct": roof.get("line_rate_efficiency_pct"),
+            "memlock_soft_bytes": res.get("memlock_soft_bytes"),
+            "memlock_unlimited": res.get("memlock_unlimited"),
             "diagnostic_codes": diag.get("codes") or [],
             "errors": res.get("errors") or [],
         }
@@ -650,6 +680,12 @@ def _cmd_world_model(args: argparse.Namespace) -> int:
 
 def _cmd_diff_test(args: argparse.Namespace) -> int:
     spec = json.loads(Path(args.spec).read_text(encoding="utf-8"))
+    variants = spec.get("variants")
+    if isinstance(variants, list):
+        if args.baseline and len(variants) >= 1 and isinstance(variants[0], dict):
+            variants[0] = dict(variants[0], diff_cmd=shlex.split(args.baseline))
+        if args.candidate and len(variants) >= 2 and isinstance(variants[1], dict):
+            variants[1] = dict(variants[1], diff_cmd=shlex.split(args.candidate))
     res = run_diff_test(
         spec,
         out_path=args.out,
@@ -726,8 +762,8 @@ def _cmd_worker_status(args: argparse.Namespace) -> int:
         kwargs["strict_inventory"] = True
     if args.allow_gui_procs:
         kwargs["allow_gui_procs"] = True
-    if args.gui_max_vram_mib is not None:
-        kwargs["gui_max_vram_mib"] = args.gui_max_vram_mib
+    if args.max_gui_proc_mib is not None:
+        kwargs["max_gui_proc_mib"] = args.max_gui_proc_mib
     if args.ignore_process_pattern:
         kwargs["ignore_process_patterns"] = args.ignore_process_pattern
     if args.host_diagnostics:
@@ -896,9 +932,26 @@ def _parse_nic_counters_arg(items: Sequence[str] | None) -> dict[str, Any] | Non
     return out
 
 
+def _parse_node_kv_arg(items: Sequence[str] | None, flag_name: str) -> dict[str, str] | None:
+    if not items:
+        return None
+    out: dict[str, str] = {}
+    for raw in items:
+        if "=" not in str(raw):
+            raise ValueError(f"{flag_name} entry must be 'node_id=value', got {raw!r}")
+        nk, val = str(raw).split("=", 1)
+        nk = nk.strip()
+        val = val.strip()
+        if not nk or not val:
+            raise ValueError(f"{flag_name} entry must be 'node_id=value', got {raw!r}")
+        out[nk] = val
+    return out
+
+
 def _cmd_fabric_info(args: argparse.Namespace) -> int:
+    hca_arg = (args.hca[0] if len(args.hca) == 1 else list(args.hca)) if args.hca else None
     res = probe_fabric(
-        hca_filter=args.hca,
+        hca_filter=hca_arg,
         chip=args.chip,
         require_roce=args.require_roce,
         require_gdr=args.require_gdr,
@@ -939,6 +992,7 @@ def _cmd_comm_bench(args: argparse.Namespace) -> int:
     perftest_log_text = Path(args.perftest_log).read_text(encoding="utf-8") if args.perftest_log else None
     doca_log_text = Path(args.doca_log).read_text(encoding="utf-8") if args.doca_log else None
     ledger_obj = _load_json_object(args.ledger_json, "ledger-json") if args.ledger_json else None
+    hca_arg = (args.hca[0] if len(args.hca) == 1 else list(args.hca)) if args.hca else None
 
     res = run_comm_bench(
         tool=tool,
@@ -947,9 +1001,11 @@ def _cmd_comm_bench(args: argparse.Namespace) -> int:
         max_bytes=_parse_byte_size(args.max_bytes),
         iters=args.iters,
         warmup=args.warmup,
-        hca=args.hca,
+        hca=hca_arg,
         gid_index=args.gid_index,
         peer_host=args.peer_host,
+        role=args.role,
+        port=args.port,
         ranks=args.ranks,
         nccl_log_text=nccl_log_text,
         perftest_log_text=perftest_log_text,
@@ -1083,6 +1139,11 @@ def _cmd_fleet(args: argparse.Namespace) -> int:
             cluster=args.cluster,
             probed_rtt_ms=args.probed_rtt_ms,
             args=remote_args,
+            hca=args.hca,
+            server_node=args.server_node,
+            port=args.port,
+            peer_map=_parse_node_kv_arg(args.peer_map, "--peer-map"),
+            hca_map=_parse_node_kv_arg(args.hca_map, "--hca-map"),
         )
         _write_fleet_outputs(res, args, "plan")
         return int(res.get("exit_code", 0 if res.get("ok") else 2))
@@ -1090,7 +1151,13 @@ def _cmd_fleet(args: argparse.Namespace) -> int:
     if subcmd == "status":
         res = run_fleet_status(args.fleet, site=args.site, node=args.node, cluster=args.cluster)
     elif subcmd == "fabric":
-        res = run_fleet_fabric(args.fleet, site=args.site, node=args.node, cluster=args.cluster)
+        res = run_fleet_fabric(
+            args.fleet,
+            site=args.site,
+            node=args.node,
+            cluster=args.cluster,
+            hca=args.hca,
+        )
     elif subcmd == "profile":
         if not args.node:
             _emit_error("fleet profile requires --node.")
@@ -1113,6 +1180,11 @@ def _cmd_fleet(args: argparse.Namespace) -> int:
             args.cluster,
             probed_rtt_ms=args.probed_rtt_ms,
             args=remote_args,
+            hca=args.hca,
+            server_node=args.server_node,
+            port=args.port,
+            peer_map=_parse_node_kv_arg(args.peer_map, "--peer-map"),
+            hca_map=_parse_node_kv_arg(args.hca_map, "--hca-map"),
         )
     else:
         _emit_error(f"Unknown fleet subcommand: {subcmd!r}")
@@ -1161,6 +1233,11 @@ def _add_fleet_common_args(p: argparse.ArgumentParser) -> None:
     p.add_argument("--node", default=None, help="Optional node ID selector")
     p.add_argument("--cluster", default=None, help="Optional intra-site cluster ID selector")
     p.add_argument("--tool", default=None, help="Optional comm-bench tool name")
+    p.add_argument("--hca", default=None, help="Optional explicit RDMA HCA filter (single or comma-separated)")
+    p.add_argument("--server-node", default=None, help="Optional server node ID for paired two-host comm-bench")
+    p.add_argument("--port", type=int, default=None, help="Optional isolated TCP/RDMA rendezvous port for paired comm-bench")
+    p.add_argument("--peer-map", action="append", default=[], help="Repeatable per-node peer mapping for comm-bench: node_id=host_or_ip")
+    p.add_argument("--hca-map", action="append", default=[], help="Repeatable per-node HCA mapping for comm-bench: node_id=hca1[,hca2]")
     p.add_argument("--spec", default=None, help="Optional diff/pick spec JSON path for remote pick")
     p.add_argument("--diff-receipt", default=None, help="Optional diff-test receipt JSON path for remote pick")
     p.add_argument("--probed-rtt-ms", type=float, default=None, help="Optional probed inter-node RTT in ms")
@@ -1184,8 +1261,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_ws.add_argument("--lock-path", default=None, help="Optional GPU lockfile path")
     p_ws.add_argument("--max-util-pct", type=float, default=15.0, help="Maximum idle GPU utilization threshold in percent (default: 15.0)")
     p_ws.add_argument("--strict-inventory", action="store_true", help="Fail closed if GPU/process inventory rows are missing or malformed")
-    p_ws.add_argument("--allow-gui-procs", action="store_true", help="Opt-in workstation mode: admit well-known desktop compositor/browser GUI processes below --gui-max-vram-mib (recorded in ignored_gui_procs)")
-    p_ws.add_argument("--gui-max-vram-mib", type=float, default=None, help="Maximum VRAM (MiB) for GUI processes admitted by --allow-gui-procs (default: 1024.0)")
+    p_ws.add_argument("--allow-gui-procs", action="store_true", help="Opt-in workstation mode: admit well-known desktop compositor/browser/Electron GUI processes below --max-gui-proc-mib (recorded in ignored_gui_procs)")
+    p_ws.add_argument("--max-gui-proc-mib", "--gui-max-vram-mib", dest="max_gui_proc_mib", type=float, default=None, help="Maximum VRAM (MiB) for GUI processes admitted by --allow-gui-procs (default: 2048.0)")
     p_ws.add_argument("--ignore-process-pattern", action="append", default=[], help="Repeatable validated substring pattern for workstation helper processes to admit (recorded in ignored_gui_procs)")
     p_ws.add_argument("--host-diagnostics", action="store_true", help="Include read-only host CPU/L3, 64 KiB UVM/buddyinfo, clock-latch, and RTC-sync diagnostics")
     p_ws.add_argument("--reservation-cmd", default=None, help="JSON argv array string for external GPU reservation check hook")
@@ -1373,6 +1450,8 @@ def build_parser() -> argparse.ArgumentParser:
     # diff-test
     p_dt = sub.add_parser("diff-test", help="Mandatory deployment + aligned + odd-tail differential test with dual-side canaries")
     p_dt.add_argument("--spec", required=True, help="Path to diff-test spec JSON")
+    p_dt.add_argument("--baseline", default=None, help="Optional baseline executable/command override (validated pre-exec)")
+    p_dt.add_argument("--candidate", default=None, help="Optional candidate executable/command override (validated pre-exec)")
     p_dt.add_argument("--expected-host-isa", default=None, help="Optional expected host ISA binding (x86_64/aarch64)")
     p_dt.add_argument("--expected-chip", default=None, help="Optional expected curated chip SKU binding")
     p_dt.add_argument("--out", default=None, help="Write diff-test integrity receipt JSON (unkeyed SHA-256 manifest checksum)")
@@ -1457,7 +1536,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     # fabric-info
     p_fi = sub.add_parser("fabric-info", help="Probe RoCEv2 / RDMA HCA, GPUDirect RDMA, PFC/ECN, and NCCL fabric configuration")
-    p_fi.add_argument("--hca", default=None, help="Optional RDMA HCA filter (e.g. mlx5_0)")
+    p_fi.add_argument("--hca", action="append", default=None, help="Optional RDMA HCA filter (repeatable or comma-separated, e.g. mlx5_0 or rocep1s0f0,roceP2p1s0f0)")
     p_fi.add_argument("--chip", default=None, help="Optional curated GPU SKU (e.g. gb10, rtx_5090)")
     p_fi.add_argument("--require-roce", action="store_true", help="Fail closed (exit 2) unless an active RoCEv2 Ethernet RDMA port is verified")
     p_fi.add_argument("--require-gdr", action="store_true", help="Fail closed (exit 2) unless GPUDirect RDMA or verified unified memory is available")
@@ -1474,9 +1553,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_cb.add_argument("--max-bytes", default="268435456", help="Maximum message size in bytes or suffix like 256M (default: 268435456)")
     p_cb.add_argument("--iters", type=int, default=20, help="Benchmark iterations per message size (default: 20)")
     p_cb.add_argument("--warmup", type=int, default=5, help="Warmup iterations per message size (default: 5)")
-    p_cb.add_argument("--hca", default=None, help="Target RDMA HCA device name")
+    p_cb.add_argument("--hca", action="append", default=None, help="Target RDMA HCA device name (repeatable or comma-separated)")
     p_cb.add_argument("--gid-index", type=int, default=None, help="RoCEv2 GID table index")
-    p_cb.add_argument("--peer-host", default=None, help="Peer hostname/IP for point-to-point perftest")
+    p_cb.add_argument("--role", choices=("server", "client"), default=None, help="Explicit paired perftest role (server or client)")
+    p_cb.add_argument("--peer", "--peer-host", dest="peer_host", default=None, help="Peer hostname/IP for point-to-point perftest")
+    p_cb.add_argument("--port", type=int, default=None, help="Isolated TCP/RDMA rendezvous port (1-65535)")
     p_cb.add_argument("--ranks", type=int, default=2, help="Number of collective ranks (default: 2)")
     p_cb.add_argument("--nccl-log", default=None, help="Offline NCCL test + NCCL_DEBUG=INFO log file to parse")
     p_cb.add_argument("--perftest-log", default=None, help="Offline rdma-perftest / doca_perftest log file to parse")

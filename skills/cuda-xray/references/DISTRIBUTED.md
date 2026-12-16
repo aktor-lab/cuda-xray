@@ -190,3 +190,14 @@ Use RFC 5737 documentation IPs (`192.0.2.x`) or DNS names (`*.example.internal`)
 - **Cross-site physics pre-gate (`CROSS_SITE_COLLECTIVE_BLOCKED`, exit `3`):** Blocks any collective whose members span sites, use non-RDMA/WAN transports (`wan`, `tcp`, `tailscale`, `overlay`), or exceed `max_collective_rtt_ms` (`expected_rtt_ms` or `--probed-rtt-ms`) before opening a single SSH connection.
 - **Reservation & inventory guard:** `worker-status --strict-inventory --reservation-cmd '<json_argv>'` enforces complete GPU/process inventory and external reservation clearance (`RESERVATION_HELD` / `REMOTE_GPU_BUSY`, exit `2`).
 - **Ordered claims & verified cleanup:** Every managed run executes `prepare -> execute -> cleanup` via `python3 -m cuda_xray.fleet` with non-blocking flock claims, reverse rollback on partial denial, and process-group termination proof (`QUARANTINED`, exit `2`, if cleanup cannot prove an empty process group).
+
+### Multi-HCA Fleet Preflight, Paired Perftest Roles & Diagnostics (v0.3.1)
+
+- **Multi-HCA `fleet fabric` coverage:** When a node declares multiple active HCAs in `rdma_fabric.hcas`, `fleet fabric` inspects all active HCAs by default instead of narrowing to only the first entry; pass explicit `--hca <hca1[,hca2]>` to narrow intentionally.
+- **Paired two-host `comm-bench` & `fleet comm-bench` controls:** Use `--role <server|client>`, `--peer <host-or-ip>`, `--port <int>`, and comma-separated/repeatable `--hca` on `comm-bench` (or `--server-node`, `--port`, `--peer-map node=ip`, `--hca-map node=hca1,hca2` on `fleet comm-bench`) so paired two-host perftest runs assign distinct server/client roles, target peer IPs, and isolated ports without racing.
+- **NCCL 2.28+ slash-form channels & interleaved logs:** `comm-bench` parses slash-form payload channel edges (`Channel 00/0 : 0[0] -> 1[0] [receive] via NET/IB/0`) as `NET/IB` and demuxes interleaved `NCCL INFO` / `NCCL WARN` lines that split `nccl-tests` data rows mid-line while preserving fail-closed rejection on genuinely malformed rows, `#wrong > 0`, or TCP/Socket fallback.
+- **Dossier authorization honesty, policy visibility & `RLIMIT_MEMLOCK`:**
+  - `comm-bench` never emits `authorized_for_dossier: true` without attached verified fabric evidence (`fabric_attached: false`, `FABRIC_REPORT_MISSING`).
+  - `fabric-info` separates unprivileged unreadable QoS/ECN/switch-policy/DMA-BUF knobs (`POLICY_VISIBILITY_UNAVAILABLE`) from hard link-down or packet-drop failures while keeping dossier gating fail-closed.
+  - Both `fabric-info` and `comm-bench` inspect `RLIMIT_MEMLOCK` (`memlock_soft_bytes`, `memlock_hard_bytes`, `memlock_unlimited`) and emit `LOW_MEMLOCK_LIMIT` whenever active RDMA HCAs exist and finite memlock is `< 64 MiB`.
+  - When unconstrained OLS fitting yields `alpha_us < 0`, `roofline` preserves the raw value honestly, sets `alpha_physical_valid: false`, and emits `NON_PHYSICAL_NEGATIVE_INTERCEPT`.
