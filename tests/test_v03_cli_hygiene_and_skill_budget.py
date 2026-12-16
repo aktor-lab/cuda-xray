@@ -552,6 +552,76 @@ class TestV03CliEndToEnd(unittest.TestCase):
         self.assertEqual(rc_multi, 2)
         self.assertIn("COMM_TOOL_MISMATCH", json.loads(out_multi)["diagnostics"]["codes"])
 
+    def test_cli_comm_bench_json_p0_repro_matrix(self) -> None:
+        fab_path = self.root / "fab.json"
+        fab_path.write_text(json.dumps({
+            "schema": "cuda-xray-fabric/1",
+            "ok": True,
+            "fabric_health": "HEALTHY",
+            "hcas": [{"name": "roce0", "state": "ACTIVE", "active_speed_gbps": 200, "theoretical_line_rate_gbs": 25}],
+        }), encoding="utf-8")
+        cases = {
+            "control": [{"bytes": 16777216, "bw_gbs": 24, "tool_family": "doca_perftest"}],
+            "avg": [{"bytes": 16777216, "bw_avg_gbs": 32}],
+            "empty": [{"bytes": 16777216}],
+            "rdma": [{"bytes": 16777216, "bw_gbs": 22, "tool_family": "rdma_perftest"}],
+        }
+        out_files: dict[str, Path] = {}
+        results: dict[str, tuple[int, dict]] = {}
+        for name, payload in cases.items():
+            in_p = self.root / f"{name}.json"
+            in_p.write_text(json.dumps(payload), encoding="utf-8")
+            rc, out, _ = _run_cli([
+                "comm-bench", "--tool", "doca-perftest", "--doca-log", str(in_p), "--fabric-json", str(fab_path)
+            ])
+            res_obj = json.loads(out)
+            rep_p = self.root / f"{name}_report.json"
+            rep_p.write_text(out, encoding="utf-8")
+            out_files[name] = rep_p
+            results[name] = (rc, res_obj)
+
+        # control passes and self-compares at 1.0
+        rc_c, d_c = results["control"]
+        self.assertEqual(rc_c, 0)
+        self.assertTrue(d_c["ok"] and d_c["authorized_for_dossier"])
+        self.assertAlmostEqual(d_c["roofline"]["peak_busbw_gbs"], 24.0, places=4)
+        rc_cmp_c, out_cmp_c, _ = _run_cli([
+            "comm-bench", "--compare-parent", str(out_files["control"]), "--compare-candidate", str(out_files["control"])
+        ])
+        self.assertEqual(rc_cmp_c, 0)
+        self.assertTrue(json.loads(out_cmp_c)["comparable"])
+        self.assertAlmostEqual(json.loads(out_cmp_c)["peak_busbw_ratio"], 1.0, places=6)
+
+        # avg fails with IMPOSSIBLE_DIRECTIONAL_RATE (32.0 GB/s, 128%)
+        rc_a, d_a = results["avg"]
+        self.assertEqual(rc_a, 2)
+        self.assertFalse(d_a["ok"] or d_a["authorized_for_dossier"])
+        self.assertIn("IMPOSSIBLE_DIRECTIONAL_RATE", d_a["diagnostics"]["codes"])
+        self.assertAlmostEqual(d_a["roofline"]["peak_busbw_gbs"], 32.0, places=2)
+        self.assertAlmostEqual(d_a["roofline"]["line_rate_efficiency_pct"], 128.0, places=2)
+
+        # empty fails with NO_BENCHMARK_POINTS and empty points
+        rc_e, d_e = results["empty"]
+        self.assertEqual(rc_e, 2)
+        self.assertFalse(d_e["ok"] or d_e["authorized_for_dossier"])
+        self.assertEqual(d_e["points"], [])
+
+        # rdma row under doca-perftest fails with COMM_TOOL_MISMATCH and empty points
+        rc_r, d_r = results["rdma"]
+        self.assertEqual(rc_r, 2)
+        self.assertFalse(d_r["ok"] or d_r["authorized_for_dossier"])
+        self.assertIn("COMM_TOOL_MISMATCH", d_r["diagnostics"]["codes"])
+        self.assertEqual(d_r["points"], [])
+
+        # Comparing control against avg, empty, or rdma all fail closed (exit 2, comparable=False)
+        for bad_name in ("avg", "empty", "rdma"):
+            rc_cmp, out_cmp, _ = _run_cli([
+                "comm-bench", "--compare-parent", str(out_files["control"]),
+                "--compare-candidate", str(out_files[bad_name]),
+            ])
+            self.assertEqual(rc_cmp, 2)
+            self.assertFalse(json.loads(out_cmp)["comparable"])
+
     def test_cli_analyze_comm_verified_unverified_and_nic_counters(self) -> None:
         r0 = self.root / "rank0.csv"
         r1 = self.root / "rank1.csv"

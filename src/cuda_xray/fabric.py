@@ -1946,28 +1946,116 @@ def parse_nccl_tests_output(
     return points
 
 
+def _normalize_tool_family_tag(raw: Any) -> str | None:
+    """Normalize an explicit ``tool_family``/``tool``/``source`` string into a canonical family."""
+    if not isinstance(raw, str):
+        return None
+    s = raw.strip().lower()
+    if not s:
+        return None
+    if "doca" in s:
+        return "doca_perftest"
+    if "ibverbs" in s:
+        return "ibverbs_ring"
+    if (
+        "rdma_perftest" in s
+        or "rdma-perftest" in s
+        or s == "perftest"
+        or s.startswith(("ib_", "ib-"))
+        or s in ("rdma_write_bw", "rdma_read_bw", "rdma_write_lat", "rdma_read_lat", "send_bw", "send_lat")
+    ):
+        return "rdma_perftest"
+    if "nccl" in s or s in (
+        "all_reduce_perf",
+        "all_gather_perf",
+        "reduce_scatter_perf",
+        "alltoall_perf",
+        "broadcast_perf",
+        "reduce_perf",
+    ):
+        return "nccl_tests"
+    # Preserve unknown explicit tags verbatim so they fail closed against expected families
+    return s
+
+
+def _extract_json_metadata(text: str) -> tuple[bool, set[str], set[str], int]:
+    """Inspect JSON benchmark output for explicit tool families, collectives, and invalid rows.
+
+    Returns ``(is_json, explicit_families, explicit_collectives, invalid_row_count)``.
+    Checks BOTH top-level metadata and EVERY row in ``results``/``points``/array payloads.
+    """
+    stripped = text.strip()
+    if not (stripped.startswith("{") or stripped.startswith("[")):
+        return False, set(), set(), 0
+    try:
+        payload = json.loads(stripped)
+    except ValueError:
+        return False, set(), set(), 0
+
+    families: set[str] = set()
+    collectives: set[str] = set()
+    invalid_rows = 0
+
+    def _collect_tags(obj: Mapping[str, Any]) -> None:
+        for k in ("tool_family", "source_tool_family", "tool", "source"):
+            tag = _normalize_tool_family_tag(obj.get(k))
+            if tag is not None:
+                families.add(tag)
+        coll = obj.get("collective")
+        if isinstance(coll, str) and coll.strip():
+            collectives.add(normalize_collective_name(coll))
+
+    rows: list[Any] = []
+    if isinstance(payload, Mapping):
+        schema = str(payload.get("schema") or "")
+        if schema == IBVERBS_LEDGER_SCHEMA:
+            families.add("ibverbs_ring")
+        ops = payload.get("operations")
+        if isinstance(ops, list) and any(isinstance(op, Mapping) and "wr_seq" in op for op in ops):
+            families.add("ibverbs_ring")
+        _collect_tags(payload)
+        raw_rows = payload.get("results")
+        if raw_rows is None:
+            raw_rows = payload.get("points")
+        if isinstance(raw_rows, list):
+            rows = raw_rows
+    elif isinstance(payload, list):
+        rows = payload
+
+    for row in rows:
+        if not isinstance(row, Mapping):
+            invalid_rows += 1
+            continue
+        _collect_tags(row)
+        b_val = row.get("bytes", row.get("msg_size", row.get("size")))
+        has_bytes = _is_real_int(b_val) and int(b_val) > 0
+        has_bw = any(
+            _is_real_number(row.get(k)) and float(row[k]) > 0.0
+            for k in (
+                "bw_gbs", "bw_gbps", "bw_mbs",
+                "bw_avg_gbs", "bw_avg_gbps", "bw_avg_mbs",
+                "bw_peak_gbs", "bw_peak_gbps", "bw_peak_mbs",
+            )
+        )
+        has_time = any(
+            _is_real_number(row.get(k)) and float(row[k]) > 0.0
+            for k in ("time_us", "t_avg_us", "avg_lat_us", "lat_us")
+        )
+        if not (has_bytes and (has_bw or has_time)):
+            invalid_rows += 1
+
+    return True, families, collectives, invalid_rows
+
+
 def _detect_log_tool_family(text: str) -> str | None:
     """Detect explicit tool family markers in raw benchmark output without fallback guessing."""
-    stripped = text.strip()
-    if stripped.startswith("{") or stripped.startswith("["):
-        try:
-            payload = json.loads(stripped)
-            if isinstance(payload, Mapping):
-                schema = str(payload.get("schema") or "")
-                if schema == IBVERBS_LEDGER_SCHEMA:
-                    return "ibverbs_ring"
-                ops = payload.get("operations")
-                if isinstance(ops, list) and any(isinstance(op, Mapping) and "wr_seq" in op for op in ops):
-                    return "ibverbs_ring"
-                tool_meta = f"{payload.get('tool', '')} {payload.get('tool_family', '')}".lower()
-                if "doca" in tool_meta:
-                    return "doca_perftest"
-                if "rdma_perftest" in tool_meta or tool_meta.strip().startswith("ib"):
-                    return "rdma_perftest"
-                if "nccl" in tool_meta:
-                    return "nccl_tests"
-        except ValueError:
-            pass
+    is_json, json_fams, _json_colls, _invalid = _extract_json_metadata(text)
+    if is_json:
+        if len(json_fams) == 1:
+            return next(iter(json_fams))
+        if len(json_fams) > 1:
+            return "CONFLICTING_TOOL_FAMILIES"
+        return None
 
     if re.search(r"\bdoca[_\-\s]perftest\b|\bDOCA\s+RDMA\b", text, re.IGNORECASE):
         return "doca_perftest"
@@ -2017,13 +2105,19 @@ def _bw_to_decimal_gbs(val: float, unit_str: str) -> float:
     return val / 1000.0
 
 
-def parse_rdma_perftest_output(text: str, *, mode: str = "bw") -> list[dict[str, Any]]:
+def parse_rdma_perftest_output(
+    text: str,
+    *,
+    mode: str = "bw",
+    tool_hint: str | None = None,
+) -> list[dict[str, Any]]:
     """Parse ``ib_write_bw`` / ``ib_write_lat`` and DOCA ``doca_perftest`` outputs.
 
-    Records exact ``tool_family`` (``rdma_perftest`` or ``doca_perftest``) on each
-    returned point so cross-tool A/B comparisons can be rejected cleanly.
+    Preserves explicit row-level and top-level ``tool_family`` / ``tool`` / ``source``
+    metadata (never erasing conflicting family evidence), supports ``bw_avg_*``
+    fields alongside ``bw_*`` and ``bw_peak_*``, and skips measurement-less JSON rows.
     """
-    tool_family = detect_perftest_tool_family(text)
+    tool_family = detect_perftest_tool_family(text, tool_hint=tool_hint)
     points: list[dict[str, Any]] = []
 
     # Support JSON output (e.g. doca_perftest --json)
@@ -2031,10 +2125,18 @@ def parse_rdma_perftest_output(text: str, *, mode: str = "bw") -> list[dict[str,
     if stripped.startswith("{") or stripped.startswith("["):
         try:
             payload = json.loads(stripped)
+            top_family: str | None = None
             if isinstance(payload, Mapping):
-                if "doca" in str(payload.get("tool", "")).lower() or "doca" in str(payload.get("tool_family", "")).lower():
-                    tool_family = "doca_perftest"
-                rows = payload.get("results") or payload.get("points") or []
+                for tk in ("tool_family", "source_tool_family", "tool", "source"):
+                    tf = _normalize_tool_family_tag(payload.get(tk))
+                    if tf is not None:
+                        top_family = tf
+                        break
+                rows = payload.get("results")
+                if rows is None:
+                    rows = payload.get("points")
+                if not isinstance(rows, list):
+                    rows = []
             elif isinstance(payload, list):
                 rows = payload
             else:
@@ -2046,40 +2148,74 @@ def parse_rdma_perftest_output(text: str, *, mode: str = "bw") -> list[dict[str,
                 if not _is_real_int(b_val) or int(b_val) <= 0:
                     continue
                 size_b = int(b_val)
+
                 bw_gbs: float | None = None
-                if _is_real_number(row.get("bw_gbs")):
+                if _is_real_number(row.get("bw_gbs")) and float(row["bw_gbs"]) > 0.0:
                     bw_gbs = float(row["bw_gbs"])
-                elif _is_real_number(row.get("bw_gbps")):
+                elif _is_real_number(row.get("bw_gbps")) and float(row["bw_gbps"]) > 0.0:
                     bw_gbs = float(row["bw_gbps"]) / 8.0
-                elif _is_real_number(row.get("bw_mbs")):
+                elif _is_real_number(row.get("bw_mbs")) and float(row["bw_mbs"]) > 0.0:
                     bw_gbs = float(row["bw_mbs"]) / 1000.0
+
+                bw_avg_gbs: float | None = None
+                if _is_real_number(row.get("bw_avg_gbs")) and float(row["bw_avg_gbs"]) > 0.0:
+                    bw_avg_gbs = float(row["bw_avg_gbs"])
+                elif _is_real_number(row.get("bw_avg_gbps")) and float(row["bw_avg_gbps"]) > 0.0:
+                    bw_avg_gbs = float(row["bw_avg_gbps"]) / 8.0
+                elif _is_real_number(row.get("bw_avg_mbs")) and float(row["bw_avg_mbs"]) > 0.0:
+                    bw_avg_gbs = float(row["bw_avg_mbs"]) / 1000.0
+
+                if bw_gbs is None and bw_avg_gbs is not None:
+                    bw_gbs = bw_avg_gbs
+
                 time_us: float | None = None
                 for tkey in ("time_us", "t_avg_us", "avg_lat_us", "lat_us"):
                     if _is_real_number(row.get(tkey)) and float(row[tkey]) > 0.0:
                         time_us = float(row[tkey])
                         break
+
                 if time_us is None and bw_gbs is not None and bw_gbs > 0.0:
                     time_us = size_b / (bw_gbs * 1000.0)
                 if bw_gbs is None and time_us is not None and time_us > 0.0:
                     bw_gbs = size_b / (time_us * 1000.0)
+
                 bw_peak_gbs: float | None = None
-                if _is_real_number(row.get("bw_peak_gbs")):
+                if _is_real_number(row.get("bw_peak_gbs")) and float(row["bw_peak_gbs"]) > 0.0:
                     bw_peak_gbs = float(row["bw_peak_gbs"])
-                elif _is_real_number(row.get("bw_peak_gbps")):
+                elif _is_real_number(row.get("bw_peak_gbps")) and float(row["bw_peak_gbps"]) > 0.0:
                     bw_peak_gbs = float(row["bw_peak_gbps"]) / 8.0
-                elif _is_real_number(row.get("bw_peak_mbs")):
+                elif _is_real_number(row.get("bw_peak_mbs")) and float(row["bw_peak_mbs"]) > 0.0:
                     bw_peak_gbs = float(row["bw_peak_mbs"]) / 1000.0
+
+                # Reject measurement-less rows (must have at least one positive finite bw or time)
+                if bw_gbs is None and time_us is None and bw_peak_gbs is None:
+                    continue
+
+                row_family: str | None = None
+                for rk in ("tool_family", "source_tool_family", "tool", "source"):
+                    rf = _normalize_tool_family_tag(row.get(rk))
+                    if rf is not None:
+                        row_family = rf
+                        break
+                eff_family = row_family or top_family or tool_family
+
                 pt_json: dict[str, Any] = {
                     "bytes": size_b,
                     "iterations": row.get("iterations"),
                     "time_us": round(time_us, 6) if time_us is not None else None,
                     "algbw_gbs": round(bw_gbs, 6) if bw_gbs is not None else None,
                     "busbw_gbs": round(bw_gbs, 6) if bw_gbs is not None else None,
-                    "tool_family": tool_family,
+                    "tool_family": eff_family,
                     "mode": mode,
                 }
+                if bw_avg_gbs is not None:
+                    pt_json["bw_avg_gbs"] = round(bw_avg_gbs, 6)
                 if bw_peak_gbs is not None:
                     pt_json["bw_peak_gbs"] = round(bw_peak_gbs, 6)
+                if isinstance(row.get("source"), str) and row["source"].strip():
+                    pt_json["source"] = row["source"].strip()
+                if isinstance(row.get("collective"), str) and row["collective"].strip():
+                    pt_json["collective"] = normalize_collective_name(row["collective"])
                 points.append(pt_json)
             return points
         except ValueError:
@@ -2702,6 +2838,14 @@ def _ingest_nccl_output(
     codes: list[str] = []
     errors: list[str] = []
 
+    is_json, json_fams, _json_colls, _invalid_rows = _extract_json_metadata(text)
+    if is_json and (len(json_fams) > 1 or any(f != "nccl_tests" for f in json_fams)):
+        codes.append("COMM_TOOL_MISMATCH")
+        errors.append(
+            f"Requested tool {tool!r} ('nccl_tests') conflicts with JSON tool metadata {sorted(json_fams)!r}."
+        )
+        return [], "unknown", None, False, codes, errors
+
     detected_family = _detect_log_tool_family(text)
     if detected_family is not None and detected_family != "nccl_tests":
         codes.append("COMM_TOOL_MISMATCH")
@@ -2747,6 +2891,21 @@ def _ingest_perftest_output(
     codes: list[str] = []
     errors: list[str] = []
 
+    is_json, json_fams, json_colls, invalid_json_rows = _extract_json_metadata(text)
+    if is_json:
+        if len(json_fams) > 1 or any(f != expected_family for f in json_fams):
+            codes.append("COMM_TOOL_MISMATCH")
+            errors.append(
+                f"Requested tool {tool!r} ({expected_family}) conflicts with JSON tool metadata {sorted(json_fams)!r}."
+            )
+            return [], "unknown", codes, errors
+        if any(c != "send_recv" for c in json_colls):
+            codes.append("COMM_TOOL_MISMATCH")
+            errors.append(
+                f"Requested perftest tool {tool!r} ({expected_family}) conflicts with JSON collective metadata {sorted(json_colls)!r}."
+            )
+            return [], "unknown", codes, errors
+
     explicit_family = _detect_log_tool_family(text)
     if explicit_family is not None and explicit_family != expected_family:
         codes.append("COMM_TOOL_MISMATCH")
@@ -2764,9 +2923,30 @@ def _ingest_perftest_output(
         return [], "unknown", codes, errors
 
     pt_mode = "lat" if "lat" in tool_key else "bw"
-    points = parse_rdma_perftest_output(text, mode=pt_mode)
+    points = parse_rdma_perftest_output(text, mode=pt_mode, tool_hint=tool_key)
+
+    # Preserve and verify per-point tool_family/collective evidence (never blindly overwrite)
     for pt in points:
-        pt["tool_family"] = expected_family
+        pf = pt.get("tool_family")
+        if pf is not None and pf != expected_family:
+            codes.append("COMM_TOOL_MISMATCH")
+            errors.append(
+                f"Parsed point tool_family {pf!r} conflicts with requested tool {tool!r} ({expected_family})."
+            )
+            return [], "unknown", codes, errors
+        pc = pt.get("collective")
+        if pc is not None and normalize_collective_name(pc) != "send_recv":
+            codes.append("COMM_TOOL_MISMATCH")
+            errors.append(
+                f"Parsed point collective {pc!r} conflicts with perftest tool {tool!r} ({expected_family})."
+            )
+            return [], "unknown", codes, errors
+
+    if is_json and invalid_json_rows > 0:
+        codes.append("INVALID_BENCHMARK_MEASUREMENT")
+        errors.append(
+            f"JSON benchmark input contained {invalid_json_rows} row(s) missing usable positive finite bandwidth or elapsed time measurements."
+        )
 
     transport_status = "unknown"
     if points:
@@ -3122,12 +3302,31 @@ def run_comm_bench(
         if large_eff_pct < 60.0:
             degraded_link_detected = True
 
+    # Reject non-empty point sets that still lack usable positive finite measurements
+    if points:
+        has_unmeasured_pt = any(
+            not (
+                (_is_real_number(p.get("busbw_gbs")) and float(p["busbw_gbs"]) > 0.0)
+                or (_is_real_number(p.get("time_us")) and float(p["time_us"]) > 0.0)
+            )
+            for p in points
+            if isinstance(p, Mapping)
+        )
+        if has_unmeasured_pt or (peak_busbw_gbs is None and not impossible_rate_detected):
+            codes.append("INVALID_BENCHMARK_MEASUREMENT")
+            errors.append(
+                "One or more benchmark points lack usable positive finite bandwidth or elapsed time measurements."
+            )
+
     if tcp_fallback_detected:
         codes.append("TCP_FALLBACK_DETECTED")
     if degraded_link_detected:
         codes.append("ROCE_FABRIC_DEGRADED")
     if impossible_rate_detected:
         codes.append("IMPOSSIBLE_DIRECTIONAL_RATE")
+
+    if not points and "COMM_TOOL_MISMATCH" not in codes and not cmd_failed:
+        codes.append("NO_BENCHMARK_POINTS")
 
     codes = _dedupe_preserve(codes)
 
@@ -3136,6 +3335,7 @@ def run_comm_bench(
         "IMPOSSIBLE_DIRECTIONAL_RATE",
         "COMM_TOOL_MISMATCH",
         "COLLECTIVE_VERIFICATION_WRONG",
+        "INVALID_BENCHMARK_MEASUREMENT",
         "IBVERBS_FAILED_CQE",
         "IBVERBS_RECEIVER_UNVERIFIED",
         "IBVERBS_RECEIVER_SEQ_MISMATCH",
@@ -3359,13 +3559,35 @@ def compare_comm_benches(
                     f"codes={diag_codes!r})."
                 ],
             }
-        if not (obj.get("points") or []):
+        pts_list = obj.get("points") or []
+        if not pts_list:
             return {
                 "ok": False,
                 "comparable": False,
                 "code": "NO_BENCHMARK_POINTS",
                 "exit_code": 2,
                 "errors": [f"{label} benchmark has no measurement points; comparison rejected."],
+            }
+        roof_obj = obj.get("roofline") if isinstance(obj.get("roofline"), Mapping) else {}
+        roof_peak = roof_obj.get("peak_busbw_gbs")
+        has_bad_point = any(
+            not isinstance(pt, Mapping)
+            or not (
+                (_is_real_number(pt.get("busbw_gbs")) and float(pt["busbw_gbs"]) > 0.0)
+                or (_is_real_number(pt.get("time_us")) and float(pt["time_us"]) > 0.0)
+            )
+            for pt in pts_list
+        )
+        if not (_is_real_number(roof_peak) and float(roof_peak) > 0.0) or has_bad_point:
+            return {
+                "ok": False,
+                "comparable": False,
+                "code": "INVALID_BENCHMARK_MEASUREMENT",
+                "exit_code": 2,
+                "errors": [
+                    f"{label} benchmark lacks usable positive numeric bandwidth/latency measurements "
+                    f"(peak_busbw_gbs={roof_peak!r}); comparison rejected."
+                ],
             }
 
     p_roof = parent.get("roofline") or {}

@@ -1483,6 +1483,116 @@ DOCA Perftest (doca_perftest) - RDMA Write BW
         self.assertEqual(cmp_wrong["exit_code"], 2)
         self.assertEqual(cmp_wrong["code"], "COMM_BENCH_UNVERIFIED")
 
+    def test_39_json_p0_1_and_p0_2_measurement_and_row_family_isolation(self) -> None:
+        fab = self._healthy_fabric_200g()  # 25.0 GB/s line rate
+
+        # 1. Valid control JSON with explicit matching tool_family
+        ctrl_json = json.dumps([{"bytes": 16777216, "bw_gbs": 24, "tool_family": "doca_perftest"}])
+        ctrl = run_comm_bench(tool="doca-perftest", fabric_info=fab, doca_log_text=ctrl_json)
+        self.assertTrue(ctrl["ok"])
+        self.assertEqual(ctrl["exit_code"], 0)
+        self.assertTrue(ctrl["authorized_for_dossier"])
+        self.assertAlmostEqual(ctrl["roofline"]["peak_busbw_gbs"], 24.0, places=4)
+
+        # 2. bw_avg_gbs / bw_avg_gbps / bw_avg_mbs parsed & checked against line rate (32 GB/s = 128%)
+        for payload in (
+            [{"bytes": 16777216, "bw_avg_gbs": 32}],
+            [{"bytes": 16777216, "bw_avg_gbps": 256.0}],
+            [{"bytes": 16777216, "bw_avg_mbs": 32000.0}],
+            [{"bytes": 16777216, "bw_gbs": 20.0, "bw_avg_gbs": 32.0}],
+        ):
+            r_avg = run_comm_bench(tool="doca-perftest", fabric_info=fab, doca_log_text=json.dumps(payload))
+            self.assertFalse(r_avg["ok"])
+            self.assertEqual(r_avg["exit_code"], 2)
+            self.assertFalse(r_avg["authorized_for_dossier"])
+            self.assertIn("IMPOSSIBLE_DIRECTIONAL_RATE", r_avg["diagnostics"]["codes"])
+            self.assertAlmostEqual(r_avg["roofline"]["peak_busbw_gbs"], 32.0, places=2)
+            self.assertAlmostEqual(r_avg["roofline"]["line_rate_efficiency_pct"], 128.0, places=2)
+            cmp_avg = compare_comm_benches(ctrl, r_avg)
+            self.assertFalse(cmp_avg["comparable"])
+            self.assertEqual(cmp_avg["exit_code"], 2)
+
+        # Valid bw_avg_gbs within line rate passes
+        ok_avg = run_comm_bench(
+            tool="ib-write-bw",
+            fabric_info=fab,
+            perftest_log_text=json.dumps([{"bytes": 16777216, "bw_avg_gbs": 22.0}]),
+        )
+        self.assertTrue(ok_avg["ok"])
+        self.assertEqual(ok_avg["exit_code"], 0)
+        self.assertAlmostEqual(ok_avg["roofline"]["peak_busbw_gbs"], 22.0, places=4)
+
+        # 3. Measurement-less JSON rows are rejected (no null points appended, exit 2, unauthorized)
+        for bad_rows in (
+            [{"bytes": 16777216}],
+            [{"bytes": 16777216, "unknown_metric": 99}],
+            [{"bytes": 16777216, "bw_gbs": 0}],
+            [{"bytes": 16777216, "bw_avg_gbs": -5}],
+        ):
+            for kw in (
+                dict(tool="doca-perftest", doca_log_text=json.dumps(bad_rows)),
+                dict(tool="ib-write-bw", perftest_log_text=json.dumps(bad_rows)),
+                dict(tool="doca-perftest", run_fn=lambda _a, txt=json.dumps(bad_rows): (0, txt, "")),
+            ):
+                r_empty = run_comm_bench(fabric_info=fab, **kw)
+                self.assertFalse(r_empty["ok"])
+                self.assertEqual(r_empty["exit_code"], 2)
+                self.assertFalse(r_empty["authorized_for_dossier"])
+                self.assertEqual(r_empty["points"], [])
+                self.assertIn("NO_BENCHMARK_POINTS", r_empty["diagnostics"]["codes"])
+                cmp_e = compare_comm_benches(ctrl, r_empty)
+                self.assertFalse(cmp_e["comparable"])
+                self.assertEqual(cmp_e["exit_code"], 2)
+
+        # Mixed valid + measurement-less JSON row also fails closed
+        mixed_json = json.dumps([{"bytes": 16777216, "bw_gbs": 22.0}, {"bytes": 33554432}])
+        r_mixed = run_comm_bench(tool="doca-perftest", fabric_info=fab, doca_log_text=mixed_json)
+        self.assertFalse(r_mixed["ok"])
+        self.assertEqual(r_mixed["exit_code"], 2)
+        self.assertIn("INVALID_BENCHMARK_MEASUREMENT", r_mixed["diagnostics"]["codes"])
+
+        # 4. Row-level and top-level JSON tool_family/tool/source/collective conflicts fail closed
+        conflict_cases = [
+            dict(tool="doca-perftest", doca_log_text=json.dumps([{"bytes": 16777216, "bw_gbs": 22, "tool_family": "rdma_perftest"}])),
+            dict(tool="doca-perftest", doca_log_text=json.dumps({"tool": "doca_perftest", "results": [{"bytes": 16777216, "bw_gbs": 22, "tool_family": "rdma_perftest"}]})),
+            dict(tool="doca-perftest", doca_log_text=json.dumps({"tool": "doca_perftest", "points": [{"bytes": 16777216, "bw_gbs": 22, "source": "ib_write_bw"}]})),
+            dict(tool="doca-perftest", doca_log_text=json.dumps([{"bytes": 16777216, "bw_gbs": 22, "collective": "all_reduce"}])),
+            dict(tool="ib-write-bw", perftest_log_text=json.dumps([{"bytes": 16777216, "bw_gbs": 22, "tool_family": "doca_perftest"}])),
+            dict(tool="ib-write-bw", perftest_log_text=json.dumps({"tool": "ib_write_bw", "results": [{"bytes": 16777216, "bw_gbs": 22, "tool_family": "doca_perftest"}]})),
+            dict(tool="ib-write-bw", perftest_log_text=json.dumps([{"bytes": 16777216, "bw_gbs": 22, "tool_family": "nccl_tests"}])),
+            dict(tool="doca-perftest", run_fn=lambda _a: (0, json.dumps([{"bytes": 16777216, "bw_gbs": 22, "tool_family": "rdma_perftest"}]), "")),
+        ]
+        for case in conflict_cases:
+            r_conf = run_comm_bench(fabric_info=fab, **case)
+            self.assertFalse(r_conf["ok"])
+            self.assertEqual(r_conf["exit_code"], 2)
+            self.assertFalse(r_conf["authorized_for_dossier"])
+            self.assertIn("COMM_TOOL_MISMATCH", r_conf["diagnostics"]["codes"])
+            self.assertEqual(r_conf["points"], [])
+            cmp_c = compare_comm_benches(ctrl, r_conf)
+            self.assertFalse(cmp_c["comparable"])
+            self.assertEqual(cmp_c["exit_code"], 2)
+            self.assertEqual(cmp_c["code"], "COMM_TOOL_MISMATCH")
+
+        # Direct parse_rdma_perftest_output preserves explicit row-level tool_family
+        raw_pts = parse_rdma_perftest_output(
+            json.dumps([{"bytes": 16777216, "bw_gbs": 22, "tool_family": "rdma_perftest"}]),
+            tool_hint="doca-perftest",
+        )
+        self.assertEqual(len(raw_pts), 1)
+        self.assertEqual(raw_pts[0]["tool_family"], "rdma_perftest")
+
+        # 5. compare_comm_benches rejects hand-crafted reports with null measurements or peak_busbw_gbs=None
+        null_report = json.loads(json.dumps(ctrl))
+        null_report["points"][0]["busbw_gbs"] = None
+        null_report["points"][0]["time_us"] = None
+        null_report["roofline"]["peak_busbw_gbs"] = None
+        cmp_null = compare_comm_benches(ctrl, null_report)
+        self.assertFalse(cmp_null["ok"])
+        self.assertFalse(cmp_null["comparable"])
+        self.assertEqual(cmp_null["exit_code"], 2)
+        self.assertEqual(cmp_null["code"], "INVALID_BENCHMARK_MEASUREMENT")
+
 
 if __name__ == "__main__":
     unittest.main()
