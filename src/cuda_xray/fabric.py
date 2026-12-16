@@ -2535,6 +2535,43 @@ def _demux_nccl_tests_lines(text: str) -> tuple[list[str], list[str]]:
     return table_lines, diag_lines
 
 
+def classify_nccl_transport_subtype(via: str) -> str:
+    """Classify an NCCL channel ``via`` token into a fine-grained intra/inter-node subtype.
+
+    Recognizes: ``p2p_ipc``, ``p2p_cumem``, ``p2p_direct``, ``p2p_other``,
+    ``shm``, ``nvls``, ``net_ib``, ``net_socket``, ``unknown``.
+    """
+    low = via.strip().lower()
+    segs = [s for s in low.split("/") if s]
+    if not segs:
+        return "unknown"
+    head = segs[0]
+    rest = segs[1:]
+    if segs[:2] in (["net", "socket"], ["net", "tcp"]) or head in ("socket", "tcp"):
+        return "net_socket"
+    if segs[:2] in (["net", "ib"], ["net", "rdma"], ["net", "roce"]) or head in ("ib", "rdma", "roce"):
+        return "net_ib"
+    if segs[:2] == ["net", "ofi"] and any(
+        s in ("rdma", "efa", "ib") or s.startswith(("rdma_", "efa_", "ib_")) for s in segs[2:]
+    ):
+        return "net_ib"
+    if head == "nvls" or (head == "p2p" and any(s == "nvls" for s in rest)):
+        return "nvls"
+    if head == "shm":
+        return "shm"
+    if head == "p2p":
+        if any(s == "ipc" or s.startswith("ipc") for s in rest):
+            return "p2p_ipc"
+        if any(s == "cumem" or s.startswith("cumem") for s in rest):
+            return "p2p_cumem"
+        if any(s == "direct" or s.startswith("direct") for s in rest):
+            return "p2p_direct"
+        return "p2p_other"
+    if head in ("direct", "nvl", "nvlink"):
+        return "p2p_direct"
+    return "unknown"
+
+
 def _classify_nccl_via(via: str) -> tuple[str, bool]:
     """Classify an NCCL channel ``via`` transport token into ``(category, gdr)`` on strict segment boundaries."""
     low = via.strip().lower()
@@ -2550,7 +2587,7 @@ def _classify_nccl_via(via: str) -> tuple[str, bool]:
         s in ("rdma", "efa", "ib") or s.startswith(("rdma_", "efa_", "ib_")) for s in segs[2:]
     ):
         return "rdma", gdr
-    if segs[:1] in (["p2p"], ["shm"], ["direct"], ["nvl"], ["nvlink"]):
+    if segs[:1] in (["p2p"], ["shm"], ["direct"], ["nvl"], ["nvlink"], ["nvls"]):
         return "local", False
     return "unknown_transport", False
 
@@ -2607,6 +2644,19 @@ def parse_nccl_debug_transport(
                 "gdr_edges": 0,
                 "complete": False,
             },
+            "local_transport_breakdown": {
+                "p2p_ipc": 0,
+                "p2p_cumem": 0,
+                "p2p_direct": 0,
+                "p2p_other": 0,
+                "shm": 0,
+                "nvls": 0,
+                "net_ib": 0,
+                "net_socket": 0,
+                "unknown": 0,
+            },
+            "shm_fallback_detected": False,
+            "nvls_detected": False,
             "edges": [],
             "counter_corroborated": None,
             "reasons": ["EMPTY_NCCL_LOG"],
@@ -2656,6 +2706,7 @@ def parse_nccl_debug_transport(
                 direction = "receive"
             via = m_edge.group("via")
             category, gdr = _classify_nccl_via(via)
+            subtype = classify_nccl_transport_subtype(via)
             if category == "rdma":
                 m_ib_idx = re.match(r"^(?:NET/(?:IB|RDMA|RoCE)|IB|RDMA|RoCE)/(\d+)(?:/|$)", via.strip(), re.IGNORECASE)
                 if m_ib_idx:
@@ -2679,6 +2730,7 @@ def parse_nccl_debug_transport(
                 "direction": direction,
                 "via": via,
                 "category": category,
+                "subtype": subtype,
                 "gdr": gdr,
                 "reporter": reporter,
             }
@@ -2772,6 +2824,26 @@ def parse_nccl_debug_transport(
 
     gdr_verified = transport_status == "rdma_verified" and gdr_edges == rdma_edges and rdma_edges > 0
 
+    local_breakdown: dict[str, int] = {
+        "p2p_ipc": 0,
+        "p2p_cumem": 0,
+        "p2p_direct": 0,
+        "p2p_other": 0,
+        "shm": 0,
+        "nvls": 0,
+        "net_ib": 0,
+        "net_socket": 0,
+        "unknown": 0,
+    }
+    for e in edges:
+        st = str(e.get("subtype") or classify_nccl_transport_subtype(str(e.get("via") or "")))
+        local_breakdown[st] = local_breakdown.get(st, 0) + 1
+    nvls_detected = bool(
+        local_breakdown["nvls"] > 0
+        or re.search(r"NCCL\s+INFO\b.*\b(?:Using\s+NVLS|NVLS\s+enabled|via\s+NVLS)\b", log_text, re.IGNORECASE)
+    )
+    shm_fallback_detected = local_breakdown["shm"] > 0
+
     return {
         "transport_status": transport_status,
         "tcp_fallback_detected": tcp_fallback_detected,
@@ -2792,6 +2864,9 @@ def parse_nccl_debug_transport(
             "gdr_edges": gdr_edges,
             "complete": complete_coverage,
         },
+        "local_transport_breakdown": local_breakdown,
+        "shm_fallback_detected": shm_fallback_detected,
+        "nvls_detected": nvls_detected,
         "edges": edges,
         "counter_corroborated": counter_corroborated,
         "reasons": _dedupe_preserve(reasons),

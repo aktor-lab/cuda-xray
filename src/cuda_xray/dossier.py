@@ -2449,6 +2449,8 @@ def build_dossier(
     is_wsl2: bool | None = None,
     comm_analysis: dict[str, Any] | None = None,
     fabric_info: dict[str, Any] | None = None,
+    topo_info: dict[str, Any] | None = None,
+    parallel_plan: dict[str, Any] | None = None,
     expected_host_isa: str | None = None,
     observed_host_isa: str | None = None,
 ) -> dict[str, Any]:
@@ -3412,4 +3414,23 @@ def build_dossier(
             out_dossier["comm_summary"] = comm_ctx["comm_summary"]
         if comm_ctx["fabric_summary"] is not None:
             out_dossier["fabric_summary"] = comm_ctx["fabric_summary"]
+    if isinstance(topo_info, dict) and topo_info.get("schema") == "cuda-xray-topo/1":
+        out_dossier["topo_summary"] = {
+            "gpu_count": topo_info.get("gpu_count"),
+            "p2p_status": topo_info.get("p2p_status"),
+            "diagnostic_codes": list(topo_info.get("diagnostic_codes") or []),
+            "recommended_cuda_visible_devices": (topo_info.get("recommended_ordering") or {}).get("cuda_visible_devices"),
+        }
+    if isinstance(parallel_plan, dict) and parallel_plan.get("schema") == "cuda-xray-parallel-plan/1":
+        rec = parallel_plan.get("recommended") if isinstance(parallel_plan.get("recommended"), dict) else None
+        out_dossier["parallel_plan_summary"] = {
+            "runtime_verified": False,
+            "gpu_count": parallel_plan.get("gpu_count"),
+            "recommended_layout": rec.get("layout") if rec else None,
+            "tp": rec.get("tp") if rec else None,
+            "pp": rec.get("pp") if rec else None,
+            "ep": rec.get("ep") if rec else None,
+            "cuda_visible_devices": rec.get("cuda_visible_devices") if rec else parallel_plan.get("recommended_cuda_visible_devices"),
+            "warning_codes": list(parallel_plan.get("warning_codes") or []),
+        }
     return out_dossier

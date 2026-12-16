@@ -31,14 +31,16 @@ from .gpu_guard import DEFAULT_LOCK_PATH, resolve_gpu_lock_path, validate_reserv
 FLEET_SCHEMA = "cuda-xray-fleet/1"
 FLEET_PLAN_SCHEMA = "cuda-xray-fleet-plan/1"
 FLEET_RUN_SCHEMA = "cuda-xray-fleet-run/1"
+FLEET_DISCOVER_SCHEMA = "cuda-xray-fleet-discover/1"
 _LIMIT = 1024**2
 _ID = r"[A-Za-z][A-Za-z0-9_.-]{0,63}"
 _BLOCK = "CROSS_SITE_COLLECTIVE_BLOCKED"
 _POLICY = dict(max_collective_rtt_ms=0.5, ssh_connect_timeout_s=10, command_timeout_s=300,
                require_reservation_clear=True, allow_cross_site_collectives=False)
-_ACTIONS = {"status": "worker-status", "fabric": "fabric-info", "profile": "profile",
-            "pick": "pick", "comm-bench": "comm-bench"}
+_ACTIONS = {"status": "worker-status", "fabric": "fabric-info", "topo": "topo-info",
+            "profile": "profile", "pick": "pick", "comm-bench": "comm-bench"}
 _PROVENANCE = ("host_isa", "chip", "arch", "device_uuid")
+_DEFAULT_MASTER_PORT = 29500
 
 
 def _canonical(data):
@@ -84,6 +86,69 @@ def _rtt(value):
     return value
 
 
+def _validate_proxy_jump(value: Any) -> str:
+    """Strictly validate an SSH ``-J`` proxy jump specification (comma-separated safe jump hops, no leading '-')."""
+    if not isinstance(value, str) or not value or value.startswith("-") or "\0" in value:
+        raise ValueError(f"invalid proxy_jump {value!r}")
+    hops = value.split(",")
+    if not hops or any(not h for h in hops):
+        raise ValueError(f"invalid proxy_jump {value!r}")
+    for hop in hops:
+        if hop.startswith("-") or not re.fullmatch(r"[A-Za-z0-9._@:\[\]-]+", hop):
+            raise ValueError(f"invalid proxy_jump hop {hop!r}")
+    return value
+
+
+def _validate_identity_file(value: Any) -> str:
+    """Strictly validate an SSH ``-i`` identity file path (safe path chars only, no whitespace or leading '-')."""
+    if not isinstance(value, str) or not value or value.startswith("-") or "\0" in value:
+        raise ValueError(f"invalid identity_file {value!r}")
+    if not re.fullmatch(r"[A-Za-z0-9_./~+@-]+", value):
+        raise ValueError(f"invalid identity_file {value!r}")
+    return value
+
+
+def _positive_number(value: Any, *, maximum: float = 1048576.0, label: str = "number") -> float:
+    if type(value) not in (int, float) or not (0 < value <= maximum) or not math.isfinite(value):
+        raise ValueError(f"invalid {label}: expected positive finite number <= {maximum}")
+    return float(value)
+
+
+def _gpu_index_int(value: Any) -> int:
+    if type(value) is not int or not (0 <= value <= 63):
+        raise ValueError(f"invalid gpu_index {value!r}; expected integer in 0..63")
+    return value
+
+
+def _parse_cluster_member(member: Any, nodes: dict[str, dict[str, Any]]) -> tuple[str, int | None, dict[str, Any] | None]:
+    """Parse a cluster member token (either ``node_id`` or ``node_id:gpu_index``)."""
+    if not isinstance(member, str) or not member or member.startswith("-"):
+        raise ValueError(f"invalid cluster member {member!r}")
+    if ":" in member:
+        node_id, idx_raw = member.split(":", 1)
+        _token(node_id)
+        if node_id not in nodes:
+            raise ValueError("unknown cluster member")
+        if not re.fullmatch(r"\d+", idx_raw):
+            raise ValueError(f"invalid gpu_index in cluster member {member!r}")
+        gpu_idx = _gpu_index_int(int(idx_raw))
+        node = nodes[node_id]
+        dev_list = node.get("devices")
+        matched_dev: dict[str, Any] | None = None
+        if isinstance(dev_list, list):
+            for d in dev_list:
+                if int(d["gpu_index"]) == gpu_idx:
+                    matched_dev = d
+                    break
+            if matched_dev is None:
+                raise ValueError(f"gpu_index {gpu_idx} not declared in node {node_id!r} devices")
+        return node_id, gpu_idx, matched_dev
+    _token(member)
+    if member not in nodes:
+        raise ValueError("unknown cluster member")
+    return member, None, None
+
+
 def _endpoint(node):
     host = _token(node.get("host"), r"[A-Za-z0-9._:-]+").lower().rstrip(".")
     if not host:
@@ -93,6 +158,10 @@ def _endpoint(node):
     for field in ("cuda_xray_bin", "gpu_lock_path"):
         if field in node:
             _token(node[field], r"[A-Za-z0-9_./~+@:-]+")
+    if "proxy_jump" in node and node["proxy_jump"] is not None:
+        _validate_proxy_jump(node["proxy_jump"])
+    if "identity_file" in node and node["identity_file"] is not None:
+        _validate_identity_file(node["identity_file"])
     try:
         host = str(ipaddress.ip_address(host))
     except ValueError:
@@ -142,7 +211,9 @@ def load_fleet_config(path_or_dict) -> dict[str, Any]:
             _token(site["interconnect_domain"])
     for node in nodes.values():
         _fields(node, (*_PROVENANCE, "host", "user", "port", "site", "cuda_xray_bin",
-                       "gpu_lock_path", "reservation_check_cmd", "rdma_fabric"), ("host", "site"))
+                       "gpu_lock_path", "reservation_check_cmd", "rdma_fabric",
+                       "devices", "allow_gui_procs", "max_gui_mib",
+                       "proxy_jump", "identity_file"), ("host", "site"))
         _endpoint(node)
         if _token(node["site"]) not in sites:
             raise ValueError("unknown site")
@@ -154,6 +225,33 @@ def load_fleet_config(path_or_dict) -> dict[str, Any]:
         validate_chip_arch(node.get("chip"), node.get("arch"))
         if "device_uuid" in node:
             _token(node["device_uuid"], r"[A-Za-z0-9._-]+")
+        if "allow_gui_procs" in node and type(node["allow_gui_procs"]) is not bool:
+            raise ValueError("allow_gui_procs must be boolean")
+        if "max_gui_mib" in node and node["max_gui_mib"] is not None:
+            _positive_number(node["max_gui_mib"], maximum=1048576.0, label="max_gui_mib")
+        if "devices" in node and node["devices"] is not None:
+            devs = node["devices"]
+            if not isinstance(devs, list) or not devs:
+                raise ValueError("devices must be a non-empty list")
+            seen_gidx: set[int] = set()
+            seen_duuid: set[str] = set()
+            for dev in devs:
+                _fields(dev, ("gpu_index", "device_uuid", "chip", "arch", "vram_gb"), ("gpu_index",))
+                gidx = _gpu_index_int(dev["gpu_index"])
+                if gidx in seen_gidx:
+                    raise ValueError(f"duplicate gpu_index {gidx} in node devices")
+                seen_gidx.add(gidx)
+                for df in ("chip", "arch"):
+                    if df in dev and dev[df] is not None:
+                        _token(dev[df], r"[a-zA-Z0-9_. -]+")
+                validate_chip_arch(dev.get("chip"), dev.get("arch"))
+                if "device_uuid" in dev and dev["device_uuid"] is not None:
+                    du = _token(dev["device_uuid"], r"[A-Za-z0-9._-]+").lower()
+                    if du in seen_duuid:
+                        raise ValueError("duplicate device_uuid in node devices")
+                    seen_duuid.add(du)
+                if "vram_gb" in dev and dev["vram_gb"] is not None:
+                    _positive_number(dev["vram_gb"], maximum=65536.0, label="vram_gb")
         if "reservation_check_cmd" in node:
             validate_reservation_argv(node["reservation_check_cmd"])
         if node.get("rdma_fabric") is not None:
@@ -174,17 +272,29 @@ def load_fleet_config(path_or_dict) -> dict[str, Any]:
         members = cluster["nodes"]
         if _token(cluster["site"]) not in sites or not isinstance(members, list) or not members:
             raise ValueError("invalid cluster site or membership")
-        endpoints, devices = set(), set()
+        seen_whole_endpoints: set[tuple[str, int]] = set()
+        seen_endpoint_gpus: set[tuple[tuple[str, int], int]] = set()
+        seen_endpoints_with_gpus: set[tuple[str, int]] = set()
+        devices: set[str] = set()
         for member in members:
-            if _token(member) not in nodes:
-                raise ValueError("unknown cluster member")
-            node = nodes[member]
+            node_id, gpu_idx, dev_obj = _parse_cluster_member(member, nodes)
+            node = nodes[node_id]
             endpoint = _endpoint(node)
-            device = node.get("device_uuid", "").lower()
-            if endpoint in endpoints or (device and device in devices):
+            if gpu_idx is None:
+                if endpoint in seen_whole_endpoints or endpoint in seen_endpoints_with_gpus:
+                    raise ValueError("duplicate physical endpoint or GPU")
+                seen_whole_endpoints.add(endpoint)
+                device = node.get("device_uuid", "").lower()
+            else:
+                if endpoint in seen_whole_endpoints or (endpoint, gpu_idx) in seen_endpoint_gpus:
+                    raise ValueError("duplicate physical endpoint or GPU")
+                seen_endpoint_gpus.add((endpoint, gpu_idx))
+                seen_endpoints_with_gpus.add(endpoint)
+                device = (dev_obj.get("device_uuid", "") if isinstance(dev_obj, dict) else "").lower()
+            if device and device in devices:
                 raise ValueError("duplicate physical endpoint or GPU")
-            endpoints.add(endpoint)
-            devices.add(device)
+            if device:
+                devices.add(device)
         _rtt(cluster.get("expected_rtt_ms", 0))
         if cluster["transport"] not in ("rocev2", "ib", "nvlink", "pcie"):
             raise _BlockedTransport("unsupported collective transport")
@@ -203,8 +313,10 @@ def validate_cluster_locality(fleet, cluster_id, *, probed_rtt_ms=None):
     if cluster_id not in fleet["clusters"]:
         raise ValueError("unknown cluster")
     cluster = fleet["clusters"][cluster_id]
-    if any(fleet["nodes"][key]["site"] != cluster["site"] for key in cluster["nodes"]):
-        return _denial("member outside declared site")
+    for member in cluster["nodes"]:
+        node_id, _gidx, _dev = _parse_cluster_member(member, fleet["nodes"])
+        if fleet["nodes"][node_id]["site"] != cluster["site"]:
+            return _denial("member outside declared site")
     for label, value in (("expected", cluster.get("expected_rtt_ms")), ("probed", probed_rtt_ms)):
         if value is not None and _rtt(value) > fleet["policy"]["max_collective_rtt_ms"]:
             return _denial(f"{label} RTT exceeds collective limit")
@@ -268,6 +380,92 @@ def _normalize_hca_spec(raw: Any) -> str:
     for item in items:
         _token(item, r"[A-Za-z0-9_.-]+")
     return ",".join(items)
+
+
+def _target_node_and_gpu(target: str, nodes: dict[str, dict[str, Any]]) -> tuple[str, int | None, dict[str, Any] | None]:
+    return _parse_cluster_member(target, nodes)
+
+
+def _build_comm_bench_placement(
+    targets: Sequence[str],
+    nodes: dict[str, dict[str, Any]],
+    *,
+    port: int | None = None,
+    tp: int | None = None,
+    pp: int | None = None,
+    ep: int | None = None,
+) -> dict[str, Any]:
+    """Build deterministic N-rank placement metadata (rank, world_size, master_addr/port, CUDA_VISIBLE_DEVICES, TP/PP/EP groups)."""
+    world_size = len(targets)
+    for label, val in (("tp", tp), ("pp", pp), ("ep", ep)):
+        if val is not None:
+            _integer(val, 4096)
+    if any(v is not None for v in (tp, pp, ep)):
+        eff_tp = int(tp) if tp is not None else 1
+        eff_pp = int(pp) if pp is not None else 1
+        eff_ep = int(ep) if ep is not None else 1
+        if eff_tp * eff_pp * eff_ep != world_size:
+            raise ValueError(
+                f"parallelism product tp*pp*ep ({eff_tp}*{eff_pp}*{eff_ep}={eff_tp * eff_pp * eff_ep}) "
+                f"must equal world_size ({world_size})"
+            )
+    else:
+        eff_tp, eff_pp, eff_ep = world_size, 1, 1
+
+    first_node_id, _, _ = _target_node_and_gpu(targets[0], nodes)
+    first_node = nodes[first_node_id]
+    first_rdma = first_node.get("rdma_fabric") if isinstance(first_node.get("rdma_fabric"), dict) else {}
+    master_addr = str(first_rdma.get("ip") or first_node["host"])
+    master_port = int(port) if port is not None else _DEFAULT_MASTER_PORT
+
+    local_counts: dict[str, int] = {}
+    ranks: list[dict[str, Any]] = []
+    for r_idx, tgt in enumerate(targets):
+        node_id, gpu_idx, dev_obj = _target_node_and_gpu(tgt, nodes)
+        node = nodes[node_id]
+        local_rank = local_counts.get(node_id, 0)
+        local_counts[node_id] = local_rank + 1
+
+        if gpu_idx is not None:
+            cvd = str(gpu_idx)
+        elif node.get("device_uuid"):
+            cvd = str(node["device_uuid"])
+        else:
+            cvd = str(local_rank)
+
+        tp_rank = r_idx % eff_tp
+        ep_rank = (r_idx // eff_tp) % eff_ep
+        pp_rank = r_idx // (eff_tp * eff_ep)
+        tp_group = [pp_rank * (eff_ep * eff_tp) + ep_rank * eff_tp + t for t in range(eff_tp)]
+        ep_group = [pp_rank * (eff_ep * eff_tp) + e * eff_tp + tp_rank for e in range(eff_ep)]
+        pp_group = [p * (eff_ep * eff_tp) + ep_rank * eff_tp + tp_rank for p in range(eff_pp)]
+
+        ranks.append({
+            "rank": r_idx,
+            "target": tgt,
+            "node": node_id,
+            "local_rank": local_rank,
+            "gpu_index": gpu_idx,
+            "device_uuid": (dev_obj.get("device_uuid") if isinstance(dev_obj, dict) else node.get("device_uuid")),
+            "world_size": world_size,
+            "master_addr": master_addr,
+            "master_port": master_port,
+            "cuda_visible_devices": cvd,
+            "tp_rank": tp_rank,
+            "pp_rank": pp_rank,
+            "ep_rank": ep_rank,
+            "tp_group": tp_group,
+            "pp_group": pp_group,
+            "ep_group": ep_group,
+        })
+
+    return {
+        "world_size": world_size,
+        "master_addr": master_addr,
+        "master_port": master_port,
+        "parallelism": {"tp": eff_tp, "pp": eff_pp, "ep": eff_ep},
+        "ranks": ranks,
+    }
 
 
 def _build_comm_bench_node_args(
@@ -341,11 +539,12 @@ def _build_comm_bench_node_args(
     if paired_mode:
         srv = server_node if server_node is not None else targets[0]
         cli = targets[1] if targets[0] == srv else targets[0]
-        srv_rdma = nodes[srv].get("rdma_fabric") if isinstance(nodes[srv].get("rdma_fabric"), dict) else {}
+        srv_nid, _, _ = _target_node_and_gpu(srv, nodes)
+        srv_rdma = nodes[srv_nid].get("rdma_fabric") if isinstance(nodes[srv_nid].get("rdma_fabric"), dict) else {}
         default_peer = (
             srv_rdma.get("ip")
             or srv_rdma.get("peer_ip")
-            or nodes[srv]["host"]
+            or nodes[srv_nid]["host"]
         )
         node_args[srv].extend(["--role", "server"])
         node_args[cli].extend(["--role", "client"])
@@ -372,7 +571,8 @@ def _build_comm_bench_node_args(
                     )
                 node_args[k].extend(["--hca", spec_str])
             elif paired_mode:
-                rdma = nodes[k].get("rdma_fabric")
+                k_nid, _, _ = _target_node_and_gpu(k, nodes)
+                rdma = nodes[k_nid].get("rdma_fabric")
                 if isinstance(rdma, dict):
                     if rdma.get("hca"):
                         node_args[k].extend(["--hca", _normalize_hca_spec(rdma["hca"])])
@@ -388,12 +588,13 @@ def plan_fleet_action(fleet, action, *, site=None, node=None, cluster=None, prob
                       args: Sequence[str] = (), hca: str | None = None,
                       server_node: str | None = None, port: int | None = None,
                       peer_map: dict[str, str] | None = None,
-                      hca_map: dict[str, Any] | None = None):
+                      hca_map: dict[str, Any] | None = None,
+                      tp: int | None = None, pp: int | None = None, ep: int | None = None):
     if action not in _ACTIONS or not isinstance(args, (list, tuple)) or any(
         not isinstance(arg, str) or "\0" in arg for arg in args
     ):
         raise ValueError("invalid action or arguments")
-    if action == "status" and args:
+    if action in ("status", "topo") and args:
         raise ValueError("read-only actions take no extra arguments")
     if action == "fabric" and args:
         # Allow validated --hca passthrough on fabric; reject arbitrary extra args
@@ -429,12 +630,30 @@ def plan_fleet_action(fleet, action, *, site=None, node=None, cluster=None, prob
     nodes = fleet["nodes"]
     if cluster is not None and cluster not in fleet["clusters"]:
         raise ValueError("unknown cluster")
-    members = fleet["clusters"][cluster]["nodes"] if cluster is not None else nodes
-    targets = [k for k in members if (node is None or k == node)
-               and (site is None or nodes[k]["site"] == site)]
+
+    if cluster is not None:
+        raw_members = fleet["clusters"][cluster]["nodes"]
+        if action in ("status", "fabric", "topo"):
+            # Host-level read-only probes deduplicate to unique host node IDs
+            member_ids = list(dict.fromkeys(_target_node_and_gpu(m, nodes)[0] for m in raw_members))
+        else:
+            member_ids = list(raw_members)
+    else:
+        member_ids = list(nodes.keys())
+
+    targets: list[str] = []
+    for k in member_ids:
+        nid, _gidx, _dev = _target_node_and_gpu(k, nodes)
+        if (node is None or k == node or nid == node) and (site is None or nodes[nid]["site"] == site):
+            targets.append(k)
     if not targets:
         raise ValueError("empty fleet selection")
-    targets.sort(key=lambda k: (nodes[k]["site"], k))
+
+    def _sort_key(k: str) -> tuple[str, str, int]:
+        nid, gidx, _ = _target_node_and_gpu(k, nodes)
+        return (nodes[nid]["site"], nid, -1 if gidx is None else gidx)
+
+    targets.sort(key=_sort_key)
     plan = dict(schema=FLEET_PLAN_SCHEMA, action=action, targets=targets, cluster=cluster,
                 args=eff_args, probed_rtt_ms=probed_rtt_ms, ok=True, exit_code=0)
     if action == "comm-bench":
@@ -449,6 +668,14 @@ def plan_fleet_action(fleet, action, *, site=None, node=None, cluster=None, prob
         )
         if node_args:
             plan["node_args"] = node_args
+        plan["placement"] = _build_comm_bench_placement(
+            targets,
+            nodes,
+            port=port,
+            tp=tp,
+            pp=pp,
+            ep=ep,
+        )
     plan["plan_sha256"] = hashlib.sha256(_canonical([fleet, plan])).hexdigest()
     return plan
 
@@ -505,7 +732,7 @@ class SSHTransport:
         _, port = _endpoint(node)
         target = (node["user"] + "@" if "user" in node else "") + node["host"]
         binary = node.get("cuda_xray_bin", "cuda-xray")
-        direct = command[:1] == [binary] and command[1:2] in (["worker-status"], ["fabric-info"])
+        direct = command[:1] == [binary] and command[1:2] in (["worker-status"], ["fabric-info"], ["topo-info"])
         managed = command[:3] == ["python3", "-m", "cuda_xray.fleet"] and command[3:4] in (
             ["prepare"], ["execute"], ["cleanup"])
         if not (direct or managed):
@@ -513,7 +740,12 @@ class SSHTransport:
         argv = ["ssh", "-o", "BatchMode=yes", "-o", f"ConnectTimeout={_integer(connect_s, 30)}",
                 "-o", "StrictHostKeyChecking=accept-new", "-o", "ForwardAgent=no",
                 "-o", "ClearAllForwardings=yes", "-o", "ControlMaster=no",
-                "-o", "NumberOfPasswordPrompts=0", "-p", str(port), "--", target, shlex.join(command)]
+                "-o", "NumberOfPasswordPrompts=0", "-p", str(port)]
+        if node.get("proxy_jump") is not None:
+            argv.extend(["-J", _validate_proxy_jump(node["proxy_jump"])])
+        if node.get("identity_file") is not None:
+            argv.extend(["-i", _validate_identity_file(node["identity_file"])])
+        argv.extend(["--", target, shlex.join(command)])
         proc = self.exec_fn(argv, shell=False, stdin=subprocess.DEVNULL,
                             timeout=_integer(timeout_s, 3600), check=False)
         err = _text(proc.stderr or "")
@@ -532,15 +764,26 @@ def run_remote_command(node, command, *, exec_fn=None, connect_s=10, timeout_s=3
     return SSHTransport(exec_fn).run(node, command, connect_s=connect_s, timeout_s=timeout_s)
 
 
-def _status_command(node):
+def _status_command(node, *, gpu_index: int | None = None, device_uuid: str | None = None):
     cmd = [node.get("cuda_xray_bin", "cuda-xray"), "worker-status", "--strict-inventory"]
     if "gpu_lock_path" in node:
         cmd.extend(["--lock-path", node["gpu_lock_path"]])
-    if "device_uuid" in node:
-        cmd.extend(["--device-uuid", node["device_uuid"]])
+    eff_uuid = device_uuid if device_uuid is not None else node.get("device_uuid")
+    if eff_uuid:
+        cmd.extend(["--device-uuid", eff_uuid])
+    elif gpu_index is not None:
+        cmd.extend(["--device-index", str(int(gpu_index))])
     if "reservation_check_cmd" in node:
         cmd.extend(["--reservation-cmd", json.dumps(node["reservation_check_cmd"])])
+    if node.get("allow_gui_procs") is True:
+        cmd.append("--allow-gui-procs")
+        if node.get("max_gui_mib") is not None:
+            cmd.extend(["--max-gui-mib", str(node["max_gui_mib"])])
     return cmd
+
+
+def _topo_command(node):
+    return [node.get("cuda_xray_bin", "cuda-xray"), "topo-info"]
 
 
 def _fabric_command(node, extra_args=()):
@@ -588,26 +831,39 @@ def _run(fleet, action, *, exec_fn=None, transport=None, **options):
     ssh = transport or SSHTransport(exec_fn)
     run_id = result["run_id"] = secrets.token_hex(16)
     prepared = []
-    managed = action not in ("status", "fabric")
+    managed = action not in ("status", "fabric", "topo")
     for key in targets:
-        records[key] = dict(state="PENDING", site=nodes[key]["site"],
-                            **{field: nodes[key].get(field) for field in _PROVENANCE})
+        nid, gidx, dev_obj = _target_node_and_gpu(key, nodes)
+        node_cfg = nodes[nid]
+        prov = {
+            "host_isa": node_cfg.get("host_isa"),
+            "chip": (dev_obj.get("chip") if isinstance(dev_obj, dict) and dev_obj.get("chip") else node_cfg.get("chip")),
+            "arch": (dev_obj.get("arch") if isinstance(dev_obj, dict) and dev_obj.get("arch") else node_cfg.get("arch")),
+            "device_uuid": (dev_obj.get("device_uuid") if isinstance(dev_obj, dict) and dev_obj.get("device_uuid") else (None if gidx is not None else node_cfg.get("device_uuid"))),
+        }
+        records[key] = dict(state="PENDING", site=node_cfg["site"], **prov)
 
     def remote(key, phase):
-        host = nodes[key]
+        nid, gidx, dev_obj = _target_node_and_gpu(key, nodes)
+        host = nodes[nid]
+        eff_uuid = (dev_obj.get("device_uuid") if isinstance(dev_obj, dict) else None) or (None if gidx is not None else host.get("device_uuid"))
         if phase == "prepare" or action == "status":
-            cmd = _status_command(host)
+            cmd = _status_command(host, gpu_index=gidx, device_uuid=eff_uuid)
         elif phase == "cleanup":
             cmd = []
         elif action == "fabric":
             cmd = _fabric_command(host, plan["args"])
+        elif action == "topo":
+            cmd = _topo_command(host)
         else:
             node_extra = (plan.get("node_args") or {}).get(key, ())
             cmd = [host.get("cuda_xray_bin", "cuda-xray"), _ACTIONS[action], *plan["args"], *node_extra]
         if managed:
+            base_lock = host.get("gpu_lock_path", DEFAULT_LOCK_PATH)
+            lock_path = f"{base_lock}.gpu{gidx}" if gidx is not None else base_lock
+            dev_env = eff_uuid or (str(gidx) if gidx is not None else "")
             cmd = ["python3", "-m", "cuda_xray.fleet", phase, run_id,
-                   host.get("gpu_lock_path", DEFAULT_LOCK_PATH), str(timeout),
-                   host.get("device_uuid", ""), *cmd]
+                   lock_path, str(timeout), dev_env, *cmd]
         return ssh.run(host, cmd, connect_s=policy["ssh_connect_timeout_s"],
                        timeout_s=min(10, timeout) if phase == "cleanup" else timeout)
 
@@ -628,22 +884,26 @@ def _run(fleet, action, *, exec_fn=None, transport=None, **options):
 
     if not managed:
         for key in targets:
+            nid, _, _ = _target_node_and_gpu(key, nodes)
             try:
                 receipt = remote(key, "read")
                 record(key, receipt)
-                if action == "status" and not _authorized(receipt, "reservation_check_cmd" in nodes[key]):
+                if action == "status" and not _authorized(receipt, "reservation_check_cmd" in nodes[nid]):
                     fail("RESERVATION_HELD" if receipt.get("reservation_blocked") else "REMOTE_GPU_BUSY")
             except Exception as exc:
                 records[key].update(state="FAILED", error=_reason(exc))
                 fail("REMOTE_READ_FAILED", 2 if "receipt" in records[key] else 1)
+        if action == "topo":
+            result["topology_summary"] = _aggregate_fleet_topology(records)
         return result
 
     pool = None
     try:
         for key in targets:
+            nid, _, _ = _target_node_and_gpu(key, nodes)
             status = remote(key, "prepare")
             records[key]["preflight"] = status
-            if not _authorized(status, "reservation_check_cmd" in nodes[key]):
+            if not _authorized(status, "reservation_check_cmd" in nodes[nid]):
                 records[key]["state"] = "DENIED"
                 fail("RESERVATION_HELD" if status.get("reservation_blocked") else "REMOTE_GPU_BUSY")
                 return result
@@ -684,12 +944,61 @@ def _run(fleet, action, *, exec_fn=None, transport=None, **options):
     return result
 
 
+def _aggregate_fleet_topology(records: dict[str, dict[str, Any]]) -> dict[str, Any]:
+    total_gpus = 0
+    nodes_probed = 0
+    per_node: dict[str, dict[str, Any]] = {}
+    by_site: dict[str, dict[str, Any]] = {}
+    all_diags: set[str] = set()
+
+    for key, row in sorted(records.items()):
+        site_id = str(row.get("site") or "unknown")
+        by_site.setdefault(site_id, {"nodes": [], "total_gpus": 0})
+        by_site[site_id]["nodes"].append(key)
+        rec = row.get("receipt")
+        if row.get("state") == "COMPLETE" and isinstance(rec, dict):
+            nodes_probed += 1
+            gc = int(rec.get("gpu_count") or len(rec.get("gpus") or []))
+            total_gpus += gc
+            by_site[site_id]["total_gpus"] += gc
+            dcodes = list(rec.get("diagnostic_codes") or [])
+            all_diags.update(str(c) for c in dcodes)
+            per_node[key] = {
+                "site": site_id,
+                "host_isa": rec.get("host_isa"),
+                "gpu_count": gc,
+                "p2p_status": rec.get("p2p_status"),
+                "diagnostic_codes": dcodes,
+                "recommended_cuda_visible_devices": (rec.get("recommended_ordering") or {}).get("cuda_visible_devices"),
+                "hcas": sorted((rec.get("hca_numa_map") or {}).keys()) or sorted(set((rec.get("nic_legend") or {}).values())),
+            }
+        else:
+            per_node[key] = {
+                "site": site_id,
+                "state": row.get("state"),
+                "error": row.get("error"),
+            }
+
+    return {
+        "total_gpus": total_gpus,
+        "nodes_probed": nodes_probed,
+        "nodes_total": len(records),
+        "by_site": by_site,
+        "per_node": per_node,
+        "diagnostic_codes": sorted(all_diags),
+    }
+
+
 def run_fleet_status(fleet, **options):
     return _run(fleet, "status", **options)
 
 
 def run_fleet_fabric(fleet, **options):
     return _run(fleet, "fabric", **options)
+
+
+def run_fleet_topo(fleet, **options):
+    return _run(fleet, "topo", **options)
 
 
 def run_fleet_profile(fleet, node, **options):
@@ -702,6 +1011,226 @@ def run_fleet_pick(fleet, node, **options):
 
 def run_fleet_comm_bench(fleet, cluster, **options):
     return _run(fleet, "comm-bench", cluster=cluster, **options)
+
+
+def _sanitize_node_id(raw_host: str, used: set[str]) -> str:
+    base = re.sub(r"[^A-Za-z0-9_.-]+", "_", raw_host.strip()).strip("._-")
+    if not base or not base[0].isalpha():
+        base = f"node_{base}" if base else "node"
+    base = base[:60]
+    cand = base
+    n = 2
+    while cand in used:
+        cand = f"{base[:56]}_{n}"
+        n += 1
+    used.add(cand)
+    return cand
+
+
+def _parse_discover_host_spec(raw: str, default_user: str | None, default_port: int) -> dict[str, Any]:
+    s = str(raw or "").strip()
+    if not s or s.startswith("-") or "\0" in s:
+        raise ValueError(f"invalid host target {raw!r}")
+    user = default_user
+    host_port = s
+    if "@" in s:
+        user_part, host_port = s.split("@", 1)
+        user = _token(user_part, r"[A-Za-z0-9._-]+")
+    port = default_port
+    host = host_port
+    if ":" in host_port and host_port.count(":") == 1:
+        h_part, p_part = host_port.rsplit(":", 1)
+        if p_part.isdigit():
+            host = h_part
+            port = _integer(int(p_part), 65535)
+    node_stub: dict[str, Any] = {"host": host, "port": port}
+    if user is not None:
+        node_stub["user"] = user
+    _endpoint(node_stub)
+    return node_stub
+
+
+def discover_fleet(
+    hosts: Sequence[str],
+    *,
+    site: str = "site_a",
+    user: str | None = None,
+    port: int = 22,
+    proxy_jump: str | None = None,
+    identity_file: str | None = None,
+    cuda_xray_bin: str = "cuda-xray",
+    exec_fn=None,
+    transport=None,
+    connect_s: int = 10,
+    timeout_s: int = 30,
+) -> dict[str, Any]:
+    """Read-only SSH probe across one or more host targets emitting a validated draft ``cuda-xray-fleet/1`` JSON."""
+    if not hosts:
+        raise ValueError("discover_fleet requires at least one --host target")
+    _token(site)
+    _integer(port, 65535)
+    _token(cuda_xray_bin, r"[A-Za-z0-9_./~+@:-]+")
+    if user is not None:
+        _token(user, r"[A-Za-z0-9._-]+")
+    if proxy_jump is not None:
+        _validate_proxy_jump(proxy_jump)
+    if identity_file is not None:
+        _validate_identity_file(identity_file)
+
+    ssh = transport or SSHTransport(exec_fn)
+    used_ids: set[str] = set()
+    discovered_nodes: dict[str, dict[str, Any]] = {}
+    discovered_clusters: dict[str, dict[str, Any]] = {}
+    host_reports: list[dict[str, Any]] = []
+    errors: list[str] = []
+    rdma_capable_nodes: list[str] = []
+
+    for raw_host in hosts:
+        stub = _parse_discover_host_spec(raw_host, user, port)
+        stub["cuda_xray_bin"] = cuda_xray_bin
+        if proxy_jump is not None:
+            stub["proxy_jump"] = proxy_jump
+        if identity_file is not None:
+            stub["identity_file"] = identity_file
+
+        node_id = _sanitize_node_id(stub["host"], used_ids)
+        try:
+            topo_rec = ssh.run(stub, _topo_command(stub), connect_s=connect_s, timeout_s=timeout_s)
+        except Exception as exc:
+            msg = f"{raw_host}: {_reason(exc)}"
+            errors.append(msg)
+            host_reports.append({"host": raw_host, "node_id": node_id, "ok": False, "error": msg})
+            continue
+
+        node_entry: dict[str, Any] = {
+            "site": site,
+            "host": stub["host"],
+            "port": stub["port"],
+        }
+        if "user" in stub:
+            node_entry["user"] = stub["user"]
+        if proxy_jump is not None:
+            node_entry["proxy_jump"] = proxy_jump
+        if identity_file is not None:
+            node_entry["identity_file"] = identity_file
+        if cuda_xray_bin != "cuda-xray":
+            node_entry["cuda_xray_bin"] = cuda_xray_bin
+
+        h_isa = topo_rec.get("host_isa")
+        if h_isa in ("x86_64", "aarch64"):
+            node_entry["host_isa"] = h_isa
+
+        gpus = topo_rec.get("gpus") if isinstance(topo_rec.get("gpus"), list) else []
+        if len(gpus) == 1 and isinstance(gpus[0], dict):
+            g0 = gpus[0]
+            if g0.get("uuid"):
+                node_entry["device_uuid"] = str(g0["uuid"])
+            if g0.get("chip"):
+                try:
+                    validate_chip_arch(str(g0["chip"]), None)
+                    node_entry["chip"] = str(g0["chip"])
+                except Exception:
+                    pass
+        elif len(gpus) >= 2:
+            dev_rows: list[dict[str, Any]] = []
+            for pos, g in enumerate(gpus):
+                if not isinstance(g, dict):
+                    continue
+                gidx = int(g.get("index", pos))
+                drow: dict[str, Any] = {"gpu_index": gidx}
+                if g.get("uuid"):
+                    drow["device_uuid"] = str(g["uuid"])
+                if g.get("chip"):
+                    try:
+                        validate_chip_arch(str(g["chip"]), None)
+                        drow["chip"] = str(g["chip"])
+                    except Exception:
+                        pass
+                if g.get("memory_total_gib") is not None and float(g["memory_total_gib"]) > 0:
+                    drow["vram_gb"] = round(float(g["memory_total_gib"]), 2)
+                dev_rows.append(drow)
+            if dev_rows:
+                node_entry["devices"] = dev_rows
+                c_id = _sanitize_node_id(f"{node_id}_local", set(discovered_clusters.keys()))
+                p2p_st = str(topo_rec.get("p2p_status") or "").lower()
+                discovered_clusters[c_id] = {
+                    "site": site,
+                    "nodes": [f"{node_id}:{d['gpu_index']}" for d in dev_rows],
+                    "transport": "nvlink" if p2p_st == "nvlink" else "pcie",
+                    "expected_rtt_ms": 0,
+                }
+
+        # Populate rdma_fabric if HCAs observed in topo-info
+        hca_list = sorted((topo_rec.get("hca_numa_map") or {}).keys())
+        if not hca_list and isinstance(topo_rec.get("nic_legend"), dict):
+            hca_list = sorted({str(v) for v in topo_rec["nic_legend"].values() if v})
+        valid_hcas: list[str] = []
+        for h_item in hca_list:
+            try:
+                _token(h_item, r"[A-Za-z0-9_.-]+")
+                valid_hcas.append(h_item)
+            except ValueError:
+                pass
+        if len(valid_hcas) == 1:
+            node_entry["rdma_fabric"] = {"hca": valid_hcas[0]}
+            rdma_capable_nodes.append(node_id)
+        elif len(valid_hcas) >= 2:
+            node_entry["rdma_fabric"] = {"hcas": valid_hcas}
+            rdma_capable_nodes.append(node_id)
+
+        discovered_nodes[node_id] = node_entry
+        host_reports.append({
+            "host": raw_host,
+            "node_id": node_id,
+            "ok": True,
+            "gpu_count": len(gpus),
+            "p2p_status": topo_rec.get("p2p_status"),
+            "hcas": valid_hcas,
+        })
+
+    if len(rdma_capable_nodes) >= 2:
+        # Suggest an intra-site RDMA cluster for discovered RDMA hosts (only if unique endpoints)
+        seen_eps: set[tuple[str, int]] = set()
+        rdma_members: list[str] = []
+        for nid in rdma_capable_nodes:
+            ep = _endpoint(discovered_nodes[nid])
+            if ep not in seen_eps:
+                seen_eps.add(ep)
+                rdma_members.append(nid)
+        if len(rdma_members) >= 2:
+            c_rdma = _sanitize_node_id(f"{site}_rdma", set(discovered_clusters.keys()))
+            discovered_clusters[c_rdma] = {
+                "site": site,
+                "nodes": rdma_members,
+                "transport": "rocev2",
+                "expected_rtt_ms": 0.05,
+            }
+
+    if not discovered_nodes:
+        return {
+            "schema": FLEET_DISCOVER_SCHEMA,
+            "ok": False,
+            "exit_code": 2,
+            "fleet": None,
+            "discovered_hosts": host_reports,
+            "errors": errors,
+        }
+
+    draft: dict[str, Any] = {
+        "schema": FLEET_SCHEMA,
+        "sites": {site: {"interconnect_domain": f"{site}_local"}},
+        "nodes": discovered_nodes,
+        "clusters": discovered_clusters,
+    }
+    validated = load_fleet_config(draft)
+    return {
+        "schema": FLEET_DISCOVER_SCHEMA,
+        "ok": len(errors) == 0,
+        "exit_code": 0 if not errors else 2,
+        "fleet": validated,
+        "discovered_hosts": host_reports,
+        "errors": errors,
+    }
 
 
 def _group_exists(pgid):

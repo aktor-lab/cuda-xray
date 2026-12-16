@@ -19,6 +19,7 @@ Supported: **Ampere (`sm_86`)**, **Ada (`sm_89`)**, **Blackwell (`sm_120`/`120a`
 > **Read references on demand:**
 > - [`references/WORKFLOWS.md`](./references/WORKFLOWS.md) -- Engine loops (`llama.cpp`, `vLLM`, `SGLang`, PyTorch/Triton), manual `nsys`/`ncu`, WSL2 fallback, capture/replay.
 > - [`references/DISTRIBUTED.md`](./references/DISTRIBUTED.md) -- `fabric-info`, `comm-bench`, `analyze-comm`, `fleet` (`fleet.json`), RoCEv2/NCCL/`ibverbs` & clock-sync gate.
+> - [`references/multi_gpu_tp_pp.md`](./references/multi_gpu_tp_pp.md) -- `topo-info`, `parallel-plan`, single-host `analyze-comm`, TP=N/PP/EP, unusual multi-GPU configs & `fleet topo`/`discover`.
 > - [`references/PORTABILITY.md`](./references/PORTABILITY.md) -- `sm_120*` <-> `sm_121*` matrix, host ELF `x86_64`/`aarch64`, roofline/L2/wave shifts, GB10 unified memory & receipt binding.
 > - [`references/PLAYBOOK.md`](./references/PLAYBOOK.md) -- Occupancy cliffs, stall-to-transform menu, 88% SOL pivots, Linux `ERR_NVGPUCTRPERM`, capture caveats.
 > - [`references/RUNNER_CONTRACT.md`](./references/RUNNER_CONTRACT.md) -- `runner_spec.json`, `diff_spec.json`, `cuda_generic_runner.cu`, wall receipt, telemetry & exit codes.
@@ -93,34 +94,41 @@ CUDA_VISIBLE_DEVICES="" ./scripts/cuda-xray analyze path/to/kernel.cu --arch sm_
 
 ---
 
-## Distributed RoCEv2/NCCL, Fleet & Portability (v0.3.1)
+## Multi-GPU Topology, Distributed RoCEv2/NCCL, Fleet & Portability (v0.4.0)
 
-### 6. Fabric, Comm Roofline & Multi-Rank Overlap (`fabric-info`, `comm-bench`, `analyze-comm`)
+### 6. Intra-Node Topology, Parallelism Plan & Comm Analysis (`topo-info`, `parallel-plan`, `fabric-info`, `comm-bench`, `analyze-comm`)
 
-See [`references/DISTRIBUTED.md`](./references/DISTRIBUTED.md) for schemas, `ibverbs-ring` ledgers, and clock-sync receipts.
+See [`references/multi_gpu_tp_pp.md`](./references/multi_gpu_tp_pp.md) and [`references/DISTRIBUTED.md`](./references/DISTRIBUTED.md) for TP=N/PP/EP diagnostics, unusual multi-GPU configs, and clock-sync receipts.
 
 ```bash
+./scripts/cuda-xray topo-info --nccl-log nccl_run.log --out topo.json
+CUDA_VISIBLE_DEVICES="" ./scripts/cuda-xray parallel-plan --topo-file topo.json \
+  --layers 80 --hidden-size 8192 --kv-heads 8 --params-b 70 --quant-bits 4 --out plan.json
 ./scripts/cuda-xray fabric-info --chip gb10 --require-roce --policy-mode auto --out fabric.json
 ./scripts/cuda-xray comm-bench --tool nccl-allreduce --ranks 2 --fabric-json fabric.json \
   --nccl-log nccl_run.log --out comm_bench.json
+./scripts/cuda-xray analyze-comm --single-host-sqlite multi_gpu.sqlite --topo-json topo.json --out comm.json
 ./scripts/cuda-xray analyze-comm --rank-trace rank0=r0.sqlite --rank-trace rank1=r1.sqlite \
   --clock-sync-receipt clock_sync.json --fabric-json fabric.json --comm-bench-json comm_bench.json \
   --out comm_analysis.json
 ```
 
-- Fails closed (exit `2`) on silent TCP/Socket fallback, impossible rates (`>100%` line rate), cross-tool comparisons, fatal `NCCL_IB_PREPOST_RECEIVE_WORK_REQUESTS=1`, or unverified clock sync (`authorized_for_dossier: false`). Surfaces dual-function shared-port half-BW risks, `roce_adp_retrans`/`rx_out_of_buffer`, tiny-collective fusion, and proxy wakeup gaps. Pass `--comm-json` + `--fabric-json` into `dossier` with `--hypothesis-class comm_opt|topology`.
+- `topo-info` flags ACS P2P blocks, SHM fallback, low-BW x1/x4 risers, downgraded links, non-power-of-two GPU counts, heterogeneous VRAM/CC, cross-NUMA hops, MIG/MPS/WSL2/vGPU/UMA. `parallel-plan` (`runtime_verified: false`) models TP/PP/hybrid/EP VRAM, latency/throughput crossover, `CUDA_VISIBLE_DEVICES` ordering, and KV-head divisibility.
+- `analyze-comm` admits single-host multi-GPU monotonic clocks (`clock_sync_mode: "single_host_monotonic"`) while keeping multi-host clock sync fail-closed (exit `2`). Surfaces small `<= 64 KiB` custom-P2P AllReduce opportunities, PP bubbles/stage skew/un-overlapped P2P handoffs, and MoE EP load skew. Pass `--comm-json` + `--fabric-json` into `dossier` with `--hypothesis-class comm_opt|topology`.
 
-### 7. Multi-Host Fleet Orchestration (`fleet`)
+### 7. Multi-Host & Multi-GPU Fleet Orchestration (`fleet`)
 
 ```bash
+./scripts/cuda-xray fleet discover --host worker-0.example.internal --host worker-1.example.internal --out fleet.json
 ./scripts/cuda-xray fleet validate --fleet fleet.json
-./scripts/cuda-xray fleet plan --fleet fleet.json --cluster spark_roce_pair --probed-rtt-ms 0.05
+./scripts/cuda-xray fleet topo --fleet fleet.json --site site_a --out-dir fleet_topo
+./scripts/cuda-xray fleet plan --fleet fleet.json --cluster ws_4gpu --tp 2 --pp 2 --probed-rtt-ms 0.0
 ./scripts/cuda-xray fleet status --fleet fleet.json --site site_a --out-dir fleet_status
 ./scripts/cuda-xray fleet comm-bench --fleet fleet.json --cluster spark_roce_pair --tool nccl-allreduce --out-dir fleet_comm
 ```
 
-- Cross-site, WAN/TCP/overlay, or high-RTT collectives fail closed **before SSH** (`CROSS_SITE_COLLECTIVE_BLOCKED`, exit `3`).
-- Managed runs (`profile`, `pick`, `comm-bench`) run ordered non-blocking `prepare` (`worker-status --strict-inventory` + reservation hook) -> `execute` -> verified PGID `cleanup` (reverse rollback on denial; `QUARANTINED`, exit `2`, on unconfirmed cleanup).
+- Supports per-node `devices`, `node:gpu_index` intra-node `pcie`/`nvlink` clusters, opt-in workstation `allow_gui_procs`/`max_gui_mib`, safe `-J proxy_jump`/`-i identity_file`, and N-rank placement metadata.
+- Cross-site, WAN/TCP/overlay, or high-RTT collectives fail closed **before SSH** (`CROSS_SITE_COLLECTIVE_BLOCKED`, exit `3`). Managed runs enforce ordered `prepare` -> `execute` -> verified PGID `cleanup` (`QUARANTINED`, exit `2`, on unconfirmed cleanup).
 
 ### 8. Cross-Arch & Host ISA Portability (`arch-check`)
 

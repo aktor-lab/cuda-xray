@@ -8,7 +8,7 @@ Point `cuda-xray` (or your coding agent via the bundled [`skills/cuda-xray`](ski
 
 Built by Lasse ([`@lasse_ai`](https://x.com/lasse_ai) / [`Maxrio9`](https://github.com/Maxrio9)) and Niklas Lenz ([`@niklaslenz_ai`](https://x.com/niklaslenz_ai) / [`Nipale-ai`](https://github.com/Nipale-ai)). Concept, workflow architecture, and MIT license adapted from and crediting [Metal X-Ray (`jasontitus/metal-xray`)](https://github.com/jasontitus/metal-xray) by Jason Titus (`Copyright (c) 2026 Jason Titus`).
 
-> **Supported GPUs & Scope (v0.3.1):** Supports **111 primary-source NVIDIA consumer, workstation, PCIe server, laptop, and DGX Spark GPUs** across `sm_86`, `sm_89`, `sm_120`/`sm_120a`, and `sm_121`/`sm_121a` ([full catalog](docs/SKU_CATALOG.md)). Datacenter SXM/PCIe Hopper/B200/A100 (`sm_80`, `sm_90`, `sm_100`, `sm_103`) and Turing (`sm_75`) fail closed, `capture`/`replay` is shape-only, and `arch-check` is strictly offline (`runtime_verified: false`).
+> **Supported GPUs & Scope (v0.4.0):** Supports **111 primary-source NVIDIA consumer, workstation, PCIe server, laptop, and DGX Spark GPUs** across `sm_86`, `sm_89`, `sm_120`/`sm_120a`, and `sm_121`/`sm_121a` ([full catalog](docs/SKU_CATALOG.md)). Datacenter SXM/PCIe Hopper/B200/A100 (`sm_80`, `sm_90`, `sm_100`, `sm_103`) and Turing (`sm_75`) fail closed, `capture`/`replay` is shape-only, and `arch-check` / `parallel-plan` are strictly offline (`runtime_verified: false`).
 
 ---
 
@@ -219,36 +219,51 @@ cuda-xray llmprobe \
   --rounds 3 --out llmprobe.json
 ```
 
-### Distributed RoCEv2 / RDMA / NCCL, Multi-Host Fleet & Cross-Arch Portability (`v0.3.1`)
+### Intra-Node Multi-GPU Topology, TP/PP/EP Planning, Distributed RoCEv2/NCCL, Fleet & Portability (`v0.4.0`)
 
 ```bash
-# 1. RoCEv2 / RDMA HCA, GPUDirect RDMA / GB10 unified-memory, PFC/ECN & NCCL preflight
+# 1. Intra-node multi-GPU topology, PCIe/NVLink/ACS/ReBAR/NUMA & P2P diagnostics
+cuda-xray topo-info --nccl-log nccl_run.log --out topo.json
+
+# 2. Offline analytical TP/PP/hybrid/EP parallelism planner (runtime_verified: false)
+CUDA_VISIBLE_DEVICES="" cuda-xray parallel-plan --topo-file topo.json \
+  --layers 80 --hidden-size 8192 --kv-heads 8 --params-b 70 --quant-bits 4 \
+  --context-len 8192 --concurrency 4 --out parallel_plan.json
+CUDA_VISIBLE_DEVICES="" cuda-xray parallel-plan --gpus rtx5090,rtx4090 \
+  --layers 64 --hidden-size 5120 --kv-heads 8 --params-b 32 --quant-bits 4 --out hetero_plan.json
+
+# 3. RoCEv2 / RDMA HCA, GPUDirect RDMA / GB10 unified-memory, PFC/ECN & NCCL preflight
 cuda-xray fabric-info --chip gb10 --require-roce --policy-mode auto --out fabric.json
 
-# 2. Communication roofline & transport verification (NCCL, rdma-perftest, DOCA, raw ibverbs ring)
+# 4. Communication roofline & transport verification (NCCL, rdma-perftest, DOCA, raw ibverbs ring)
 cuda-xray comm-bench --tool nccl-allreduce --ranks 2 --fabric-json fabric.json \
   --nccl-log nccl_run.log --out comm_bench.json
 cuda-xray comm-bench --compare-parent comm_parent.json --compare-candidate comm_cand.json
 
-# 3. Exact integer-ns multi-rank overlap, straggler attribution & fail-closed clock-sync gate
+# 5. Multi-rank overlap, TP/PP/EP & straggler attribution (single-host fast path or multi-host clock-sync gate)
+cuda-xray analyze-comm --single-host-sqlite multi_gpu.sqlite --topo-json topo.json --out comm_local.json
 cuda-xray analyze-comm --rank-trace rank0=r0.sqlite --rank-trace rank1=r1.sqlite \
   --clock-sync-receipt clock_sync.json --fabric-json fabric.json --comm-bench-json comm_bench.json \
   --out comm_analysis.json
 
-# 4. Multi-host fleet validation, planning & intra-site collectives (blocks cross-site/WAN before SSH)
+# 6. Multi-host & multi-GPU fleet discovery, topology, planning & intra-site collectives
+cuda-xray fleet discover --host worker-0.example.internal --host worker-1.example.internal --out fleet.json
 cuda-xray fleet validate --fleet fleet.json
-cuda-xray fleet plan --fleet fleet.json --cluster spark_roce_pair --probed-rtt-ms 0.05
+cuda-xray fleet topo --fleet fleet.json --site site_a --out-dir fleet_topo
+cuda-xray fleet plan --fleet fleet.json --cluster ws_4gpu --tp 2 --pp 2 --probed-rtt-ms 0.0
 cuda-xray fleet status --fleet fleet.json --site site_a --out-dir fleet_status
 cuda-xray fleet comm-bench --fleet fleet.json --cluster spark_roce_pair --tool nccl-allreduce --out-dir fleet_comm
 
-# 5. Offline cross-arch & host ISA portability check (sm_120/120a/120f x86_64 <-> sm_121/121a aarch64)
+# 7. Offline cross-arch & host ISA portability check (sm_120/120a/120f x86_64 <-> sm_121/121a aarch64)
 CUDA_VISIBLE_DEVICES="" cuda-xray arch-check --input build/kernel.ptx --entry my_kernel \
   --source-chip rtx_5090 --source-host-isa x86_64 \
   --target-chip gb10 --target-arch sm_121a --target-host-isa aarch64 \
   --grid-ctas 192 --dynamic-smem-bytes 49152 --out arch_check.json
 ```
 
-- **Fail-closed distributed guardrails:** Detects silent TCP/Socket fallback in NCCL, flags impossible directional rates (`>100%` of line rate) without clipping, rejects cross-tool comparisons, blocks cross-site/WAN/high-RTT collectives before opening SSH (`CROSS_SITE_COLLECTIVE_BLOCKED`, exit `3`), enforces remote `worker-status --strict-inventory --reservation-cmd`, and verifies process-group cleanup (`QUARANTINED`, exit `2`, on unconfirmed cleanup).
+- **Intra-node topology & unusual CUDA configs:** `topo-info` detects non-power-of-two GPU counts (TP=3/5/6/7), asymmetric PCIe/NUMA topologies, heterogeneous VRAM & mixed compute capabilities, low-BW x1/x4 risers/eGPUs, downgraded links, PCIe ACS P2P blockers, NCCL SHM fallback, GPU-NIC NUMA mismatches, MIG/MPS/WSL2/vGPU/subsetted `CUDA_VISIBLE_DEVICES`, and UMA constraints.
+- **TP=N / PP / EP diagnostics & single-host fast path:** `analyze-comm` admits single-host multi-GPU traces with `clock_sync_mode: "single_host_monotonic"` (while keeping multi-host clock sync strictly fail-closed), flags `<= 64 KiB` custom-P2P AllReduce opportunities, measures PP bubbles & stage skew vs GPipe, detects un-overlapped P2P handoffs, and flags MoE AllToAll EP load skew.
+- **Fail-closed distributed & fleet guardrails:** Supports per-node `devices`, `node:gpu_index` intra-node `pcie`/`nvlink` clusters, opt-in workstation `allow_gui_procs`/`max_gui_mib`, safe `-J proxy_jump`/`-i identity_file`, N-rank placement metadata, and read-only `fleet discover` / `fleet topo`, while preserving cross-site/WAN/high-RTT blocking (`CROSS_SITE_COLLECTIVE_BLOCKED`, exit `3`) and verified PGID cleanup (`QUARANTINED`, exit `2`).
 - **Cross-arch & receipt binding:** `arch-check` models `rtx_5090` <-> `gb10` roofline ridge-point flips, L2 cliffs, wave quantization, and GB10 unified-memory pressure (`runtime_verified: false`), while `diff-test`, `pick`, `read-pick`, and `dossier` support optional `--expected-host-isa` / `--expected-chip` binding.
 
 ### Exit Codes
@@ -269,6 +284,7 @@ CUDA_VISIBLE_DEVICES="" cuda-xray arch-check --input build/kernel.ptx --entry my
 - [`skills/cuda-xray/SKILL.md`](skills/cuda-xray/SKILL.md) -- Concise coding-agent runbook (`< 12 KB`).
 - [`skills/cuda-xray/references/WORKFLOWS.md`](skills/cuda-xray/references/WORKFLOWS.md) -- Recipes for `llama.cpp`, `vLLM`, `SGLang`, PyTorch, Triton, WSL2/zero-admin fallback, and custom CUDA engines.
 - [`skills/cuda-xray/references/DISTRIBUTED.md`](skills/cuda-xray/references/DISTRIBUTED.md) -- Complete reference for `fabric-info`, `comm-bench`, `analyze-comm`, `fleet`, `fleet.json`, and RoCEv2/NCCL/`ibverbs` workflows.
+- [`skills/cuda-xray/references/multi_gpu_tp_pp.md`](skills/cuda-xray/references/multi_gpu_tp_pp.md) -- Complete reference for `topo-info`, `parallel-plan`, single-host `analyze-comm`, TP=N/PP/EP diagnostics, unusual multi-GPU configs, and `fleet topo`/`discover`.
 - [`skills/cuda-xray/references/PORTABILITY.md`](skills/cuda-xray/references/PORTABILITY.md) -- Complete reference for `sm_120`/`sm_120a`/`sm_120f` <-> `sm_121`/`sm_121a`, host ELF `x86_64`/`aarch64`, roofline/L2/wave shifts, GB10 unified-memory pressure, and receipt binding.
 - [`skills/cuda-xray/references/PLAYBOOK.md`](skills/cuda-xray/references/PLAYBOOK.md) -- Occupancy cliffs, stall-to-transform menu, saturation-veto pivots, and capture caveats.
 - [`skills/cuda-xray/references/RUNNER_CONTRACT.md`](skills/cuda-xray/references/RUNNER_CONTRACT.md) -- Complete `runner_spec.json` / `diff_spec.json`, `cuda_generic_runner.cu`, `cuda-xray-app-wall-receipt/1`, runner JSON, and telemetry schemas.

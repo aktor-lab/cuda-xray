@@ -52,6 +52,7 @@ from .fabric import (
 from .fleet import (
     FLEET_SCHEMA,
     _BlockedTransport,
+    discover_fleet,
     load_fleet_config,
     plan_fleet_action,
     run_fleet_comm_bench,
@@ -59,9 +60,11 @@ from .fleet import (
     run_fleet_pick,
     run_fleet_profile,
     run_fleet_status,
+    run_fleet_topo,
 )
 from .gpu_guard import check_gpu_status
 from .llmprobe import run_llmprobe
+from .parallelism import plan_parallelism
 from .pick import read_pick, run_pick
 from .profiler import run_profile
 from .toolchain import (
@@ -69,6 +72,7 @@ from .toolchain import (
     detect_toolchain,
     validate_compare_args,
 )
+from .topo import probe_topology
 from .trace_analyzer import analyze_trace
 
 
@@ -352,6 +356,35 @@ def _summarize_for_out(kind: str, res: dict[str, Any], out_path: str) -> dict[st
             "finding_count": len(res.get("findings") or []),
             "errors": res.get("errors") or [],
         }
+    if kind == "topo-info":
+        return {
+            "schema": res.get("schema"),
+            "ok": bool(res.get("ok")),
+            "out": str(out_path),
+            "host_isa": res.get("host_isa"),
+            "gpu_count": res.get("gpu_count"),
+            "p2p_status": res.get("p2p_status"),
+            "recommended_cuda_visible_devices": (res.get("recommended_ordering") or {}).get("cuda_visible_devices"),
+            "diagnostic_codes": res.get("diagnostic_codes") or [],
+            "unavailable_fields": res.get("unavailable_fields") or [],
+            "errors": res.get("errors") or [],
+        }
+    if kind == "parallel-plan":
+        rec = res.get("recommended") if isinstance(res.get("recommended"), dict) else None
+        return {
+            "schema": res.get("schema"),
+            "ok": bool(res.get("ok")),
+            "runtime_verified": bool(res.get("runtime_verified", False)),
+            "out": str(out_path),
+            "gpu_count": res.get("gpu_count"),
+            "recommended_layout": rec.get("layout") if rec else None,
+            "recommended_tp": rec.get("tp") if rec else None,
+            "recommended_pp": rec.get("pp") if rec else None,
+            "recommended_ep": rec.get("ep") if rec else None,
+            "recommended_cuda_visible_devices": res.get("recommended_cuda_visible_devices"),
+            "candidate_count": len(res.get("candidates") or []),
+            "warning_codes": res.get("warning_codes") or [],
+        }
     return {"schema": res.get("schema"), "ok": bool(res.get("ok")), "out": str(out_path)}
 
 
@@ -591,6 +624,8 @@ def _cmd_dossier(args: argparse.Namespace) -> int:
     profile = json.loads(Path(args.profile_json).read_text(encoding="utf-8")) if args.profile_json else None
     comm_analysis = json.loads(Path(args.comm_json).read_text(encoding="utf-8")) if args.comm_json else None
     fabric_info = json.loads(Path(args.fabric_json).read_text(encoding="utf-8")) if args.fabric_json else None
+    topo_info = json.loads(Path(args.topo_json).read_text(encoding="utf-8")) if args.topo_json else None
+    parallel_plan = json.loads(Path(args.parallel_plan_json).read_text(encoding="utf-8")) if args.parallel_plan_json else None
     req_geoms = [_parse_required_geometry(g) for g in (args.required_geometry or [])]
     res = build_dossier(
         kernel_name=args.kernel,
@@ -621,6 +656,8 @@ def _cmd_dossier(args: argparse.Namespace) -> int:
         max_bytes=args.max_bytes,
         comm_analysis=comm_analysis,
         fabric_info=fabric_info,
+        topo_info=topo_info,
+        parallel_plan=parallel_plan,
         expected_host_isa=args.expected_host_isa,
         observed_host_isa=args.observed_host_isa,
     )
@@ -1032,6 +1069,7 @@ def _cmd_comm_bench(args: argparse.Namespace) -> int:
 
 def _cmd_analyze_comm(args: argparse.Namespace) -> int:
     nic_counters = _parse_nic_counters_arg(args.nic_counters)
+    nccl_log_text = Path(args.nccl_log).read_text(encoding="utf-8") if args.nccl_log else None
     res = analyze_comm(
         args.rank_trace or [],
         clock_sync_receipt=args.clock_sync_receipt,
@@ -1042,9 +1080,59 @@ def _cmd_analyze_comm(args: argparse.Namespace) -> int:
         fabric_info=args.fabric_json,
         comm_bench=args.comm_bench_json,
         barrier_nvtx=args.barrier_nvtx,
+        single_host=bool(args.single_host),
+        single_host_sqlite=args.single_host_sqlite,
+        topo_info=args.topo_json,
+        nccl_log_text=nccl_log_text,
+        tp_size=args.tp,
+        pp_size=args.pp,
+        ep_size=args.ep,
+        microbatches=args.microbatches,
         out_path=args.out,
     )
     _emit_json(_summarize_for_out("analyze-comm", res, args.out) if args.out else res)
+    return int(res.get("exit_code", 0 if res.get("ok") else 2))
+
+
+def _cmd_topo_info(args: argparse.Namespace) -> int:
+    nccl_log_text = Path(args.nccl_log).read_text(encoding="utf-8") if args.nccl_log else None
+    p2p_raw: Any = None
+    if args.p2p_matrix:
+        p2p_path = Path(args.p2p_matrix)
+        if p2p_path.is_file():
+            p2p_raw = p2p_path.read_text(encoding="utf-8")
+        else:
+            p2p_raw = args.p2p_matrix
+    res = probe_topology(
+        nccl_log_text=nccl_log_text,
+        p2p_matrix=p2p_raw,
+        out_path=args.out,
+    )
+    _emit_json(_summarize_for_out("topo-info", res, args.out) if args.out else res)
+    return int(res.get("exit_code", 0 if res.get("ok") else 2))
+
+
+def _cmd_parallel_plan(args: argparse.Namespace) -> int:
+    res = plan_parallelism(
+        topo_info=args.topo_file,
+        gpus_spec=args.gpus,
+        layers=args.layers,
+        hidden_size=args.hidden_size,
+        kv_heads=args.kv_heads,
+        num_heads=args.num_heads,
+        head_dim=args.head_dim,
+        vocab_size=args.vocab_size,
+        params_b=args.params_b,
+        quant_bits=args.quant_bits,
+        kv_bits=args.kv_bits,
+        context_len=args.context_len,
+        concurrency=args.concurrency,
+        moe_experts=args.moe_experts,
+        active_experts=args.active_experts,
+        interconnect=args.interconnect,
+        out_path=args.out,
+    )
+    _emit_json(_summarize_for_out("parallel-plan", res, args.out) if args.out else res)
     return int(res.get("exit_code", 0 if res.get("ok") else 2))
 
 
@@ -1126,6 +1214,35 @@ def _cmd_fleet(args: argparse.Namespace) -> int:
         _write_fleet_outputs(res, args, "validate")
         return 0
 
+    if subcmd == "discover":
+        res = discover_fleet(
+            args.host or [],
+            site=args.site or "site_a",
+            user=args.user,
+            port=args.port,
+            proxy_jump=args.proxy_jump,
+            identity_file=args.identity_file,
+            cuda_xray_bin=args.cuda_xray_bin,
+        )
+        if args.out:
+            p = Path(args.out)
+            p.parent.mkdir(parents=True, exist_ok=True)
+            # When --out is specified on fleet discover and draft succeeded, write the validated fleet JSON
+            payload = res["fleet"] if res.get("fleet") is not None else res
+            p.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+            _emit_json({
+                "schema": res.get("schema"),
+                "ok": bool(res.get("ok")),
+                "exit_code": int(res.get("exit_code", 0 if res.get("ok") else 2)),
+                "out": str(p),
+                "node_count": len((res.get("fleet") or {}).get("nodes") or {}),
+                "cluster_count": len((res.get("fleet") or {}).get("clusters") or {}),
+                "errors": res.get("errors") or [],
+            })
+        else:
+            _emit_json(res)
+        return int(res.get("exit_code", 0 if res.get("ok") else 2))
+
     if subcmd == "plan":
         extra = _strip_single_separator(getattr(args, "extra_args", None))
         action = args.action
@@ -1152,6 +1269,9 @@ def _cmd_fleet(args: argparse.Namespace) -> int:
             port=args.port,
             peer_map=_parse_node_kv_arg(args.peer_map, "--peer-map"),
             hca_map=_parse_node_kv_arg(args.hca_map, "--hca-map"),
+            tp=args.tp,
+            pp=args.pp,
+            ep=args.ep,
         )
         _write_fleet_outputs(res, args, "plan")
         return int(res.get("exit_code", 0 if res.get("ok") else 2))
@@ -1166,6 +1286,8 @@ def _cmd_fleet(args: argparse.Namespace) -> int:
             cluster=args.cluster,
             hca=args.hca,
         )
+    elif subcmd == "topo":
+        res = run_fleet_topo(args.fleet, site=args.site, node=args.node, cluster=args.cluster)
     elif subcmd == "profile":
         if not args.node:
             _emit_error("fleet profile requires --node.")
@@ -1193,6 +1315,9 @@ def _cmd_fleet(args: argparse.Namespace) -> int:
             port=args.port,
             peer_map=_parse_node_kv_arg(args.peer_map, "--peer-map"),
             hca_map=_parse_node_kv_arg(args.hca_map, "--hca-map"),
+            tp=args.tp,
+            pp=args.pp,
+            ep=args.ep,
         )
     else:
         _emit_error(f"Unknown fleet subcommand: {subcmd!r}")
@@ -1246,6 +1371,9 @@ def _add_fleet_common_args(p: argparse.ArgumentParser) -> None:
     p.add_argument("--port", type=int, default=None, help="Optional isolated TCP/RDMA rendezvous port for paired comm-bench")
     p.add_argument("--peer-map", action="append", default=[], help="Repeatable per-node peer mapping for comm-bench: node_id=host_or_ip")
     p.add_argument("--hca-map", action="append", default=[], help="Repeatable per-node HCA mapping for comm-bench: node_id=hca1[,hca2]")
+    p.add_argument("--tp", type=int, default=None, help="Optional Tensor Parallel degree for N-rank placement")
+    p.add_argument("--pp", type=int, default=None, help="Optional Pipeline Parallel degree for N-rank placement")
+    p.add_argument("--ep", type=int, default=None, help="Optional Expert Parallel degree for N-rank placement")
     p.add_argument("--spec", default=None, help="Optional diff/pick spec JSON path for remote pick")
     p.add_argument("--diff-receipt", default=None, help="Optional diff-test receipt JSON path for remote pick")
     p.add_argument("--probed-rtt-ms", type=float, default=None, help="Optional probed inter-node RTT in ms")
@@ -1270,7 +1398,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_ws.add_argument("--max-util-pct", type=float, default=15.0, help="Maximum idle GPU utilization threshold in percent (default: 15.0)")
     p_ws.add_argument("--strict-inventory", action="store_true", help="Fail closed if GPU/process inventory rows are missing or malformed")
     p_ws.add_argument("--allow-gui-procs", action="store_true", help="Opt-in workstation mode: admit well-known desktop compositor/browser/Electron GUI processes below --max-gui-proc-mib (recorded in ignored_gui_procs)")
-    p_ws.add_argument("--max-gui-proc-mib", "--gui-max-vram-mib", dest="max_gui_proc_mib", type=float, default=None, help="Maximum VRAM (MiB) for GUI processes admitted by --allow-gui-procs (default: 2048.0)")
+    p_ws.add_argument("--max-gui-proc-mib", "--max-gui-mib", "--gui-max-vram-mib", dest="max_gui_proc_mib", type=float, default=None, help="Maximum VRAM (MiB) for GUI processes admitted by --allow-gui-procs (default: 2048.0)")
     p_ws.add_argument("--ignore-process-pattern", action="append", default=[], help="Repeatable validated substring pattern for workstation helper processes to admit (recorded in ignored_gui_procs)")
     p_ws.add_argument("--host-diagnostics", action="store_true", help="Include read-only host CPU/L3, 64 KiB UVM/buddyinfo, clock-latch, and RTC-sync diagnostics")
     p_ws.add_argument("--reservation-cmd", default=None, help="JSON argv array string for external GPU reservation check hook")
@@ -1429,6 +1557,8 @@ def build_parser() -> argparse.ArgumentParser:
         help="Repeatable required geometry check: grid=4352x1x1,block=32x4x1,smem=0,calls=3003,role=target|companion",
     )
     p_dos.add_argument("--max-bytes", type=int, default=STRICT_MAX_DOSSIER_BYTES)
+    p_dos.add_argument("--topo-json", default=None, help="Optional cuda-xray-topo/1 JSON report for intra-node multi-GPU context")
+    p_dos.add_argument("--parallel-plan-json", default=None, help="Optional cuda-xray-parallel-plan/1 JSON report (non-authorizing analytical context)")
     p_dos.add_argument("--out", default=None)
     p_dos.add_argument("--json-out", default=None)
     p_dos.add_argument("--json", action="store_true", dest="as_json")
@@ -1579,8 +1709,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_cb.set_defaults(func=_cmd_comm_bench)
 
     # analyze-comm
-    p_ac = sub.add_parser("analyze-comm", help="Analyze multi-rank comm/compute overlap, stragglers, and fail-closed clock sync")
+    p_ac = sub.add_parser("analyze-comm", help="Analyze multi-rank comm/compute overlap, stragglers, TP/PP/EP, and fail-closed clock sync")
     p_ac.add_argument("--rank-trace", action="append", default=[], help="Repeatable per-rank trace input: rank0=path (SQLite/CSV/JSON)")
+    p_ac.add_argument("--single-host", action="store_true", help="Single-host multi-GPU monotonic clock fast path (fails closed if traces span multiple hosts)")
+    p_ac.add_argument("--single-host-sqlite", default=None, help="Single-host multi-GPU nsys SQLite trace to split by CUDA deviceId")
     p_ac.add_argument("--clock-sync-receipt", default=None, help="Optional cuda-xray-clock-sync/1 receipt JSON")
     p_ac.add_argument("--max-skew-us", type=float, default=DEFAULT_MAX_SKEW_US, help="Maximum allowed cross-rank clock skew in microseconds (default: 500.0)")
     p_ac.add_argument("--allow-unverified-skew", action="store_true", help="Emit diagnostic exit 0 without verified clock sync (still unauthorized for dossier)")
@@ -1589,12 +1721,48 @@ def build_parser() -> argparse.ArgumentParser:
     p_ac.add_argument("--nic-counters", action="append", default=[], help="Repeatable per-rank NIC counter delta snapshot: rank0=path (CSV or JSON)")
     p_ac.add_argument("--fabric-json", default=None, help="Optional cuda-xray-fabric/1 JSON report")
     p_ac.add_argument("--comm-bench-json", default=None, help="Optional cuda-xray-comm-bench/1 JSON report")
+    p_ac.add_argument("--topo-json", default=None, help="Optional cuda-xray-topo/1 JSON report for intra-node P2P/asymmetry diagnostics")
+    p_ac.add_argument("--nccl-log", default=None, help="Optional NCCL_DEBUG=INFO log file for P2P/SHM/NVLS transport correlation")
+    p_ac.add_argument("--tp", type=int, default=None, help="Optional Tensor Parallel degree")
+    p_ac.add_argument("--pp", type=int, default=None, help="Optional Pipeline Parallel degree")
+    p_ac.add_argument("--ep", type=int, default=None, help="Optional Expert Parallel degree")
+    p_ac.add_argument("--microbatches", type=int, default=None, help="Optional microbatch count for GPipe pipeline bubble comparison")
     p_ac.add_argument("--out", default=None, help="Write full JSON report to file and print concise summary to stdout")
     p_ac.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON output (default)")
     p_ac.set_defaults(func=_cmd_analyze_comm)
 
+    # topo-info
+    p_ti = sub.add_parser("topo-info", help="Read-only intra-node multi-GPU topology, PCIe/NVLink/ACS/ReBAR/NUMA & P2P diagnostics")
+    p_ti.add_argument("--nccl-log", default=None, help="Optional NCCL_DEBUG=INFO log file to check P2P/SHM/NVLS transports")
+    p_ti.add_argument("--p2p-matrix", default=None, help="Optional peer-access matrix JSON/CSV path or inline JSON string")
+    p_ti.add_argument("--out", default=None, help="Write full JSON report to file and print concise summary to stdout")
+    p_ti.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON output (default)")
+    p_ti.set_defaults(func=_cmd_topo_info)
+
+    # parallel-plan
+    p_pp = sub.add_parser("parallel-plan", help="Offline analytical TP/PP/hybrid/EP parallelism advisor (runtime_verified: false)")
+    p_pp.add_argument("--topo-file", default=None, help="Path to cuda-xray-topo/1 JSON report from topo-info")
+    p_pp.add_argument("--gpus", default=None, help="Offline GPU spec resolved via SKU catalog (e.g. rtx5090:2, rtx5090,rtx4090, dgx-spark:4)")
+    p_pp.add_argument("--layers", type=int, default=32, help="Number of transformer layers (default: 32)")
+    p_pp.add_argument("--hidden-size", type=int, default=4096, help="Model hidden dimension (default: 4096)")
+    p_pp.add_argument("--kv-heads", type=int, default=8, help="Number of KV attention heads (default: 8)")
+    p_pp.add_argument("--num-heads", type=int, default=None, help="Optional number of query attention heads")
+    p_pp.add_argument("--head-dim", type=int, default=None, help="Optional attention head dimension (default: 128 or hidden_size/num_heads)")
+    p_pp.add_argument("--vocab-size", type=int, default=128256, help="Optional vocabulary size for TP divisibility check (default: 128256)")
+    p_pp.add_argument("--params-b", type=float, default=8.0, help="Total model parameters in billions (default: 8.0)")
+    p_pp.add_argument("--quant-bits", type=float, default=4.0, help="Effective weight quantization bits/param (default: 4.0)")
+    p_pp.add_argument("--kv-bits", type=float, default=16.0, help="KV cache precision in bits (default: 16.0)")
+    p_pp.add_argument("--context-len", type=int, default=4096, help="Sequence context length per request (default: 4096)")
+    p_pp.add_argument("--concurrency", type=int, default=1, help="Concurrent decode streams / microbatches (default: 1)")
+    p_pp.add_argument("--moe-experts", type=int, default=None, help="Optional total MoE experts per layer")
+    p_pp.add_argument("--active-experts", type=int, default=None, help="Optional active MoE experts per token")
+    p_pp.add_argument("--interconnect", default="auto", help="Interconnect profile (auto, pcie5_x16, pcie4_x16, pcie3_x4, nvlink, shm, rocev2_200g, ib_400g)")
+    p_pp.add_argument("--out", default=None, help="Write full JSON plan to file and print concise summary to stdout")
+    p_pp.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON output (default)")
+    p_pp.set_defaults(func=_cmd_parallel_plan)
+
     # fleet
-    p_fl = sub.add_parser("fleet", help="Multi-host fleet validation, planning, status, fabric, profile, pick, and intra-site comm-bench orchestration")
+    p_fl = sub.add_parser("fleet", help="Multi-host fleet validation, discovery, planning, status, fabric, topo, profile, pick, and intra-site comm-bench orchestration")
     fl_sub = p_fl.add_subparsers(dest="fleet_cmd", required=True)
 
     p_fl_val = fl_sub.add_parser("validate", help="Validate cuda-xray-fleet/1 configuration fail-closed")
@@ -1602,7 +1770,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_fl_plan = fl_sub.add_parser("plan", help="Produce deterministic canonical fleet execution plan and locality pre-gate")
     _add_fleet_common_args(p_fl_plan)
-    p_fl_plan.add_argument("--action", default=None, choices=("status", "fabric", "profile", "pick", "comm-bench"), help="Fleet action to plan")
+    p_fl_plan.add_argument("--action", default=None, choices=("status", "fabric", "topo", "profile", "pick", "comm-bench"), help="Fleet action to plan")
     p_fl_plan.add_argument("extra_args", nargs=argparse.REMAINDER, help="Optional remote passthrough arguments after --")
 
     p_fl_st = fl_sub.add_parser("status", help="Run remote strict worker-status across selected fleet nodes")
@@ -1610,6 +1778,20 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_fl_fb = fl_sub.add_parser("fabric", help="Run remote fabric-info across selected fleet nodes")
     _add_fleet_common_args(p_fl_fb)
+
+    p_fl_tp = fl_sub.add_parser("topo", help="Run read-only remote topo-info across selected fleet nodes and aggregate GPU topology")
+    _add_fleet_common_args(p_fl_tp)
+
+    p_fl_disc = fl_sub.add_parser("discover", help="Read-only SSH probe across host targets emitting a validated draft cuda-xray-fleet/1 JSON")
+    p_fl_disc.add_argument("--host", action="append", required=True, help="Repeatable target host (host, user@host, or user@host:port)")
+    p_fl_disc.add_argument("--site", default="site_a", help="Site ID to assign discovered hosts (default: site_a)")
+    p_fl_disc.add_argument("--user", default=None, help="Default SSH username")
+    p_fl_disc.add_argument("--port", type=int, default=22, help="Default SSH port (default: 22)")
+    p_fl_disc.add_argument("--proxy-jump", default=None, help="Optional safe SSH ProxyJump (-J) specification")
+    p_fl_disc.add_argument("--identity-file", default=None, help="Optional safe SSH identity file (-i) path")
+    p_fl_disc.add_argument("--cuda-xray-bin", default="cuda-xray", help="Remote cuda-xray binary path (default: cuda-xray)")
+    p_fl_disc.add_argument("--out", default=None, help="Write validated draft cuda-xray-fleet/1 JSON to file")
+    p_fl_disc.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON output (default)")
 
     p_fl_pr = fl_sub.add_parser("profile", help="Run supervised remote profile on a single fleet node")
     _add_fleet_common_args(p_fl_pr)
