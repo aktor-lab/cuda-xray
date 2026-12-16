@@ -1,0 +1,3112 @@
+"""RoCEv2 / RDMA / NCCL / raw-ibverbs fabric preflight and communication roofline.
+
+Design invariants (cuda-xray v0.3.0):
+  - Pure Python stdlib (Python >= 3.9), zero third-party dependencies.
+  - 100% offline-testable via injectable probe hooks (`run_fn`, `read_file_fn`,
+    `list_dir_fn`, `env`, `find_library_fn`) with zero GPU or SSH execution.
+  - Fail-closed with zero fabrication: missing tools/sysfs values stay ``None``
+    and are recorded explicitly in ``unavailable_fields``.
+  - Strict separation of bootstrap/discovery vs. observed payload data edges,
+    lossless PFC vs. approved lossy ECN policies, and discrete vs. unified
+    coherent GPU memory models (e.g., GB10 LPDDR5X).
+  - Never clips directional bandwidth or efficiency above 100%; flags
+    ``IMPOSSIBLE_DIRECTIONAL_RATE`` (exit 2) instead.
+"""
+from __future__ import annotations
+
+import ctypes.util
+import ipaddress
+import json
+import math
+import os
+import platform
+import re
+import subprocess
+from typing import Any, Callable, Mapping, Sequence
+
+from .chip_profiles import resolve_chip_profile
+
+FABRIC_SCHEMA = "cuda-xray-fabric/1"
+COMM_BENCH_SCHEMA = "cuda-xray-comm-bench/1"
+IBVERBS_LEDGER_SCHEMA = "cuda-xray-ibverbs-ledger/1"
+
+VALID_POLICY_MODES: tuple[str, ...] = ("auto", "lossless_pfc", "lossy_ecn")
+
+_COLLECTIVE_ALIASES: dict[str, str] = {
+    "all_reduce": "all_reduce",
+    "allreduce": "all_reduce",
+    "nccl_allreduce": "all_reduce",
+    "all_reduce_perf": "all_reduce",
+    "all_gather": "all_gather",
+    "allgather": "all_gather",
+    "nccl_allgather": "all_gather",
+    "all_gather_perf": "all_gather",
+    "reduce_scatter": "reduce_scatter",
+    "reducescatter": "reduce_scatter",
+    "nccl_reducescatter": "reduce_scatter",
+    "reduce_scatter_perf": "reduce_scatter",
+    "all_to_all": "all_to_all",
+    "alltoall": "all_to_all",
+    "nccl_alltoall": "all_to_all",
+    "alltoall_perf": "all_to_all",
+    "broadcast": "broadcast",
+    "bcast": "broadcast",
+    "nccl_broadcast": "broadcast",
+    "broadcast_perf": "broadcast",
+    "reduce": "reduce",
+    "nccl_reduce": "reduce",
+    "reduce_perf": "reduce",
+    "send_recv": "send_recv",
+    "sendrecv": "send_recv",
+    "p2p": "send_recv",
+    "point_to_point": "send_recv",
+    "ib_write_bw": "send_recv",
+    "ib_write_lat": "send_recv",
+    "ib_read_bw": "send_recv",
+    "ib_read_lat": "send_recv",
+    "ib_send_bw": "send_recv",
+    "ib_send_lat": "send_recv",
+    "doca_perftest": "send_recv",
+}
+
+_TOOL_SPECS: dict[str, tuple[str, str, str | None]] = {
+    "nccl-allreduce": ("nccl_tests", "all_reduce", "all_reduce_perf"),
+    "nccl_allreduce": ("nccl_tests", "all_reduce", "all_reduce_perf"),
+    "nccl-allgather": ("nccl_tests", "all_gather", "all_gather_perf"),
+    "nccl_allgather": ("nccl_tests", "all_gather", "all_gather_perf"),
+    "nccl-reducescatter": ("nccl_tests", "reduce_scatter", "reduce_scatter_perf"),
+    "nccl_reducescatter": ("nccl_tests", "reduce_scatter", "reduce_scatter_perf"),
+    "nccl-alltoall": ("nccl_tests", "all_to_all", "alltoall_perf"),
+    "nccl_alltoall": ("nccl_tests", "all_to_all", "alltoall_perf"),
+    "nccl-broadcast": ("nccl_tests", "broadcast", "broadcast_perf"),
+    "nccl_broadcast": ("nccl_tests", "broadcast", "broadcast_perf"),
+    "nccl-reduce": ("nccl_tests", "reduce", "reduce_perf"),
+    "nccl_reduce": ("nccl_tests", "reduce", "reduce_perf"),
+    "ib-write-bw": ("rdma_perftest", "send_recv", "ib_write_bw"),
+    "ib_write_bw": ("rdma_perftest", "send_recv", "ib_write_bw"),
+    "ib-write-lat": ("rdma_perftest", "send_recv", "ib_write_lat"),
+    "ib_write_lat": ("rdma_perftest", "send_recv", "ib_write_lat"),
+    "ib-read-bw": ("rdma_perftest", "send_recv", "ib_read_bw"),
+    "ib_read_bw": ("rdma_perftest", "send_recv", "ib_read_bw"),
+    "ib-read-lat": ("rdma_perftest", "send_recv", "ib_read_lat"),
+    "ib_read_lat": ("rdma_perftest", "send_recv", "ib_read_lat"),
+    "ib-send-bw": ("rdma_perftest", "send_recv", "ib_send_bw"),
+    "ib_send_bw": ("rdma_perftest", "send_recv", "ib_send_bw"),
+    "ib-send-lat": ("rdma_perftest", "send_recv", "ib_send_lat"),
+    "ib_send_lat": ("rdma_perftest", "send_recv", "ib_send_lat"),
+    "doca-perftest": ("doca_perftest", "send_recv", "doca_perftest"),
+    "doca_perftest": ("doca_perftest", "send_recv", "doca_perftest"),
+    "doca-perftest-bw": ("doca_perftest", "send_recv", "doca_perftest"),
+    "doca-perftest-lat": ("doca_perftest", "send_recv", "doca_perftest"),
+    "ibverbs-ring": ("ibverbs_ring", "all_reduce", None),
+    "ibverbs_ring": ("ibverbs_ring", "all_reduce", None),
+}
+
+_UNIT_STR_TO_BYTES: dict[str, int] = {
+    "4byte": 4,
+    "4-byte": 4,
+    "4_byte": 4,
+    "4bytes": 4,
+    "dword": 4,
+    "dwords": 4,
+    "word32": 4,
+    "byte": 1,
+    "bytes": 1,
+    "octet": 1,
+    "octets": 1,
+    "1byte": 1,
+}
+
+_CAPTURED_ENV_KEYS: tuple[str, ...] = (
+    "NCCL_IB_DISABLE",
+    "NCCL_NET",
+    "NCCL_GID_INDEX",
+    "NCCL_IB_HCA",
+    "NCCL_SOCKET_IFNAME",
+    "NCCL_DEBUG",
+    "NCCL_DEBUG_SUBSYS",
+    "NCCL_NET_GDR_LEVEL",
+    "UCX_TLS",
+    "UCX_NET_DEVICES",
+)
+
+_DATA_COUNTER_NAMES: tuple[str, ...] = (
+    "port_xmit_data",
+    "port_rcv_data",
+    "port_unicast_xmit_packets",
+    "port_unicast_rcv_packets",
+)
+
+_ERROR_COUNTER_NAMES: tuple[str, ...] = (
+    "port_rcv_errors",
+    "port_xmit_discards",
+    "port_rcv_remote_physical_errors",
+    "port_rcv_switch_relay_errors",
+    "symbol_error",
+    "link_downed",
+    "link_error_recovery",
+    "local_link_integrity_errors",
+    "excessive_buffer_overrun_errors",
+    "vl15_dropped",
+    "packet_seq_err",
+    "out_of_sequence",
+    "rnr_nak_retry_err",
+    "implied_nak_seq_err",
+)
+
+_CONGESTION_COUNTER_NAMES: tuple[str, ...] = (
+    "ecn_marked",
+    "np_ecn_marked_roce_packets",
+    "rp_cnp_handled",
+    "np_cnp_sent",
+    "pfc_pause_frames",
+    "port_xmit_wait",
+)
+
+_REDACTED_LEDGER_KEYS: frozenset[str] = frozenset({
+    "rkey",
+    "lkey",
+    "remote_addr",
+    "local_addr",
+    "mr_key",
+    "addr",
+})
+
+_KNOWN_NCCL_PLUGINS: frozenset[str] = frozenset({
+    "ib",
+    "roce",
+    "rdma",
+    "socket",
+    "ofi",
+    "ucx",
+    "gdr",
+    "none",
+})
+
+
+# ---------------------------------------------------------------------------
+# Basic Type & Math Helpers
+# ---------------------------------------------------------------------------
+
+def _is_real_int(value: Any) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _is_real_number(value: Any) -> bool:
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(float(value))
+
+
+def _dedupe_preserve(items: Sequence[str]) -> list[str]:
+    seen: set[str] = set()
+    out: list[str] = []
+    for item in items:
+        if item not in seen:
+            seen.add(item)
+            out.append(item)
+    return out
+
+
+def normalize_host_isa(raw: str | None) -> str:
+    """Normalize host CPU ISA strings cleanly across Linux/macOS/ELF spellings."""
+    if raw is None:
+        return ""
+    norm = str(raw).strip().lower()
+    if norm in ("x86_64", "amd64"):
+        return "x86_64"
+    if norm in ("aarch64", "arm64"):
+        return "aarch64"
+    return norm
+
+
+def normalize_collective_name(collective: str) -> str:
+    """Normalize collective or microbenchmark names to canonical snake_case."""
+    raw = str(collective or "").strip().lower()
+    norm = re.sub(r"[\s\-]+", "_", raw)
+    if norm in _COLLECTIVE_ALIASES:
+        return _COLLECTIVE_ALIASES[norm]
+    raise ValueError(f"Unsupported collective: {collective!r}")
+
+
+def fit_alpha_beta(points: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
+    """Pure-Python OLS fit of latency-bandwidth roofline ``t(s) = alpha + s / beta``.
+
+    Input points must contain ``bytes`` (or ``payload_bytes``) > 0 and
+    ``time_us`` > 0. Returns ``alpha_us``, ``beta_gbs`` (decimal GB/s),
+    ``fit_r2``, and ``half_bw_msg_bytes`` (``n_{1/2} = alpha * beta``).
+    """
+    xs: list[float] = []
+    ys: list[float] = []
+    for pt in points:
+        if not isinstance(pt, Mapping):
+            continue
+        raw_bytes = pt.get("bytes", pt.get("payload_bytes"))
+        raw_time = pt.get("time_us")
+        if not _is_real_number(raw_bytes) or not _is_real_number(raw_time):
+            continue
+        b_val = float(raw_bytes)
+        t_val = float(raw_time)
+        if b_val <= 0.0 or t_val <= 0.0:
+            continue
+        xs.append(b_val)
+        ys.append(t_val)
+
+    n = len(xs)
+    if n < 2:
+        return {
+            "alpha_us": None,
+            "beta_gbs": None,
+            "fit_r2": None,
+            "half_bw_msg_bytes": None,
+        }
+
+    mean_x = sum(xs) / n
+    mean_y = sum(ys) / n
+    s_xx = sum((x - mean_x) ** 2 for x in xs)
+    if s_xx <= 0.0:
+        return {
+            "alpha_us": None,
+            "beta_gbs": None,
+            "fit_r2": None,
+            "half_bw_msg_bytes": None,
+        }
+
+    s_xy = sum((x - mean_x) * (y - mean_y) for x, y in zip(xs, ys))
+    s_yy = sum((y - mean_y) ** 2 for y in ys)
+    slope = s_xy / s_xx  # us / byte
+    alpha_us = mean_y - slope * mean_x
+
+    ss_res = sum((y - (alpha_us + slope * x)) ** 2 for x, y in zip(xs, ys))
+    if s_yy > 0.0:
+        r2_raw = 1.0 - (ss_res / s_yy)
+        fit_r2 = max(0.0, min(1.0, r2_raw))
+    else:
+        fit_r2 = 1.0 if ss_res == 0.0 else 0.0
+
+    if slope <= 0.0:
+        beta_gbs = None
+        half_bw_msg_bytes = None
+    else:
+        # 1 GB/s (decimal) = 1e9 B/s = 1e3 B/us => beta_gbs = 1 / (slope * 1000)
+        beta_gbs = 1.0 / (slope * 1000.0)
+        if alpha_us >= 0.0:
+            half_bw_msg_bytes = int(round(alpha_us * beta_gbs * 1000.0))
+        else:
+            half_bw_msg_bytes = None
+
+    return {
+        "alpha_us": round(alpha_us, 6),
+        "beta_gbs": round(beta_gbs, 6) if beta_gbs is not None else None,
+        "fit_r2": round(fit_r2, 6),
+        "half_bw_msg_bytes": half_bw_msg_bytes,
+    }
+
+
+def compute_collective_rates(
+    collective: str,
+    ranks: int,
+    payload_bytes: int | float,
+    time_us: float,
+) -> dict[str, Any]:
+    """Compute algorithmic and nccl-tests-style normalized bus bandwidth (decimal GB/s).
+
+    Formulas (N = ranks >= 2, S = payload_bytes, T = time_us * 1e-6 s):
+      - algbw = S / T (in decimal GB/s = S / (time_us * 1000))
+      - all_reduce:                   busbw = 2*(N-1)/N * algbw
+      - all_gather / reduce_scatter /
+        all_to_all:                   busbw = (N-1)/N * algbw
+      - broadcast / reduce / send_recv: busbw = algbw
+    """
+    canonical = normalize_collective_name(collective)
+    if not _is_real_int(ranks) or ranks < 2:
+        raise ValueError(f"ranks must be an integer >= 2, got {ranks!r}")
+    if not _is_real_number(payload_bytes) or float(payload_bytes) <= 0.0:
+        raise ValueError(f"payload_bytes must be finite > 0, got {payload_bytes!r}")
+    if not _is_real_number(time_us) or float(time_us) <= 0.0:
+        raise ValueError(f"time_us must be finite > 0, got {time_us!r}")
+
+    s_val = float(payload_bytes)
+    t_us = float(time_us)
+    algbw_gbs = s_val / (t_us * 1000.0)
+
+    if canonical == "all_reduce":
+        factor = 2.0 * (ranks - 1) / float(ranks)
+    elif canonical in ("all_gather", "reduce_scatter", "all_to_all"):
+        factor = (ranks - 1) / float(ranks)
+    else:
+        factor = 1.0
+
+    busbw_gbs = factor * algbw_gbs
+    return {
+        "collective": canonical,
+        "ranks": int(ranks),
+        "payload_bytes": int(payload_bytes) if _is_real_int(payload_bytes) else s_val,
+        "time_us": t_us,
+        "algbw_gbs": algbw_gbs,
+        "busbw_gbs": busbw_gbs,
+        "busbw_factor": factor,
+        "units": "decimal_GB_s",
+    }
+
+
+def _extract_counter_record(
+    obj: Any,
+    default_unit_bytes: int,
+) -> tuple[int | None, dict[str, Any], str | None]:
+    if _is_real_int(obj):
+        if obj < 0:
+            return None, {}, "COUNTER_VALUE_NEGATIVE"
+        return int(obj), {"unit_bytes": default_unit_bytes}, None
+
+    if not isinstance(obj, Mapping):
+        return None, {}, "COUNTER_VALUE_INVALID"
+
+    meta: dict[str, Any] = {}
+    for key in ("boot_id", "boot", "reset_epoch", "port", "hca", "counter", "direction"):
+        if key in obj and obj[key] is not None:
+            norm_key = "boot_id" if key == "boot" else key
+            meta[norm_key] = obj[key]
+
+    if obj.get("reset") is True:
+        meta["reset"] = True
+    if obj.get("foreign_traffic") is True or obj.get("multiplexed") is True:
+        meta["foreign_traffic"] = True
+
+    width = obj.get("width_bits", obj.get("width"))
+    if width is not None:
+        if not _is_real_int(width) or width <= 0 or width > 128:
+            return None, meta, "COUNTER_WIDTH_INVALID"
+        meta["width_bits"] = int(width)
+
+    if "unit_bytes" in obj and obj["unit_bytes"] is not None:
+        ub = obj["unit_bytes"]
+        if not _is_real_int(ub) or ub <= 0:
+            return None, meta, "COUNTER_UNKNOWN_UNITS"
+        meta["unit_bytes"] = int(ub)
+    elif "units" in obj and obj["units"] is not None:
+        u_str = str(obj["units"]).strip().lower()
+        if u_str not in _UNIT_STR_TO_BYTES:
+            return None, meta, "COUNTER_UNKNOWN_UNITS"
+        meta["unit_bytes"] = _UNIT_STR_TO_BYTES[u_str]
+    else:
+        meta["unit_bytes"] = default_unit_bytes
+
+    raw_val = None
+    for vkey in ("value", "count", "raw"):
+        if vkey in obj:
+            raw_val = obj[vkey]
+            break
+    if isinstance(raw_val, str) and raw_val.strip().isdigit():
+        raw_val = int(raw_val.strip())
+    if not _is_real_int(raw_val) or int(raw_val) < 0:
+        return None, meta, "COUNTER_VALUE_INVALID"
+    return int(raw_val), meta, None
+
+
+def compute_port_counter_delta(
+    before: Any,
+    after: Any,
+    *,
+    unit_bytes: int = 4,
+    max_rate_gbs: float | None = None,
+    elapsed_s: float | None = None,
+) -> dict[str, Any]:
+    """Compute validated IB/RoCE port counter delta (default 4-byte dwords).
+
+    Rejects:
+      - Counter resets (``reset=True`` or ``reset_epoch`` mismatch)
+      - Boot-ID changes (``boot_id`` / ``boot`` mismatch)
+      - Counter identity or unit mismatches / unknown units
+      - Foreign or multiplexed port traffic flags
+      - Negative deltas unless a unique single wrap is provably bounded by
+        ``width_bits``, ``elapsed_s``, and ``max_rate_gbs``
+      - Physically impossible directional rates exceeding ``max_rate_gbs``
+        (never clips ``rate_gbs``; flags ``impossible_rate=True``)
+    """
+    def _fail(
+        reason: str,
+        *,
+        delta_units: int | None = None,
+        delta_bytes: int | None = None,
+        resolved_unit: int = unit_bytes,
+        rate_gbs: float | None = None,
+        wrapped: bool = False,
+        impossible_rate: bool = False,
+    ) -> dict[str, Any]:
+        return {
+            "ok": False,
+            "valid": False,
+            "delta_units": delta_units,
+            "unit_bytes": resolved_unit,
+            "delta_bytes": delta_bytes,
+            "elapsed_s": elapsed_s,
+            "rate_gbs": rate_gbs,
+            "wrapped": wrapped,
+            "impossible_rate": impossible_rate,
+            "reason": reason,
+        }
+
+    if not _is_real_int(unit_bytes) or unit_bytes <= 0:
+        return _fail("COUNTER_UNKNOWN_UNITS", resolved_unit=0)
+
+    if elapsed_s is not None and (not _is_real_number(elapsed_s) or float(elapsed_s) <= 0.0):
+        return _fail("COUNTER_INVALID_ELAPSED")
+    if max_rate_gbs is not None and (not _is_real_number(max_rate_gbs) or float(max_rate_gbs) <= 0.0):
+        return _fail("COUNTER_INVALID_MAX_RATE")
+
+    val_b, meta_b, err_b = _extract_counter_record(before, unit_bytes)
+    val_a, meta_a, err_a = _extract_counter_record(after, unit_bytes)
+    if err_b is not None:
+        return _fail(err_b)
+    if err_a is not None:
+        return _fail(err_a)
+    assert val_b is not None and val_a is not None
+
+    # Boot ID check
+    if "boot_id" in meta_b or "boot_id" in meta_a:
+        if meta_b.get("boot_id") != meta_a.get("boot_id"):
+            return _fail("COUNTER_BOOT_ID_CHANGED")
+
+    # Reset check
+    if meta_a.get("reset") or meta_b.get("reset"):
+        return _fail("COUNTER_RESET_DETECTED")
+    if "reset_epoch" in meta_b or "reset_epoch" in meta_a:
+        if meta_b.get("reset_epoch") != meta_a.get("reset_epoch"):
+            return _fail("COUNTER_RESET_DETECTED")
+
+    # Foreign / multiplexed traffic check
+    if meta_b.get("foreign_traffic") or meta_a.get("foreign_traffic"):
+        return _fail("COUNTER_FOREIGN_TRAFFIC")
+
+    # Identity consistency check
+    for key in ("hca", "port", "counter", "direction"):
+        if key in meta_b and key in meta_a and meta_b[key] != meta_a[key]:
+            return _fail("COUNTER_IDENTITY_MISMATCH")
+
+    # Unit consistency check
+    ub_b = meta_b.get("unit_bytes", unit_bytes)
+    ub_a = meta_a.get("unit_bytes", unit_bytes)
+    if ub_b != ub_a:
+        return _fail("COUNTER_UNIT_MISMATCH")
+    resolved_unit = int(ub_a)
+
+    # Width consistency check
+    w_b = meta_b.get("width_bits")
+    w_a = meta_a.get("width_bits")
+    if w_b is not None and w_a is not None and w_b != w_a:
+        return _fail("COUNTER_WIDTH_MISMATCH", resolved_unit=resolved_unit)
+    width_bits = w_a if w_a is not None else w_b
+
+    wrapped = False
+    if val_a >= val_b:
+        delta_units = val_a - val_b
+    else:
+        # Negative delta: only permit unique single-wrap recovery when width,
+        # elapsed_s, and max_rate_gbs uniquely bound exactly one wrap.
+        if width_bits is None or elapsed_s is None or max_rate_gbs is None:
+            return _fail("COUNTER_NEGATIVE_OR_AMBIGUOUS_WRAP", resolved_unit=resolved_unit)
+        modulus = 1 << width_bits
+        if val_b >= modulus or val_a >= modulus:
+            return _fail("COUNTER_VALUE_EXCEEDS_WIDTH", resolved_unit=resolved_unit)
+        candidate_units = (modulus - val_b) + val_a
+        candidate_bytes = candidate_units * resolved_unit
+        wrap_bytes = modulus * resolved_unit
+        max_bytes = float(max_rate_gbs) * 1e9 * float(elapsed_s)
+        # Single wrap must fit within max_bytes, AND a second wrap must exceed max_bytes.
+        if candidate_bytes > max_bytes * (1.0 + 1e-9):
+            return _fail("COUNTER_NEGATIVE_OR_AMBIGUOUS_WRAP", resolved_unit=resolved_unit)
+        if (candidate_bytes + wrap_bytes) <= max_bytes * (1.0 + 1e-9):
+            return _fail("COUNTER_NEGATIVE_OR_AMBIGUOUS_WRAP", resolved_unit=resolved_unit)
+        delta_units = candidate_units
+        wrapped = True
+
+    delta_bytes = delta_units * resolved_unit
+    rate_gbs: float | None = None
+    if elapsed_s is not None:
+        rate_gbs = delta_bytes / (float(elapsed_s) * 1e9)
+        if max_rate_gbs is not None and rate_gbs > float(max_rate_gbs) * (1.0 + 1e-9):
+            return _fail(
+                "IMPOSSIBLE_DIRECTIONAL_RATE",
+                delta_units=delta_units,
+                delta_bytes=delta_bytes,
+                resolved_unit=resolved_unit,
+                rate_gbs=round(rate_gbs, 6),
+                wrapped=wrapped,
+                impossible_rate=True,
+            )
+
+    return {
+        "ok": True,
+        "valid": True,
+        "delta_units": delta_units,
+        "unit_bytes": resolved_unit,
+        "delta_bytes": delta_bytes,
+        "elapsed_s": float(elapsed_s) if elapsed_s is not None else None,
+        "rate_gbs": round(rate_gbs, 6) if rate_gbs is not None else None,
+        "wrapped": wrapped,
+        "impossible_rate": False,
+        "reason": None,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Default Read-Only System Probe Wrappers (Zero GPU Touch)
+# ---------------------------------------------------------------------------
+
+def _default_run_fn(cmd: Sequence[str]) -> tuple[int, str, str]:
+    try:
+        proc = subprocess.run(
+            list(cmd),
+            capture_output=True,
+            text=True,
+            timeout=5.0,
+            check=False,
+        )
+        return int(proc.returncode), proc.stdout or "", proc.stderr or ""
+    except (FileNotFoundError, PermissionError, subprocess.TimeoutExpired, OSError) as exc:
+        return -1, "", str(exc)
+
+
+def _default_read_file_fn(path: str) -> str | None:
+    try:
+        with open(path, "r", encoding="utf-8", errors="replace") as fh:
+            return fh.read()
+    except OSError:
+        return None
+
+
+def _default_list_dir_fn(path: str) -> list[str] | None:
+    try:
+        return sorted(os.listdir(path))
+    except OSError:
+        return None
+
+
+def _default_find_library_fn(name: str) -> str | None:
+    try:
+        return ctypes.util.find_library(name)
+    except Exception:
+        return None
+
+
+# ---------------------------------------------------------------------------
+# Sysfs / CLI Output Parsers for `probe_fabric`
+# ---------------------------------------------------------------------------
+
+def _parse_port_state(raw: str | None) -> str | None:
+    if not raw:
+        return None
+    text = raw.strip().upper()
+    for state in ("ACTIVE", "DOWN", "INIT", "ARMED", "ACTIVE_DEFER", "NOP"):
+        if re.search(rf"\b(?:PORT_)?{state}\b", text):
+            return state
+    m = re.match(r"^\d+\s*:\s*([A-Z_]+)", text)
+    if m:
+        return m.group(1)
+    return text or None
+
+
+def _parse_mtu_int(raw: str | None) -> int | None:
+    if not raw:
+        return None
+    m = re.search(r"(\d+)", str(raw))
+    if not m:
+        return None
+    val = int(m.group(1))
+    return val if val > 0 else None
+
+
+def _parse_rate_gbps(raw: str | None) -> float | None:
+    """Parse sysfs rate strings like '200 Gb/sec (4X NDR)' or '100000Mb/s'."""
+    if not raw:
+        return None
+    text = str(raw).strip()
+    m = re.search(r"([0-9]+(?:\.[0-9]+)?)\s*(Tb|Gb|Mb)\s*/\s*(?:sec|s)\b", text, re.IGNORECASE)
+    if m:
+        val = float(m.group(1))
+        unit = m.group(2).lower()
+        if unit == "tb":
+            return val * 1000.0
+        if unit == "gb":
+            return val
+        if unit == "mb":
+            return val / 1000.0
+    m2 = re.search(r"([0-9]+(?:\.[0-9]+)?)\s*(Gbps|Mbps)\b", text, re.IGNORECASE)
+    if m2:
+        val = float(m2.group(1))
+        unit = m2.group(2).lower()
+        return val if unit == "gbps" else val / 1000.0
+    return None
+
+
+def _decode_gid_address(raw_gid: str) -> tuple[str | None, str | None, bool]:
+    """Decode sysfs/ibv_devinfo IPv6 GID into (address, family, is_zero)."""
+    text = raw_gid.strip()
+    if not text:
+        return None, None, True
+    try:
+        addr = ipaddress.IPv6Address(text)
+    except ValueError:
+        return None, None, False
+    if int(addr) == 0:
+        return None, None, True
+    if addr.ipv4_mapped is not None:
+        return str(addr.ipv4_mapped), "ipv4", False
+    return str(addr), "ipv6", False
+
+
+def _extract_vlan_from_netdev(netdev: str | None) -> int | None:
+    if not netdev:
+        return None
+    m = re.search(r"\.(\d+)$", netdev.strip())
+    if m:
+        return int(m.group(1))
+    return None
+
+
+def _parse_ibv_devinfo(text: str) -> dict[tuple[str, int], dict[str, Any]]:
+    """Parse ``ibv_devinfo -v`` into a mapping keyed by ``(hca_name, port)``."""
+    results: dict[tuple[str, int], dict[str, Any]] = {}
+    cur_hca: str | None = None
+    cur_transport: str | None = None
+    cur_port: int | None = None
+
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        m_hca = re.match(r"^hca_id:\s*(\S+)", line)
+        if m_hca:
+            cur_hca = m_hca.group(1)
+            cur_transport = None
+            cur_port = None
+            continue
+        if cur_hca is None:
+            continue
+        m_trans = re.match(r"^transport:\s*(.+)$", line)
+        if m_trans and cur_port is None:
+            cur_transport = m_trans.group(1).strip()
+            continue
+        m_port = re.match(r"^port:\s*(\d+)", line)
+        if m_port:
+            cur_port = int(m_port.group(1))
+            entry = results.setdefault(
+                (cur_hca, cur_port),
+                {
+                    "name": cur_hca,
+                    "port": cur_port,
+                    "ibv_transport": cur_transport,
+                    "gids": {},
+                },
+            )
+            if cur_transport and not entry.get("ibv_transport"):
+                entry["ibv_transport"] = cur_transport
+            continue
+        if cur_port is None:
+            continue
+
+        entry = results[(cur_hca, cur_port)]
+        m_kv = re.match(r"^([A-Za-z0-9_\[\]]+):\s*(.+)$", line)
+        if not m_kv:
+            continue
+        key = m_kv.group(1).strip()
+        val = m_kv.group(2).strip()
+
+        if key == "state":
+            entry["state"] = _parse_port_state(val)
+        elif key == "max_mtu":
+            entry["max_mtu"] = _parse_mtu_int(val)
+        elif key == "active_mtu":
+            entry["active_mtu"] = _parse_mtu_int(val)
+        elif key == "qp_path_mtu":
+            entry["qp_path_mtu"] = _parse_mtu_int(val)
+        elif key == "link_layer":
+            entry["link_layer"] = val
+        elif key == "phys_state":
+            entry["phys_state"] = val
+        elif key == "active_width":
+            mw = re.search(r"(\d+)\s*[xX]", val)
+            if mw:
+                entry["_active_width"] = int(mw.group(1))
+        elif key == "active_speed":
+            sp = _parse_rate_gbps(val)
+            if sp is not None:
+                entry["_active_lane_speed_gbps"] = sp
+        elif key in ("max_speed", "max_link_speed"):
+            msp = _parse_rate_gbps(val)
+            if msp is not None:
+                entry["max_speed_gbps"] = msp
+        else:
+            mg = re.match(r"^GID\[\s*(\d+)\s*\]$", key)
+            if mg:
+                idx = int(mg.group(1))
+                # Value might be "0000:...:020a" or "0000:...:020a, RoCE v2"
+                parts = [p.strip() for p in val.split(",")]
+                gid_str = parts[0]
+                gid_type = parts[1] if len(parts) > 1 else None
+                addr, family, is_zero = _decode_gid_address(gid_str)
+                if not is_zero:
+                    entry["gids"][idx] = {
+                        "index": idx,
+                        "gid": gid_str,
+                        "type": gid_type,
+                        "netdev": None,
+                        "address": addr,
+                        "address_family": family,
+                        "vlan": None,
+                    }
+
+    # Combine active_width * active_lane_speed_gbps when available
+    for entry in results.values():
+        lane_sp = entry.pop("_active_lane_speed_gbps", None)
+        width = entry.pop("_active_width", None)
+        if lane_sp is not None:
+            entry["active_speed_gbps"] = lane_sp * float(width) if width is not None else lane_sp
+
+    return results
+
+
+def _parse_rdma_link_json(text: str) -> dict[tuple[str, int], dict[str, Any]]:
+    results: dict[tuple[str, int], dict[str, Any]] = {}
+    try:
+        data = json.loads(text)
+    except ValueError:
+        return results
+    if not isinstance(data, list):
+        return results
+    for item in data:
+        if not isinstance(item, Mapping):
+            continue
+        name = item.get("ifname")
+        port = item.get("port")
+        if not name or not _is_real_int(port):
+            continue
+        key = (str(name), int(port))
+        results[key] = {
+            "name": str(name),
+            "port": int(port),
+            "state": _parse_port_state(str(item.get("state") or "")),
+            "phys_state": item.get("physical_state"),
+            "netdev": item.get("netdev"),
+        }
+    return results
+
+
+def _parse_rdma_link_text(text: str) -> dict[tuple[str, int], dict[str, Any]]:
+    results: dict[tuple[str, int], dict[str, Any]] = {}
+    pat = re.compile(
+        r"link\s+(?P<name>\S+?)/(?P<port>\d+)\s+state\s+(?P<state>\S+)"
+        r"(?:\s+physical_state\s+(?P<phys>\S+))?"
+        r"(?:\s+netdev\s+(?P<netdev>\S+))?"
+    )
+    for line in text.splitlines():
+        m = pat.search(line)
+        if not m:
+            continue
+        name = m.group("name")
+        port = int(m.group("port"))
+        results[(name, port)] = {
+            "name": name,
+            "port": port,
+            "state": _parse_port_state(m.group("state")),
+            "phys_state": m.group("phys"),
+            "netdev": m.group("netdev"),
+        }
+    return results
+
+
+def _parse_ip_addr_json(text: str) -> dict[str, dict[str, Any]]:
+    results: dict[str, dict[str, Any]] = {}
+    try:
+        data = json.loads(text)
+    except ValueError:
+        return results
+    if not isinstance(data, list):
+        return results
+    for item in data:
+        if not isinstance(item, Mapping):
+            continue
+        ifname = item.get("ifname")
+        if not ifname:
+            continue
+        ipv4s: list[str] = []
+        ipv6s: list[str] = []
+        for ai in item.get("addr_info") or []:
+            if not isinstance(ai, Mapping):
+                continue
+            fam = ai.get("family")
+            local = ai.get("local")
+            if not local:
+                continue
+            if fam == "inet":
+                ipv4s.append(str(local))
+            elif fam == "inet6":
+                ipv6s.append(str(local))
+        vlan: int | None = None
+        linkinfo = item.get("linkinfo")
+        if isinstance(linkinfo, Mapping):
+            info_data = linkinfo.get("info_data")
+            if isinstance(info_data, Mapping) and _is_real_int(info_data.get("id")):
+                vlan = int(info_data["id"])
+        if vlan is None:
+            vlan = _extract_vlan_from_netdev(str(ifname))
+        mtu = item.get("mtu")
+        results[str(ifname)] = {
+            "netdev": str(ifname),
+            "net_mtu": int(mtu) if _is_real_int(mtu) and int(mtu) > 0 else None,
+            "operstate": str(item.get("operstate")).upper() if item.get("operstate") else None,
+            "ipv4": ipv4s[0] if ipv4s else None,
+            "ipv6": ipv6s[0] if ipv6s else None,
+            "ipv4_all": ipv4s,
+            "ipv6_all": ipv6s,
+            "vlan": vlan,
+        }
+    return results
+
+
+def _parse_ethtool(text: str) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    m_speed = re.search(r"^\s*Speed:\s*([0-9]+(?:\.[0-9]+)?)\s*(Mb/s|Gb/s|Mbps|Gbps)", text, re.MULTILINE | re.IGNORECASE)
+    if m_speed:
+        val = float(m_speed.group(1))
+        unit = m_speed.group(2).lower()
+        out["active_speed_gbps"] = val / 1000.0 if unit.startswith("mb") else val
+
+    # Parse Supported link modes for max supported speed
+    in_supported = False
+    supported_gbps: list[float] = []
+    for line in text.splitlines():
+        if re.match(r"^\s*Supported link modes:", line):
+            in_supported = True
+            rest = line.split(":", 1)[1]
+        elif in_supported and re.match(r"^\s+\d+base", line):
+            rest = line
+        elif in_supported:
+            in_supported = False
+            rest = ""
+        else:
+            rest = ""
+        if rest:
+            for m_mode in re.finditer(r"(\d+)base", rest, re.IGNORECASE):
+                supported_gbps.append(float(m_mode.group(1)) / 1000.0)
+    if supported_gbps:
+        out["max_speed_gbps"] = max(supported_gbps)
+
+    m_link = re.search(r"^\s*Link detected:\s*(yes|no)", text, re.MULTILINE | re.IGNORECASE)
+    if m_link:
+        out["link_detected"] = m_link.group(1).lower() == "yes"
+    return out
+
+
+def _parse_mlnx_qos(text: str) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    # Look for PFC configuration block:
+    # priority    0   1   2   3   4   5   6   7
+    # enabled     0   0   0   1   0   0   0   0
+    # or: enabled 0,0,0,1,0,0,0,0
+    m_pfc = re.search(r"^\s*enabled\s+([01](?:[\s,]+[01]){7})\b", text, re.MULTILINE | re.IGNORECASE)
+    if m_pfc:
+        bits = [int(x) for x in re.split(r"[\s,]+", m_pfc.group(1).strip()) if x]
+        if len(bits) == 8:
+            prios = [i for i, b in enumerate(bits) if b == 1]
+            out["pfc_enabled"] = len(prios) > 0
+            out["pfc_priorities"] = prios
+
+    m_trust = re.search(r"trust\s+state\s*:\s*(\S+)", text, re.IGNORECASE)
+    if m_trust:
+        out["trust_mode"] = m_trust.group(1).strip().lower()
+
+    m_ecn = re.search(r"\becn\s*(?:enabled|state)?\s*[:=]\s*(on|off|enabled|disabled|true|false|1|0)", text, re.IGNORECASE)
+    if m_ecn:
+        val = m_ecn.group(1).lower()
+        out["ecn_enabled"] = val in ("on", "enabled", "true", "1")
+    return out
+
+
+def _probe_sysfs_ecn(netdev: str, read_file_fn: Callable[[str], str | None]) -> bool | None:
+    """Check Mellanox/ConnectX sysfs ECN enable flags across priorities 0..7."""
+    found_any = False
+    enabled_any = False
+    for role in ("roce_np", "roce_rp"):
+        for prio in range(8):
+            raw = read_file_fn(f"/sys/class/net/{netdev}/ecn/{role}/enable/{prio}")
+            if raw is None:
+                continue
+            s = raw.strip()
+            if s in ("0", "1"):
+                found_any = True
+                if s == "1":
+                    enabled_any = True
+    if not found_any:
+        return None
+    return enabled_any
+
+
+def _probe_sysfs_infiniband(
+    read_file_fn: Callable[[str], str | None],
+    list_dir_fn: Callable[[str], list[str] | None],
+) -> dict[tuple[str, int], dict[str, Any]]:
+    results: dict[tuple[str, int], dict[str, Any]] = {}
+    base = "/sys/class/infiniband"
+    hcas = list_dir_fn(base)
+    if not hcas:
+        return results
+
+    for hca in hcas:
+        ports = list_dir_fn(f"{base}/{hca}/ports")
+        if not ports:
+            continue
+        for p_str in ports:
+            if not str(p_str).isdigit():
+                continue
+            port = int(p_str)
+            p_base = f"{base}/{hca}/ports/{port}"
+            entry: dict[str, Any] = {"name": hca, "port": port, "gids": {}, "counters": {}}
+
+            state_raw = read_file_fn(f"{p_base}/state")
+            if state_raw is not None:
+                entry["state"] = _parse_port_state(state_raw)
+
+            ll_raw = read_file_fn(f"{p_base}/link_layer")
+            if ll_raw is not None and ll_raw.strip():
+                entry["link_layer"] = ll_raw.strip()
+
+            rate_raw = read_file_fn(f"{p_base}/rate")
+            if rate_raw is not None:
+                sp = _parse_rate_gbps(rate_raw)
+                if sp is not None:
+                    entry["active_speed_gbps"] = sp
+
+            max_rate_raw = read_file_fn(f"{p_base}/max_rate") or read_file_fn(f"{base}/{hca}/max_link_speed")
+            if max_rate_raw is not None:
+                msp = _parse_rate_gbps(max_rate_raw)
+                if msp is not None:
+                    entry["max_speed_gbps"] = msp
+
+            mtu_raw = read_file_fn(f"{p_base}/active_mtu")
+            if mtu_raw is not None:
+                entry["active_mtu"] = _parse_mtu_int(mtu_raw)
+
+            max_mtu_raw = read_file_fn(f"{p_base}/max_mtu")
+            if max_mtu_raw is not None:
+                entry["max_mtu"] = _parse_mtu_int(max_mtu_raw)
+
+            qp_mtu_raw = read_file_fn(f"{p_base}/qp_path_mtu")
+            if qp_mtu_raw is not None:
+                entry["qp_path_mtu"] = _parse_mtu_int(qp_mtu_raw)
+
+            phys_raw = read_file_fn(f"{p_base}/phys_state")
+            if phys_raw is not None and phys_raw.strip():
+                entry["phys_state"] = phys_raw.strip()
+
+            gid_indices = list_dir_fn(f"{p_base}/gids") or []
+            for idx_str in sorted(gid_indices, key=lambda x: int(x) if str(x).isdigit() else 999999):
+                if not str(idx_str).isdigit():
+                    continue
+                idx = int(idx_str)
+                gid_raw = read_file_fn(f"{p_base}/gids/{idx}")
+                if not gid_raw:
+                    continue
+                addr, fam, is_zero = _decode_gid_address(gid_raw)
+                if is_zero:
+                    continue
+                g_type_raw = read_file_fn(f"{p_base}/gid_attrs/types/{idx}")
+                g_ndev_raw = read_file_fn(f"{p_base}/gid_attrs/ndevs/{idx}")
+                g_ndev = g_ndev_raw.strip() if g_ndev_raw and g_ndev_raw.strip() else None
+                entry["gids"][idx] = {
+                    "index": idx,
+                    "gid": gid_raw.strip(),
+                    "type": g_type_raw.strip() if g_type_raw and g_type_raw.strip() else None,
+                    "netdev": g_ndev,
+                    "address": addr,
+                    "address_family": fam,
+                    "vlan": _extract_vlan_from_netdev(g_ndev),
+                }
+
+            for cdir in ("counters", "hw_counters"):
+                cnames = list_dir_fn(f"{p_base}/{cdir}") or []
+                for cname in cnames:
+                    cval_raw = read_file_fn(f"{p_base}/{cdir}/{cname}")
+                    if cval_raw is None:
+                        continue
+                    s = cval_raw.strip()
+                    if s.isdigit():
+                        entry["counters"][cname] = int(s)
+
+            results[(hca, port)] = entry
+
+    return results
+
+
+def _select_rocev2_gid(
+    gids: list[dict[str, Any]],
+    *,
+    preferred_netdev: str | None = None,
+    ip_map: Mapping[str, Mapping[str, Any]] | None = None,
+) -> dict[str, Any] | None:
+    """Resolve actual host-local RoCE v2 GID entry (preferring IPv4 on matching netdev)."""
+    rocev2_entries = [
+        g for g in gids
+        if g.get("type") and re.search(r"roce\s*v?2", str(g["type"]), re.IGNORECASE)
+    ]
+    if not rocev2_entries:
+        return None
+
+    def _score(g: dict[str, Any]) -> tuple[int, int, int, int]:
+        netdev_match = 1 if (preferred_netdev and g.get("netdev") == preferred_netdev) else 0
+        has_ip_match = 0
+        if ip_map and g.get("netdev") in ip_map and g.get("address"):
+            ip_info = ip_map[g["netdev"]]
+            if g["address"] in (ip_info.get("ipv4_all") or []) or g["address"] in (ip_info.get("ipv6_all") or []):
+                has_ip_match = 1
+        is_ipv4 = 1 if g.get("address_family") == "ipv4" else 0
+        # Prefer matching netdev + IP match + IPv4, then lowest index deterministically
+        return (netdev_match, has_ip_match, is_ipv4, -int(g["index"]))
+
+    return max(rocev2_entries, key=_score)
+
+
+def _check_library(
+    lib_name: str,
+    so_prefix: str,
+    find_library_fn: Callable[[str], str | None],
+    ldconfig_output: str | None,
+) -> bool:
+    found = find_library_fn(lib_name)
+    if found:
+        return True
+    if ldconfig_output:
+        if re.search(rf"\b{re.escape(so_prefix)}\.so(?:\.\d+)*\b", ldconfig_output):
+            return True
+    return False
+
+
+# ---------------------------------------------------------------------------
+# Public API: `probe_fabric`
+# ---------------------------------------------------------------------------
+
+def probe_fabric(
+    *,
+    hca_filter: str | None = None,
+    chip: str | None = None,
+    require_roce: bool = False,
+    require_gdr: bool = False,
+    policy_mode: str = "auto",
+    run_fn: Callable[[Sequence[str]], tuple[int, str, str]] | None = None,
+    read_file_fn: Callable[[str], str | None] | None = None,
+    list_dir_fn: Callable[[str], list[str] | None] | None = None,
+    env: Mapping[str, str] | None = None,
+    find_library_fn: Callable[[str], str | None] | None = None,
+    host_isa: str | None = None,
+) -> dict[str, Any]:
+    """Probe local RDMA / RoCEv2 / GPUDirect RDMA / NCCL fabric configuration.
+
+    All OS/CLI/sysfs probes are injectable for 100% offline CPU-only testing.
+    Missing probes never fabricate speeds, PFC/ECN flags, or line rates; they
+    remain ``None`` and are listed in ``unavailable_fields``.
+    """
+    if policy_mode not in VALID_POLICY_MODES:
+        raise ValueError(f"Invalid policy_mode {policy_mode!r}; expected one of {VALID_POLICY_MODES}")
+
+    runner = run_fn or _default_run_fn
+    reader = read_file_fn or _default_read_file_fn
+    lister = list_dir_fn or _default_list_dir_fn
+    env_map = env if env is not None else os.environ
+    lib_finder = find_library_fn or _default_find_library_fn
+
+    unavailable_fields: list[str] = []
+    errors: list[str] = []
+
+    resolved_host_isa = normalize_host_isa(host_isa if host_isa is not None else platform.machine())
+
+    # Resolve optional chip profile for memory model (discrete vs unified coherent)
+    resolved_chip: str | None = None
+    memory_model: str | None = None
+    chip_profile = None
+    if chip is not None:
+        try:
+            chip_profile = resolve_chip_profile(chip)
+            resolved_chip = chip_profile.chip_id
+            memory_model = "unified_coherent" if chip_profile.unified_memory else "discrete"
+        except ValueError as exc:
+            resolved_chip = str(chip)
+            memory_model = None
+            errors.append(f"Invalid chip profile: {exc}")
+            unavailable_fields.append("memory_model")
+    else:
+        unavailable_fields.append("memory_model")
+
+    # 1. Probe sysfs, ibv_devinfo, rdma link, ip addr
+    sysfs_ports = _probe_sysfs_infiniband(reader, lister)
+
+    rc_ibv, out_ibv, _ = runner(["ibv_devinfo", "-v"])
+    ibv_ports = _parse_ibv_devinfo(out_ibv) if rc_ibv == 0 and out_ibv.strip() else {}
+    if rc_ibv != 0:
+        unavailable_fields.append("probe.ibv_devinfo")
+
+    rc_rdma_j, out_rdma_j, _ = runner(["rdma", "link", "show", "-j"])
+    rdma_ports: dict[tuple[str, int], dict[str, Any]] = {}
+    if rc_rdma_j == 0 and out_rdma_j.strip():
+        rdma_ports = _parse_rdma_link_json(out_rdma_j)
+    if not rdma_ports:
+        rc_rdma_t, out_rdma_t, _ = runner(["rdma", "link", "show"])
+        if rc_rdma_t == 0 and out_rdma_t.strip():
+            rdma_ports = _parse_rdma_link_text(out_rdma_t)
+        elif rc_rdma_j != 0:
+            unavailable_fields.append("probe.rdma_link")
+
+    rc_ip, out_ip, _ = runner(["ip", "-j", "addr"])
+    ip_map = _parse_ip_addr_json(out_ip) if rc_ip == 0 and out_ip.strip() else {}
+    if rc_ip != 0:
+        unavailable_fields.append("probe.ip_addr")
+
+    # Merge all discovered (hca, port) keys
+    all_keys = sorted(set(sysfs_ports.keys()) | set(ibv_ports.keys()) | set(rdma_ports.keys()))
+
+    # Env vars
+    captured_env: dict[str, str | None] = {k: env_map.get(k) for k in _CAPTURED_ENV_KEYS}
+    env_gid_index_raw = captured_env.get("NCCL_GID_INDEX")
+    env_gid_index: int | None = None
+    if env_gid_index_raw is not None and str(env_gid_index_raw).strip().isdigit():
+        env_gid_index = int(str(env_gid_index_raw).strip())
+
+    # Assemble HCA port records
+    hcas: list[dict[str, Any]] = []
+    for key in all_keys:
+        hca_name, port_num = key
+        s_rec = sysfs_ports.get(key, {})
+        i_rec = ibv_ports.get(key, {})
+        r_rec = rdma_ports.get(key, {})
+
+        netdev = r_rec.get("netdev")
+        # Merge GIDs (sysfs takes precedence for type/netdev, supplemented by ibv_devinfo)
+        merged_gids: dict[int, dict[str, Any]] = {}
+        for idx, g in (i_rec.get("gids") or {}).items():
+            merged_gids[idx] = dict(g)
+        for idx, g in (s_rec.get("gids") or {}).items():
+            prev = merged_gids.get(idx, {})
+            combined = dict(prev)
+            for gk, gv in g.items():
+                if gv is not None or gk not in combined:
+                    combined[gk] = gv
+            merged_gids[idx] = combined
+
+        # Enrich GIDs with VLAN info from ip_map
+        gid_list: list[dict[str, Any]] = []
+        for idx in sorted(merged_gids.keys()):
+            g = merged_gids[idx]
+            g_ndev = g.get("netdev") or netdev
+            if g_ndev and g_ndev in ip_map:
+                if g.get("vlan") is None and ip_map[g_ndev].get("vlan") is not None:
+                    g["vlan"] = ip_map[g_ndev]["vlan"]
+            gid_list.append(g)
+
+        if netdev is None:
+            for g in gid_list:
+                if g.get("netdev"):
+                    netdev = g["netdev"]
+                    break
+
+        if hca_filter is not None and hca_filter not in (hca_name, netdev):
+            continue
+
+        state = s_rec.get("state") or i_rec.get("state") or r_rec.get("state")
+        link_layer = s_rec.get("link_layer") or i_rec.get("link_layer")
+        active_mtu = s_rec.get("active_mtu") or i_rec.get("active_mtu")
+        max_mtu = s_rec.get("max_mtu") or i_rec.get("max_mtu")
+        qp_path_mtu = s_rec.get("qp_path_mtu") or i_rec.get("qp_path_mtu")
+        active_speed_gbps = s_rec.get("active_speed_gbps")
+        if active_speed_gbps is None:
+            active_speed_gbps = i_rec.get("active_speed_gbps")
+        max_speed_gbps = s_rec.get("max_speed_gbps")
+        if max_speed_gbps is None:
+            max_speed_gbps = i_rec.get("max_speed_gbps")
+
+        # Netdev IP / ethtool / mlnx_qos enrichment
+        ip_info = ip_map.get(netdev) if netdev else None
+        net_mtu = ip_info.get("net_mtu") if ip_info else None
+        ipv4 = ip_info.get("ipv4") if ip_info else None
+        ipv6 = ip_info.get("ipv6") if ip_info else None
+        vlan = ip_info.get("vlan") if ip_info else _extract_vlan_from_netdev(netdev)
+
+        pfc_enabled: bool | None = None
+        pfc_priorities: list[int] | None = None
+        ecn_enabled: bool | None = None
+        trust_mode: str | None = None
+
+        if netdev:
+            rc_eth, out_eth, _ = runner(["ethtool", netdev])
+            if rc_eth == 0 and out_eth.strip():
+                eth_info = _parse_ethtool(out_eth)
+                if active_speed_gbps is None and eth_info.get("active_speed_gbps") is not None:
+                    active_speed_gbps = eth_info["active_speed_gbps"]
+                if max_speed_gbps is None and eth_info.get("max_speed_gbps") is not None:
+                    max_speed_gbps = eth_info["max_speed_gbps"]
+            else:
+                unavailable_fields.append(f"hca.{hca_name}.ethtool")
+
+            rc_qos, out_qos, _ = runner(["mlnx_qos", "-i", netdev])
+            if rc_qos == 0 and out_qos.strip():
+                qos_info = _parse_mlnx_qos(out_qos)
+                pfc_enabled = qos_info.get("pfc_enabled")
+                pfc_priorities = qos_info.get("pfc_priorities")
+                ecn_enabled = qos_info.get("ecn_enabled")
+                trust_mode = qos_info.get("trust_mode")
+            else:
+                unavailable_fields.append(f"hca.{hca_name}.mlnx_qos")
+
+            if ecn_enabled is None:
+                ecn_enabled = _probe_sysfs_ecn(netdev, reader)
+
+        # Resolve host-local RoCE v2 GID
+        rocev2_entry = _select_rocev2_gid(gid_list, preferred_netdev=netdev, ip_map=ip_map)
+        rocev2_gid_index = rocev2_entry["index"] if rocev2_entry is not None else None
+        if rocev2_entry is not None:
+            if ipv4 is None and rocev2_entry.get("address_family") == "ipv4":
+                ipv4 = rocev2_entry.get("address")
+            if ipv6 is None and rocev2_entry.get("address_family") == "ipv6":
+                ipv6 = rocev2_entry.get("address")
+            if vlan is None and rocev2_entry.get("vlan") is not None:
+                vlan = rocev2_entry.get("vlan")
+
+        # Determine transport label
+        if link_layer and link_layer.lower() == "ethernet":
+            transport = "RoCEv2" if rocev2_gid_index is not None else "RoCE"
+        elif link_layer and link_layer.lower() == "infiniband":
+            transport = "InfiniBand"
+        else:
+            transport = i_rec.get("ibv_transport")
+
+        theoretical_line_rate_gbs = (
+            round(active_speed_gbps / 8.0, 6) if active_speed_gbps is not None else None
+        )
+
+        # Track unavailable fields explicitly (zero fabrication)
+        if active_speed_gbps is None:
+            unavailable_fields.append(f"hca.{hca_name}.active_speed_gbps")
+            unavailable_fields.append(f"hca.{hca_name}.theoretical_line_rate_gbs")
+        if max_speed_gbps is None:
+            unavailable_fields.append(f"hca.{hca_name}.max_speed_gbps")
+        if pfc_enabled is None:
+            unavailable_fields.append(f"hca.{hca_name}.pfc_enabled")
+        if ecn_enabled is None:
+            unavailable_fields.append(f"hca.{hca_name}.ecn_enabled")
+
+        # Evaluate degraded reasons (Astra invariants)
+        degraded_reasons: list[str] = []
+        if state is None:
+            unavailable_fields.append(f"hca.{hca_name}.state")
+            degraded_reasons.append("LINK_STATE_UNKNOWN")
+        elif state != "ACTIVE":
+            degraded_reasons.append(f"LINK_NOT_ACTIVE:{state}")
+
+        if active_speed_gbps is not None and max_speed_gbps is not None:
+            if active_speed_gbps < max_speed_gbps * (1.0 - 1e-6):
+                degraded_reasons.append(
+                    f"LINK_DOWN_SPEED:{active_speed_gbps:g}Gbps<{max_speed_gbps:g}Gbps"
+                )
+
+        if active_mtu is not None:
+            if active_mtu < 4096:
+                degraded_reasons.append(f"ACTIVE_MTU_SUBOPTIMAL:{active_mtu}<4096")
+            if qp_path_mtu is not None and qp_path_mtu > active_mtu:
+                degraded_reasons.append(
+                    f"QP_PATH_MTU_EXCEEDS_ACTIVE_MTU:{qp_path_mtu}>{active_mtu}"
+                )
+            if net_mtu is not None and active_mtu > net_mtu:
+                degraded_reasons.append(
+                    f"ACTIVE_MTU_EXCEEDS_NET_MTU:{active_mtu}>{net_mtu}"
+                )
+            if qp_path_mtu is not None and net_mtu is not None and qp_path_mtu > net_mtu:
+                degraded_reasons.append(
+                    f"QP_PATH_MTU_EXCEEDS_NET_MTU:{qp_path_mtu}>{net_mtu}"
+                )
+
+        # Validate explicit NCCL_GID_INDEX against host-local GID table
+        if env_gid_index is not None and gid_list:
+            matched = next((g for g in gid_list if g["index"] == env_gid_index), None)
+            if matched is None:
+                degraded_reasons.append(f"NCCL_GID_INDEX_EMPTY:{env_gid_index}")
+            else:
+                gtype = str(matched.get("type") or "")
+                if link_layer and link_layer.lower() == "ethernet" and not re.search(r"roce\s*v?2", gtype, re.IGNORECASE):
+                    degraded_reasons.append(f"NCCL_GID_INDEX_NOT_ROCEV2:{env_gid_index}")
+                if netdev and matched.get("netdev") and matched["netdev"] != netdev:
+                    degraded_reasons.append(
+                        f"NCCL_GID_INDEX_NETDEV_MISMATCH:{matched['netdev']}!={netdev}"
+                    )
+
+        # Policy mode checks (lossless PFC vs approved lossy ECN)
+        if policy_mode == "lossless_pfc":
+            if pfc_enabled is False:
+                degraded_reasons.append("PFC_DISABLED_UNDER_LOSSLESS_POLICY")
+        elif policy_mode == "lossy_ecn":
+            # Missing or disabled PFC is explicitly permitted under lossy_ecn
+            if ecn_enabled is False:
+                degraded_reasons.append("ECN_DISABLED_UNDER_LOSSY_ECN_POLICY")
+
+        hcas.append({
+            "name": hca_name,
+            "transport": transport,
+            "port": port_num,
+            "state": state,
+            "link_layer": link_layer,
+            "active_speed_gbps": active_speed_gbps,
+            "max_speed_gbps": max_speed_gbps,
+            "theoretical_line_rate_gbs": theoretical_line_rate_gbs,
+            "active_mtu": active_mtu,
+            "max_mtu": max_mtu,
+            "qp_path_mtu": qp_path_mtu,
+            "net_mtu": net_mtu,
+            "netdev": netdev,
+            "ipv4": ipv4,
+            "ipv6": ipv6,
+            "vlan": vlan,
+            "rocev2_gid_index": rocev2_gid_index,
+            "rocev2_gid_entry": rocev2_entry,
+            "gids": gid_list,
+            "pfc_enabled": pfc_enabled,
+            "pfc_priorities": pfc_priorities,
+            "ecn_enabled": ecn_enabled,
+            "trust_mode": trust_mode,
+            "counters": s_rec.get("counters") or {},
+            "degraded_reasons": _dedupe_preserve(degraded_reasons),
+        })
+
+    # Switch-side QoS/PFC/ECN proof cannot be established from host-local probes alone.
+    switch_policy_verified: bool | None = None
+    unavailable_fields.append("switch_policy_verified")
+
+    # 2. GPUDirect RDMA / Memory Model inspection
+    proc_modules = reader("/proc/modules")
+    if proc_modules is not None:
+        nvidia_peermem_loaded: bool | None = bool(
+            re.search(r"^nvidia_peermem\b", proc_modules, re.MULTILINE)
+        )
+    else:
+        nvidia_peermem_loaded = None
+        unavailable_fields.append("gpudirect_rdma.nvidia_peermem_loaded")
+
+    dmabuf_supported: bool | None = None
+    dmabuf_raw = reader("/sys/kernel/mm/dma_buf/supported")
+    if dmabuf_raw is not None:
+        s = dmabuf_raw.strip().lower()
+        if s in ("1", "y", "yes", "true"):
+            dmabuf_supported = True
+        elif s in ("0", "n", "no", "false"):
+            dmabuf_supported = False
+    if dmabuf_supported is None and lister("/sys/kernel/dmabuf") is not None:
+        dmabuf_supported = True
+    if dmabuf_supported is None and out_ibv and re.search(r"\bdmabuf\b", out_ibv, re.IGNORECASE):
+        dmabuf_supported = True
+    if dmabuf_supported is None:
+        unavailable_fields.append("gpudirect_rdma.dmabuf_supported")
+
+    gdr_notes: list[str] = []
+    if memory_model == "unified_coherent":
+        gdr_mode = "unified_memory_coherent"
+        gdr_available: bool | None = True
+        bw_str = (
+            f"{chip_profile.peak_dram_bw_gbs:g} GB/s"
+            if chip_profile is not None and chip_profile.peak_dram_bw_gbs is not None
+            else "unified"
+        )
+        mem_type = (
+            chip_profile.memory_type
+            if chip_profile is not None and chip_profile.memory_type
+            else "LPDDR5X"
+        )
+        gdr_notes.append(
+            f"Unified {mem_type} host/GPU pool: NIC DMA shares the {bw_str} memory bus with GPU (no discrete BAR1 / nvidia_peermem required)."
+        )
+    else:
+        if nvidia_peermem_loaded is True:
+            gdr_mode = "nvidia_peermem"
+            gdr_available = True
+            gdr_notes.append("Discrete GPU GPUDirect RDMA via nvidia_peermem (BAR1).")
+        elif dmabuf_supported is True:
+            gdr_mode = "dmabuf"
+            gdr_available = True
+            gdr_notes.append("Discrete GPU GPUDirect RDMA via kernel dma-buf.")
+        elif nvidia_peermem_loaded is False and dmabuf_supported is False:
+            gdr_mode = "unavailable"
+            gdr_available = False
+            gdr_notes.append("Neither nvidia_peermem nor dma-buf detected for discrete GPUDirect RDMA.")
+        else:
+            gdr_mode = "unknown"
+            gdr_available = None
+            gdr_notes.append("GPUDirect RDMA capability could not be verified from available probes.")
+
+    gpudirect_rdma = {
+        "mode": gdr_mode,
+        "gdr_available": gdr_available,
+        "nvidia_peermem_loaded": nvidia_peermem_loaded,
+        "dmabuf_supported": dmabuf_supported,
+        "notes": gdr_notes,
+    }
+
+    # 3. NCCL / Verbs / DOCA libraries & env vars
+    ldconfig_out: str | None = None
+    if find_library_fn is None:
+        rc_ld, out_ld, _ = runner(["ldconfig", "-p"])
+        if rc_ld == 0 and out_ld:
+            ldconfig_out = out_ld
+
+    libnccl_found = _check_library("nccl", "libnccl", lib_finder, ldconfig_out)
+    libibverbs_found = _check_library("ibverbs", "libibverbs", lib_finder, ldconfig_out)
+    libdoca_rdma_found = _check_library("doca_rdma", "libdoca_rdma", lib_finder, ldconfig_out)
+
+    ib_disabled = str(captured_env.get("NCCL_IB_DISABLE") or "").strip().lower() in ("1", "true", "yes")
+    net_socket = str(captured_env.get("NCCL_NET") or "").strip().lower() == "socket"
+    ucx_tls = str(captured_env.get("UCX_TLS") or "").strip().lower()
+    ucx_tcp_only = bool(ucx_tls) and set(re.split(r"[\s,]+", ucx_tls)) <= {"tcp", "self", "sm", "shm"}
+    has_active_hca = any(h.get("state") == "ACTIVE" for h in hcas)
+
+    tcp_fallback_risk = bool(ib_disabled or net_socket or ucx_tcp_only or not has_active_hca)
+
+    nccl_info = {
+        "libnccl_found": libnccl_found,
+        "libibverbs_found": libibverbs_found,
+        "libdoca_rdma_found": libdoca_rdma_found,
+        "env": captured_env,
+        "tcp_fallback_risk": tcp_fallback_risk,
+    }
+
+    # 4. Determine fabric_health & requirements
+    if not hcas:
+        fabric_health = "UNAVAILABLE"
+    elif any(h["degraded_reasons"] for h in hcas) or tcp_fallback_risk:
+        fabric_health = "DEGRADED"
+    else:
+        fabric_health = "HEALTHY"
+
+    if require_roce:
+        has_active_roce = any(
+            h.get("state") == "ACTIVE"
+            and (
+                h.get("transport") == "RoCEv2"
+                or (
+                    str(h.get("link_layer") or "").lower() == "ethernet"
+                    and h.get("rocev2_gid_index") is not None
+                )
+            )
+            for h in hcas
+        )
+        if not has_active_roce or ib_disabled or net_socket:
+            errors.append("REQUIRE_ROCE_UNSATISFIED: No active RoCEv2 HCA available or RDMA disabled.")
+
+    if require_gdr:
+        if gdr_available is not True:
+            errors.append("REQUIRE_GDR_UNSATISFIED: GPUDirect RDMA / unified coherent memory not verified.")
+
+    ok = fabric_health == "HEALTHY" and len(errors) == 0
+    exit_code = 0 if ok else 2
+
+    return {
+        "schema": FABRIC_SCHEMA,
+        "ok": ok,
+        "host_isa": resolved_host_isa,
+        "chip": resolved_chip,
+        "memory_model": memory_model,
+        "policy_mode": policy_mode,
+        "switch_policy_verified": switch_policy_verified,
+        "hcas": hcas,
+        "gpudirect_rdma": gpudirect_rdma,
+        "nccl": nccl_info,
+        "fabric_health": fabric_health,
+        "unavailable_fields": _dedupe_preserve(unavailable_fields),
+        "errors": errors,
+        "exit_code": exit_code,
+    }
+
+
+def exit_code_for_fabric(report: Mapping[str, Any]) -> int:
+    """Return canonical CLI exit code for a ``cuda-xray-fabric/1`` report."""
+    if _is_real_int(report.get("exit_code")):
+        return int(report["exit_code"])
+    if report.get("ok") is True and report.get("fabric_health") == "HEALTHY":
+        return 0
+    return 2
+
+
+# ---------------------------------------------------------------------------
+# Transport & Benchmark Output Parsers (All Offline-Testable)
+# ---------------------------------------------------------------------------
+
+_NCCL_CHANNEL_DECL_RE = re.compile(
+    r"NCCL\s+INFO\s+Channel\s+(?P<ch>\d+)\s*/\s*(?P<total>\d+)\s*:",
+    re.IGNORECASE,
+)
+
+_NCCL_EDGE_RE = re.compile(
+    r"NCCL\s+INFO\s+Channel\s+(?P<ch>\d+)\s*:\s*"
+    r"(?P<src>\d+)(?:\[(?P<src_dev>[^\]]+)\])?\s*->\s*"
+    r"(?P<dst>\d+)(?:\[(?P<dst_dev>[^\]]+)\])?"
+    r"(?:\s*\[(?P<dir>send|receive|recv)\])?"
+    r"\s+via\s+(?P<via>\S+)",
+    re.IGNORECASE,
+)
+
+_NCCL_BOOTSTRAP_RE = re.compile(
+    r"NCCL\s+INFO\s+(?:Bootstrap|NET/Socket|NET/IB|NET/OFI|NET/UCX)\s*:\s*Using\s+(.+)",
+    re.IGNORECASE,
+)
+
+_NCCL_USING_NET_RE = re.compile(
+    r"NCCL\s+INFO\s+Using\s+network\s+(\S+)",
+    re.IGNORECASE,
+)
+
+_NCCL_RANK_PREFIX_RE = re.compile(
+    r"^(?P<host>[A-Za-z0-9._-]+):(?P<pid>\d+):(?P<tid>\d+)\s+\[(?P<gpu>\d+)\]",
+)
+
+
+def _classify_nccl_via(via: str) -> tuple[str, bool]:
+    """Classify an NCCL channel ``via`` transport token into (category, gdr)."""
+    low = via.strip().lower()
+    gdr = "gdr" in low
+    if (
+        low.startswith("net/socket")
+        or low.startswith("socket")
+        or low.startswith("net/tcp")
+        or low.startswith("tcp")
+    ):
+        return "socket", False
+    if (
+        low.startswith("net/ib")
+        or low.startswith("net/rdma")
+        or low.startswith("net/roce")
+        or low.startswith("ib/")
+        or low == "ib"
+        or low.startswith("rdma")
+        or low.startswith("roce")
+        or (low.startswith("net/ofi") and ("rdma" in low or "efa" in low or "ib" in low))
+    ):
+        return "rdma", gdr
+    if (
+        low.startswith("p2p")
+        or low.startswith("shm")
+        or low.startswith("direct")
+        or low.startswith("nvl")
+        or low.startswith("nvlink")
+    ):
+        return "local", False
+    return "unknown_transport", False
+
+
+def parse_nccl_debug_transport(
+    log_text: str,
+    *,
+    counter_deltas: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Parse rank-separated NCCL INFO/INIT/NET/GRAPH logs for payload transport proof.
+
+    Key Astra invariants:
+      - Socket bootstrap (``Bootstrap : Using ...`` or ``NET/Socket : Using ...``)
+        alone does NOT trigger ``socket`` when all payload data channels use IB/RDMA.
+      - Even ONE payload ``Socket`` data channel invalidates RDMA-only status
+        (``mixed`` or ``socket``, with ``tcp_fallback_detected=True``).
+      - Missing, incomplete, or truncated channel evidence returns ``unknown``
+        (never guesses RDMA).
+      - If ``counter_deltas`` is supplied and contradicts RDMA traffic (invalid or
+        zero data bytes for a non-trivial transfer), RDMA cannot be verified.
+    """
+    edges: list[dict[str, Any]] = []
+    bootstrap_transports: list[str] = []
+    declared_totals: list[int] = []
+    declared_channels: set[int] = set()
+    observed_channels: set[int] = set()
+    using_networks: list[str] = []
+    reasons: list[str] = []
+
+    truncated = False
+    forced_socket_env = False
+    unknown_plugin_seen = False
+
+    if not isinstance(log_text, str) or not log_text.strip():
+        return {
+            "transport_status": "unknown",
+            "tcp_fallback_detected": False,
+            "gdr_verified": False,
+            "bootstrap_transports": [],
+            "declared_channels": [],
+            "observed_channels": [],
+            "missing_channels": [],
+            "edge_coverage": {
+                "total_edges": 0,
+                "rdma_edges": 0,
+                "socket_edges": 0,
+                "local_edges": 0,
+                "unknown_edges": 0,
+                "gdr_edges": 0,
+                "complete": False,
+            },
+            "edges": [],
+            "counter_corroborated": None,
+            "reasons": ["EMPTY_NCCL_LOG"],
+        }
+
+    for raw_line in log_text.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+
+        if re.search(r"\btruncated\b|\.\.\.\s*log\s+cut", line, re.IGNORECASE):
+            truncated = True
+            reasons.append("LOG_TRUNCATED")
+
+        if re.search(r"\bNCCL_IB_DISABLE\s*=\s*(?:1|true|yes)\b", line, re.IGNORECASE) or re.search(
+            r"\bNCCL_NET\s*=\s*Socket\b", line, re.IGNORECASE
+        ):
+            forced_socket_env = True
+
+        m_boot = _NCCL_BOOTSTRAP_RE.search(line)
+        if m_boot:
+            bootstrap_transports.append(m_boot.group(0))
+
+        m_net = _NCCL_USING_NET_RE.search(line)
+        if m_net:
+            net_name = m_net.group(1).strip()
+            using_networks.append(net_name)
+            if net_name.lower() not in _KNOWN_NCCL_PLUGINS:
+                unknown_plugin_seen = True
+                reasons.append(f"UNKNOWN_NCCL_NET_PLUGIN:{net_name}")
+
+        m_decl = _NCCL_CHANNEL_DECL_RE.search(line)
+        if m_decl:
+            ch_id = int(m_decl.group("ch"))
+            total = int(m_decl.group("total"))
+            declared_channels.add(ch_id)
+            if total > 0:
+                declared_totals.append(total)
+
+        m_edge = _NCCL_EDGE_RE.search(line)
+        if m_edge:
+            ch_id = int(m_edge.group("ch"))
+            src = int(m_edge.group("src"))
+            dst = int(m_edge.group("dst"))
+            direction = (m_edge.group("dir") or "data").lower()
+            if direction == "recv":
+                direction = "receive"
+            via = m_edge.group("via")
+            category, gdr = _classify_nccl_via(via)
+            observed_channels.add(ch_id)
+
+            prefix_m = _NCCL_RANK_PREFIX_RE.match(line)
+            reporter = (
+                {
+                    "host": prefix_m.group("host"),
+                    "pid": int(prefix_m.group("pid")),
+                    "gpu": int(prefix_m.group("gpu")),
+                }
+                if prefix_m
+                else None
+            )
+            edges.append({
+                "channel": ch_id,
+                "src": src,
+                "dst": dst,
+                "direction": direction,
+                "via": via,
+                "category": category,
+                "gdr": gdr,
+                "reporter": reporter,
+            })
+
+    # Determine expected channel set from Channel XX/YY declarations
+    expected_channels: set[int] = set(declared_channels)
+    if declared_totals:
+        max_total = max(declared_totals)
+        expected_channels.update(range(max_total))
+    missing_channels = sorted(expected_channels - observed_channels)
+    complete_coverage = bool(edges) and len(missing_channels) == 0 and not truncated
+    if missing_channels:
+        reasons.append(f"MISSING_CHANNEL_EDGES:{missing_channels}")
+
+    # Evaluate optional counter corroboration
+    counter_corroborated: bool | None = None
+    if counter_deltas is not None:
+        if counter_deltas.get("valid") is False or counter_deltas.get("ok") is False:
+            counter_corroborated = False
+            reasons.append("COUNTER_DELTA_INVALID")
+        else:
+            tx_b = counter_deltas.get("tx_bytes", counter_deltas.get("delta_bytes"))
+            rx_b = counter_deltas.get("rx_bytes")
+            total_b = 0
+            has_byte_metric = False
+            for val in (tx_b, rx_b):
+                if _is_real_number(val):
+                    has_byte_metric = True
+                    total_b += int(val)
+            if has_byte_metric:
+                if total_b > 0:
+                    counter_corroborated = True
+                else:
+                    counter_corroborated = False
+                    reasons.append("COUNTER_ZERO_RDMA_BYTES")
+
+    rdma_edges = sum(1 for e in edges if e["category"] == "rdma")
+    socket_edges = sum(1 for e in edges if e["category"] == "socket")
+    local_edges = sum(1 for e in edges if e["category"] == "local")
+    unknown_edges = sum(1 for e in edges if e["category"] == "unknown_transport")
+    gdr_edges = sum(1 for e in edges if e["gdr"])
+
+    tcp_fallback_detected = False
+    if edges:
+        if socket_edges > 0 and (rdma_edges > 0 or local_edges > 0):
+            transport_status = "mixed"
+            tcp_fallback_detected = True
+            reasons.append("MIXED_SOCKET_AND_NON_SOCKET_PAYLOAD_EDGES")
+        elif socket_edges > 0:
+            transport_status = "socket"
+            tcp_fallback_detected = True
+            reasons.append("SOCKET_PAYLOAD_EDGES")
+        elif unknown_edges > 0 or unknown_plugin_seen:
+            transport_status = "unknown"
+            reasons.append("UNKNOWN_PAYLOAD_TRANSPORT")
+        elif rdma_edges > 0:
+            if not complete_coverage or counter_corroborated is False:
+                transport_status = "unknown"
+                if not complete_coverage:
+                    reasons.append("INCOMPLETE_RDMA_CHANNEL_COVERAGE")
+            else:
+                transport_status = "rdma_verified"
+        elif local_edges > 0:
+            transport_status = "local_only" if complete_coverage else "unknown"
+        else:
+            transport_status = "unknown"
+    else:
+        # No payload edges parsed: never guess RDMA!
+        if any(n.lower() == "socket" for n in using_networks) and not truncated:
+            transport_status = "socket"
+            tcp_fallback_detected = True
+            reasons.append("USING_NETWORK_SOCKET_NO_CHANNELS")
+        else:
+            transport_status = "unknown"
+            if forced_socket_env:
+                tcp_fallback_detected = True
+                reasons.append("FORCED_SOCKET_ENV")
+            else:
+                reasons.append("NO_PAYLOAD_CHANNEL_EDGES")
+
+    gdr_verified = transport_status == "rdma_verified" and gdr_edges == rdma_edges and rdma_edges > 0
+
+    return {
+        "transport_status": transport_status,
+        "tcp_fallback_detected": tcp_fallback_detected,
+        "gdr_verified": gdr_verified,
+        "bootstrap_transports": bootstrap_transports,
+        "declared_channels": sorted(expected_channels),
+        "observed_channels": sorted(observed_channels),
+        "missing_channels": missing_channels,
+        "edge_coverage": {
+            "total_edges": len(edges),
+            "rdma_edges": rdma_edges,
+            "socket_edges": socket_edges,
+            "local_edges": local_edges,
+            "unknown_edges": unknown_edges,
+            "gdr_edges": gdr_edges,
+            "complete": complete_coverage,
+        },
+        "edges": edges,
+        "counter_corroborated": counter_corroborated,
+        "reasons": _dedupe_preserve(reasons),
+    }
+
+
+def parse_nccl_tests_output(
+    text: str,
+    *,
+    collective: str = "all_reduce",
+    ranks: int | None = None,
+) -> list[dict[str, Any]]:
+    """Parse ``nccl-tests`` (``all_reduce_perf``, etc.) tabular stdout into points."""
+    canonical = normalize_collective_name(collective)
+    detected_ranks: set[int] = set()
+    points: list[dict[str, Any]] = []
+
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        if line.startswith("#"):
+            m_rank = re.search(r"#\s*Rank\s+(\d+)\b", line)
+            if m_rank:
+                detected_ranks.add(int(m_rank.group(1)))
+            continue
+
+        # Skip NCCL debug info lines mixed into combined stdout/stderr
+        if "NCCL INFO" in line or "NCCL WARN" in line:
+            continue
+
+        parts = line.split()
+        # Standard nccl-tests rows:
+        # 13 cols (with root): size count type redop root t_oop alg_oop bus_oop wrong_oop t_ip alg_ip bus_ip wrong_ip
+        # 12 cols (no root):   size count type redop t_oop alg_oop bus_oop wrong_oop t_ip alg_ip bus_ip wrong_ip
+        # 9 cols (single):     size count type redop root t alg bus wrong
+        # 8 cols (single):     size count type redop t alg bus wrong
+        if len(parts) < 8 or not parts[0].isdigit() or not parts[1].isdigit():
+            continue
+
+        size_b = int(parts[0])
+        count = int(parts[1])
+        dtype = parts[2]
+        redop = parts[3]
+
+        # Determine where numeric timing metrics start (index 5 if root col present, else 4)
+        idx = 4
+        if len(parts) in (9, 13):
+            # parts[4] is root (integer like -1 or 0)
+            try:
+                int(parts[4])
+                idx = 5
+            except ValueError:
+                idx = 4
+
+        rest = parts[idx:]
+        if len(rest) < 4:
+            continue
+
+        def _f(tok: str) -> float | None:
+            try:
+                v = float(tok)
+                return v if math.isfinite(v) else None
+            except ValueError:
+                return None
+
+        def _wrong(tok: str) -> int | None:
+            if tok.upper() in ("N/A", "NA", "-"):
+                return None
+            try:
+                return int(tok)
+            except ValueError:
+                return None
+
+        t_oop = _f(rest[0])
+        alg_oop = _f(rest[1])
+        bus_oop = _f(rest[2])
+        wrong_oop = _wrong(rest[3])
+        if t_oop is None or t_oop <= 0.0:
+            continue
+
+        has_in_place = len(rest) >= 8
+        if has_in_place:
+            t_ip = _f(rest[4])
+            alg_ip = _f(rest[5])
+            bus_ip = _f(rest[6])
+            wrong_ip = _wrong(rest[7])
+            if t_ip is not None and t_ip > 0.0:
+                time_us = t_ip
+                algbw = alg_ip
+                busbw = bus_ip
+                in_place = True
+            else:
+                time_us = t_oop
+                algbw = alg_oop
+                busbw = bus_oop
+                in_place = False
+            wrong_total = (wrong_oop or 0) + (wrong_ip or 0)
+            out_of_place = {
+                "time_us": t_oop,
+                "algbw_gbs": alg_oop,
+                "busbw_gbs": bus_oop,
+                "wrong_count": wrong_oop,
+            }
+        else:
+            time_us = t_oop
+            algbw = alg_oop
+            busbw = bus_oop
+            in_place = False
+            wrong_total = wrong_oop or 0
+            out_of_place = None
+
+        eff_ranks = ranks if ranks is not None else (len(detected_ranks) if len(detected_ranks) >= 2 else None)
+        if (algbw is None or busbw is None) and eff_ranks is not None and eff_ranks >= 2:
+            rates = compute_collective_rates(canonical, eff_ranks, size_b, time_us)
+            if algbw is None:
+                algbw = round(rates["algbw_gbs"], 6)
+            if busbw is None:
+                busbw = round(rates["busbw_gbs"], 6)
+
+        pt: dict[str, Any] = {
+            "bytes": size_b,
+            "count": count,
+            "dtype": dtype,
+            "redop": redop,
+            "time_us": time_us,
+            "algbw_gbs": algbw,
+            "busbw_gbs": busbw,
+            "in_place": in_place,
+            "wrong_count": wrong_total,
+        }
+        if out_of_place is not None:
+            pt["out_of_place"] = out_of_place
+        points.append(pt)
+
+    return points
+
+
+def detect_perftest_tool_family(text: str, tool_hint: str | None = None) -> str:
+    """Identify whether a perftest output came from ``doca_perftest`` or ``rdma_perftest``."""
+    if re.search(r"\bdoca[_\-\s]perftest\b|\bDOCA\s+RDMA\b", text, re.IGNORECASE):
+        return "doca_perftest"
+    if re.search(
+        r"\b(?:RDMA_Write_BW|RDMA_Read_BW|RDMA_Write_Lat|Send_BW|ib_write_bw|ib_write_lat|ib_read_bw|ib_send_bw)\b",
+        text,
+        re.IGNORECASE,
+    ):
+        return "rdma_perftest"
+    if tool_hint:
+        low = tool_hint.strip().lower()
+        if "doca" in low:
+            return "doca_perftest"
+        if low.startswith("ib"):
+            return "rdma_perftest"
+    return "rdma_perftest"
+
+
+def _bw_to_decimal_gbs(val: float, unit_str: str) -> float:
+    u = unit_str.strip().lower()
+    if "gb/s" in u or "gb/sec" in u:
+        # Distinguish Gb/s (gigabits) vs GB/s (gigabytes) using case from original string!
+        if "GB/" in unit_str:
+            return val
+        return val / 8.0
+    if "mib/s" in u or "mib/sec" in u:
+        return val * (1024.0 * 1024.0) / 1e9
+    if "mb/s" in u or "mb/sec" in u:
+        return val / 1000.0
+    if "mbps" in u or "mbits" in u:
+        return val / 8000.0
+    if "gbps" in u:
+        return val / 8.0
+    return val / 1000.0
+
+
+def parse_rdma_perftest_output(text: str, *, mode: str = "bw") -> list[dict[str, Any]]:
+    """Parse ``ib_write_bw`` / ``ib_write_lat`` and DOCA ``doca_perftest`` outputs.
+
+    Records exact ``tool_family`` (``rdma_perftest`` or ``doca_perftest``) on each
+    returned point so cross-tool A/B comparisons can be rejected cleanly.
+    """
+    tool_family = detect_perftest_tool_family(text)
+    points: list[dict[str, Any]] = []
+
+    # Support JSON output (e.g. doca_perftest --json)
+    stripped = text.strip()
+    if stripped.startswith("{") or stripped.startswith("["):
+        try:
+            payload = json.loads(stripped)
+            if isinstance(payload, Mapping):
+                if "doca" in str(payload.get("tool", "")).lower() or "doca" in str(payload.get("tool_family", "")).lower():
+                    tool_family = "doca_perftest"
+                rows = payload.get("results") or payload.get("points") or []
+            elif isinstance(payload, list):
+                rows = payload
+            else:
+                rows = []
+            for row in rows:
+                if not isinstance(row, Mapping):
+                    continue
+                b_val = row.get("bytes", row.get("msg_size", row.get("size")))
+                if not _is_real_int(b_val) or int(b_val) <= 0:
+                    continue
+                size_b = int(b_val)
+                bw_gbs: float | None = None
+                if _is_real_number(row.get("bw_gbs")):
+                    bw_gbs = float(row["bw_gbs"])
+                elif _is_real_number(row.get("bw_gbps")):
+                    bw_gbs = float(row["bw_gbps"]) / 8.0
+                elif _is_real_number(row.get("bw_mbs")):
+                    bw_gbs = float(row["bw_mbs"]) / 1000.0
+                time_us: float | None = None
+                for tkey in ("time_us", "t_avg_us", "avg_lat_us", "lat_us"):
+                    if _is_real_number(row.get(tkey)) and float(row[tkey]) > 0.0:
+                        time_us = float(row[tkey])
+                        break
+                if time_us is None and bw_gbs is not None and bw_gbs > 0.0:
+                    time_us = size_b / (bw_gbs * 1000.0)
+                if bw_gbs is None and time_us is not None and time_us > 0.0:
+                    bw_gbs = size_b / (time_us * 1000.0)
+                points.append({
+                    "bytes": size_b,
+                    "iterations": row.get("iterations"),
+                    "time_us": round(time_us, 6) if time_us is not None else None,
+                    "algbw_gbs": round(bw_gbs, 6) if bw_gbs is not None else None,
+                    "busbw_gbs": round(bw_gbs, 6) if bw_gbs is not None else None,
+                    "tool_family": tool_family,
+                    "mode": mode,
+                })
+            return points
+        except ValueError:
+            pass
+
+    # Tabular text parsing
+    bw_unit = "MB/sec"
+    detected_mode = mode.lower()
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+
+        # Header detection for units and bw vs lat mode
+        if line.startswith("#bytes") or ("bytes" in line.lower() and ("bw" in line.lower() or "t_avg" in line.lower() or "lat" in line.lower())):
+            if "t_avg" in line.lower() or "t_typical" in line.lower() or "lat" in line.lower():
+                detected_mode = "lat"
+            elif "bw" in line.lower():
+                detected_mode = "bw"
+                m_u = re.search(r"BW\s*(?:average|avg|peak)?\s*[\[\(]([^\]\)]+)[\]\)]", line, re.IGNORECASE)
+                if m_u:
+                    bw_unit = m_u.group(1).strip()
+            continue
+
+        # Data rows start with integer byte size
+        clean = line.replace("|", " ")
+        parts = clean.split()
+        if len(parts) < 4 or not parts[0].isdigit() or not parts[1].isdigit():
+            continue
+
+        size_b = int(parts[0])
+        iters = int(parts[1])
+        if size_b <= 0:
+            continue
+
+        nums: list[float] = []
+        ok_row = True
+        for tok in parts[2:]:
+            try:
+                v = float(tok)
+                if not math.isfinite(v):
+                    ok_row = False
+                    break
+                nums.append(v)
+            except ValueError:
+                ok_row = False
+                break
+        if not ok_row or len(nums) < 2:
+            continue
+
+        if detected_mode == "lat":
+            # Standard ib_write_lat: t_min t_max t_typical t_avg t_stdev p99 p99.9
+            if len(nums) >= 4:
+                t_min = nums[0]
+                t_max = nums[1]
+                t_typ = nums[2]
+                t_avg = nums[3]
+                t_stdev = nums[4] if len(nums) >= 5 else None
+                p99 = nums[5] if len(nums) >= 6 else None
+                p999 = nums[6] if len(nums) >= 7 else None
+            else:
+                # Compact lat table: t_min t_avg [p99]
+                t_min = nums[0]
+                t_avg = nums[1]
+                t_max = None
+                t_typ = None
+                t_stdev = None
+                p99 = nums[2] if len(nums) >= 3 else None
+                p999 = None
+            if t_avg <= 0.0:
+                continue
+            bw_gbs = size_b / (t_avg * 1000.0)
+            points.append({
+                "bytes": size_b,
+                "iterations": iters,
+                "time_us": t_avg,
+                "t_min_us": t_min,
+                "t_max_us": t_max,
+                "t_typical_us": t_typ,
+                "t_avg_us": t_avg,
+                "t_stdev_us": t_stdev,
+                "p99_us": p99,
+                "p999_us": p999,
+                "algbw_gbs": round(bw_gbs, 6),
+                "busbw_gbs": round(bw_gbs, 6),
+                "tool_family": tool_family,
+                "mode": "lat",
+            })
+        else:
+            # Standard ib_write_bw / doca_perftest bw:
+            # bytes iterations bw_peak bw_avg [msg_rate]
+            bw_peak_raw = nums[0]
+            bw_avg_raw = nums[1]
+            msg_rate_mpps = nums[2] if len(nums) >= 3 else None
+            bw_peak_gbs = _bw_to_decimal_gbs(bw_peak_raw, bw_unit)
+            bw_avg_gbs = _bw_to_decimal_gbs(bw_avg_raw, bw_unit)
+            if bw_avg_gbs <= 0.0:
+                continue
+            time_us = size_b / (bw_avg_gbs * 1000.0)
+            points.append({
+                "bytes": size_b,
+                "iterations": iters,
+                "time_us": round(time_us, 6),
+                "bw_peak_gbs": round(bw_peak_gbs, 6),
+                "algbw_gbs": round(bw_avg_gbs, 6),
+                "busbw_gbs": round(bw_avg_gbs, 6),
+                "msg_rate_mpps": msg_rate_mpps,
+                "tool_family": tool_family,
+                "mode": "bw",
+            })
+
+    return points
+
+
+def _is_cqe_success(status: Any) -> bool:
+    if isinstance(status, bool):
+        return False
+    if isinstance(status, int):
+        return status == 0
+    if isinstance(status, str):
+        return status.strip().upper() in ("IBV_WC_SUCCESS", "SUCCESS", "OK", "0")
+    return False
+
+
+def parse_ibverbs_ring_ledger(ledger_obj: Mapping[str, Any] | str) -> dict[str, Any]:
+    """Parse and validate a structured JSON raw ``ibverbs`` ring operation ledger.
+
+    Operates completely independently of NCCL logs or kernel names. Rejects:
+      - Failed CQEs (``completion_status != IBV_WC_SUCCESS`` / ``0``)
+      - Missing or failed receiver consumption verification (``receiver_verified != True``)
+      - Missing or mismatched receiver WR sequence verification
+      - Failed payload checksums (``checksum_ok != True``)
+      - Stale QP generations
+      - Missing, duplicate, or gapped ``wr_seq`` per ``(rank, peer)``
+    """
+    errors: list[str] = []
+    codes: list[str] = []
+
+    if isinstance(ledger_obj, str):
+        try:
+            data = json.loads(ledger_obj)
+        except ValueError as exc:
+            return {
+                "ok": False,
+                "tool_family": "ibverbs_ring",
+                "collective": "all_reduce",
+                "ranks": None,
+                "transport_status": "unknown",
+                "operation_count": 0,
+                "verified_operations": 0,
+                "total_payload_bytes": 0,
+                "points": [],
+                "codes": ["IBVERBS_LEDGER_PARSE_ERROR"],
+                "errors": [f"Invalid ledger JSON: {exc}"],
+            }
+    elif isinstance(ledger_obj, Mapping):
+        data = ledger_obj
+    else:
+        return {
+            "ok": False,
+            "tool_family": "ibverbs_ring",
+            "collective": "all_reduce",
+            "ranks": None,
+            "transport_status": "unknown",
+            "operation_count": 0,
+            "verified_operations": 0,
+            "total_payload_bytes": 0,
+            "points": [],
+            "codes": ["IBVERBS_LEDGER_INVALID_TYPE"],
+            "errors": ["Ledger must be a JSON object or JSON string."],
+        }
+
+    schema = data.get("schema")
+    if schema is not None and schema != IBVERBS_LEDGER_SCHEMA:
+        codes.append("IBVERBS_LEDGER_SCHEMA_MISMATCH")
+        errors.append(f"Unexpected ledger schema {schema!r}; expected {IBVERBS_LEDGER_SCHEMA!r}.")
+
+    collective_raw = data.get("collective", "all_reduce")
+    try:
+        collective = normalize_collective_name(str(collective_raw))
+    except ValueError as exc:
+        collective = "all_reduce"
+        codes.append("IBVERBS_INVALID_COLLECTIVE")
+        errors.append(str(exc))
+
+    ops = data.get("operations")
+    if ops is None:
+        ops = data.get("entries", data.get("ops"))
+    if not isinstance(ops, list) or len(ops) == 0:
+        return {
+            "ok": False,
+            "tool_family": "ibverbs_ring",
+            "collective": collective,
+            "ranks": data.get("ranks"),
+            "transport_status": "unknown",
+            "operation_count": 0,
+            "verified_operations": 0,
+            "total_payload_bytes": 0,
+            "points": [],
+            "codes": _dedupe_preserve(codes + ["IBVERBS_LEDGER_EMPTY"]),
+            "errors": errors + ["Ledger contains no operations."],
+        }
+
+    expected_gen = data.get("qp_generation", data.get("generation"))
+    # If any operation uses explicit receiver_wr_seq / remote_seq, require it on all ops
+    any_has_recv_seq = any(
+        isinstance(op, Mapping) and any(k in op for k in ("receiver_wr_seq", "remote_seq", "receiver_seq"))
+        for op in ops
+    )
+
+    seen_ranks: set[int] = set()
+    seq_by_pair: dict[tuple[int, int], list[int]] = {}
+    max_gen_by_pair: dict[tuple[int, int], int] = {}
+    verified_ops = 0
+    total_payload_bytes = 0
+    step_groups: dict[int, list[dict[str, Any]]] = {}
+
+    for idx, op in enumerate(ops):
+        if not isinstance(op, Mapping):
+            codes.append("IBVERBS_OP_INVALID")
+            errors.append(f"Operation #{idx} is not an object.")
+            continue
+
+        # Never leak raw memory keys/addresses; warn if present in input
+        leaked = sorted(_REDACTED_LEDGER_KEYS.intersection(op.keys()))
+        if leaked:
+            codes.append("IBVERBS_UNREDACTED_MR_FIELDS")
+            errors.append(f"Operation #{idx} contains raw memory keys/addresses ({', '.join(leaked)}).")
+
+        op_ok = True
+        step = op.get("step")
+        rank = op.get("rank")
+        peer = op.get("peer")
+        opcode = op.get("opcode")
+        wr_seq = op.get("wr_seq")
+        payload_bytes = op.get("payload_bytes")
+        completion_status = op.get("completion_status")
+        receiver_verified = op.get("receiver_verified")
+        checksum_ok = op.get("checksum_ok")
+
+        if not _is_real_int(step) or int(step) < 0:
+            op_ok = False
+            codes.append("IBVERBS_MISSING_STEP")
+            errors.append(f"Operation #{idx} has invalid or missing step.")
+        if not _is_real_int(rank) or int(rank) < 0:
+            op_ok = False
+            codes.append("IBVERBS_INVALID_RANK")
+            errors.append(f"Operation #{idx} has invalid or missing rank.")
+        if not _is_real_int(peer) or int(peer) < 0:
+            op_ok = False
+            codes.append("IBVERBS_INVALID_PEER")
+            errors.append(f"Operation #{idx} has invalid or missing peer.")
+        if not isinstance(opcode, str) or not opcode.strip():
+            op_ok = False
+            codes.append("IBVERBS_MISSING_OPCODE")
+            errors.append(f"Operation #{idx} has missing opcode.")
+        if not _is_real_int(payload_bytes) or int(payload_bytes) <= 0:
+            op_ok = False
+            codes.append("IBVERBS_INVALID_PAYLOAD_BYTES")
+            errors.append(f"Operation #{idx} has invalid payload_bytes.")
+
+        if not _is_real_int(wr_seq) or int(wr_seq) < 0:
+            op_ok = False
+            codes.append("IBVERBS_MISSING_WR_SEQ")
+            errors.append(f"Operation #{idx} is missing integer wr_seq.")
+
+        # CQE completion status check
+        if not _is_cqe_success(completion_status):
+            op_ok = False
+            codes.append("IBVERBS_FAILED_CQE")
+            errors.append(f"Operation #{idx} failed CQE completion_status={completion_status!r}.")
+
+        # Receiver verification & sequence check
+        if receiver_verified is not True:
+            op_ok = False
+            codes.append("IBVERBS_RECEIVER_UNVERIFIED")
+            errors.append(f"Operation #{idx} lacks receiver consumption verification (receiver_verified={receiver_verified!r}).")
+
+        recv_seq_key = next((k for k in ("receiver_wr_seq", "remote_seq", "receiver_seq") if k in op), None)
+        if recv_seq_key is not None or any_has_recv_seq:
+            recv_seq_val = op.get(recv_seq_key) if recv_seq_key is not None else None
+            if not _is_real_int(recv_seq_val) or (_is_real_int(wr_seq) and int(recv_seq_val) != int(wr_seq)):
+                op_ok = False
+                codes.append("IBVERBS_RECEIVER_SEQ_MISMATCH")
+                errors.append(
+                    f"Operation #{idx} missing or mismatched receiver sequence ({recv_seq_val!r} != wr_seq {wr_seq!r})."
+                )
+
+        # Payload checksum check
+        if checksum_ok is not True:
+            op_ok = False
+            codes.append("IBVERBS_CHECKSUM_FAILED")
+            errors.append(f"Operation #{idx} failed checksum verification (checksum_ok={checksum_ok!r}).")
+
+        # QP generation check (stale generation detection)
+        op_gen = op.get("qp_generation", op.get("generation"))
+        if op_gen is not None:
+            if not _is_real_int(op_gen) or int(op_gen) < 0:
+                op_ok = False
+                codes.append("IBVERBS_INVALID_GENERATION")
+                errors.append(f"Operation #{idx} has invalid qp_generation={op_gen!r}.")
+            else:
+                if _is_real_int(expected_gen) and int(op_gen) != int(expected_gen):
+                    op_ok = False
+                    codes.append("IBVERBS_STALE_GENERATION")
+                    errors.append(
+                        f"Operation #{idx} qp_generation {op_gen} != expected {expected_gen}."
+                    )
+                if _is_real_int(rank) and _is_real_int(peer):
+                    pair = (int(rank), int(peer))
+                    prev_gen = max_gen_by_pair.get(pair)
+                    if prev_gen is not None and int(op_gen) < prev_gen:
+                        op_ok = False
+                        codes.append("IBVERBS_STALE_GENERATION")
+                        errors.append(
+                            f"Operation #{idx} regressed qp_generation {op_gen} < {prev_gen} on pair {pair}."
+                        )
+                    else:
+                        max_gen_by_pair[pair] = max(prev_gen or int(op_gen), int(op_gen))
+
+        if _is_real_int(rank) and _is_real_int(peer):
+            seen_ranks.add(int(rank))
+            seen_ranks.add(int(peer))
+            if _is_real_int(wr_seq):
+                seq_by_pair.setdefault((int(rank), int(peer)), []).append(int(wr_seq))
+
+        if op_ok:
+            verified_ops += 1
+            total_payload_bytes += int(payload_bytes)
+            step_groups.setdefault(int(step), []).append(dict(op))
+
+    # Sequence continuity check per (rank, peer)
+    for pair, seqs in seq_by_pair.items():
+        if len(set(seqs)) != len(seqs):
+            codes.append("IBVERBS_DUPLICATE_WR_SEQ")
+            errors.append(f"Duplicate wr_seq detected for rank-peer pair {pair}: {seqs}.")
+        else:
+            ordered = sorted(seqs)
+            expected_range = list(range(ordered[0], ordered[0] + len(ordered)))
+            if ordered != expected_range:
+                codes.append("IBVERBS_WR_SEQ_GAP")
+                errors.append(f"Gap in wr_seq sequence for rank-peer pair {pair}: {ordered}.")
+
+    resolved_ranks = data.get("ranks")
+    if not _is_real_int(resolved_ranks):
+        resolved_ranks = len(seen_ranks) if len(seen_ranks) >= 2 else None
+
+    ok = len(errors) == 0 and verified_ops == len(ops)
+
+    # Build measurable points per step (or from top-level iterations/steps) when timing present
+    points: list[dict[str, Any]] = []
+    if ok:
+        if isinstance(data.get("points"), list):
+            for pt in data["points"]:
+                if isinstance(pt, Mapping) and _is_real_number(pt.get("bytes")) and _is_real_number(pt.get("time_us")):
+                    size_b = int(pt["bytes"])
+                    t_us = float(pt["time_us"])
+                    if size_b > 0 and t_us > 0.0 and resolved_ranks and resolved_ranks >= 2:
+                        rates = compute_collective_rates(collective, int(resolved_ranks), size_b, t_us)
+                        points.append({
+                            "bytes": size_b,
+                            "time_us": t_us,
+                            "algbw_gbs": round(rates["algbw_gbs"], 6),
+                            "busbw_gbs": round(rates["busbw_gbs"], 6),
+                            "tool_family": "ibverbs_ring",
+                        })
+        else:
+            for step_id in sorted(step_groups.keys()):
+                grp = step_groups[step_id]
+                times = [
+                    float(o["time_us"])
+                    for o in grp
+                    if _is_real_number(o.get("time_us")) and float(o["time_us"]) > 0.0
+                ]
+                if not times:
+                    # Also support start_ns / consume_ns or end_ns
+                    for o in grp:
+                        s_ns = o.get("start_ns")
+                        e_ns = o.get("consume_ns", o.get("end_ns"))
+                        if _is_real_number(s_ns) and _is_real_number(e_ns) and float(e_ns) > float(s_ns):
+                            times.append((float(e_ns) - float(s_ns)) / 1000.0)
+                if not times:
+                    continue
+                step_time_us = max(times)
+                # Count useful per-rank payload once per step (mean per participating rank)
+                per_rank_bytes: dict[int, int] = {}
+                for o in grp:
+                    r = int(o["rank"])
+                    per_rank_bytes[r] = per_rank_bytes.get(r, 0) + int(o["payload_bytes"])
+                logical_bytes = int(grp[0].get("logical_bytes") or max(per_rank_bytes.values()))
+                if resolved_ranks and resolved_ranks >= 2:
+                    rates = compute_collective_rates(collective, int(resolved_ranks), logical_bytes, step_time_us)
+                    algbw = round(rates["algbw_gbs"], 6)
+                    busbw = round(rates["busbw_gbs"], 6)
+                else:
+                    algbw = round(logical_bytes / (step_time_us * 1000.0), 6)
+                    busbw = algbw
+                points.append({
+                    "step": step_id,
+                    "bytes": logical_bytes,
+                    "time_us": round(step_time_us, 6),
+                    "algbw_gbs": algbw,
+                    "busbw_gbs": busbw,
+                    "tool_family": "ibverbs_ring",
+                })
+
+    return {
+        "ok": ok,
+        "tool_family": "ibverbs_ring",
+        "collective": collective,
+        "ranks": int(resolved_ranks) if _is_real_int(resolved_ranks) else None,
+        "transport_status": "rdma_verified" if ok else "unknown",
+        "operation_count": len(ops),
+        "verified_operations": verified_ops,
+        "total_payload_bytes": total_payload_bytes,
+        "points": points,
+        "codes": _dedupe_preserve(codes),
+        "errors": errors,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Public API: `run_comm_bench` & `compare_comm_benches`
+# ---------------------------------------------------------------------------
+
+def _resolve_fabric_line_rate(
+    fabric_info: Mapping[str, Any] | None,
+    hca: str | None = None,
+) -> tuple[float | None, bool]:
+    """Return ``(line_rate_gbs, fabric_degraded)`` from a ``fabric_info`` dict."""
+    if not isinstance(fabric_info, Mapping):
+        return None, False
+
+    health = str(fabric_info.get("fabric_health") or "").upper()
+    fabric_degraded = health in ("DEGRADED", "UNAVAILABLE")
+
+    hcas = fabric_info.get("hcas")
+    if not isinstance(hcas, list) or not hcas:
+        return None, fabric_degraded
+
+    chosen: Mapping[str, Any] | None = None
+    if hca is not None:
+        for item in hcas:
+            if isinstance(item, Mapping) and hca in (item.get("name"), item.get("netdev")):
+                chosen = item
+                break
+    if chosen is None:
+        for item in hcas:
+            if isinstance(item, Mapping) and item.get("state") == "ACTIVE":
+                chosen = item
+                break
+    if chosen is None and isinstance(hcas[0], Mapping):
+        chosen = hcas[0]
+
+    if chosen is None:
+        return None, fabric_degraded
+
+    lr = chosen.get("theoretical_line_rate_gbs")
+    if _is_real_number(lr) and float(lr) > 0.0:
+        return float(lr), fabric_degraded
+    sp = chosen.get("active_speed_gbps")
+    if _is_real_number(sp) and float(sp) > 0.0:
+        return round(float(sp) / 8.0, 6), fabric_degraded
+    return None, fabric_degraded
+
+
+def _evaluate_counter_snapshots(
+    counter_before: Mapping[str, Any] | int | None,
+    counter_after: Mapping[str, Any] | int | None,
+    *,
+    max_rate_gbs: float | None,
+    elapsed_s: float | None,
+) -> tuple[dict[str, Any], list[str], list[str], bool, bool]:
+    """Evaluate single-counter or multi-counter snapshots before/after a benchmark.
+
+    Returns ``(counter_deltas, codes, errors, degraded, impossible_rate)``.
+    """
+    if counter_before is None and counter_after is None:
+        return {}, [], [], False, False
+    if counter_before is None or counter_after is None:
+        return (
+            {"valid": False, "reason": "COUNTER_SNAPSHOT_INCOMPLETE"},
+            ["COUNTER_SNAPSHOT_INCOMPLETE"],
+            ["Both counter_before and counter_after must be provided."],
+            False,
+            False,
+        )
+
+    codes: list[str] = []
+    errors: list[str] = []
+    degraded = False
+    impossible_rate = False
+
+    # Case 1: Single counter integer or structured record with "value"/"count"/"raw"
+    is_single = (
+        _is_real_int(counter_before)
+        or _is_real_int(counter_after)
+        or (
+            isinstance(counter_before, Mapping)
+            and any(k in counter_before for k in ("value", "count", "raw"))
+        )
+    )
+    if is_single:
+        res = compute_port_counter_delta(
+            counter_before,
+            counter_after,
+            unit_bytes=4,
+            max_rate_gbs=max_rate_gbs,
+            elapsed_s=elapsed_s,
+        )
+        if not res["ok"]:
+            reason = str(res.get("reason") or "COUNTER_DELTA_INVALID")
+            codes.append(reason)
+            if res.get("impossible_rate"):
+                impossible_rate = True
+                errors.append(
+                    f"Measured port counter rate {res.get('rate_gbs')} GB/s exceeds line rate {max_rate_gbs} GB/s."
+                )
+            else:
+                errors.append(f"Port counter delta invalid: {reason}")
+        return res, _dedupe_preserve(codes), errors, degraded, impossible_rate
+
+    # Case 2: Multi-counter snapshot dict
+    if not isinstance(counter_before, Mapping) or not isinstance(counter_after, Mapping):
+        return (
+            {"valid": False, "reason": "COUNTER_SNAPSHOT_INVALID"},
+            ["COUNTER_SNAPSHOT_INVALID"],
+            ["Counter snapshots must be mappings or integers."],
+            False,
+            False,
+        )
+
+    # Check shared boot_id / reset_epoch
+    b_boot = counter_before.get("boot_id", counter_before.get("boot"))
+    a_boot = counter_after.get("boot_id", counter_after.get("boot"))
+    if (b_boot is not None or a_boot is not None) and b_boot != a_boot:
+        return (
+            {"valid": False, "reason": "COUNTER_BOOT_ID_CHANGED"},
+            ["COUNTER_BOOT_ID_CHANGED"],
+            ["Port counter boot_id changed between before and after snapshots."],
+            False,
+            False,
+        )
+
+    b_epoch = counter_before.get("reset_epoch")
+    a_epoch = counter_after.get("reset_epoch")
+    if (b_epoch is not None or a_epoch is not None) and b_epoch != a_epoch:
+        return (
+            {"valid": False, "reason": "COUNTER_RESET_DETECTED"},
+            ["COUNTER_RESET_DETECTED"],
+            ["Port counter reset_epoch changed between before and after snapshots."],
+            False,
+            False,
+        )
+
+    deltas: dict[str, Any] = {"valid": True}
+    common_keys = sorted(
+        k for k in set(counter_before.keys()) & set(counter_after.keys())
+        if k not in ("boot_id", "boot", "reset_epoch", "hca", "port", "width_bits")
+    )
+    width_bits = counter_after.get("width_bits", counter_before.get("width_bits"))
+
+    for key in common_keys:
+        vb = counter_before[key]
+        va = counter_after[key]
+        is_data = key in ("port_xmit_data", "port_rcv_data")
+        u_bytes = 4 if is_data else 1
+        rec_b = vb if isinstance(vb, Mapping) else {"value": vb, "width_bits": width_bits}
+        rec_a = va if isinstance(va, Mapping) else {"value": va, "width_bits": width_bits}
+        res = compute_port_counter_delta(
+            rec_b,
+            rec_a,
+            unit_bytes=u_bytes,
+            max_rate_gbs=max_rate_gbs if is_data else None,
+            elapsed_s=elapsed_s if is_data else None,
+        )
+        if not res["ok"]:
+            deltas["valid"] = False
+            reason = str(res.get("reason") or "COUNTER_DELTA_INVALID")
+            codes.append(reason)
+            if res.get("impossible_rate"):
+                impossible_rate = True
+                deltas[f"{key}_rate_gbs"] = res.get("rate_gbs")
+                errors.append(
+                    f"Counter {key} directional rate {res.get('rate_gbs')} GB/s exceeds line rate {max_rate_gbs} GB/s."
+                )
+            else:
+                errors.append(f"Counter {key} delta invalid: {reason}")
+            continue
+
+        if is_data:
+            deltas[key] = res["delta_units"]
+            if key == "port_xmit_data":
+                deltas["tx_bytes"] = res["delta_bytes"]
+                if res.get("rate_gbs") is not None:
+                    deltas["tx_rate_gbs"] = res["rate_gbs"]
+            elif key == "port_rcv_data":
+                deltas["rx_bytes"] = res["delta_bytes"]
+                if res.get("rate_gbs") is not None:
+                    deltas["rx_rate_gbs"] = res["rate_gbs"]
+        else:
+            deltas[key] = res["delta_units"]
+            if key in _ERROR_COUNTER_NAMES and res["delta_units"] > 0:
+                degraded = True
+                codes.append("ROCE_ERROR_COUNTERS_NONZERO")
+                codes.append("ROCE_FABRIC_DEGRADED")
+
+    return deltas, _dedupe_preserve(codes), errors, degraded, impossible_rate
+
+
+def run_comm_bench(
+    *,
+    tool: str,
+    fabric_info: Mapping[str, Any] | None = None,
+    min_bytes: int = 8,
+    max_bytes: int = 268435456,
+    iters: int = 20,
+    warmup: int = 5,
+    hca: str | None = None,
+    gid_index: int | None = None,
+    peer_host: str | None = None,
+    ranks: int = 2,
+    nccl_log_text: str | None = None,
+    perftest_log_text: str | None = None,
+    ledger_obj: Mapping[str, Any] | str | None = None,
+    allow_tcp: bool = False,
+    launcher_cmd: Sequence[str] | None = None,
+    counter_before: Mapping[str, Any] | int | None = None,
+    counter_after: Mapping[str, Any] | int | None = None,
+    elapsed_s: float | None = None,
+    run_fn: Callable[[Sequence[str]], tuple[int, str, str]] | None = None,
+) -> dict[str, Any]:
+    """Run or parse a communication benchmark and compute alpha-beta roofline.
+
+    Supports offline parsing via ``nccl_log_text``, ``perftest_log_text``, or
+    ``ledger_obj`` (raw ``ibverbs`` ring ledger), OR live invocation via
+    injectable ``run_fn``. Never clips directional rates exceeding 100% of
+    fabric line rate.
+    """
+    tool_key = str(tool or "").strip().lower()
+    if tool_key not in _TOOL_SPECS:
+        raise ValueError(f"Unsupported comm-bench tool: {tool!r}")
+
+    tool_family, collective, default_binary = _TOOL_SPECS[tool_key]
+    if not _is_real_int(ranks) or ranks < 2:
+        raise ValueError(f"ranks must be an integer >= 2, got {ranks!r}")
+
+    unavailable_fields: list[str] = []
+    errors: list[str] = []
+    codes: list[str] = []
+
+    fabric_line_rate_gbs, fabric_degraded = _resolve_fabric_line_rate(fabric_info, hca=hca)
+    if fabric_line_rate_gbs is None:
+        unavailable_fields.append("roofline.fabric_line_rate_gbs")
+        unavailable_fields.append("roofline.line_rate_efficiency_pct")
+
+    # Evaluate optional port counter snapshots
+    counter_deltas, cnt_codes, cnt_errors, cnt_degraded, cnt_impossible = _evaluate_counter_snapshots(
+        counter_before,
+        counter_after,
+        max_rate_gbs=fabric_line_rate_gbs,
+        elapsed_s=elapsed_s,
+    )
+    codes.extend(cnt_codes)
+    errors.extend(cnt_errors)
+
+    points: list[dict[str, Any]] = []
+    transport_status = "unknown"
+    transport_detail: dict[str, Any] | None = None
+    tcp_fallback_detected = False
+    degraded_link_detected = bool(fabric_degraded or cnt_degraded)
+    impossible_rate_detected = bool(cnt_impossible)
+    cmd_failed = False
+
+    # Mode 1: Raw ibverbs ring ledger (no NCCL required)
+    if ledger_obj is not None:
+        ledger_res = parse_ibverbs_ring_ledger(ledger_obj)
+        tool_family = "ibverbs_ring"
+        collective = ledger_res["collective"]
+        if _is_real_int(ledger_res.get("ranks")):
+            ranks = int(ledger_res["ranks"])
+        points = ledger_res["points"]
+        transport_status = ledger_res["transport_status"]
+        transport_detail = ledger_res
+        codes.extend(ledger_res["codes"])
+        errors.extend(ledger_res["errors"])
+
+    # Mode 2: Offline NCCL log text
+    elif nccl_log_text is not None:
+        points = parse_nccl_tests_output(nccl_log_text, collective=collective, ranks=ranks)
+        transport_detail = parse_nccl_debug_transport(
+            nccl_log_text,
+            counter_deltas=counter_deltas if counter_deltas else None,
+        )
+        transport_status = transport_detail["transport_status"]
+        tcp_fallback_detected = bool(transport_detail["tcp_fallback_detected"])
+        if any((p.get("wrong_count") or 0) > 0 for p in points):
+            codes.append("COLLECTIVE_VERIFICATION_WRONG")
+            errors.append("nccl-tests reported non-zero #wrong verification errors.")
+
+    # Mode 3: Offline perftest (ib_write_* or doca_perftest) log text
+    elif perftest_log_text is not None:
+        pt_mode = "lat" if "lat" in tool_key else "bw"
+        detected_family = detect_perftest_tool_family(perftest_log_text, tool_hint=tool_key)
+        if tool_family in ("rdma_perftest", "doca_perftest") and detected_family != tool_family:
+            codes.append("COMM_TOOL_MISMATCH")
+            errors.append(
+                f"Requested tool {tool!r} ({tool_family}) does not match log tool family {detected_family!r}."
+            )
+            tool_family = detected_family
+        points = parse_rdma_perftest_output(perftest_log_text, mode=pt_mode)
+        if points:
+            if counter_deltas and counter_deltas.get("valid") is False:
+                transport_status = "unknown"
+            elif fabric_info is not None and str(fabric_info.get("fabric_health") or "").upper() == "UNAVAILABLE":
+                transport_status = "unknown"
+            else:
+                transport_status = "rdma_verified"
+
+    # Mode 4: Injectable live command invocation
+    else:
+        if default_binary is None:
+            errors.append(f"Tool {tool!r} requires ledger_obj input.")
+            codes.append("MISSING_LEDGER_INPUT")
+            cmd_failed = True
+        else:
+            runner = run_fn or _default_run_fn
+            argv: list[str] = list(launcher_cmd) if launcher_cmd else []
+            if tool_family == "nccl_tests":
+                argv.extend([
+                    default_binary,
+                    "-b", str(int(min_bytes)),
+                    "-e", str(int(max_bytes)),
+                    "-f", "2",
+                    "-n", str(int(iters)),
+                    "-w", str(int(warmup)),
+                ])
+            elif tool_family == "doca_perftest":
+                pt_mode = "lat" if "lat" in tool_key else "bw"
+                argv.extend([default_binary, "--mode", pt_mode, "--iters", str(int(iters))])
+                if hca:
+                    argv.extend(["--device", str(hca)])
+                if gid_index is not None:
+                    argv.extend(["--gid-index", str(int(gid_index))])
+                if peer_host:
+                    argv.append(str(peer_host))
+            else:
+                argv.extend([default_binary, "-n", str(int(iters))])
+                if hca:
+                    argv.extend(["-d", str(hca)])
+                if gid_index is not None:
+                    argv.extend(["-x", str(int(gid_index))])
+                if peer_host:
+                    argv.append(str(peer_host))
+
+            rc, stdout_txt, stderr_txt = runner(argv)
+            combined = f"{stdout_txt}\n{stderr_txt}".strip()
+            if rc != 0:
+                cmd_failed = True
+                codes.append("COMM_BENCH_CMD_FAILED")
+                errors.append(f"Benchmark command exited with code {rc}: {stderr_txt.strip() or stdout_txt.strip()}")
+            elif tool_family == "nccl_tests":
+                points = parse_nccl_tests_output(combined, collective=collective, ranks=ranks)
+                transport_detail = parse_nccl_debug_transport(
+                    combined,
+                    counter_deltas=counter_deltas if counter_deltas else None,
+                )
+                transport_status = transport_detail["transport_status"]
+                tcp_fallback_detected = bool(transport_detail["tcp_fallback_detected"])
+            else:
+                pt_mode = "lat" if "lat" in tool_key else "bw"
+                points = parse_rdma_perftest_output(combined, mode=pt_mode)
+                if points:
+                    transport_status = "rdma_verified"
+
+    # Roofline & OLS alpha-beta fit
+    fit = fit_alpha_beta(points)
+    busbws = [float(p["busbw_gbs"]) for p in points if _is_real_number(p.get("busbw_gbs"))]
+    peak_busbw_gbs = round(max(busbws), 6) if busbws else None
+
+    line_rate_efficiency_pct: float | None = None
+    if peak_busbw_gbs is not None and fabric_line_rate_gbs is not None and fabric_line_rate_gbs > 0.0:
+        # CRITICAL: NEVER clip directional efficiency above 100%!
+        raw_eff = (peak_busbw_gbs / fabric_line_rate_gbs) * 100.0
+        line_rate_efficiency_pct = round(raw_eff, 4)
+        if peak_busbw_gbs > fabric_line_rate_gbs * (1.0 + 1e-9):
+            impossible_rate_detected = True
+            codes.append("IMPOSSIBLE_DIRECTIONAL_RATE")
+            errors.append(
+                f"Measured peak directional busbw ({peak_busbw_gbs:g} GB/s, {line_rate_efficiency_pct:.2f}%) "
+                f"exceeds physical fabric line rate ({fabric_line_rate_gbs:g} GB/s)."
+            )
+
+    # Check fabric_info TCP fallback risk
+    if isinstance(fabric_info, Mapping):
+        nccl_blk = fabric_info.get("nccl")
+        if isinstance(nccl_blk, Mapping) and nccl_blk.get("tcp_fallback_risk") is True:
+            if transport_status != "rdma_verified":
+                tcp_fallback_detected = True
+
+    # Check large-message bandwidth heuristics (>= 16 MiB)
+    large_pts = [
+        p for p in points
+        if _is_real_int(p.get("bytes")) and int(p["bytes"]) >= 16 * 1024 * 1024
+        and _is_real_number(p.get("busbw_gbs"))
+    ]
+    if large_pts and fabric_line_rate_gbs is not None and fabric_line_rate_gbs > 0.0 and not impossible_rate_detected:
+        max_large_busbw = max(float(p["busbw_gbs"]) for p in large_pts)
+        large_eff_pct = (max_large_busbw / fabric_line_rate_gbs) * 100.0
+        # Silent TCP fallback heuristic on >= 100 GbE (12.5 GB/s) when transport is unverified
+        if (
+            fabric_line_rate_gbs >= 12.5
+            and transport_status != "rdma_verified"
+            and large_eff_pct < 15.0
+        ):
+            tcp_fallback_detected = True
+        if large_eff_pct < 60.0:
+            degraded_link_detected = True
+
+    if tcp_fallback_detected:
+        codes.append("TCP_FALLBACK_DETECTED")
+    if degraded_link_detected:
+        codes.append("ROCE_FABRIC_DEGRADED")
+    if impossible_rate_detected:
+        codes.append("IMPOSSIBLE_DIRECTIONAL_RATE")
+
+    codes = _dedupe_preserve(codes)
+
+    # Determine ok, degraded, authorized_for_dossier, and exit_code
+    hard_verification_codes = {
+        "IMPOSSIBLE_DIRECTIONAL_RATE",
+        "COMM_TOOL_MISMATCH",
+        "COLLECTIVE_VERIFICATION_WRONG",
+        "IBVERBS_FAILED_CQE",
+        "IBVERBS_RECEIVER_UNVERIFIED",
+        "IBVERBS_RECEIVER_SEQ_MISMATCH",
+        "IBVERBS_CHECKSUM_FAILED",
+        "IBVERBS_STALE_GENERATION",
+        "IBVERBS_DUPLICATE_WR_SEQ",
+        "IBVERBS_WR_SEQ_GAP",
+        "IBVERBS_MISSING_WR_SEQ",
+        "COUNTER_BOOT_ID_CHANGED",
+        "COUNTER_RESET_DETECTED",
+        "COUNTER_NEGATIVE_OR_AMBIGUOUS_WRAP",
+    }
+    has_hard_fail = bool(hard_verification_codes.intersection(codes)) or bool(errors)
+
+    degraded = bool(tcp_fallback_detected or degraded_link_detected)
+
+    if cmd_failed:
+        ok = False
+        authorized_for_dossier = False
+        exit_code = 1
+    elif has_hard_fail:
+        ok = False
+        authorized_for_dossier = False
+        exit_code = 2
+    elif tcp_fallback_detected:
+        authorized_for_dossier = False
+        if allow_tcp:
+            # --allow-tcp allows diagnostic completion, marks degraded=True, still blocks dossier
+            ok = True
+            exit_code = 0
+        else:
+            ok = False
+            exit_code = 2
+    elif degraded_link_detected:
+        ok = False
+        authorized_for_dossier = False
+        exit_code = 2
+    elif not points:
+        ok = False
+        authorized_for_dossier = False
+        codes = _dedupe_preserve(codes + ["NO_BENCHMARK_POINTS"])
+        errors.append("No benchmark measurement points were parsed.")
+        exit_code = 2
+    else:
+        ok = True
+        authorized_for_dossier = transport_status in ("rdma_verified", "local_only")
+        exit_code = 0
+
+    roofline = {
+        "alpha_us": fit["alpha_us"],
+        "beta_gbs": fit["beta_gbs"],
+        "fit_r2": fit["fit_r2"],
+        "half_bw_msg_bytes": fit["half_bw_msg_bytes"],
+        "fabric_line_rate_gbs": fabric_line_rate_gbs,
+        "peak_busbw_gbs": peak_busbw_gbs,
+        "line_rate_efficiency_pct": line_rate_efficiency_pct,
+    }
+
+    return {
+        "schema": COMM_BENCH_SCHEMA,
+        "ok": ok,
+        "tool": tool,
+        "tool_family": tool_family,
+        "collective": collective,
+        "ranks": int(ranks),
+        "transport_status": transport_status,
+        "degraded": degraded,
+        "authorized_for_dossier": authorized_for_dossier,
+        "points": points,
+        "roofline": roofline,
+        "diagnostics": {
+            "tcp_fallback_detected": tcp_fallback_detected,
+            "degraded_link_detected": degraded_link_detected,
+            "impossible_rate_detected": impossible_rate_detected,
+            "counter_deltas": counter_deltas,
+            "codes": codes,
+        },
+        "transport_detail": transport_detail,
+        "unavailable_fields": _dedupe_preserve(unavailable_fields),
+        "errors": errors,
+        "exit_code": exit_code,
+    }
+
+
+def compare_comm_benches(
+    parent: Mapping[str, Any],
+    candidate: Mapping[str, Any],
+) -> dict[str, Any]:
+    """Compare two ``cuda-xray-comm-bench/1`` results fail-closed.
+
+    Rejects cross-tool comparisons (e.g., ``doca_perftest`` vs ``rdma_perftest``
+    / ``ib_write_bw``) with ``COMM_TOOL_MISMATCH`` and exit code ``2``, as well
+    as cross-collective, cross-rank, or impossible-rate comparisons.
+    """
+    errors: list[str] = []
+
+    if parent.get("schema") != COMM_BENCH_SCHEMA or candidate.get("schema") != COMM_BENCH_SCHEMA:
+        return {
+            "ok": False,
+            "comparable": False,
+            "code": "COMM_SCHEMA_MISMATCH",
+            "exit_code": 2,
+            "errors": [f"Both parent and candidate must use schema {COMM_BENCH_SCHEMA!r}."],
+        }
+
+    p_fam = parent.get("tool_family")
+    c_fam = candidate.get("tool_family")
+    if not p_fam or not c_fam or p_fam != c_fam:
+        return {
+            "ok": False,
+            "comparable": False,
+            "code": "COMM_TOOL_MISMATCH",
+            "exit_code": 2,
+            "parent_tool_family": p_fam,
+            "candidate_tool_family": c_fam,
+            "errors": [
+                f"Cannot compare communication benchmarks across different tool families: "
+                f"parent={p_fam!r} vs candidate={c_fam!r}."
+            ],
+        }
+
+    if parent.get("collective") != candidate.get("collective"):
+        return {
+            "ok": False,
+            "comparable": False,
+            "code": "COMM_COLLECTIVE_MISMATCH",
+            "exit_code": 2,
+            "errors": [
+                f"Cannot compare different collectives: parent={parent.get('collective')!r} "
+                f"vs candidate={candidate.get('collective')!r}."
+            ],
+        }
+
+    if parent.get("ranks") != candidate.get("ranks"):
+        return {
+            "ok": False,
+            "comparable": False,
+            "code": "COMM_RANKS_MISMATCH",
+            "exit_code": 2,
+            "errors": [
+                f"Cannot compare different rank counts: parent={parent.get('ranks')!r} "
+                f"vs candidate={candidate.get('ranks')!r}."
+            ],
+        }
+
+    for label, obj in (("parent", parent), ("candidate", candidate)):
+        diag = obj.get("diagnostics") or {}
+        if isinstance(diag, Mapping) and diag.get("impossible_rate_detected") is True:
+            return {
+                "ok": False,
+                "comparable": False,
+                "code": "IMPOSSIBLE_DIRECTIONAL_RATE",
+                "exit_code": 2,
+                "errors": [f"{label} benchmark flagged IMPOSSIBLE_DIRECTIONAL_RATE; comparison rejected."],
+            }
+
+    p_roof = parent.get("roofline") or {}
+    c_roof = candidate.get("roofline") or {}
+
+    p_beta = p_roof.get("beta_gbs")
+    c_beta = c_roof.get("beta_gbs")
+    beta_speedup_x = (
+        round(float(c_beta) / float(p_beta), 6)
+        if _is_real_number(p_beta) and _is_real_number(c_beta) and float(p_beta) > 0.0
+        else None
+    )
+
+    p_peak = p_roof.get("peak_busbw_gbs")
+    c_peak = c_roof.get("peak_busbw_gbs")
+    peak_busbw_ratio = (
+        round(float(c_peak) / float(p_peak), 6)
+        if _is_real_number(p_peak) and _is_real_number(c_peak) and float(p_peak) > 0.0
+        else None
+    )
+
+    p_alpha = p_roof.get("alpha_us")
+    c_alpha = c_roof.get("alpha_us")
+    alpha_delta_us = (
+        round(float(c_alpha) - float(p_alpha), 6)
+        if _is_real_number(p_alpha) and _is_real_number(c_alpha)
+        else None
+    )
+
+    p_eff = p_roof.get("line_rate_efficiency_pct")
+    c_eff = c_roof.get("line_rate_efficiency_pct")
+    efficiency_delta_pct = (
+        round(float(c_eff) - float(p_eff), 4)
+        if _is_real_number(p_eff) and _is_real_number(c_eff)
+        else None
+    )
+
+    # Match points by message byte size
+    p_by_size = {
+        int(pt["bytes"]): pt
+        for pt in (parent.get("points") or [])
+        if isinstance(pt, Mapping) and _is_real_int(pt.get("bytes"))
+    }
+    per_size_deltas: list[dict[str, Any]] = []
+    for pt in candidate.get("points") or []:
+        if not isinstance(pt, Mapping) or not _is_real_int(pt.get("bytes")):
+            continue
+        sz = int(pt["bytes"])
+        if sz not in p_by_size:
+            continue
+        ppt = p_by_size[sz]
+        p_bw = ppt.get("busbw_gbs")
+        c_bw = pt.get("busbw_gbs")
+        bw_ratio = (
+            round(float(c_bw) / float(p_bw), 6)
+            if _is_real_number(p_bw) and _is_real_number(c_bw) and float(p_bw) > 0.0
+            else None
+        )
+        per_size_deltas.append({
+            "bytes": sz,
+            "parent_busbw_gbs": p_bw,
+            "candidate_busbw_gbs": c_bw,
+            "busbw_ratio": bw_ratio,
+        })
+
+    return {
+        "ok": True,
+        "comparable": True,
+        "code": None,
+        "exit_code": 0,
+        "tool_family": p_fam,
+        "collective": parent.get("collective"),
+        "ranks": parent.get("ranks"),
+        "beta_speedup_x": beta_speedup_x,
+        "peak_busbw_ratio": peak_busbw_ratio,
+        "alpha_delta_us": alpha_delta_us,
+        "efficiency_delta_pct": efficiency_delta_pct,
+        "per_size_deltas": per_size_deltas,
+        "errors": errors,
+    }
+
+
+def exit_code_for_comm_bench(report: Mapping[str, Any]) -> int:
+    """Return canonical CLI exit code for a ``cuda-xray-comm-bench/1`` report."""
+    if _is_real_int(report.get("exit_code")):
+        return int(report["exit_code"])
+    return 0 if report.get("ok") is True else 2
