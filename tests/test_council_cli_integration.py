@@ -162,6 +162,22 @@ class TestCouncilCLIIntegration(unittest.TestCase):
             self.assertTrue(rep_out2.is_file())
             self.assertEqual(json.loads(out_r2)["passed_count"], 1)
 
+            # Option-like arguments after -- (e.g. --custom-opt, --help) must pass through untouched
+            rep_out3 = tmp / "replay3.json"
+            rc_r3, out_r3, err_r3 = _run_cli([
+                "replay", str(cap_p), "--out", str(rep_out3), "--json", "--",
+                sys.executable, "-c",
+                'import json, sys; print(json.dumps({"ok": sys.argv[3:] == ["--custom-opt", "--help"], "kernel": sys.argv[1], "shape_id": sys.argv[2]}))',
+                "{kernel}", "{shape_id}", "--custom-opt", "--help",
+            ])
+            self.assertEqual(rc_r3, 0, err_r3 + out_r3)
+            self.assertTrue(json.loads(out_r3)["verified"])
+
+            # Empty remainder after -- still fails closed with exit code 2
+            rc_empty, _, err_empty = _run_cli(["replay", str(cap_p), "--json", "--"])
+            self.assertEqual(rc_empty, 2)
+            self.assertIn("replay requires a command template after --", err_empty)
+
     def test_dossier_chip_arch_derivation_ncu_launch_id_and_manual_override(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             tmp = Path(td)

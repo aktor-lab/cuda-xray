@@ -1650,9 +1650,27 @@ def build_parser() -> argparse.ArgumentParser:
     return ap
 
 
+def _split_replay_remainder(argv_list: list[str]) -> tuple[list[str], list[str] | None]:
+    """Split ``-- <cmd...>`` off ``replay`` invocations before ``argparse``.
+
+    In Python 3.10/3.11, ``argparse`` satisfies a trailing ``nargs="*"`` positional
+    immediately after ``capture_json`` before intermixed optional flags, rejecting
+    a later ``--`` delimiter as unrecognized arguments. Splitting at the first
+    ``--`` keeps flag ordering identical across Python 3.10+.
+    """
+    if argv_list and argv_list[0] == "replay" and "--" in argv_list[1:]:
+        sep_idx = argv_list.index("--", 1)
+        return argv_list[:sep_idx], argv_list[sep_idx + 1:]
+    return argv_list, None
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     parser = build_parser()
-    args = parser.parse_args(argv)
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
+    parse_argv, replay_tail = _split_replay_remainder(raw_argv)
+    args = parser.parse_args(parse_argv)
+    if replay_tail is not None:
+        args.replay_cmd = list(getattr(args, "replay_cmd", []) or []) + replay_tail
     try:
         return int(args.func(args))
     except (ValueError, FileNotFoundError, RuntimeError) as exc:
