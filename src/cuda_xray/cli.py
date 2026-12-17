@@ -75,6 +75,16 @@ from .lachesis import (
     verify_ptx_sync,
     verify_sync_from_ptx,
 )
+from .lean_proof import (
+    ALLOWED_AGENT_TIERS,
+    ALLOWED_PROOF_KINDS,
+    DEFAULT_LEAN_TIMEOUT_S,
+    DEFAULT_MAX_ATTEMPTS,
+    DEFAULT_MAX_WALL_SECONDS,
+    check_lean_proof,
+    evaluate_lean_proof_gate,
+    scaffold_lean_proof,
+)
 from .llmprobe import run_llmprobe
 from .parallelism import plan_parallelism
 from .pick import read_pick, run_pick
@@ -114,8 +124,14 @@ def _summarize_for_out(kind: str, res: dict[str, Any], out_path: str) -> dict[st
                     "active_blocks_per_sm": occ.get("active_blocks_per_sm"),
                     "limiter": occ.get("limiter"),
                     "verify_sync_applicable": k.get("verify_sync_applicable"),
+                    "lean_proof_high_payoff": (
+                        bool((k.get("lean_proof_eligible") or {}).get("high_payoff_kernel", False))
+                        if isinstance(k.get("lean_proof_eligible"), dict)
+                        else None
+                    ),
                 })
         vsg = res.get("verify_sync_gate") if isinstance(res.get("verify_sync_gate"), dict) else None
+        lpe = res.get("lean_proof_eligible") if isinstance(res.get("lean_proof_eligible"), dict) else None
         out_an: dict[str, Any] = {
             "schema": res.get("schema"),
             "ok": bool(res.get("ok")),
@@ -134,6 +150,14 @@ def _summarize_for_out(kind: str, res: dict[str, Any], out_path: str) -> dict[st
                 "detected_primitives": vsg.get("detected_primitives") or [],
                 "recommended_templates": vsg.get("recommended_templates") or [],
                 "recommended_commands": (vsg.get("recommended_commands") or [])[:6],
+            }
+        if lpe is not None:
+            out_an["lean_proof_eligible"] = {
+                "high_payoff_kernel": bool(lpe.get("high_payoff_kernel", False)),
+                "graduation_only": True,
+                "primary_class": lpe.get("primary_class"),
+                "matched_classes": lpe.get("matched_classes") or [],
+                "gate_commands": (lpe.get("gate_commands") or [])[:4],
             }
         return out_an
     if kind == "profile":
@@ -461,6 +485,35 @@ def _summarize_for_out(kind: str, res: dict[str, Any], out_path: str) -> dict[st
         if res.get("error"):
             summ_vs["error"] = res.get("error")
         return summ_vs
+    if kind == "lean-proof-gate":
+        return {
+            "schema": res.get("schema"),
+            "ok": bool(res.get("ok")),
+            "eligible": bool(res.get("eligible", False)),
+            "reason_code": res.get("reason_code"),
+            "failed_checks": res.get("failed_checks") or [],
+            "entry": res.get("entry"),
+            "stage_ok": res.get("stage_ok"),
+            "kernel_class_ok": res.get("kernel_class_ok"),
+            "agent_tier_ok": res.get("agent_tier_ok"),
+            "toolchain_ok": res.get("toolchain_ok"),
+            "fallback_recommendation": res.get("fallback_recommendation"),
+            "out": str(out_path),
+        }
+    if kind == "lean-proof-check":
+        return {
+            "schema": res.get("schema"),
+            "ok": bool(res.get("ok")),
+            "verdict": res.get("verdict"),
+            "lean_file": res.get("lean_file"),
+            "sorry_count": res.get("sorry_count", 0),
+            "attempts_used": res.get("attempts_used"),
+            "max_attempts": res.get("max_attempts"),
+            "elapsed_s": res.get("elapsed_s"),
+            "fallback_recommendation": res.get("fallback_recommendation"),
+            "diagnostics": (res.get("diagnostics") or [])[:6],
+            "out": str(out_path),
+        }
     return {"schema": res.get("schema"), "ok": bool(res.get("ok")), "out": str(out_path)}
 
 
@@ -1646,6 +1699,75 @@ def _cmd_verify_sync(args: argparse.Namespace) -> int:
     return _emit_verify_sync(res, args.out)
 
 
+def _cmd_lean_proof(args: argparse.Namespace) -> int:
+    subcmd = args.lean_proof_cmd
+    if subcmd == "gate":
+        res = evaluate_lean_proof_gate(
+            ptx_path=args.ptx,
+            cu_path=args.cu,
+            arch=args.arch,
+            entry=args.entry,
+            pick_json=args.pick_json,
+            diff_receipt=args.diff_receipt,
+            graduation=bool(args.graduation),
+            agent_tier=args.agent_tier,
+            lachesis_root=args.lachesis_root,
+            max_attempts=int(args.max_attempts),
+            max_wall_seconds=float(args.max_wall_seconds),
+            include_dirs=args.include_dir,
+            defines=args.define,
+            nvcc_flags=args.nvcc_flag,
+        )
+        if args.out:
+            p = Path(args.out)
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text(json.dumps(res, indent=2) + "\n", encoding="utf-8")
+            _emit_json(_summarize_for_out("lean-proof-gate", res, p))
+        else:
+            _emit_json(res)
+        return int(res.get("exit_code", 0 if res.get("ok") else 1))
+
+    if subcmd == "scaffold":
+        res = scaffold_lean_proof(
+            out_path=args.out,
+            ptx_path=args.ptx,
+            cu_path=args.cu,
+            arch=args.arch,
+            entry=args.entry,
+            kind=args.kind,
+            state_out=args.state_out,
+            lachesis_root=args.lachesis_root,
+            max_attempts=int(args.max_attempts),
+            max_wall_seconds=float(args.max_wall_seconds),
+            include_dirs=args.include_dir,
+            defines=args.define,
+            nvcc_flags=args.nvcc_flag,
+        )
+        _emit_json(res)
+        return int(res.get("exit_code", 0 if res.get("ok") else 1))
+
+    if subcmd == "check":
+        res = check_lean_proof(
+            lean_path=args.lean,
+            state_path=args.state,
+            lachesis_root=args.lachesis_root,
+            max_attempts=args.max_attempts,
+            timeout_s=float(args.timeout_s),
+            max_wall_seconds=args.max_wall_seconds,
+        )
+        if args.out:
+            p = Path(args.out)
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text(json.dumps(res, indent=2) + "\n", encoding="utf-8")
+            _emit_json(_summarize_for_out("lean-proof-check", res, p))
+        else:
+            _emit_json(res)
+        return int(res.get("exit_code", 0 if res.get("ok") else 2))
+
+    _emit_error(f"Unknown lean-proof subcommand: {subcmd!r}")
+    return 1
+
+
 def _add_fleet_common_args(p: argparse.ArgumentParser) -> None:
     p.add_argument("--fleet", required=True, help="Path to cuda-xray-fleet/1 JSON configuration")
     p.add_argument("--site", default=None, help="Optional site ID filter")
@@ -2148,6 +2270,68 @@ def build_parser() -> argparse.ArgumentParser:
     p_vs.add_argument("--out", default=None, help="Write full JSON report to file and print concise summary to stdout")
     p_vs.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON output (default)")
     p_vs.set_defaults(func=_cmd_verify_sync)
+
+    # lean-proof (auto-gated agent-authored Lean 4 graduation proof path)
+    p_lp = sub.add_parser(
+        "lean-proof",
+        help="CPU-only auto-gated agent-authored Lean 4 graduation proof workflow (gate, scaffold, check)",
+    )
+    lp_sub = p_lp.add_subparsers(dest="lean_proof_cmd", required=True)
+
+    p_lp_gate = lp_sub.add_parser(
+        "gate",
+        help="Run the 4-check automatic eligibility gate (stage, kernel class, agent tier + toolchain, circuit breaker)",
+    )
+    p_lp_gate.add_argument("--ptx", default=None, help="Path to .ptx module")
+    p_lp_gate.add_argument("--cu", default=None, help="Path to .cu source (compiled to PTX on CPU)")
+    p_lp_gate.add_argument("--arch", default=None, choices=TARGET_ARCHS, help="Target SM architecture for --cu (default: sm_120a)")
+    p_lp_gate.add_argument("--entry", default=None, help="Kernel .entry symbol (exact or unambiguous substring)")
+    p_lp_gate.add_argument("--pick-json", default=None, help="Optional verified cuda-xray pick result JSON")
+    p_lp_gate.add_argument("--diff-receipt", default=None, help="Optional passing cuda-xray diff-test receipt JSON")
+    p_lp_gate.add_argument("--graduation", action="store_true", help="Explicitly declare graduation/shipping stage")
+    p_lp_gate.add_argument("--agent-tier", default="auto", choices=ALLOWED_AGENT_TIERS, help="Agent capability tier (default: auto)")
+    p_lp_gate.add_argument("--lachesis-root", default=None, help="Read-only path to pre-built Lachesis Lean 4 project root")
+    p_lp_gate.add_argument("--max-attempts", type=int, default=DEFAULT_MAX_ATTEMPTS, help="Circuit-breaker max attempts (default: 3)")
+    p_lp_gate.add_argument("--max-wall-seconds", type=float, default=DEFAULT_MAX_WALL_SECONDS, help="Circuit-breaker max wall seconds (default: 300)")
+    p_lp_gate.add_argument("-I", "--include-dir", action="append", default=[], help="Include directory for --cu compilation")
+    p_lp_gate.add_argument("-D", "--define", action="append", default=[], help="Preprocessor macro for --cu compilation")
+    p_lp_gate.add_argument("--nvcc-flag", action="append", default=[], help="Extra nvcc flag for --cu compilation")
+    p_lp_gate.add_argument("--out", default=None, help="Write full JSON gate report to file and print concise summary to stdout")
+    p_lp_gate.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON output (default)")
+
+    p_lp_scaf = lp_sub.add_parser(
+        "scaffold",
+        help="Generate a compiling Lean 4 graduation proof skeleton (verified Lachesis imports + budget state.json)",
+    )
+    p_lp_scaf.add_argument("--ptx", default=None, help="Path to .ptx module")
+    p_lp_scaf.add_argument("--cu", default=None, help="Path to .cu source (compiled to PTX on CPU)")
+    p_lp_scaf.add_argument("--arch", default=None, choices=TARGET_ARCHS, help="Target SM architecture for --cu (default: sm_120a)")
+    p_lp_scaf.add_argument("--entry", default=None, help="Kernel .entry symbol (exact or unambiguous substring)")
+    p_lp_scaf.add_argument("--kind", default="auto", choices=ALLOWED_PROOF_KINDS, help="Proof skeleton kind (default: auto)")
+    p_lp_scaf.add_argument("--out", required=True, help="Output path for generated .lean proof skeleton")
+    p_lp_scaf.add_argument("--state-out", default=None, help="Optional path for budget state.json (default: <out>.state.json)")
+    p_lp_scaf.add_argument("--lachesis-root", default=None, help="Read-only path to pre-built Lachesis Lean 4 project root")
+    p_lp_scaf.add_argument("--max-attempts", type=int, default=DEFAULT_MAX_ATTEMPTS, help="Circuit-breaker max attempts (default: 3)")
+    p_lp_scaf.add_argument("--max-wall-seconds", type=float, default=DEFAULT_MAX_WALL_SECONDS, help="Circuit-breaker max wall seconds (default: 300)")
+    p_lp_scaf.add_argument("-I", "--include-dir", action="append", default=[], help="Include directory for --cu compilation")
+    p_lp_scaf.add_argument("-D", "--define", action="append", default=[], help="Preprocessor macro for --cu compilation")
+    p_lp_scaf.add_argument("--nvcc-flag", action="append", default=[], help="Extra nvcc flag for --cu compilation")
+    p_lp_scaf.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON output (default)")
+
+    p_lp_chk = lp_sub.add_parser(
+        "check",
+        help="Check a Lean 4 proof with hard 3-attempt/5-minute circuit breaker, escape-hatch scan, and fast single-file `lake env lean`",
+    )
+    p_lp_chk.add_argument("--lean", required=True, help="Path to Lean 4 proof file (.lean)")
+    p_lp_chk.add_argument("--state", default=None, help="Optional budget tracker state.json path")
+    p_lp_chk.add_argument("--lachesis-root", default=None, help="Read-only path to pre-built Lachesis Lean 4 project root")
+    p_lp_chk.add_argument("--max-attempts", type=int, default=None, help="Max allowed attempts before LEAN_BUDGET_EXCEEDED (default: state or 3)")
+    p_lp_chk.add_argument("--timeout-s", type=float, default=DEFAULT_LEAN_TIMEOUT_S, help="Per-attempt `lake env lean` timeout in seconds (default: 120)")
+    p_lp_chk.add_argument("--max-wall-seconds", type=float, default=None, help="Max total wall-clock budget in seconds (default: state or 300)")
+    p_lp_chk.add_argument("--out", default=None, help="Write full JSON receipt to file and print concise summary to stdout")
+    p_lp_chk.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON output (default)")
+
+    p_lp.set_defaults(func=_cmd_lean_proof)
 
     return ap
 

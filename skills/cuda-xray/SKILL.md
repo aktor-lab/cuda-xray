@@ -14,14 +14,14 @@ description: >-
 
 Use [`./scripts/cuda-xray`](./scripts/cuda-xray) for every command (symlink-safe, prefers repo `.venv`).
 
-Supported: **Ampere (`sm_86`)**, **Ada (`sm_89`)**, **Blackwell (`sm_120`/`120a`, live-verified on RTX PRO 6000 Blackwell & RTX PRO 4500 Blackwell)**, **GB10 (`sm_121`/`121a`)** across **111 primary-source SKUs**. `sm_80`/`sm_90`/`sm_100`/`sm_103`/`sm_75` fail closed.
+Supported: **Ampere (`sm_86`)**, **Ada (`sm_89`)**, **Blackwell (`sm_120`/`120a`, live-verified on RTX PRO 6000 Blackwell & RTX PRO 4500 Blackwell)**, **GB10 (`sm_121`/`121a`)** across **111 SKUs**. `sm_80`/`sm_90`/`sm_100`/`sm_103`/`sm_75` fail closed.
 
 > **Read references on demand:**
 > - [`references/WORKFLOWS.md`](./references/WORKFLOWS.md) -- Engine loops (`llama.cpp`/`vLLM`/`SGLang`/Triton), manual `nsys`/`ncu`, WSL2, capture/replay.
 > - [`references/DISTRIBUTED.md`](./references/DISTRIBUTED.md) -- `fabric-info`, `comm-bench`, `analyze-comm`, `fleet`, RoCEv2/NCCL/`ibverbs` & clock-sync gate.
 > - [`references/multi_gpu_tp_pp.md`](./references/multi_gpu_tp_pp.md) -- `topo-info`, `parallel-plan`, single-host `analyze-comm`, TP/PP/EP & `fleet topo`/`discover`.
 > - [`references/PORTABILITY.md`](./references/PORTABILITY.md) -- `sm_120*` <-> `sm_121*` matrix, host ELF ISA, roofline/L2/wave shifts, GB10 UMA & receipts.
-> - [`references/LACHESIS.md`](./references/LACHESIS.md) -- CPU-only `verify-sync` (`lachesis-check`) PTX decode & sync-litmus pre-gate (zero Lean).
+> - [`references/LACHESIS.md`](./references/LACHESIS.md) -- CPU-only `verify-sync` PTX/litmus pre-gate & auto-gated `lean-proof` graduation proofs.
 > - [`references/PLAYBOOK.md`](./references/PLAYBOOK.md) -- Occupancy cliffs, stall menu, 88% SOL pivots, Linux `ERR_NVGPUCTRPERM`, capture caveats.
 > - [`references/RUNNER_CONTRACT.md`](./references/RUNNER_CONTRACT.md) -- `runner_spec.json`, `diff_spec.json`, generic runner, wall receipt, telemetry & exit codes.
 
@@ -38,10 +38,10 @@ Supported: **Ampere (`sm_86`)**, **Ada (`sm_89`)**, **Blackwell (`sm_120`/`120a`
 
 ### 1. Preflight GPU, Hardware & Toolchain
 
-Never dump raw `chip-info --list` (362 KB) or `--arch` (117 KB) into context; use `--live`, `--brief`, `--chip <sku>`, and `--out <file>` (writes full JSON, prints concise summary).
+Never dump raw `chip-info --list` (362 KB) or `--arch` (117 KB) into context; use `--live`, `--brief`, `--chip <sku>`, and `--out <file>` (writes JSON, prints summary).
 
 ```bash
-./scripts/cuda-xray worker-status --strict-inventory          # Headless strict default (or add --allow-gui-procs / --host-diagnostics on workstations)
+./scripts/cuda-xray worker-status --strict-inventory          # Headless default (or --allow-gui-procs / --host-diagnostics)
 ./scripts/cuda-xray chip-info --live
 CUDA_VISIBLE_DEVICES="" ./scripts/cuda-xray chip-info --chip rtx_5090
 CUDA_VISIBLE_DEVICES="" ./scripts/cuda-xray toolchain --arch sm_120a
@@ -67,7 +67,7 @@ CUDA_VISIBLE_DEVICES="" ./scripts/cuda-xray verify-sync --from-ptx kernel.ptx --
 CUDA_VISIBLE_DEVICES="" ./scripts/cuda-xray verify-sync --cu kernel.cu --arch sm_120a --entry my_kernel --extract-templates
 ```
 
-- Zero GPU calls. `analyze` models 1,024 B SMEM/CTA, CC 12.x barriers, `256b` loads, cache hints, spills (`null` in `unavailable_fields`) & `verify_sync_gate` (`applicable: false` skips pure ALU; `true` recommends `--from-ptx`). `verify-sync --from-ptx` ([`references/LACHESIS.md`](./references/LACHESIS.md)) runs Mode A decode + auto-extracted templates (`cta-barsync`, `cpasync-ring`, `tma-mbarrier-ring`, `splitkv-cross-cta`); never replaces `diff-test`.
+- Zero GPU calls. `analyze` models 1,024 B SMEM/CTA, CC 12.x barriers, `256b` loads, cache hints, spills (`null` in `unavailable_fields`), `verify_sync_gate` (`applicable: false` skips ALU), & `lean_proof_eligible` (`graduation_only: true`). `verify-sync --from-ptx` runs Mode A + auto templates; graduating high-payoff kernels on frontier agents use `lean-proof gate|scaffold|check` (3-attempt/5-min cap, zero `sorry`; [`references/LACHESIS.md`](./references/LACHESIS.md)). Never replaces `diff-test`.
 
 ### 4. Pre-Gate & Dossier (`dossier`, `world-model`)
 
@@ -131,7 +131,7 @@ CUDA_VISIBLE_DEVICES="" ./scripts/cuda-xray parallel-plan --topo-file topo.json 
 ```
 
 - Supports per-node `devices`, `node:gpu_index` intra-node `pcie`/`nvlink` clusters, opt-in workstation `allow_gui_procs`/`max_gui_mib`, safe `-J proxy_jump`/`-i identity_file`, and N-rank placement metadata.
-- Cross-site, WAN/TCP/overlay, or high-RTT collectives fail closed **before SSH** (`CROSS_SITE_COLLECTIVE_BLOCKED`, exit `3`). Managed runs enforce ordered `prepare` -> `execute` -> verified PGID `cleanup` (`QUARANTINED`, exit `2`, on unconfirmed cleanup).
+- Cross-site, WAN/TCP/overlay, or high-RTT collectives fail closed **before SSH** (`CROSS_SITE_COLLECTIVE_BLOCKED`, exit `3`). Managed runs enforce `prepare` -> `execute` -> verified PGID `cleanup` (`QUARANTINED`, exit `2`, on unconfirmed cleanup).
 
 ### 8. Cross-Arch & Host ISA Portability (`arch-check`)
 
@@ -145,7 +145,7 @@ CUDA_VISIBLE_DEVICES="" ./scripts/cuda-xray arch-check \
   --grid-ctas 192 --dynamic-smem-bytes 49152 --out arch_check.json
 ```
 
-- Offline only (`runtime_verified: false`); flags `requires_target_reverification: true` across hardware changes. Re-run `diff-test` and `pick` on target hardware before accepting winners.
+- Offline only (`runtime_verified: false`); flags `requires_target_reverification: true` across hardware changes. Re-run `diff-test` & `pick` on target hardware.
 
 ---
 
@@ -155,7 +155,7 @@ CUDA_VISIBLE_DEVICES="" ./scripts/cuda-xray arch-check \
 |---:|---|
 | `0` | Pass / healthy / authorized / valid match |
 | `1` | Runtime, argument, usage, or cache-miss error |
-| `2` | Diff/sync bug (`verify-sync` refused/race/hang), telemetry, drift, toolchain, fabric/TCP, clock-skew, reservation, quarantine, or cross-arch mismatch |
+| `2` | Diff/sync/Lean fail (`verify-sync` refused/race/hang, `lean-proof` failed/budget/escape), telemetry, drift, toolchain, fabric/TCP, clock-skew, reservation, quarantine, or cross-arch mismatch |
 | `3` | Policy / physics pre-gate block (`dossier` even with `--force`, or `CROSS_SITE_COLLECTIVE_BLOCKED`) |
 
 Verify before accepting any optimization PR or cached winner:

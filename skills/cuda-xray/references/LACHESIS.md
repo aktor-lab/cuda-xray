@@ -155,3 +155,47 @@ Discovery order:
 | `0` | `DECODED` (Mode A) or `clean` (Mode B) |
 | `1` | Usage/argument error, missing file, ambiguous/missing entry, or `EVTCHK_NOT_FOUND` / `NVCC_NOT_FOUND` |
 | `2` | `REFUSED` / `NOTCOV`, `--strict-bra-uni` violation, sync bug (`bad [race|hang|leftover|window|invalid|undefined]`), compile failure, or timeout |
+
+---
+
+## Auto-Gated Lean 4 Graduation Proofs (`lean-proof`)
+
+For **graduating/shipping** production kernels of high formal-verification payoff on **frontier-tier** agents, `cuda-xray lean-proof` provides a **100% CPU-only** (`CUDA_VISIBLE_DEVICES=""`) agent-authored Lean 4 proof workflow reusing a pre-built Lachesis `.olean` cache read-only. Inner-loop edits, pure ALU kernels, and standard/small/flash agents automatically skip it and stay on `verify-sync + diff-test`.
+
+### 1. Automatic 4-Check Eligibility Gate (`lean-proof gate`)
+
+```bash
+# Graduation via verified pick + diff-test receipts (or explicit --graduation)
+CUDA_VISIBLE_DEVICES="" ./scripts/cuda-xray lean-proof gate \
+  --ptx build/mla.sm_120a.ptx --entry attend_kernel \
+  --pick-json pick_result.json --diff-receipt diff_receipt.json \
+  --agent-tier auto --out lean_gate.json
+```
+
+Evaluates 4 deterministic checks (`cuda-xray-lean-proof-gate/1`):
+1. **Lifecycle Stage (`stage_ok`):** Passes ONLY with `--graduation` OR both a winning `--pick-json` (`ok: true`, `winner_selected: true` / `status: "PICKED"`) and a clean `--diff-receipt` (`ok: true`). Rejects inner-loop edits with `SKIP_INNER_LOOP`.
+2. **High-Payoff Kernel Class (`kernel_class_ok`):** Inspects sliced PTX for:
+   - `complex_sync_oob`: multi-CTA split-KV (`atom.global` + `membar.gl`/GPU fence), Blackwell TMA + `mbarrier` persistent rings (`cp.async.bulk` + `mbarrier`), or multi-stage `cp.async` pipelines.
+   - `fused_fp_bound`: online softmax / FlashAttention (`ex2.approx` + reduction), split-KV LSE merge, or fused RMSNorm/RoPE (`rsqrt.approx` + reduction).
+   - `discrete_exact`: top-k routing / argmax / ballot (`vote.ballot`, `redux.sync.max/min`, butterfly argmax) or bit-unpacking / discrete index mapping (`bfe`/`bfi`/`prmt`/`lop3`/`popc`/`clz`/`brev`/`fns`).
+   Pure elementwise ALU / register-tiling kernels return `SKIP_LOW_PAYOFF_KERNEL`. `cuda-xray analyze` also emits a lightweight additive `lean_proof_eligible` hint (`graduation_only: true`).
+3. **Model Tier & Toolchain (`agent_tier_ok`, `toolchain_ok`):** Resolves `--agent-tier` / `CUDA_XRAY_AGENT_TIER` / `ORCA_AGENT_MODEL` (recognizing frontier reasoning models while defaulting unknown, small, or flash models to `standard` -> `SKIP_MODEL_TIER`), and verifies a pre-built Lachesis `.olean` cache + `lake`/`lean` toolchain is reachable (else `LEAN_TOOLCHAIN_NOT_FOUND`).
+4. **Circuit Breaker Policy (`budget`):** Enforces `max_attempts: 3`, `max_wall_seconds: 300`, `require_zero_sorry: true`, zero escape hatches, and `fallback: "verify-sync + diff-test"`.
+
+### 2. Scaffold & Fast Single-File Check (`lean-proof scaffold`, `lean-proof check`)
+
+```bash
+# Scaffold a compiling Lean 4 skeleton with verified Lachesis imports + budget state.json
+CUDA_VISIBLE_DEVICES="" ./scripts/cuda-xray lean-proof scaffold \
+  --ptx build/mla.sm_120a.ptx --entry attend_kernel --kind auto \
+  --out proofs/attend_proof.lean
+
+# After replacing the tactic body with a complete zero-sorry proof, verify via fast single-file `lake env lean`
+CUDA_VISIBLE_DEVICES="" ./scripts/cuda-xray lean-proof check \
+  --lean proofs/attend_proof.lean \
+  --state proofs/attend_proof.lean.state.json \
+  --out lean_proof_receipt.json
+```
+
+- `scaffold` inspects the discovered Lachesis `.olean` cache (read-only) to emit compiling imports (`Lachesis`, `Model.Syntax`, `Front.Prog`, plus kind-specific `Front.Kernel`, `Model.Model`/`Tools.Check`, `Tools.Exact`, or `Model.Approx`/`Model.Numerics`) and writes `<out>.state.json` (`attempts: 0`, `max_attempts: 3`, `max_wall_seconds: 300`).
+- `check` enforces the hard 3-attempt / 5-minute circuit breaker **before** invoking Lean (`LEAN_BUDGET_EXCEEDED`, exit `2`, recommending `verify-sync + diff-test`), statically rejects `sorry` (`SORRY_REMAINING`) and forbidden escape hatches (`admit`, `axiom`, `unsafe`, `implemented_by`, `sorryAx` -> `FORBIDDEN_ESCAPE_HATCH`, exit `2`), and runs fast single-file `lake env lean <proof.lean>` inside `--lachesis-root` (never `lake build`), emitting `cuda-xray-lean-proof-receipt/1` (`PROVED` exit `0`, failures/budget exit `2`, usage/missing toolchain exit `1`).

@@ -32,6 +32,7 @@ from .lachesis import (
     parse_ptx_module,
     slice_ptx_entry_from_parsed,
 )
+from .lean_proof import assess_lean_proof_analyze_hint
 from .toolchain import discover_cuda_tool
 
 SCHEMA = "cuda-xray-analyze/1"
@@ -1655,6 +1656,17 @@ def analyze_file(
         )
         k_rec["verify_sync_applicable"] = bool(k_gate["applicable"])
         k_rec["verify_sync_gate"] = k_gate
+        k_lp_hint = assess_lean_proof_analyze_hint(
+            sliced_k_ptx,
+            kernel_name=kname,
+            arch=k_arch,
+            input_path=str(path),
+            input_kind=ext.lstrip("."),
+            ptx_file=str(ptx_file) if ptx_file is not None else None,
+            source_text=source_text,
+            sass_inst=sass_inst,
+        )
+        k_rec["lean_proof_eligible"] = k_lp_hint
         kernels_out.append(k_rec)
 
     if kernel_filter and not kernels_out:
@@ -1702,6 +1714,35 @@ def analyze_file(
         "recommended_commands": agg_commands,
     }
 
+    agg_lp_kernels: list[str] = []
+    agg_lp_classes: list[str] = []
+    agg_lp_cmds: list[str] = []
+    for k_item in kernels_out:
+        lph = k_item.get("lean_proof_eligible") or {}
+        if lph.get("high_payoff_kernel"):
+            agg_lp_kernels.append(k_item["kernel"])
+            for cls_name in lph.get("matched_classes") or []:
+                if cls_name not in agg_lp_classes:
+                    agg_lp_classes.append(cls_name)
+            gcmd = lph.get("gate_command")
+            if gcmd and gcmd not in agg_lp_cmds:
+                agg_lp_cmds.append(gcmd)
+    any_lp_high_payoff = bool(agg_lp_kernels)
+    lean_proof_hint_summary: dict[str, Any] = {
+        "high_payoff_kernel": any_lp_high_payoff,
+        "graduation_only": True,
+        "primary_class": agg_lp_classes[0] if agg_lp_classes else None,
+        "matched_classes": agg_lp_classes,
+        "eligible_kernels": agg_lp_kernels,
+        "gate_commands": agg_lp_cmds,
+        "reason": (
+            f"{len(agg_lp_kernels)} of {len(kernels_out)} kernel(s) match high-payoff Lean 4 graduation "
+            f"class(es) ({', '.join(agg_lp_classes)}); run `cuda-xray lean-proof gate` only at graduation."
+            if any_lp_high_payoff
+            else "No high-payoff Lean 4 graduation kernel class detected; skip Lean 4 proofs."
+        ),
+    }
+
     return {
         "schema": SCHEMA,
         "ok": True,
@@ -1723,5 +1764,6 @@ def analyze_file(
         "kernel_count": len(kernels_out),
         "verify_sync_applicable": any_sync_applicable,
         "verify_sync_gate": verify_sync_gate_summary,
+        "lean_proof_eligible": lean_proof_hint_summary,
         "kernels": kernels_out,
     }
