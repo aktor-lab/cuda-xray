@@ -252,6 +252,8 @@ cuda-xray fleet validate --fleet fleet.json
 cuda-xray fleet topo --fleet fleet.json --site site_a --out-dir fleet_topo
 cuda-xray fleet plan --fleet fleet.json --cluster ws_4gpu --tp 2 --pp 2 --probed-rtt-ms 0.0
 cuda-xray fleet status --fleet fleet.json --site site_a --out-dir fleet_status
+# Independent, reservation-gated per-node picks. See docs/fleet-dispatch.md for the jobs file.
+cuda-xray fleet dispatch --fleet fleet.json --jobs jobs.json --out-dir fleet_batch
 cuda-xray fleet comm-bench --fleet fleet.json --cluster spark_roce_pair --tool nccl-allreduce --out-dir fleet_comm
 
 # 7. Offline cross-arch & host ISA portability check (sm_120/120a/120f x86_64 <-> sm_121/121a aarch64)
