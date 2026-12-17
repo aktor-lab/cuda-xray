@@ -908,6 +908,7 @@ def _read_proc_memtotal_gib(read_file_fn: Callable[[str], str | None]) -> float 
 
 def probe_topology(
     *,
+    device_uuid: str | None = None,
     run_fn: Callable[[Sequence[str]], tuple[int, str, str]] | None = None,
     read_file_fn: Callable[[str], str | None] | None = None,
     list_dir_fn: Callable[[str], list[str] | None] | None = None,
@@ -984,33 +985,45 @@ def probe_topology(
             cvd_tokens = [t.strip() for t in cvd_s.split(",") if t.strip()]
 
     # 2. Query nvidia-smi GPU inventory
+    if device_uuid is not None and not re.fullmatch(r"GPU-[A-Za-z0-9-]+", device_uuid):
+        raise ValueError("invalid device UUID")
     rc_q, out_q, err_q = r_fn([
         "nvidia-smi",
-        f"--query-gpu={_NVIDIA_SMI_QUERY_FIELDS}",
+        *(["-i", device_uuid] if device_uuid else []),
+        f"--query-gpu={_NVIDIA_SMI_QUERY_FIELDS}" + (",power.default_limit,power.max_limit" if device_uuid else ""),
         "--format=csv,noheader,nounits",
     ])
     gpus: list[dict[str, Any]] = []
     if rc_q == 0 and out_q.strip():
         gpus = parse_nvidia_smi_query(out_q)
+        if device_uuid and (len(gpus) != 1 or gpus[0]["uuid"] != device_uuid):
+            errors.append("selected GPU identity mismatch")
+            gpus = []
+        elif device_uuid:
+            row = next(csv.reader(io.StringIO(out_q.strip())))
+            if len(row) == 14:
+                gpus[0]["power_default_w"] = _parse_float(row[12])
+                gpus[0]["power_max_w"] = _parse_float(row[13])
     else:
         _add_unavail("nvidia_smi_query_gpu")
         if err_q.strip():
             errors.append(f"nvidia-smi query-gpu failed (rc={rc_q}): {err_q.strip()[:240]}")
 
     # 3. Query nvidia-smi topo -m
-    rc_t, out_t, _err_t = r_fn(["nvidia-smi", "topo", "-m"])
+    # A scoped inventory must not probe peers or infer links from the full host.
+    rc_t, out_t, _err_t = (1, "", "") if device_uuid else r_fn(["nvidia-smi", "topo", "-m"])
     topo_parsed = parse_nvidia_smi_topo(out_t) if rc_t == 0 and out_t.strip() else parse_nvidia_smi_topo("")
     if not topo_parsed["available"]:
         _add_unavail("nvidia_smi_topo_matrix")
 
     # 4. Query nvidia-smi nvlink -s
-    rc_nv, out_nv, _err_nv = r_fn(["nvidia-smi", "nvlink", "-s"])
+    rc_nv, out_nv, _err_nv = (1, "", "") if device_uuid else r_fn(["nvidia-smi", "nvlink", "-s"])
     nvlink_by_gpu = parse_nvidia_smi_nvlink(out_nv) if rc_nv == 0 and out_nv.strip() else {}
     if not nvlink_by_gpu:
         _add_unavail("nvidia_smi_nvlink")
 
     # 5. Query lspci -vvv (ACS & Resizable BAR)
-    rc_lspci, out_lspci, _err_lspci = r_fn(["lspci", "-vvv"])
+    rc_lspci, out_lspci, _err_lspci = (1, "", "") if device_uuid else r_fn(["lspci", "-vvv"])
     lspci_parsed = parse_lspci_vvv(out_lspci) if rc_lspci == 0 and out_lspci.strip() else parse_lspci_vvv("")
     if not lspci_parsed["available"]:
         _add_unavail("lspci_vvv")

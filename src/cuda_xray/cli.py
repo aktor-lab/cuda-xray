@@ -52,6 +52,7 @@ from .fabric import (
 from .fleet import (
     FLEET_SCHEMA,
     _BlockedTransport,
+    discover_configured,
     discover_fleet,
     load_fleet_config,
     plan_fleet_action,
@@ -1104,6 +1105,7 @@ def _cmd_topo_info(args: argparse.Namespace) -> int:
         else:
             p2p_raw = args.p2p_matrix
     res = probe_topology(
+        device_uuid=args.device_uuid,
         nccl_log_text=nccl_log_text,
         p2p_matrix=p2p_raw,
         out_path=args.out,
@@ -1157,7 +1159,8 @@ def _write_fleet_outputs(res: dict[str, Any], args: argparse.Namespace, subcmd: 
         if isinstance(nodes_obj, dict):
             for node_id, row in nodes_obj.items():
                 if isinstance(row, dict) and "receipt" in row:
-                    (d / f"{node_id}.json").write_text(
+                    filename = f"node-{node_id}.json" if subcmd == "dispatch" else f"{node_id}.json"
+                    (d / filename).write_text(
                         json.dumps(row["receipt"], indent=2) + "\n", encoding="utf-8"
                     )
     if out_path:
@@ -1188,6 +1191,15 @@ def _build_fleet_remote_args(action: str, args: argparse.Namespace) -> list[str]
 
 def _cmd_fleet(args: argparse.Namespace) -> int:
     subcmd = args.fleet_cmd
+    if subcmd == "dispatch":
+        from .fleet_dispatch import run_dispatch
+        out = Path(args.out_dir)
+        if out.exists():
+            raise ValueError("dispatch requires a fresh controller output directory")
+        out.mkdir(mode=0o700, parents=True, exist_ok=False)
+        res = run_dispatch(args.fleet, args.jobs)
+        _write_fleet_outputs(res, args, subcmd)
+        return res["exit_code"]
     if subcmd == "validate":
         try:
             cfg = load_fleet_config(args.fleet)
@@ -1215,7 +1227,7 @@ def _cmd_fleet(args: argparse.Namespace) -> int:
         return 0
 
     if subcmd == "discover":
-        res = discover_fleet(
+        res = discover_configured(args.fleet) if args.fleet else discover_fleet(
             args.host or [],
             site=args.site or "site_a",
             user=args.user,
@@ -1733,6 +1745,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     # topo-info
     p_ti = sub.add_parser("topo-info", help="Read-only intra-node multi-GPU topology, PCIe/NVLink/ACS/ReBAR/NUMA & P2P diagnostics")
+    p_ti.add_argument("--device-uuid", help="Limit inventory to this GPU and omit host-wide peer probes")
     p_ti.add_argument("--nccl-log", default=None, help="Optional NCCL_DEBUG=INFO log file to check P2P/SHM/NVLS transports")
     p_ti.add_argument("--p2p-matrix", default=None, help="Optional peer-access matrix JSON/CSV path or inline JSON string")
     p_ti.add_argument("--out", default=None, help="Write full JSON report to file and print concise summary to stdout")
@@ -1764,6 +1777,12 @@ def build_parser() -> argparse.ArgumentParser:
     # fleet
     p_fl = sub.add_parser("fleet", help="Multi-host fleet validation, discovery, planning, status, fabric, topo, profile, pick, and intra-site comm-bench orchestration")
     fl_sub = p_fl.add_subparsers(dest="fleet_cmd", required=True)
+    dispatch = fl_sub.add_parser("dispatch", help="Run independent UUID-bound ABBA picks concurrently")
+    dispatch.add_argument("--fleet", required=True)
+    dispatch.add_argument("--jobs", required=True, help="JSON object keyed by fleet node")
+    dispatch.add_argument("--out-dir", required=True, help="Fresh controller report directory")
+    dispatch.add_argument("--json", action="store_true", dest="as_json")
+    dispatch.set_defaults(func=_cmd_fleet)
 
     p_fl_val = fl_sub.add_parser("validate", help="Validate cuda-xray-fleet/1 configuration fail-closed")
     _add_fleet_common_args(p_fl_val)
@@ -1783,7 +1802,9 @@ def build_parser() -> argparse.ArgumentParser:
     _add_fleet_common_args(p_fl_tp)
 
     p_fl_disc = fl_sub.add_parser("discover", help="Read-only SSH probe across host targets emitting a validated draft cuda-xray-fleet/1 JSON")
-    p_fl_disc.add_argument("--host", action="append", required=True, help="Repeatable target host (host, user@host, or user@host:port)")
+    discovery = p_fl_disc.add_mutually_exclusive_group(required=True)
+    discovery.add_argument("--host", action="append", help="Repeatable target host (host, user@host, or user@host:port)")
+    discovery.add_argument("--fleet", help="Re-probe configured local and SSH nodes with per-node binaries and UUIDs")
     p_fl_disc.add_argument("--site", default="site_a", help="Site ID to assign discovered hosts (default: site_a)")
     p_fl_disc.add_argument("--user", default=None, help="Default SSH username")
     p_fl_disc.add_argument("--port", type=int, default=22, help="Default SSH port (default: 22)")
@@ -1847,8 +1868,20 @@ def _split_replay_remainder(argv_list: list[str]) -> tuple[list[str], list[str] 
 
 
 def main(argv: Sequence[str] | None = None) -> int:
-    parser = build_parser()
     raw_argv = list(sys.argv[1:] if argv is None else argv)
+    if raw_argv[:1] == ["__fleet-worker"]:
+        import signal
+        from .fleet import _worker
+        signal.signal(signal.SIGHUP, signal.SIG_IGN)
+        _emit_json(_worker(*raw_argv[1:]))
+        return 0
+    if raw_argv[:1] == ["__fleet-pick"]:
+        from .fleet import _decode
+        from .fleet_dispatch import worker_pick
+        result = worker_pick(_decode(raw_argv[1]))
+        _emit_json(result)
+        return 0 if result["ok"] else 2
+    parser = build_parser()
     parse_argv, replay_tail = _split_replay_remainder(raw_argv)
     args = parser.parse_args(parse_argv)
     if replay_tail is not None:

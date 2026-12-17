@@ -25,7 +25,7 @@ import threading
 import time
 from typing import Any, Sequence
 
-from .chip_profiles import validate_chip_arch
+from .chip_profiles import CHIP_PROFILES, validate_chip_arch
 from .gpu_guard import DEFAULT_LOCK_PATH, device_lock_path, resolve_gpu_lock_path, validate_reservation_argv
 
 FLEET_SCHEMA = "cuda-xray-fleet/1"
@@ -150,6 +150,12 @@ def _parse_cluster_member(member: Any, nodes: dict[str, dict[str, Any]]) -> tupl
 
 
 def _endpoint(node):
+    if node.get("transport", "ssh") not in ("ssh", "local"):
+        raise ValueError("unknown fleet transport")
+    if node.get("transport") == "local" and (
+        node.get("host") != "localhost" or any(k in node for k in ("port", "user", "proxy_jump", "identity_file"))
+    ):
+        raise ValueError("local transport requires localhost without SSH options")
     host = _token(node.get("host"), r"[A-Za-z0-9._:-]+").lower().rstrip(".")
     if not host:
         raise ValueError("empty host")
@@ -213,7 +219,7 @@ def load_fleet_config(path_or_dict) -> dict[str, Any]:
         _fields(node, (*_PROVENANCE, "host", "user", "port", "site", "cuda_xray_bin",
                        "gpu_lock_path", "reservation_check_cmd", "rdma_fabric",
                        "devices", "allow_gui_procs", "max_gui_mib",
-                       "proxy_jump", "identity_file"), ("host", "site"))
+                       "proxy_jump", "identity_file", "transport"), ("host", "site"))
         _endpoint(node)
         if _token(node["site"]) not in sites:
             raise ValueError("unknown site")
@@ -765,7 +771,9 @@ class SSHTransport:
         direct = command[:1] == [binary] and command[1:2] in (["worker-status"], ["fabric-info"], ["topo-info"])
         managed = command[:3] == ["python3", "-m", "cuda_xray.fleet"] and command[3:4] in (
             ["prepare"], ["execute"], ["cleanup"])
-        if not (direct or managed):
+        isolated = command[:2] == [binary, "__fleet-worker"] and command[2:3] in (
+            ["prepare"], ["execute"], ["cleanup"])
+        if not (direct or managed or isolated):
             raise ValueError("unknown remote command")
         argv = ["ssh", "-o", "BatchMode=yes", "-o", f"ConnectTimeout={_integer(connect_s, 30)}",
                 "-o", "StrictHostKeyChecking=accept-new", "-o", "ForwardAgent=no",
@@ -776,11 +784,15 @@ class SSHTransport:
         if node.get("identity_file") is not None:
             argv.extend(["-i", _validate_identity_file(node["identity_file"])])
         argv.extend(["--", target, shlex.join(command)])
+        local = node.get("transport") == "local"
+        if local:
+            argv = list(command)
         proc = self.exec_fn(argv, shell=False, stdin=subprocess.DEVNULL,
                             timeout=_integer(timeout_s, 3600), check=False)
         err = _text(proc.stderr or "")
-        if proc.returncode not in (0, 2):
-            raise RuntimeError(f"SSH exit {proc.returncode}: {err[:512]}")
+        if proc.returncode not in (0, 2) or not (proc.stdout or b"").strip():
+            label = "local" if local else "SSH"
+            raise RuntimeError(f"{label} exit {proc.returncode}: {err[-512:] or 'empty response'}")
         receipt = _decode(_text(proc.stdout))
         if proc.returncode:
             if command[1] == "worker-status":
@@ -813,7 +825,10 @@ def _status_command(node, *, gpu_index: int | None = None, device_uuid: str | No
 
 
 def _topo_command(node):
-    return [node.get("cuda_xray_bin", "cuda-xray"), "topo-info"]
+    cmd = [node.get("cuda_xray_bin", "cuda-xray"), "topo-info"]
+    if node.get("device_uuid") and not node.get("devices"):
+        cmd.extend(["--device-uuid", node["device_uuid"]])
+    return cmd
 
 
 def _fabric_command(node, extra_args=()):
@@ -853,7 +868,7 @@ def _inventory(receipt):
     return rows
 
 
-def _resolve_targets(targets, nodes, ssh, policy):
+def _resolve_targets(targets, nodes, ssh, policy, *, bound=False):
     """Resolve the entire selection before acquiring any claims."""
     inventories = {}
     resolved = {}
@@ -864,6 +879,10 @@ def _resolve_targets(targets, nodes, ssh, policy):
         if nid not in inventories:
             receipt = ssh.run(node, _topo_command(node), connect_s=policy["ssh_connect_timeout_s"],
                               timeout_s=policy["command_timeout_s"])
+            if bound:
+                _check_topo_binding(node, receipt)
+                if not receipt["gpus"][0].get("compute_cap"):
+                    raise ValueError("unverified compute capability")
             inventory = {}
             uuids = set()
             for row in _inventory(receipt):
@@ -892,7 +911,7 @@ def _resolve_targets(targets, nodes, ssh, policy):
     return resolved
 
 
-def _run(fleet, action, *, exec_fn=None, transport=None, **options):
+def _run(fleet, action, *, exec_fn=None, transport=None, dispatch=None, **options):
     try:
         fleet = load_fleet_config(fleet)
     except _BlockedTransport as exc:
@@ -922,9 +941,9 @@ def _run(fleet, action, *, exec_fn=None, transport=None, **options):
         records[key] = dict(state="PENDING", site=node_cfg["site"], **prov)
 
     resolved = {}
-    if managed and any(":" in k or nodes[k].get("devices") for k in targets):
+    if managed and (dispatch or any(":" in k or nodes[k].get("devices") for k in targets)):
         try:
-            resolved = _resolve_targets(targets, nodes, ssh, policy)
+            resolved = _resolve_targets(targets, nodes, ssh, policy, bound=bool(dispatch))
         except Exception as exc:
             result.update(ok=False, exit_code=2, code="GPU_IDENTITY_UNVERIFIED", error=_reason(exc))
             return result
@@ -946,6 +965,9 @@ def _run(fleet, action, *, exec_fn=None, transport=None, **options):
             cmd = _fabric_command(host, plan["args"])
         elif action == "topo":
             cmd = _topo_command(host)
+        elif dispatch:
+            cmd = [host.get("cuda_xray_bin", "cuda-xray"), "__fleet-pick",
+                   _canonical(dict(dispatch, run_id=run_id, gpu_index=gidx)).decode()]
         else:
             node_extra = (plan.get("node_args") or {}).get(key, ())
             cmd = [host.get("cuda_xray_bin", "cuda-xray"), _ACTIONS[action], *plan["args"], *node_extra]
@@ -953,8 +975,9 @@ def _run(fleet, action, *, exec_fn=None, transport=None, **options):
             base_lock = host.get("gpu_lock_path", DEFAULT_LOCK_PATH)
             lock_path = str(device_lock_path(Path(base_lock), eff_uuid)) if gidx is not None else base_lock
             dev_env = eff_uuid or ""
-            cmd = ["python3", "-m", "cuda_xray.fleet", phase, run_id,
-                   lock_path, str(timeout), dev_env, *cmd]
+            prefix = ([host.get("cuda_xray_bin", "cuda-xray"), "__fleet-worker"] if dispatch
+                      else ["python3", "-m", "cuda_xray.fleet"])
+            cmd = [*prefix, phase, run_id, lock_path, str(timeout), dev_env, *cmd]
         return ssh.run(host, cmd, connect_s=policy["ssh_connect_timeout_s"],
                        timeout_s=min(10, timeout) if phase == "cleanup" else timeout)
 
@@ -971,6 +994,9 @@ def _run(fleet, action, *, exec_fn=None, transport=None, **options):
                 row[field] = receipt[field]
         if receipt.get("ok") is not True:
             raise ValueError("remote verification failed")
+        if dispatch:
+            from .fleet_dispatch import validate_pick
+            validate_pick(receipt, dispatch, run_id)
         row["state"] = "COMPLETE"
 
     if not managed:
@@ -978,6 +1004,8 @@ def _run(fleet, action, *, exec_fn=None, transport=None, **options):
             nid, _, _ = _target_node_and_gpu(key, nodes)
             try:
                 receipt = remote(key, "read")
+                if action == "topo" and nodes[nid].get("device_uuid") and not nodes[nid].get("devices"):
+                    _check_topo_binding(nodes[nid], receipt)
                 record(key, receipt)
                 if action == "status" and not _authorized(receipt, "reservation_check_cmd" in nodes[nid]):
                     fail("RESERVATION_HELD" if receipt.get("reservation_blocked") else "REMOTE_GPU_BUSY")
@@ -1145,6 +1173,49 @@ def _parse_discover_host_spec(raw: str, default_user: str | None, default_port: 
         node_stub["user"] = user
     _endpoint(node_stub)
     return node_stub
+
+
+def _check_topo_binding(node, receipt):
+    rows = _inventory(receipt)
+    if node.get("host_isa") and node["host_isa"] != receipt.get("host_isa"):
+        raise ValueError("host_isa provenance mismatch")
+    if len(rows) != 1 or rows[0].get("uuid") != node["device_uuid"]:
+        raise ValueError("device_uuid provenance mismatch")
+    gpu = rows[0]
+    if node.get("chip") and gpu.get("chip") != node["chip"]:
+        # Some workstation drivers omit the edition. Only corroborate an
+        # explicit UUID pin, never relabel the raw inventory or infer a SKU
+        # from a family name or the current (adjustable) power limit.
+        chip = node["chip"]
+        if not (gpu.get("chip") is None
+                and gpu.get("name") == "NVIDIA RTX PRO 4500 Blackwell"
+                and chip in ("rtx_pro_4500_blackwell_workstation", "rtx_pro_4500_blackwell_server")
+                and gpu.get("compute_cap") == "12.0"
+                and 31000 <= (gpu.get("memory_total_mib") or 0) <= 32768
+                and gpu.get("power_default_w") == gpu.get("power_max_w") == CHIP_PROFILES[chip].tdp_watts):
+            raise ValueError("chip provenance mismatch")
+    if node.get("arch") and gpu.get("compute_cap"):
+        if node["arch"].rstrip("af") != "sm_" + str(gpu["compute_cap"]).replace(".", ""):
+            raise ValueError("architecture mismatch")
+
+
+def discover_configured(fleet, *, transport=None):
+    """Re-probe an explicit inventory, preserving site, transport and reservation policy."""
+    config = load_fleet_config(fleet)
+    result = run_fleet_topo(config, transport=transport)
+    reports, errors = [], []
+    for nid, row in result["nodes"].items():
+        host = config["nodes"][nid]
+        report = dict(node_id=nid, host=host["host"], ok=row["state"] == "COMPLETE")
+        if report["ok"]:
+            report["gpu_count"] = len(row["receipt"]["gpus"])
+        else:
+            report["error"] = row.get("error", "incomplete probe")
+            errors.append(f"{nid}: {report['error']}")
+        reports.append(report)
+    ok = result["ok"] and not errors
+    return dict(schema=FLEET_DISCOVER_SCHEMA, ok=ok, exit_code=0 if ok else 2,
+                fleet=config if ok else None, discovered_hosts=reports, errors=errors)
 
 
 def discover_fleet(
@@ -1354,19 +1425,23 @@ def _stop_group(child):
     raise RuntimeError("process group still present after KILL")
 
 
-def _supervise(cmd, timeout, cancel, env, mark_empty):
+def _supervise(cmd, timeout, cancel, env, mark_empty, *, recheck=None):
     """Hold the claim until the entire session's original process group exits."""
     with _capture() as (writers, buffers):
         child = subprocess.Popen(cmd, start_new_session=True, shell=False, env=env,
                                  stdin=subprocess.DEVNULL, stdout=writers[0], stderr=writers[1])
         try:
             deadline = time.monotonic() + timeout
+            next_check = time.monotonic() + 1
             # Leave the leader unreaped until cleanup begins so its PID stays owned.
             while os.waitid(os.P_PID, child.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT) is None:
                 if cancel.exists():
                     raise RuntimeError("controller cancelled run")
                 if time.monotonic() >= deadline:
                     raise subprocess.TimeoutExpired(cmd, timeout)
+                if recheck is not None and time.monotonic() >= next_check:
+                    recheck()
+                    next_check = time.monotonic() + 1
                 time.sleep(0.05)
         finally:
             _stop_group(child)
@@ -1440,11 +1515,26 @@ def _worker(phase, run_id, lock, timeout, device, *command):
             cancel.unlink(missing_ok=True)
             return dict(ok=True, run_id=run_id, group_empty=True, released=True)
         if (phase != "execute" or current != run_id + " " + ready or cancel.exists()
-                or command[1] not in ("profile", "pick", "comm-bench")):
+                or command[1] not in ("profile", "pick", "comm-bench", "__fleet-pick")):
             raise ValueError("unprepared or cancelled workload")
         env = dict(os.environ, CUDA_XRAY_GPU_LOCK=str(path))
         if device:
             env["CUDA_VISIBLE_DEVICES"] = device
+        if command[1] == "__fleet-pick":
+            from .fleet_dispatch import reservation_check
+            contract = _decode(command[2])
+            if (contract["run_id"] != run_id or contract["device_uuid"] != device
+                    or resolve_gpu_lock_path(contract["gpu_lock_path"], device_key=device) != path):
+                raise ValueError("dispatch binding mismatch")
+            def recheck():
+                reservation_check(contract)
+            def mark_empty():
+                if path.exists():
+                    raise RuntimeError("GPU lock still present, quarantine required")
+                transition("EMPTY")
+            recheck()
+            transition("RUNNING")
+            return _supervise(command, timeout, cancel, env, mark_empty, recheck=recheck)
         transition("RUNNING")
         return _supervise(command, timeout, cancel, env, lambda: transition("EMPTY"))
 
