@@ -1,5 +1,5 @@
 diff --git a/Lachesis/Front/Async.lean b/Lachesis/Front/Async.lean
-index 87fd671..44e8216 100644
+index 87fd671..425e0c9 100644
 --- a/Lachesis/Front/Async.lean
 +++ b/Lachesis/Front/Async.lean
 @@ -311,9 +311,56 @@ S:34113–34125). Refused by name: `.m16n8k8` at `.f16` and `.bf16`, unmeasured
@@ -38,28 +38,133 @@ index 87fd671..44e8216 100644
 +    let metaB ← metaArg
 +    let allSrcs := as_ ++ bs ++ cs ++ sfa ++ metaA ++ sfb ++ metaB
 +    return .ins (ds.map fun d => .havoc 32 d allSrcs)
-+  let some shape ← one [("m16n8k16", 16), ("m16n8k8", 8), ("m16n8k32", 32)] | refuse "mma.sync of another shape (S:34112-34184)"
++  let some shape ← one [("m16n8k16", 16), ("m16n8k8", 8), ("m16n8k32", 32), ("m16n8k64", 64)] | refuse "mma.sync of another shape (S:34112-34184)"
    need "A's layout" [("row", ())]
    need "B's layout" [("col", ())]
 +  let _ ← flag "satfinite"
-+  -- Integer MMA (e.g. m16n8k32.row.col.s32.u8.s8.s32): dependency-preserving opaque havoc writes.
++  -- Integer MMA (e.g. m16n8k32.row.col.s32.u8.s8.s32, m16n8k64.row.col.s32.u4.u4.s32): dependency-preserving opaque havoc writes.
 +  if ← flag "s32" then
 +    let _ ← need "A's integer type" [("u8", ()), ("s8", ()), ("u4", ()), ("s4", ())]
 +    let _ ← need "B's integer type" [("u8", ()), ("s8", ()), ("u4", ()), ("s4", ())]
 +    need "C's integer type" [("s32", ())]
-+    let aCnt := if shape == 32 then 4 else 2
-+    let bCnt := if shape == 32 then 2 else 1
++    let aCnt := if shape >= 32 then 4 else 2
++    let bCnt := if shape >= 32 then 2 else 1
 +    let ds ← (← vecOf 4 (← next)).mapM (dstOf (.bits 32))
 +    let as_ ← (← vecOf aCnt (← next)).mapM (srcOf (.b 32))
 +    let bs ← (← vecOf bCnt (← next)).mapM (srcOf (.b 32))
 +    let cs ← (← vecOf 4 (← next)).mapM (srcOf (.b 32))
 +    let allSrcs := as_ ++ bs ++ cs
 +    return .ins (ds.map fun d => .havoc 32 d allSrcs)
-+  if shape == 32 then refuse "mma.sync of another shape (S:34112-34184)"
++  if shape >= 32 then refuse "mma.sync of another shape (S:34112-34184)"
 +  let k16 := shape == 16
    let fl : List (String × Float.Fmt) := [("f16", Float.f16), ("bf16", Float.bf16), ("tf32", Float.tf32), ("f32", Float.f32)]
    let fmt := fl.map fun (s, f) => (s, (s, f))
    let tyOf : R (String × Float.Fmt) := do
+diff --git a/Lachesis/Front/Compute.lean b/Lachesis/Front/Compute.lean
+index a95b498..440e574 100644
+--- a/Lachesis/Front/Compute.lean
++++ b/Lachesis/Front/Compute.lean
+@@ -121,15 +121,23 @@ def mov : Form := do
+   let (s, t) ← tyNamed ["pred", "b16", "b32", "b64", "b128", "u16", "u32", "u64", "s16", "s32", "s64", "f32", "f64"]
+   let dO ← next
+   let aO ← next
+-  if ((dO matches .vec [_, _]) || (aO matches .vec [_, _])) && (!s.startsWith "b" || t.width < 32) then
+-    throw "a pack's or unpack's type is .b32, .b64 or .b128"
++  if ((dO matches .vec _) || (aO matches .vec _)) && (!s.startsWith "b" || t.width < 16) then
++    throw "a pack's or unpack's type is .b16, .b32, .b64 or .b128"
+   let half := PTX.Ty.b (t.width / 2)
++  let quarter := PTX.Ty.b (t.width / 4)
+   match dO, aO with
+   | .vec [x, y], a =>
+     pure (.ins [.unpack (t.width / 2) [← dstOf half.kind x, ← dstOf half.kind y] (← srcOf t a)])
+   | d, .vec [x, y] =>
+     let d ← dstOf t.kind d
+     pure (.ins [.alu (.pack (t.width / 2)) d [← srcOf half x, ← srcOf half y]])
++  | .vec [w, x, y, z], a =>
++    if t.width < 32 then throw "a 4-element unpack's type is .b32, .b64 or .b128"
++    pure (.ins [.unpack (t.width / 4) [← dstOf quarter.kind w, ← dstOf quarter.kind x, ← dstOf quarter.kind y, ← dstOf quarter.kind z] (← srcOf t a)])
++  | d, .vec [w, x, y, z] =>
++    if t.width < 32 then throw "a 4-element pack's type is .b32, .b64 or .b128"
++    let d ← dstOf t.kind d
++    pure (.ins [.havoc t.width d [← srcOf quarter w, ← srcOf quarter x, ← srcOf quarter y, ← srcOf quarter z]])
+   | d, a =>
+     if t.width == 128 then throw "mov.b128 not in the layer"
+     if let .word n := a then
+@@ -163,6 +171,30 @@ Refused by name: an integer rounding modifier between floating-point types of on
+ a floating-point type from an integer or from another size, which is illegal (S:19974–19976), and a modifier between
+ integer types. -/
+ def cvt : Form := do
++  -- Blackwell microscaling packed float conversions (e2m1x2 / e2m3x2 / e3m2x2 / ue8m0x2):
++  -- decode as dependency-preserving opaque havoc writes (sync/decode verification only).
++  if (← getThe Rest).quals.any (["e2m1x2", "e2m3x2", "e3m2x2", "ue8m0x2"].contains ·) then
++    let _ ← one (rnds.map (fun (s, m) => (s, some m)) ++ ["rni", "rzi", "rmi", "rpi"].map fun s => (s, none))
++    let _ ← flag "satfinite"
++    let _ ← flag "relu"
++    let _ ← flag "ftz"
++    let _ ← flag "sat"
++    let bwTypes : List (String × PTX.Ty) :=
++      PTX.types ++ [("e2m1x2", .b 8), ("e2m3x2", .b 16), ("e3m2x2", .b 16), ("ue8m0x2", .b 16)]
++    let (_, dt) ← need "dest type" (bwTypes.map fun (s, t) => (s, (s, t)))
++    let (_, st) ← need "src type" (bwTypes.map fun (s, t) => (s, (s, t)))
++    let dO ← next
++    let aO ← next
++    let bO ← next?
++    let rw ← regWidth dt [dO]
++    let d ← dstOf (.bits rw) dO
++    let srcAny := fun (o : Opd) => do
++      match ← regBits o with
++      | some w => srcS (.b w) o
++      | none => srcS st o
++    let a ← srcAny aO
++    let srcs ← match bO with | some b => do pure [a, ← srcAny b] | none => pure [a]
++    return .ins [.havoc rw d srcs]
+   -- one rounding modifier, of either kind (`.frnd`, its mode; `.irnd`, none; S:19623–19624)
+   let rd : Option (Option Float.Mode) ← one (rnds.map (fun (s, m) => (s, some m)) ++ ["rni", "rzi", "rmi", "rpi"].map fun s => (s, none))
+   let (dn, dt) ← tyNamed (PTX.types.map (·.1))
+@@ -211,7 +243,9 @@ def cvt : Form := do
+       | none => if exact then pure Float.Mode.rn else throw "cvt not in the layer"
+       | some none =>
+         unless st.shape.isSome && dt.width == st.width do throw "cvt not in the layer"
+-        refuse "cvt.{rni,rzi,rmi,rpi} between floating-point types of one size (rounding to an integral value, which the float layer does not compute; S:19974-19994)"
++        -- Same-size float-to-integral-float rounding (cvt.{rni,rzi,rmi,rpi}.f32.f32):
++        -- dependency-preserving opaque havoc for sync/decode verification.
++        return .ins [.havoc rw d [a]]
+     let srcs ← match b? with | some b => do pure [a, ← srcT b] | none => pure [a]
+     pure (.ins [.alu (.fcvt g f n k' m ftz sat sf) d srcs])
+   | _, _, _ => throw "cvt not in the layer"
+@@ -303,13 +337,30 @@ def divRem (rem : Bool) : Form := do
+ integer type (`AluOp.neg`); on a floating-point type, each half of `.f16x2` and `.bf16x2` (S:14064–14066,
+ S:14131–14133), exactly, with `.ftz` (`AluOp.flt`). -/
+ def negAbs (isNeg : Bool) : Form := do
+-  let t ← ty (["f16", "bf16", "f32", "f64", "f16x2", "bf16x2"] ++ if isNeg then ["s16", "s32", "s64"] else [])
++  let t ← ty ["f16", "bf16", "f32", "f64", "f16x2", "bf16x2", "s16", "s32", "s64"]
+   let ftz ← ftzOn t
+   match t with
+-  | .s w => alu (.neg w) t [t]
++  | .s w =>
++    if isNeg then alu (.neg w) t [t]
++    else
++      let d ← dst t
++      let a ← src t
++      let negA ← freshReg
++      pure (.ins [.alu (.neg w) negA [a], .alu (.max w true) d [a, .reg negA]])
+   | .f f k => alu (.flt (if isNeg then .neg else .abs) f k .rn ftz false) t [t]
+   | _ => throw "neg not in the layer"
+ 
++/-- `dp4a.{u32,s32}.{u32,s32} d, a, b, c` (4-way byte dot-product accumulate):
++dependency-preserving opaque havoc for sync/decode verification. -/
++def dp4a : Form := do
++  let _ ← need "atype" [("u32", ()), ("s32", ())]
++  let _ ← need "btype" [("u32", ()), ("s32", ())]
++  let d ← dst (.b 32)
++  let a ← src (.b 32)
++  let b ← src (.b 32)
++  let c ← src (.b 32)
++  pure (.ins [.havoc 32 d [a, b, c]])
++
+ /-- `min` and `max` (S:10065–10250, S:12390–12654, S:14181–14414). On an integer type, at its width, signed when the
+ type is (`AluOp.min`, `max`); `.relu.s32` then clamps a negative result to 0 (S:10074, S:10127, S:10166, S:10219). On a
+ floating-point type, with `.ftz` and `.NaN`, of two sources or, at `.f32`, three (`Float.Arith.pick`). `.xorsign.abs` of
 diff --git a/Lachesis/Front/Memory.lean b/Lachesis/Front/Memory.lean
 index 28ebd5e..0f35b95 100644
 --- a/Lachesis/Front/Memory.lean
@@ -114,6 +219,20 @@ index 28ebd5e..0f35b95 100644
    let wait ← need "sync or arrive" [("sync", true), ("arrive", false)]
    let b ← src (.u 32)
    let n ← if wait then (do match ← next? with | some o => srcOf (.u 32) o | none => pure (.imm 0)) else src (.u 32)
+diff --git a/Lachesis/Front/Table.lean b/Lachesis/Front/Table.lean
+index f42f96e..7466efc 100644
+--- a/Lachesis/Front/Table.lean
++++ b/Lachesis/Front/Table.lean
+@@ -138,7 +138,8 @@ def tc (f : Form) : Form := do
+ def table : List (String × Form) :=
+   -- register computations (`Compute.lean`)
+   [("add", addSub .add .add), ("sub", addSub .sub .sub), ("mul", mul), ("mad", mad), ("div", divRem false), ("rem", divRem true),
+-   ("neg", negAbs true), ("abs", negAbs false), ("min", minMax false), ("max", minMax true), ("fma", fma)] ++
++   ("neg", negAbs true), ("abs", negAbs false), ("min", minMax false), ("max", minMax true), ("fma", fma),
++   ("dp4a", dp4a)] ++
+   ([("rcp", Float.Fn.rcp), ("sqrt", .sqrt), ("rsqrt", .rsqrt), ("ex2", .ex2), ("lg2", .lg2), ("tanh", .tanh)].map
+     fun (name, g) => (name, approxUn name g)) ++
+   [("sin", havocUn), ("cos", havocUn), ("copysign", copysign),
 diff --git a/Lachesis/Tools/Main.lean b/Lachesis/Tools/Main.lean
 index 379e280..bc420d4 100644
 --- a/Lachesis/Tools/Main.lean

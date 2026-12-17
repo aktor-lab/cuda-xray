@@ -698,7 +698,11 @@ class TestLeanProofLiveCPU(unittest.TestCase):
         self.assertEqual(d_a["attempts_used"], 2)
 
         # Step 4: Replace `sorry` with real zero-sorry Lean 4 proof -> PROVED (exit 0)!
-        proof_file.write_text(original_text.replace("  sorry", "  rfl"), encoding="utf-8")
+        real_proof = (
+            "  calc errAcc + eps ≤ n * eps + eps := Nat.add_le_add_right h_step eps\n"
+            "    _ = (n + 1) * eps := by rw [Nat.add_mul, Nat.one_mul]"
+        )
+        proof_file.write_text(original_text.replace("  sorry", real_proof), encoding="utf-8")
         receipt_out = self.root / "proved_receipt.json"
         rc_ok, out_ok, _ = _run_cli([
             "lean-proof", "check",

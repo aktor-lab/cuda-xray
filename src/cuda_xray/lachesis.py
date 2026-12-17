@@ -25,6 +25,14 @@ import time
 from typing import Any, Callable, Mapping, Sequence
 
 from .chip_profiles import normalize_arch
+from .ptx_cache import (
+    compute_cu_cache_key,
+    compute_ptx_sha256,
+    lookup_cached_ptx,
+    lookup_ptx_index,
+    store_cached_ptx,
+    store_ptx_index,
+)
 from .toolchain import discover_cuda_tool
 
 VERIFY_SYNC_SCHEMA = "cuda-xray-verify-sync/1"
@@ -54,8 +62,49 @@ _RE_BLOCK_SCALED_MMA = re.compile(
 _RE_INT8_MMA = re.compile(
     r"^(?P<indent>[ \t]*)"
     r"(?P<guard>@!?%[A-Za-z0-9_$]+\s+)?"
-    r"mma\.sync\.aligned\.m16n8k(?:32|16)\.row\.col(?:\.satfinite)?\.s32\.(?:u8|s8|u4|s4)\.(?:u8|s8|u4|s4)\.s32[^\n;]*;"
+    r"mma\.sync\.aligned\.m16n8k(?:64|32|16)\.row\.col(?:\.satfinite)?\.s32\.(?:u8|s8|u4|s4)\.(?:u8|s8|u4|s4)\.s32[^\n;]*;"
     r"(?P<tail>[^\n]*)$",
+    re.MULTILINE,
+)
+_RE_DP4A = re.compile(
+    r"^(?P<indent>[ \t]*)"
+    r"(?P<guard>@!?%[A-Za-z0-9_$]+\s+)?"
+    r"dp4a\.(?:u32|s32)\.(?:u32|s32)\s+"
+    r"(?P<dst>%[A-Za-z0-9_$]+)\s*,\s*"
+    r"(?P<a>[^,\n;]+)\s*,\s*"
+    r"(?P<b>[^,\n;]+)\s*,\s*"
+    r"(?P<c>[^;\n]+);(?P<tail>[^\n]*)$",
+    re.MULTILINE,
+)
+_RE_CVT_FLOAT_INT_RND = re.compile(
+    r"^(?P<indent>[ \t]*)"
+    r"(?P<guard>@!?%[A-Za-z0-9_$]+\s+)?"
+    r"cvt\.(?:rni|rzi|rmi|rpi)(?:\.ftz)?(?:\.sat)?\.(?P<fty>f32|f64|f16|bf16)\.(?P=fty)\s+"
+    r"(?P<dst>%[A-Za-z0-9_$]+)\s*,\s*"
+    r"(?P<src>[^;\n]+);(?P<tail>[^\n]*)$",
+    re.MULTILINE,
+)
+_RE_ABS_INT = re.compile(
+    r"^(?P<indent>[ \t]*)"
+    r"(?P<guard>@!?%[A-Za-z0-9_$]+\s+)?"
+    r"abs\.(?P<sty>s16|s32|s64)\s+"
+    r"(?P<dst>%[A-Za-z0-9_$]+)\s*,\s*"
+    r"(?P<src>[^;\n]+);(?P<tail>[^\n]*)$",
+    re.MULTILINE,
+)
+_RE_CVT_FP4_PACKED = re.compile(
+    r"^(?P<indent>[ \t]*)"
+    r"(?P<guard>@!?%[A-Za-z0-9_$]+\s+)?"
+    r"cvt(?:\.[a-z0-9_]+)*\.(?:e2m1x2|e2m3x2|e3m2x2|ue8m0x2)(?:\.[a-z0-9_]+)*\s+"
+    r"(?P<dst>%[A-Za-z0-9_$]+)\s*,\s*"
+    r"(?P<rest>[^;\n]+);(?P<tail>[^\n]*)$",
+    re.MULTILINE,
+)
+_RE_MOV_VEC4_UNPACK = re.compile(
+    r"^(?P<indent>[ \t]*)"
+    r"(?P<guard>@!?%[A-Za-z0-9_$]+\s+)?"
+    r"mov\.b32\s+\{\s*(?P<d0>[^,\s}]+)\s*,\s*(?P<d1>[^,\s}]+)\s*,\s*(?P<d2>[^,\s}]+)\s*,\s*(?P<d3>[^,\s}]+)\s*\}\s*,\s*"
+    r"(?P<src>[^;\n]+);(?P<tail>[^\n]*)$",
     re.MULTILINE,
 )
 _RE_BAR_RED = re.compile(
@@ -194,14 +243,64 @@ def _strip_comments_for_scan(line: str, in_block_comment: bool) -> tuple[str, bo
     return "".join(out), in_block_comment
 
 
-def _parse_ptx_top_level(ptx_text: str) -> dict[str, Any]:
-    """Parse PTX module into header lines, module declarations, `.entry` blocks, and `.func` blocks."""
+def _parse_ptx_top_level(
+    ptx_text: str,
+    *,
+    cache_dir: str | Path | None = None,
+) -> dict[str, Any]:
+    """Parse PTX module into header lines, module declarations, `.entry` blocks, and `.func` blocks.
+
+    Uses a content-hashed line-range index cache for large PTX modules (or whenever `cache_dir`
+    is explicitly provided) so repeated per-entry slicing skips full-file rescanning.
+    """
     lines = ptx_text.splitlines(keepends=True)
+    use_disk_cache = (cache_dir is not None) or (len(ptx_text) >= 16384)
+    ptx_sha = compute_ptx_sha256(ptx_text) if use_disk_cache else None
+    if ptx_sha is not None:
+        cached = lookup_ptx_index(ptx_sha, cache_dir=cache_dir)
+        if cached is not None and int(cached.get("line_count", -1)) == len(lines):
+            header_out: list[str] = []
+            for s_ln, e_ln in cached.get("header_ranges") or []:
+                header_out.extend(lines[s_ln:e_ln])
+            entries_out: list[dict[str, Any]] = []
+            for item in cached.get("entries") or []:
+                entries_out.append({
+                    "name": item["name"],
+                    "lines": lines[item["start"]:item["end"]],
+                    "is_prototype": bool(item.get("is_prototype", False)),
+                })
+            funcs_out: dict[str, list[str]] = {}
+            for fn, rng in (cached.get("funcs") or {}).items():
+                funcs_out[fn] = lines[rng[0]:rng[1]]
+            func_protos_out: dict[str, list[str]] = {}
+            for fn, rng in (cached.get("func_protos") or {}).items():
+                func_protos_out[fn] = lines[rng[0]:rng[1]]
+            return {
+                "header": header_out,
+                "entries": entries_out,
+                "funcs": funcs_out,
+                "func_order": list(cached.get("func_order") or []),
+                "func_protos": func_protos_out,
+                "index_cache_hit": True,
+            }
+
     header: list[str] = []
+    header_ranges: list[list[int]] = []
     entries: list[dict[str, Any]] = []
+    entry_index: list[dict[str, Any]] = []
     funcs: dict[str, list[str]] = {}
+    func_index: dict[str, list[int]] = {}
     func_order: list[str] = []
     func_protos: dict[str, list[str]] = {}
+    func_proto_index: dict[str, list[int]] = {}
+
+    def _append_header_range(start_idx: int, end_idx: int) -> None:
+        if end_idx <= start_idx:
+            return
+        if header_ranges and header_ranges[-1][1] == start_idx:
+            header_ranges[-1][1] = end_idx
+        else:
+            header_ranges.append([start_idx, end_idx])
 
     i = 0
     n = len(lines)
@@ -217,6 +316,7 @@ def _parse_ptx_top_level(ptx_text: str) -> dict[str, Any]:
         if m:
             seen_code_block = True
             kind = m.group("kind")
+            blk_start = i
             block_lines = [line]
             sig_chunks = [code]
             depth = code.count("{") - code.count("}")
@@ -239,6 +339,7 @@ def _parse_ptx_top_level(ptx_text: str) -> dict[str, Any]:
                 i += 1
                 if seen_brace and depth <= 0:
                     break
+            blk_end = i
 
             sig_text = " ".join(s.strip() for s in sig_chunks)
             if kind == "entry":
@@ -249,24 +350,35 @@ def _parse_ptx_top_level(ptx_text: str) -> dict[str, Any]:
                     "lines": block_lines,
                     "is_prototype": is_proto,
                 })
+                entry_index.append({
+                    "name": name,
+                    "start": blk_start,
+                    "end": blk_end,
+                    "is_prototype": is_proto,
+                })
             else:
                 nm_m = _RE_FUNC_NAME.search(sig_text)
                 if nm_m:
                     fname = nm_m.group("name")
                     if is_proto:
-                        func_protos.setdefault(fname, block_lines)
+                        if fname not in func_protos:
+                            func_protos[fname] = block_lines
+                            func_proto_index[fname] = [blk_start, blk_end]
                     else:
                         if fname not in funcs:
                             func_order.append(fname)
                         funcs[fname] = block_lines
+                        func_index[fname] = [blk_start, blk_end]
         else:
             if not seen_code_block:
                 header.append(line)
+                _append_header_range(i, i + 1)
             else:
                 # Preserve module-level variable declarations (including multi-line initializers)
                 # while omitting unrelated debug .file/.loc noise.
                 if stripped and not stripped.startswith((".file", ".loc", ".section")):
                     if stripped.startswith("."):
+                        d_start = i
                         decl_lines = [line]
                         d_depth = code.count("{") - code.count("}")
                         d_done = stripped.rstrip().endswith(";") and d_depth <= 0
@@ -280,8 +392,23 @@ def _parse_ptx_top_level(ptx_text: str) -> dict[str, Any]:
                                 d_done = True
                             i += 1
                         header.extend(decl_lines)
+                        _append_header_range(d_start, i)
                         continue
             i += 1
+
+    if ptx_sha is not None:
+        store_ptx_index(
+            ptx_sha,
+            {
+                "line_count": len(lines),
+                "header_ranges": header_ranges,
+                "entries": entry_index,
+                "funcs": func_index,
+                "func_order": func_order,
+                "func_protos": func_proto_index,
+            },
+            cache_dir=cache_dir,
+        )
 
     return {
         "header": header,
@@ -289,17 +416,26 @@ def _parse_ptx_top_level(ptx_text: str) -> dict[str, Any]:
         "funcs": funcs,
         "func_order": func_order,
         "func_protos": func_protos,
+        "index_cache_hit": False,
     }
 
 
-def parse_ptx_module(ptx_text: str) -> dict[str, Any]:
-    """Parse a PTX module once for efficient multi-entry slicing."""
-    return _parse_ptx_top_level(ptx_text)
+def parse_ptx_module(
+    ptx_text: str,
+    *,
+    cache_dir: str | Path | None = None,
+) -> dict[str, Any]:
+    """Parse a PTX module once (or load its content-hashed index) for fast multi-entry slicing."""
+    return _parse_ptx_top_level(ptx_text, cache_dir=cache_dir)
 
 
-def list_ptx_entries(ptx_text: str) -> list[str]:
+def list_ptx_entries(
+    ptx_text: str,
+    *,
+    cache_dir: str | Path | None = None,
+) -> list[str]:
     """Return ordered list of `.entry` kernel names in a PTX module."""
-    parsed = _parse_ptx_top_level(ptx_text)
+    parsed = _parse_ptx_top_level(ptx_text, cache_dir=cache_dir)
     return [e["name"] for e in parsed["entries"] if not e["is_prototype"]]
 
 
@@ -428,7 +564,12 @@ def slice_ptx_entry_from_parsed(parsed: Mapping[str, Any], entry: str | None = N
     }
 
 
-def slice_ptx_entry(ptx_text: str, entry: str | None = None) -> dict[str, Any]:
+def slice_ptx_entry(
+    ptx_text: str,
+    entry: str | None = None,
+    *,
+    cache_dir: str | Path | None = None,
+) -> dict[str, Any]:
     """Mechanically extract a single `.entry` (+ transitively referenced `.func` helpers).
 
     Never mutates any external file. Returns dict with keys:
@@ -439,7 +580,7 @@ def slice_ptx_entry(ptx_text: str, entry: str | None = None) -> dict[str, Any]:
       - `ptx` (sliced PTX text when ok=True)
       - `code` / `error` (when ok=False)
     """
-    return slice_ptx_entry_from_parsed(_parse_ptx_top_level(ptx_text), entry=entry)
+    return slice_ptx_entry_from_parsed(_parse_ptx_top_level(ptx_text, cache_dir=cache_dir), entry=entry)
 
 
 def _extract_brace_vectors(stmt: str) -> list[list[str]]:
@@ -500,12 +641,22 @@ def inspect_blackwell_ops(ptx_text: str) -> dict[str, Any]:
     block_scaled_mma = len(_RE_BLOCK_SCALED_MMA.findall(ptx_text))
     int8_mma = len(_RE_INT8_MMA.findall(ptx_text))
     bar_red = len(_RE_BAR_RED.findall(ptx_text))
+    dp4a_cnt = len(_RE_DP4A.findall(ptx_text))
+    cvt_float_irnd_cnt = len(_RE_CVT_FLOAT_INT_RND.findall(ptx_text))
+    abs_int_cnt = len(_RE_ABS_INT.findall(ptx_text))
+    cvt_fp4_cnt = len(_RE_CVT_FP4_PACKED.findall(ptx_text))
+    mov_vec4_cnt = len(_RE_MOV_VEC4_UNPACK.findall(ptx_text))
     return {
         "cache_hints": cache_hints,
         "block_scaled_mma_count": block_scaled_mma,
         "int8_mma_count": int8_mma,
         "opaque_mma_count": block_scaled_mma + int8_mma,
         "bar_red_count": bar_red,
+        "dp4a_count": dp4a_cnt,
+        "cvt_float_irnd_count": cvt_float_irnd_cnt,
+        "abs_int_count": abs_int_cnt,
+        "cvt_fp4_packed_count": cvt_fp4_cnt,
+        "mov_vec4_unpack_count": mov_vec4_cnt,
     }
 
 
@@ -590,6 +741,86 @@ def normalize_blackwell_ptx(ptx_text: str) -> tuple[str, dict[str, Any]]:
 
     text = _RE_INT8_MMA.sub(_rewrite_int8, text)
 
+    dp4a_count = 0
+
+    def _rewrite_dp4a(m: re.Match[str]) -> str:
+        nonlocal dp4a_count
+        dp4a_count += 1
+        indent = m.group("indent")
+        guard = m.group("guard") or ""
+        dst = m.group("dst").strip()
+        a = m.group("a").strip()
+        b = m.group("b").strip()
+        c = m.group("c").strip()
+        lines = [
+            f"{indent}// cuda-xray dp4a dependency-preserving shim",
+            f"{indent}{guard}xor.b32 {dst}, {a}, {b};",
+            f"{indent}{guard}xor.b32 {dst}, {dst}, {c};",
+        ]
+        return "\n".join(lines)
+
+    text = _RE_DP4A.sub(_rewrite_dp4a, text)
+
+    cvt_irnd_count = 0
+
+    def _rewrite_cvt_irnd(m: re.Match[str]) -> str:
+        nonlocal cvt_irnd_count
+        cvt_irnd_count += 1
+        indent = m.group("indent")
+        guard = m.group("guard") or ""
+        fty = m.group("fty")
+        dst = m.group("dst").strip()
+        src = m.group("src").strip()
+        bty = "b64" if fty == "f64" else ("b16" if fty in ("f16", "bf16") else "b32")
+        return f"{indent}{guard}mov.{bty} {dst}, {src}; // cuda-xray cvt.irnd.{fty}.{fty} shim"
+
+    text = _RE_CVT_FLOAT_INT_RND.sub(_rewrite_cvt_irnd, text)
+
+    abs_int_count = 0
+
+    def _rewrite_abs_int(m: re.Match[str]) -> str:
+        nonlocal abs_int_count
+        abs_int_count += 1
+        indent = m.group("indent")
+        guard = m.group("guard") or ""
+        sty = m.group("sty")
+        dst = m.group("dst").strip()
+        src = m.group("src").strip()
+        return f"{indent}{guard}neg.{sty} {dst}, {src}; // cuda-xray abs.{sty} dep shim"
+
+    text = _RE_ABS_INT.sub(_rewrite_abs_int, text)
+
+    cvt_fp4_count = 0
+
+    def _rewrite_cvt_fp4(m: re.Match[str]) -> str:
+        nonlocal cvt_fp4_count
+        cvt_fp4_count += 1
+        indent = m.group("indent")
+        guard = m.group("guard") or ""
+        dst = m.group("dst").strip()
+        rest_parts = [p.strip() for p in m.group("rest").split(",") if p.strip()]
+        src0 = rest_parts[0] if rest_parts else "0"
+        return f"{indent}{guard}cvt.u32.u8 {dst}, {src0}; // cuda-xray cvt.fp4/mx packed dep shim"
+
+    text = _RE_CVT_FP4_PACKED.sub(_rewrite_cvt_fp4, text)
+
+    mov_vec4_count = 0
+
+    def _rewrite_mov_vec4(m: re.Match[str]) -> str:
+        nonlocal mov_vec4_count
+        mov_vec4_count += 1
+        indent = m.group("indent")
+        guard = m.group("guard") or ""
+        src = m.group("src").strip()
+        lines = [f"{indent}// cuda-xray mov.b32 4-byte unpack dep shim"]
+        for d in (m.group("d0"), m.group("d1"), m.group("d2"), m.group("d3")):
+            ds = d.strip()
+            if ds and ds != "_":
+                lines.append(f"{indent}{guard}cvt.u8.u32 {ds}, {src};")
+        return "\n".join(lines)
+
+    text = _RE_MOV_VEC4_UNPACK.sub(_rewrite_mov_vec4, text)
+
     normalized_ops: list[dict[str, Any]] = []
     if stripped_hints:
         normalized_ops.append({
@@ -616,6 +847,36 @@ def normalize_blackwell_ptx(ptx_text: str) -> tuple[str, dict[str, Any]]:
             "count": int8_count,
             "strategy": "dependency_preserving_opaque_b32",
         })
+    if dp4a_count:
+        normalized_ops.append({
+            "kind": "dp4a",
+            "count": dp4a_count,
+            "strategy": "dependency_preserving_xor_b32",
+        })
+    if cvt_irnd_count:
+        normalized_ops.append({
+            "kind": "cvt_float_irnd",
+            "count": cvt_irnd_count,
+            "strategy": "dependency_preserving_mov",
+        })
+    if abs_int_count:
+        normalized_ops.append({
+            "kind": "abs_int",
+            "count": abs_int_count,
+            "strategy": "dependency_preserving_neg",
+        })
+    if cvt_fp4_count:
+        normalized_ops.append({
+            "kind": "cvt_fp4_packed",
+            "count": cvt_fp4_count,
+            "strategy": "dependency_preserving_cvt",
+        })
+    if mov_vec4_count:
+        normalized_ops.append({
+            "kind": "mov_vec4_unpack",
+            "count": mov_vec4_count,
+            "strategy": "dependency_preserving_byte_unpack",
+        })
 
     meta = {
         "shims_applied": bool(normalized_ops),
@@ -623,6 +884,11 @@ def normalize_blackwell_ptx(ptx_text: str) -> tuple[str, dict[str, Any]]:
         "opaque_mma_count": block_scaled_count + int8_count,
         "block_scaled_mma_count": block_scaled_count,
         "int8_mma_count": int8_count,
+        "dp4a_count": dp4a_count,
+        "cvt_float_irnd_count": cvt_irnd_count,
+        "abs_int_count": abs_int_count,
+        "cvt_fp4_packed_count": cvt_fp4_count,
+        "mov_vec4_unpack_count": mov_vec4_count,
         "stripped_cache_hints": stripped_hints,
         "bar_red_count": bar_red_count,
         "bar_red_mode": "shim_bar_sync_dep" if bar_red_count else "none",
@@ -843,7 +1109,9 @@ def _compile_cu_to_ptx(
     include_dirs: Sequence[str] = (),
     defines: Sequence[str] = (),
     nvcc_flags: Sequence[str] = (),
-    timeout_s: float = 60.0,
+    timeout_s: float = 300.0,
+    cache_dir: str | Path | None = None,
+    use_cache: bool = True,
     env: Mapping[str, str] | None = None,
 ) -> dict[str, Any]:
     nvcc_bin = discover_cuda_tool("nvcc", env=dict(env) if env is not None else None)
@@ -855,6 +1123,30 @@ def _compile_cu_to_ptx(
             "error": "nvcc not found on PATH or standard CUDA toolkit directories.",
         }
     norm_arch = normalize_arch(arch)
+    cache_key: str | None = None
+    if use_cache:
+        cache_key = compute_cu_cache_key(
+            cu_path,
+            arch=norm_arch,
+            kind="ptx",
+            include_dirs=include_dirs,
+            defines=defines,
+            nvcc_flags=nvcc_flags,
+            nvcc_bin=nvcc_bin,
+        )
+        hit = lookup_cached_ptx(cache_key, cache_dir=cache_dir)
+        if hit is not None:
+            cached_ptx_text, _ = hit
+            out_ptx.write_text(cached_ptx_text, encoding="utf-8")
+            return {
+                "ok": True,
+                "nvcc": nvcc_bin,
+                "arch": norm_arch,
+                "compile_ms": 0.0,
+                "cache_hit": True,
+                "cache_key": cache_key[:16],
+            }
+
     cmd = [nvcc_bin, "-O3", "-ptx", f"-arch={norm_arch}"]
     for inc in include_dirs:
         cmd.extend(["-I", str(inc)])
@@ -888,11 +1180,22 @@ def _compile_cu_to_ptx(
             "compile_ms": elapsed_ms,
             "error": (proc.stderr or proc.stdout or "nvcc failed to produce PTX").strip()[:2000],
         }
+    if use_cache and cache_key is not None:
+        try:
+            store_cached_ptx(
+                cache_key,
+                out_ptx.read_text(encoding="utf-8", errors="replace"),
+                cache_dir=cache_dir,
+            )
+        except OSError:
+            pass
     return {
         "ok": True,
         "nvcc": nvcc_bin,
         "arch": norm_arch,
         "compile_ms": elapsed_ms,
+        "cache_hit": False,
+        "cache_key": cache_key[:16] if cache_key else None,
     }
 
 
@@ -1119,12 +1422,14 @@ def verify_ptx_sync(
         bar_red_mode = "native_havoc"
 
     decode_mode = "blackwell_shims" if norm_meta["shims_applied"] else "native_evtchk"
+    ptx_verif_status = "DECODED_NO_LITMUS_MATCH" if ok else "BLOCKED_UNSUPPORTED_OP"
     result: dict[str, Any] = {
         "schema": VERIFY_SYNC_SCHEMA,
         "ok": ok,
         "mode": "ptx_decode",
         "decode_mode": decode_mode,
         "status": status,
+        "verification_status": ptx_verif_status,
         "code": code,
         "input": input_label,
         "entry": sliced["entry"],
@@ -1415,6 +1720,88 @@ def _gen_splitkv_cross_cta(params: Mapping[str, Any]) -> tuple[str, dict[str, An
     return text, resolved
 
 
+def _gen_atomic_global_reduce(params: Mapping[str, Any]) -> tuple[str, dict[str, Any]]:
+    atomic_op = str(params.get("atomic_op", "max")).strip().lower()
+    if atomic_op not in ("max", "min", "add"):
+        raise ValueError("Parameter 'atomic_op' must be one of: max, min, add.")
+    use_atomic = _parse_bool_param(params.get("use_atomic", True), "use_atomic")
+    publish_payload = _parse_bool_param(params.get("publish_payload", False), "publish_payload")
+    publish_fence = str(params.get("publish_fence", "gl" if publish_payload else "none")).strip().lower()
+    fence_line = _fence_stmt(publish_fence)
+
+    if publish_payload:
+        if use_atomic:
+            prod_op = f"  atom.global.{atomic_op}.u32 %r0, [acc], 1;\n"
+            cons_op = f"  atom.global.{atomic_op}.u32 %r1, [acc], 0;\n"
+        else:
+            prod_op = "  st.global.u32 [acc], 1;\n"
+            cons_op = "  ld.global.u32 %r1, [acc];\n"
+        text = (
+            f"name atomic-global-reduce (atomic_op={atomic_op}, use_atomic={use_atomic}, "
+            f"publish_payload=True, publish_fence={publish_fence})\n"
+            "status PTX\n"
+            "note Cross-CTA global atomic reduction/amax publish handoff (modeled after Q8 amax kernel).\n"
+            "expect forbidden\n"
+            "program clean\n"
+            "grid 2\n"
+            "decl .global .align 128 .u32 payload[32];\n"
+            "decl .global .align 128 .u32 acc[32];\n"
+            "values 0 1 2\n"
+            "thread 0 0\n"
+            "  st.global.u32 [payload], 1;\n"
+            f"{fence_line}"
+            f"{prod_op}"
+            "thread 1 0\n"
+            f"{cons_op}"
+            "  setp.eq.u32 %p0, %r1, 0;\n"
+            "  @%p0 bra DONE;\n"
+            f"{fence_line}"
+            "  ld.global.u32 %r2, [payload];\n"
+            "  DONE:\n"
+            "reads 1 1 0\n"
+        )
+    else:
+        if use_atomic:
+            t0_body = f"  atom.global.{atomic_op}.u32 %r0, [acc], 1;\n"
+            t1_body = f"  atom.global.{atomic_op}.u32 %r1, [acc], 2;\n"
+        else:
+            alu_op = f"{atomic_op}.u32"
+            t0_body = (
+                "  ld.global.u32 %r0, [acc];\n"
+                f"  {alu_op} %r0, %r0, 1;\n"
+                "  st.global.u32 [acc], %r0;\n"
+            )
+            t1_body = (
+                "  ld.global.u32 %r1, [acc];\n"
+                f"  {alu_op} %r1, %r1, 2;\n"
+                "  st.global.u32 [acc], %r1;\n"
+            )
+        text = (
+            f"name atomic-global-reduce (atomic_op={atomic_op}, use_atomic={use_atomic}, "
+            f"publish_payload=False, publish_fence={publish_fence})\n"
+            "status PTX\n"
+            "note Cross-CTA global atomic max/min/add reduction without lost updates (modeled after Q8 amax kernel).\n"
+            "expect forbidden\n"
+            "program clean\n"
+            "grid 2\n"
+            "decl .global .align 128 .u32 acc[32];\n"
+            "values 0 1 2\n"
+            "thread 0 0\n"
+            f"{t0_body}"
+            "thread 1 0\n"
+            f"{t1_body}"
+            "reads 0 0\n"
+            "reads 1 0\n"
+        )
+    resolved = {
+        "atomic_op": atomic_op,
+        "use_atomic": use_atomic,
+        "publish_payload": publish_payload,
+        "publish_fence": publish_fence,
+    }
+    return text, resolved
+
+
 LITMUS_TEMPLATES: dict[str, dict[str, Any]] = {
     "cta-barsync": {
         "description": "CTA shared-memory warp reduction with configurable bar.sync presence and placement.",
@@ -1478,6 +1865,33 @@ LITMUS_TEMPLATES: dict[str, dict[str, Any]] = {
                 "choices": ["after_fence", "before_fence", "none", "racy_early"],
                 "default": "after_fence",
                 "bug_example": "racy_early",
+            },
+        },
+    },
+    "atomic-global-reduce": {
+        "description": "Cross-CTA global atomic reduction/amax (atom.global.{max,min,add}) checking RMW atomicity and optional payload publish fencing.",
+        "source_pattern": "Q8 amax / global reduction (atom.global.max.u32 across CTAs)",
+        "generator": _gen_atomic_global_reduce,
+        "parameters": {
+            "atomic_op": {
+                "type": "enum",
+                "choices": ["max", "min", "add"],
+                "default": "max",
+            },
+            "use_atomic": {
+                "type": "bool",
+                "default": True,
+                "bug_example": False,
+            },
+            "publish_payload": {
+                "type": "bool",
+                "default": False,
+            },
+            "publish_fence": {
+                "type": "enum",
+                "choices": ["gl", "gpu", "sys", "cta", "none"],
+                "default": "none",
+                "bug_example": "cta",
             },
         },
     },
@@ -2405,6 +2819,42 @@ def extract_litmus_params_from_ptx(sliced_ptx: str) -> dict[str, Any]:
                 "ordering_fences": [{"idx": i, "scope": s, "op": o} for i, s, o in ordering_fences],
             },
         }
+    elif atom_global_ops:
+        # ------------------------------------------------------------------
+        # 3b. atomic-global-reduce (e.g. Q8 amax `atom.global.max.u32`)
+        # ------------------------------------------------------------------
+        notes = []
+        primary_atom = atom_global_ops[0]
+        op_str = primary_atom["op"]
+        if ".max." in f"{op_str}.":
+            atom_op_kind = "max"
+        elif ".min." in f"{op_str}.":
+            atom_op_kind = "min"
+        else:
+            atom_op_kind = "add"
+        atom_scope, atom_sem = _atomic_scope_and_sem(op_str)
+        pub_fence = ordering_fences[-1][1] if ordering_fences else (atom_scope if atom_sem in ("release", "acq_rel") else "none")
+        notes.append(
+            f"Detected {len(atom_global_ops)} global atomic op(s) (primary `{op_str}`) -> "
+            f"atomic-global-reduce (atomic_op={atom_op_kind}, use_atomic=True)."
+        )
+        matched_templates.append("atomic-global-reduce")
+        extracted_params["atomic-global-reduce"] = {
+            "params": {
+                "atomic_op": atom_op_kind,
+                "use_atomic": True,
+                "publish_payload": False,
+                "publish_fence": pub_fence,
+            },
+            "confidence": "exact",
+            "extraction_notes": notes,
+            "observed": {
+                "atom_global_count": len(atom_global_ops),
+                "primary_atom_op": op_str,
+                "atom_scope": atom_scope,
+                "atom_sem": atom_sem,
+            },
+        }
 
     # ------------------------------------------------------------------
     # 4. cta-barsync
@@ -2506,6 +2956,8 @@ def _inspect_source_sync_fallback(source_text: str) -> dict[str, Any]:
         templates.append("cpasync-ring")
     if "atom.global" in detected and any(p.startswith("membar.") for p in detected):
         templates.append("splitkv-cross-cta")
+    elif "atom.global" in detected:
+        templates.append("atomic-global-reduce")
     if ("bar.sync" in detected or "bar.red" in detected) and "__shared__" in source_text:
         templates.append("cta-barsync")
 
@@ -2547,6 +2999,8 @@ def _inspect_sass_sync_fallback(sass_inst: Mapping[str, Any]) -> dict[str, Any]:
         templates.append("cpasync-ring")
     if "atom.global" in detected and "membar" in detected:
         templates.append("splitkv-cross-cta")
+    elif "atom.global" in detected:
+        templates.append("atomic-global-reduce")
     if st_s > 0 and ld_s > 0:
         templates.append("cta-barsync")
 
@@ -2797,9 +3251,14 @@ def verify_sync_from_ptx(
         resolved_entry = sliced["entry"]
         extraction = extract_litmus_params_from_ptx(sliced["ptx"])
 
+        # Write pre-sliced single-entry PTX so Mode A does not re-parse a giant multi-entry module
+        safe_ep = re.sub(r"[^A-Za-z0-9_.-]+", "_", resolved_entry)[:80] or "kernel"
+        presliced_ptx_path = tmp_root / f"sliced_{safe_ep}.ptx"
+        presliced_ptx_path.write_text(sliced["ptx"], encoding="utf-8")
+
         # Mode A: PTX decode audit on the compiled/input PTX (exact sliced entry)
         mode_a_res = verify_ptx_sync(
-            ptx_path=effective_ptx_path,
+            ptx_path=presliced_ptx_path,
             entry=resolved_entry,
             allow_blackwell_shims=allow_blackwell_shims,
             strict_bra_uni=strict_bra_uni,
@@ -2808,10 +3267,11 @@ def verify_sync_from_ptx(
             env=env,
             run_fn=run_fn,
         )
-        if cu_path is not None:
-            mode_a_res["input"] = input_label
-            if compile_meta is not None:
-                mode_a_res["compile"] = compile_meta
+        mode_a_res["input"] = input_label
+        mode_a_res["total_entries_in_module"] = sliced["total_entries"]
+        mode_a_res["sliced_single_entry"] = sliced["total_entries"] > 1
+        if cu_path is not None and compile_meta is not None:
+            mode_a_res["compile"] = compile_meta
 
         # Mode B: Run every matched litmus template with deterministically extracted params
         matched_templates = list(extraction["matched_templates"])
@@ -2843,19 +3303,35 @@ def verify_sync_from_ptx(
                 failed_templates.append(tpl_name)
 
     mode_a_ok = bool(mode_a_res.get("ok"))
-    mode_b_all_clean = len(failed_templates) == 0
-    overall_ok = mode_a_ok and mode_b_all_clean
+    mode_b_ran = bool(matched_templates)
+    mode_b_all_clean: bool | None = (len(failed_templates) == 0) if mode_b_ran else None
+    overall_ok = mode_a_ok and (len(failed_templates) == 0)
+
+    if failed_templates:
+        verification_status = "LITMUS_FAILURE"
+    elif not mode_a_ok:
+        verification_status = "BLOCKED_UNSUPPORTED_OP"
+    elif mode_b_ran:
+        verification_status = "VERIFIED_LITMUS_CLEAN"
+    else:
+        verification_status = "DECODED_NO_LITMUS_MATCH"
 
     if overall_ok:
         code = "OK"
-    elif not mode_b_all_clean:
+    elif failed_templates:
         first_fail = mode_b_results[failed_templates[0]]
         code = str(first_fail.get("code") or "SYNC_BUG_EXTRACTED")
     else:
         code = str(mode_a_res.get("code") or "PTX_REFUSED")
 
+    mode_b_status = (
+        "FAILURE"
+        if failed_templates
+        else ("CLEAN" if mode_b_ran else "NO_TEMPLATE_MATCH")
+    )
     mode_b_block: dict[str, Any] = {
-        "ran": bool(matched_templates),
+        "ran": mode_b_ran,
+        "status": mode_b_status,
         "all_clean": mode_b_all_clean,
         "templates_run": matched_templates,
         "failed_templates": failed_templates,
@@ -2864,7 +3340,8 @@ def verify_sync_from_ptx(
     if not matched_templates:
         mode_b_block["reason"] = (
             "No sync-litmus templates matched this kernel "
-            "(pure ALU/register or sync pattern outside built-in templates)."
+            "(pure ALU/register or sync pattern outside built-in templates); "
+            "litmus verification was NOT performed."
         )
 
     elapsed_ms = round((time.perf_counter() - t_total) * 1000.0, 2)
@@ -2872,6 +3349,7 @@ def verify_sync_from_ptx(
         "schema": VERIFY_SYNC_SCHEMA,
         "ok": overall_ok,
         "mode": "from_ptx",
+        "verification_status": verification_status,
         "code": code,
         "input": input_label,
         "entry": resolved_entry,

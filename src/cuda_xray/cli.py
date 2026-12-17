@@ -9,6 +9,11 @@ import sys
 from typing import Any, Sequence
 
 from . import __version__
+from .agent_workflow import (
+    run_dev_check,
+    run_graduate,
+    run_next,
+)
 from .analyzer import analyze_file
 from .arch_check import check_arch_portability
 from .capture import (
@@ -449,6 +454,7 @@ def _summarize_for_out(kind: str, res: dict[str, Any], out_path: str) -> dict[st
         if res.get("mode") == "ptx_decode":
             summ_vs.update({
                 "status": res.get("status"),
+                "verification_status": res.get("verification_status"),
                 "decode_mode": res.get("decode_mode"),
                 "entry": res.get("entry"),
                 "shims_applied": bool(res.get("shims_applied", False)),
@@ -463,6 +469,7 @@ def _summarize_for_out(kind: str, res: dict[str, Any], out_path: str) -> dict[st
             ep = res.get("extracted_params") if isinstance(res.get("extracted_params"), dict) else {}
             summ_vs.update({
                 "entry": res.get("entry"),
+                "verification_status": res.get("verification_status"),
                 "applicable": bool(res.get("applicable", False)),
                 "detected_primitives": res.get("detected_primitives") or [],
                 "matched_templates": res.get("matched_templates") or [],
@@ -472,6 +479,7 @@ def _summarize_for_out(kind: str, res: dict[str, Any], out_path: str) -> dict[st
                 "extraction_scope": res.get("extraction_scope"),
                 "mode_a_ok": ma.get("ok"),
                 "mode_a_status": ma.get("status"),
+                "mode_b_status": mb.get("status"),
                 "mode_b_all_clean": mb.get("all_clean"),
                 "failed_templates": mb.get("failed_templates") or [],
             })
@@ -494,6 +502,7 @@ def _summarize_for_out(kind: str, res: dict[str, Any], out_path: str) -> dict[st
             "reason_code": res.get("reason_code"),
             "failed_checks": res.get("failed_checks") or [],
             "entry": res.get("entry"),
+            "proof_linkage": res.get("proof_linkage"),
             "stage_ok": res.get("stage_ok"),
             "kernel_class_ok": res.get("kernel_class_ok"),
             "agent_tier_ok": res.get("agent_tier_ok"),
@@ -506,6 +515,7 @@ def _summarize_for_out(kind: str, res: dict[str, Any], out_path: str) -> dict[st
             "schema": res.get("schema"),
             "ok": bool(res.get("ok")),
             "verdict": res.get("verdict"),
+            "proof_linkage": res.get("proof_linkage"),
             "lean_file": res.get("lean_file"),
             "sorry_count": res.get("sorry_count", 0),
             "attempts_used": res.get("attempts_used"),
@@ -516,6 +526,94 @@ def _summarize_for_out(kind: str, res: dict[str, Any], out_path: str) -> dict[st
             "out": str(out_path),
         }
     return {"schema": res.get("schema"), "ok": bool(res.get("ok")), "out": str(out_path)}
+
+
+def _cmd_next(args: argparse.Namespace) -> int:
+    try:
+        res = run_next(
+            args.target,
+            compare_path=args.compare,
+            chip=args.chip,
+            src_dir=args.src_dir,
+            top_n=args.top_n,
+            out_path=args.out,
+        )
+    except (FileNotFoundError, ValueError) as exc:
+        _emit_error(str(exc))
+        return 1
+    if args.as_json:
+        _emit_json(res)
+    else:
+        print(res.get("action_card") or json.dumps(res, indent=2))
+    return int(res.get("exit_code", 0 if res.get("ok") else 1))
+
+
+def _cmd_dev_check(args: argparse.Namespace) -> int:
+    try:
+        res = run_dev_check(
+            args.target,
+            arch=args.arch,
+            chip=args.chip,
+            entry=args.entry,
+            baseline_path=args.baseline,
+            block_threads=args.block_threads,
+            dynamic_smem_bytes=args.dynamic_smem_bytes,
+            include_dirs=args.include_dir or [],
+            defines=args.define or [],
+            nvcc_flags=args.nvcc_flag or [],
+            allow_blackwell_shims=args.allow_blackwell_shims,
+            strict_bra_uni=args.strict_bra_uni,
+            allow_spills=args.allow_spills,
+            evtchk_bin=args.evtchk_bin,
+            cache_dir=args.cache_dir,
+            use_cache=not args.no_cache,
+            timeout_s=args.timeout,
+            check_s=args.check_s,
+            out_path=args.out,
+        )
+    except (FileNotFoundError, ValueError) as exc:
+        _emit_error(str(exc))
+        return 1
+    if args.as_json:
+        _emit_json(res)
+    else:
+        print(res.get("summary_text") or json.dumps(res, indent=2))
+    return int(res.get("exit_code", 0 if res.get("ok") else 2))
+
+
+def _cmd_graduate(args: argparse.Namespace) -> int:
+    try:
+        res = run_graduate(
+            ptx_path=args.ptx,
+            cu_path=args.cu,
+            arch=args.arch,
+            entry=args.entry,
+            pick_json=args.pick_json,
+            diff_receipt=args.diff_receipt,
+            binary_path=args.binary,
+            lean_receipt=args.lean_receipt,
+            min_gain_pct=args.min_gain_pct,
+            max_kl=args.max_kl,
+            require_clean_git=args.require_clean_git,
+            agent_tier=args.agent_tier,
+            lachesis_root=args.lachesis_root,
+            evtchk_bin=args.evtchk_bin,
+            allow_blackwell_shims=args.allow_blackwell_shims,
+            strict_bra_uni=args.strict_bra_uni,
+            include_dirs=args.include_dir or [],
+            defines=args.define or [],
+            nvcc_flags=args.nvcc_flag or [],
+            cache_dir=args.cache_dir,
+            out_path=args.out,
+        )
+    except (FileNotFoundError, ValueError) as exc:
+        _emit_error(str(exc))
+        return 1
+    if args.as_json:
+        _emit_json(res)
+    else:
+        print(res.get("summary_text") or json.dumps(res, indent=2))
+    return int(res.get("exit_code", 0 if res.get("ok") else 2))
 
 
 def _cmd_chip_info(args: argparse.Namespace) -> int:
@@ -2277,7 +2375,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_vs.add_argument("-D", "--define", action="append", default=[], help="Preprocessor macro for --cu compilation")
     p_vs.add_argument("--nvcc-flag", action="append", default=[], help="Extra nvcc flag for --cu compilation")
     p_vs.add_argument("--list-entries", action="store_true", help="List .entry kernel symbols in --ptx as JSON and exit")
-    p_vs.add_argument("--template", default=None, help="Mode B: Parameterized sync-litmus template (cta-barsync, cpasync-ring, tma-mbarrier-ring, splitkv-cross-cta)")
+    p_vs.add_argument("--template", default=None, help="Mode B: Parameterized sync-litmus template (cta-barsync, cpasync-ring, tma-mbarrier-ring, splitkv-cross-cta, atomic-global-reduce)")
     p_vs.add_argument("--param", action="append", default=[], help="Repeatable template parameter override: key=value")
     p_vs.add_argument("--params-json", default=None, help="JSON object string or file path of template parameters")
     p_vs.add_argument("--emit-litmus", default=None, help="Optional path to write generated .litmus text for inspection")
@@ -2353,6 +2451,76 @@ def build_parser() -> argparse.ArgumentParser:
     p_lp_chk.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON output (default)")
 
     p_lp.set_defaults(func=_cmd_lean_proof)
+
+    # Flagship Native Agent Workflow: next, dev-check, graduate
+    p_nxt = sub.add_parser(
+        "next",
+        help="Hierarchical Amdahl priority engine: rank #1 bottleneck, classify 4-tier ladder, emit STOP_SWEEPING_KNOBS & Agent Action Card",
+    )
+    p_nxt.add_argument("target", help="Path to nsys .sqlite, NCU/nsys .csv[.gz], or cuda-xray profile .json")
+    p_nxt.add_argument("--compare", default=None, help="Optional baseline trace/profile to diff against (e.g. DFlash2 vs DFly2)")
+    p_nxt.add_argument("--chip", default=None, help="Optional GPU SKU for L2/SM sizing (e.g. rtx_pro_6000_blackwell, rtx_5090, gb10)")
+    p_nxt.add_argument("--src-dir", default=None, help="Optional source root to map #1 hotspot directly to a .cu/.ptx file")
+    p_nxt.add_argument("--top-n", type=int, default=5, help="Number of top kernels to include in report (default: 5)")
+    p_nxt.add_argument("--out", default=None, help="Write full JSON report to file")
+    p_nxt.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON to stdout instead of the plain-text Agent Action Card")
+    p_nxt.set_defaults(func=_cmd_next)
+
+    p_dc = sub.add_parser(
+        "dev-check",
+        help="Fast (<5s warm) zero-ceremony CPU inner-loop check: PTX cache, spills/baseline diff, Blackwell linter, gated verify-sync -> GO_TO_GPU or FIX_BEFORE_GPU",
+    )
+    p_dc.add_argument("target", help="Path to edited .cu or .ptx file")
+    p_dc.add_argument("--mode", default="dev", choices=("dev",), help="Execution mode (default: dev)")
+    p_dc.add_argument("--arch", default=None, choices=TARGET_ARCHS, help="Target SM architecture (default: sm_120a or derived from --chip)")
+    p_dc.add_argument("--chip", default=None, help="Optional curated GPU SKU")
+    p_dc.add_argument("--entry", "--kernel", dest="entry", default=None, help="Kernel entry symbol or filter")
+    p_dc.add_argument("--baseline", default=None, help="Optional previous .ptx/.cu/analyze.json to flag spill or register regressions")
+    p_dc.add_argument("--block-threads", type=int, default=256, help="Block size for occupancy model (default: 256)")
+    p_dc.add_argument("--dynamic-smem-bytes", type=int, default=0, help="Dynamic shared memory bytes per block (default: 0)")
+    p_dc.add_argument("-I", "--include-dir", action="append", default=[], help="Include directory for .cu compilation")
+    p_dc.add_argument("-D", "--define", action="append", default=[], help="Preprocessor macro for .cu compilation")
+    p_dc.add_argument("--nvcc-flag", action="append", default=[], help="Extra nvcc flag for .cu compilation")
+    p_dc.add_argument("--allow-blackwell-shims", action="store_true", help="Allow dependency-preserving Blackwell shims for unpatched evtchk")
+    p_dc.add_argument("--strict-bra-uni", action="store_true", help="Fail closed on guarded bra.uni warnings")
+    p_dc.add_argument("--allow-spills", action="store_true", help="Downgrade non-zero spills to warning (baseline spill regression still blocks)")
+    p_dc.add_argument("--evtchk-bin", default=None, help="Explicit path to Lachesis evtchk binary")
+    p_dc.add_argument("--cache-dir", default=None, help="Override PTX cache directory (default: ~/.cache/cuda-xray/ptx-cache)")
+    p_dc.add_argument("--no-cache", action="store_true", help="Bypass PTX/cubin cache for this run")
+    p_dc.add_argument("--timeout", type=float, default=DEFAULT_TIMEOUT_S, help="Timeout in seconds for evtchk (default: 30)")
+    p_dc.add_argument("--check-s", type=int, default=DEFAULT_CHECK_S, help="Per-run witness limit for evtchk (default: 5)")
+    p_dc.add_argument("--out", default=None, help="Write full JSON report to file")
+    p_dc.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON to stdout instead of compact summary")
+    p_dc.set_defaults(func=_cmd_dev_check)
+
+    p_gr = sub.add_parser(
+        "graduate",
+        help="Strict ship gate ONLY for winning candidates (>= +3%%): pins commit/PTX/binary SHA, strict verify-sync, ABBA timing, KL=0.0 parity, and auto-gated lean-proof",
+    )
+    p_gr.add_argument("--mode", default="graduate", choices=("graduate",), help="Execution mode (default: graduate)")
+    p_gr.add_argument("--ptx", default=None, help="Path to winning .ptx file")
+    p_gr.add_argument("--cu", default=None, help="Path to winning .cu file")
+    p_gr.add_argument("--arch", default=None, choices=TARGET_ARCHS, help="Target SM architecture (default: sm_120a)")
+    p_gr.add_argument("--entry", default=None, help="Kernel .entry symbol")
+    p_gr.add_argument("--pick-json", default=None, help="Verified ABBA timing receipt JSON (required for GRADUATED)")
+    p_gr.add_argument("--diff-receipt", default=None, help="Verified parity/KL=0.0 receipt JSON (required for GRADUATED)")
+    p_gr.add_argument("--binary", default=None, help="Optional compiled binary path to pin SHA-256")
+    p_gr.add_argument("--lean-receipt", default=None, help="Optional PROVED lean-proof check receipt JSON")
+    p_gr.add_argument("--min-gain-pct", type=float, default=3.0, help="Minimum measured speedup percentage to graduate (default: 3.0)")
+    p_gr.add_argument("--max-kl", type=float, default=0.0, help="Maximum allowed KL divergence (default: 0.0)")
+    p_gr.add_argument("--require-clean-git", action="store_true", help="Fail graduation if git working tree has uncommitted changes")
+    p_gr.add_argument("--agent-tier", default="auto", choices=ALLOWED_AGENT_TIERS, help="Agent capability tier for lean-proof gate (default: auto)")
+    p_gr.add_argument("--lachesis-root", default=None, help="Read-only path to pre-built Lachesis Lean 4 project root")
+    p_gr.add_argument("--evtchk-bin", default=None, help="Explicit path to Lachesis evtchk binary")
+    p_gr.add_argument("--allow-blackwell-shims", action="store_true", help="Allow Blackwell shims for unpatched evtchk")
+    p_gr.add_argument("--strict-bra-uni", action="store_true", help="Fail closed on guarded bra.uni warnings")
+    p_gr.add_argument("-I", "--include-dir", action="append", default=[], help="Include directory for --cu compilation")
+    p_gr.add_argument("-D", "--define", action="append", default=[], help="Preprocessor macro for --cu compilation")
+    p_gr.add_argument("--nvcc-flag", action="append", default=[], help="Extra nvcc flag for --cu compilation")
+    p_gr.add_argument("--cache-dir", default=None, help="Override PTX cache directory")
+    p_gr.add_argument("--out", default=None, help="Write full JSON graduation receipt to file")
+    p_gr.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON to stdout instead of compact summary")
+    p_gr.set_defaults(func=_cmd_graduate)
 
     return ap
 

@@ -1,0 +1,1752 @@
+"""Flagship Native Agent Optimization Workflow: `next`, `dev-check`, and `graduate`.
+
+Designed so both frontier reasoning models and smaller local models can execute
+an expert-level GPU kernel optimization loop with zero wasted flag-sweeps and
+zero inner-loop paperwork:
+
+  1. `cuda-xray next <trace>`        -> Hierarchical Amdahl priority engine + 4-tier ladder
+  2. `cuda-xray dev-check <cu|ptx>`  -> <5s CPU-only inner-loop check (`GO_TO_GPU` / `FIX_BEFORE_GPU`)
+  3. `cuda-xray graduate ...`        -> Strict ship gate ONLY for winning candidates (>= +3% gain)
+
+100% CPU-only (`CUDA_VISIBLE_DEVICES=""`). Pure Python stdlib.
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import sqlite3
+import subprocess
+import time
+from typing import Any, Callable, Mapping, Sequence
+
+from .analyzer import analyze_file, demangle_short_name
+from .chip_profiles import ChipProfile, normalize_arch, resolve_chip_profile
+from .dossier import extract_unqualified_kernel_base
+from .lachesis import (
+    DEFAULT_CHECK_S,
+    DEFAULT_TIMEOUT_S,
+    discover_evtchk,
+    extract_litmus_params_from_ptx,
+    slice_ptx_entry,
+    verify_sync_from_ptx,
+)
+from .lean_proof import (
+    DEFAULT_MAX_ATTEMPTS,
+    DEFAULT_MAX_WALL_SECONDS,
+    check_lean_proof,
+    evaluate_lean_proof_gate,
+)
+from .profiler import (
+    parse_ncu_csv,
+    parse_nsys_sqlite,
+    parse_nsys_timeline,
+    read_text_maybe_gz,
+)
+from .trace_analyzer import _find_source_matches, _index_source_root
+
+NEXT_SCHEMA = "cuda-xray-next/1"
+DEV_CHECK_SCHEMA = "cuda-xray-dev-check/1"
+GRADUATE_SCHEMA = "cuda-xray-graduate/1"
+
+TIER_0 = "TIER 0 (LAUNCH / SYNC / BATCHING)"
+TIER_1 = "TIER 1 (MEMORY / L2 ROOFLINE)"
+TIER_2 = "TIER 2 (COMPUTE / SPILLS / OCCUPANCY)"
+TIER_3 = "TIER 3 (KNOBS / FLAGS)"
+
+_RE_SYNC_API = re.compile(
+    r"(?:cudaStreamSynchronize|cudaDeviceSynchronize|cudaEventSynchronize|cuCtxSynchronize|cuStreamSynchronize)",
+    re.IGNORECASE,
+)
+_RE_LAUNCH_API = re.compile(
+    r"(?:cudaLaunchKernel|cuLaunchKernel|cudaGraphLaunch|cuGraphLaunch)",
+    re.IGNORECASE,
+)
+_RE_MEM_KERNEL_NAME = re.compile(
+    r"(?:gemv|gemm|wgemm|screen|lm_head|vocab|embed|q4|q8|q80|fp4|nvfp4|fitq|dequant|quant|"
+    r"attn|gqa|mla|flash|splitk|norm|rmsnorm|layernorm|softmax|rope|kv|cache|copy|gather|scatter)",
+    re.IGNORECASE,
+)
+_RE_FULL_VOCAB_NAME = re.compile(r"(?:lm_head|vocab|logits|screen)", re.IGNORECASE)
+_RE_SW_F16_SOURCE = re.compile(
+    r"(?:0x7fff|0x7c00|0x03ff|0x3c00).*(?:>>|<<)|(?:>>\s*10\s*&\s*0x1f)|(?:f16_to_f32_sw|bf16_to_f32_sw)",
+    re.IGNORECASE,
+)
+_RE_PTX_FP16_BITLOOP = re.compile(r"\band\.b32\s+%r\d+\s*,\s*%r\d+\s*,\s*(?:31744|1023|32767|0x7c00|0x3ff|0x7fff)\b")
+_RE_PTX_CVT_F16 = re.compile(r"\bcvt(?:\.[a-z0-9_]+)*\.(?:f16|bf16|f16x2|bf16x2)\b")
+_RE_PTX_LD_GLOBAL = re.compile(r"\bld(?:\.[a-z0-9_:]+)*\.global\b")
+_RE_PTX_EVICT_FIRST = re.compile(r"\b(?:L2::evict_first|evict_first)\b")
+_RE_PTX_COMPUTE_HEAVY = re.compile(r"\b(?:mma\.sync|wgmma|tcgen05\.mma|dp4a\.|fma\.rn\.)\b")
+
+
+def _sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(65536), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _git_provenance(start_dir: Path) -> dict[str, Any]:
+    """Capture git commit SHA and working-tree cleanliness best-effort (CPU-only)."""
+    env = dict(os.environ)
+    env["CUDA_VISIBLE_DEVICES"] = ""
+    cwd = str(start_dir if start_dir.is_dir() else start_dir.parent)
+    try:
+        sha_p = subprocess.run(
+            ["git", "rev-parse", "HEAD"],
+            cwd=cwd,
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+            env=env,
+        )
+        if sha_p.returncode != 0:
+            return {"in_git_repo": False, "commit_sha": None, "dirty": None}
+        commit_sha = sha_p.stdout.strip()
+        st_p = subprocess.run(
+            ["git", "status", "--porcelain"],
+            cwd=cwd,
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+            env=env,
+        )
+        dirty = bool(st_p.stdout.strip()) if st_p.returncode == 0 else None
+        return {"in_git_repo": True, "commit_sha": commit_sha, "dirty": dirty}
+    except (OSError, subprocess.TimeoutExpired):
+        return {"in_git_repo": False, "commit_sha": None, "dirty": None}
+
+
+# ---------------------------------------------------------------------------
+# 1. `cuda-xray next`: Hierarchical Amdahl Priority Engine
+# ---------------------------------------------------------------------------
+
+def _inspect_nsys_sqlite_extras(sqlite_path: Path) -> dict[str, Any]:
+    """Read-only SQLite side-queries for spills, host syncs, stream counts, and runtime APIs."""
+    out: dict[str, Any] = {
+        "lmem_by_short_name": {},
+        "sync_events_count": 0,
+        "sync_events_us": 0.0,
+        "host_sync_calls": 0,
+        "host_sync_us": 0.0,
+        "eager_launch_api_calls": 0,
+        "graph_launch_api_calls": 0,
+        "distinct_streams": 0,
+        "top_runtime_apis": [],
+    }
+    con: sqlite3.Connection | None = None
+    try:
+        con = sqlite3.connect(f"file:{sqlite_path}?mode=ro", uri=True)
+        tables = {
+            r[0]
+            for r in con.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
+        }
+        if "CUPTI_ACTIVITY_KIND_KERNEL" in tables:
+            cols = {
+                r[1]
+                for r in con.execute("PRAGMA table_info(CUPTI_ACTIVITY_KIND_KERNEL)").fetchall()
+            }
+            if "streamId" in cols:
+                row = con.execute("SELECT COUNT(DISTINCT streamId) FROM CUPTI_ACTIVITY_KIND_KERNEL").fetchone()
+                if row and row[0] is not None:
+                    out["distinct_streams"] = int(row[0])
+            if "localMemoryPerThread" in cols and "shortName" in cols and "StringIds" in tables:
+                rows = con.execute(
+                    """
+                    SELECT s.value, MAX(k.localMemoryPerThread), MAX(k.localMemoryTotal),
+                           AVG(k.gridX * k.gridY * k.gridZ)
+                    FROM CUPTI_ACTIVITY_KIND_KERNEL k
+                    JOIN StringIds s ON k.shortName = s.id
+                    GROUP BY s.value
+                    """
+                ).fetchall()
+                lmem_map: dict[str, dict[str, Any]] = {}
+                for sname, lpt, ltot, avg_grid in rows:
+                    if not sname:
+                        continue
+                    lmem_map[str(sname)] = {
+                        "local_mem_per_thread": int(lpt or 0),
+                        "local_mem_total": int(ltot or 0),
+                        "avg_grid_ctas": round(float(avg_grid or 0.0), 1),
+                    }
+                out["lmem_by_short_name"] = lmem_map
+
+        if "CUPTI_ACTIVITY_KIND_SYNCHRONIZATION" in tables:
+            row = con.execute(
+                "SELECT COUNT(*), COALESCE(SUM(end - start), 0) FROM CUPTI_ACTIVITY_KIND_SYNCHRONIZATION"
+            ).fetchone()
+            if row:
+                out["sync_events_count"] = int(row[0] or 0)
+                out["sync_events_us"] = round(float(row[1] or 0.0) / 1000.0, 2)
+
+        if "CUPTI_ACTIVITY_KIND_RUNTIME" in tables and "StringIds" in tables:
+            rows = con.execute(
+                """
+                SELECT s.value, COUNT(*), COALESCE(SUM(r.end - r.start), 0)
+                FROM CUPTI_ACTIVITY_KIND_RUNTIME r
+                JOIN StringIds s ON r.nameId = s.id
+                GROUP BY s.value
+                ORDER BY SUM(r.end - r.start) DESC
+                LIMIT 15
+                """
+            ).fetchall()
+            top_rt: list[dict[str, Any]] = []
+            for api_name, cnt, dur_ns in rows:
+                api_s = str(api_name or "")
+                dur_us = round(float(dur_ns or 0.0) / 1000.0, 2)
+                c_int = int(cnt or 0)
+                top_rt.append({"api": api_s, "calls": c_int, "total_us": dur_us})
+                if _RE_SYNC_API.search(api_s):
+                    out["host_sync_calls"] += c_int
+                    out["host_sync_us"] = round(out["host_sync_us"] + dur_us, 2)
+                if "GraphLaunch" in api_s:
+                    out["graph_launch_api_calls"] += c_int
+                elif _RE_LAUNCH_API.search(api_s):
+                    out["eager_launch_api_calls"] += c_int
+            out["top_runtime_apis"] = top_rt[:8]
+    except sqlite3.Error:
+        pass
+    finally:
+        if con is not None:
+            try:
+                con.close()
+            except sqlite3.Error:
+                pass
+    return out
+
+
+def _load_trace_summary(target_path: Path) -> dict[str, Any]:
+    """Ingest nsys `.sqlite`, NCU/nsys `.csv[.gz]`, or `cuda-xray` profile `.json` into a unified trace view."""
+    if not target_path.is_file():
+        raise FileNotFoundError(f"Trace/profile file not found: {target_path}")
+
+    name_low = target_path.name.lower()
+    suf = target_path.suffix.lower()
+
+    if suf in (".sqlite", ".db", ".sqlite3"):
+        tl = parse_nsys_sqlite(target_path, top_n=200)
+        if not tl.get("ok"):
+            raise ValueError(str(tl.get("error") or f"Failed to parse nsys sqlite: {target_path}"))
+        extras = _inspect_nsys_sqlite_extras(target_path)
+        lmem_map = extras.get("lmem_by_short_name") or {}
+
+        kernels: list[dict[str, Any]] = []
+        for row in tl.get("top_kernels") or []:
+            sname = str(row.get("short_name") or demangle_short_name(str(row.get("kernel") or "")))
+            lm = lmem_map.get(sname) or {}
+            geoms = row.get("geometries") or []
+            primary_g = geoms[0] if geoms and isinstance(geoms[0], dict) else {}
+            grid_dims = primary_g.get("grid")
+            block_dims = primary_g.get("block")
+            grid_ctas = None
+            if isinstance(grid_dims, list) and len(grid_dims) >= 1:
+                g_prod = 1
+                for d in grid_dims:
+                    g_prod *= max(1, int(d))
+                grid_ctas = g_prod
+            elif lm.get("avg_grid_ctas"):
+                grid_ctas = int(round(float(lm["avg_grid_ctas"])))
+            calls = int(row.get("calls") or 0)
+            graph_calls = int(row.get("graph_calls") or 0)
+            kernels.append({
+                "kernel": str(row.get("kernel") or sname),
+                "short_name": sname,
+                "mangled_name": row.get("mangled_name"),
+                "demangled_name": row.get("demangled_name"),
+                "base_name": extract_unqualified_kernel_base(str(row.get("demangled_name") or row.get("kernel") or sname)),
+                "calls": calls,
+                "graph_calls": graph_calls,
+                "eager_calls": max(0, calls - graph_calls),
+                "total_us": float(row.get("total_us") or 0.0),
+                "exclusive_us": float(row.get("exclusive_us") or row.get("total_us") or 0.0),
+                "avg_us": float(row.get("avg_us") or 0.0),
+                "registers_per_thread": row.get("registers_per_thread"),
+                "shared_mem_bytes": primary_g.get("shared_mem_bytes"),
+                "local_mem_per_thread": lm.get("local_mem_per_thread", 0),
+                "local_mem_total": lm.get("local_mem_total", 0),
+                "grid": grid_dims,
+                "block": block_dims,
+                "grid_ctas": grid_ctas,
+                "ncu": None,
+            })
+
+        cg = tl.get("cuda_graphs") or {}
+        return {
+            "input_kind": "nsys_sqlite",
+            "input_path": str(target_path),
+            "chip": None,
+            "wall_span_us": float(tl.get("wall_span_us") or 0.0),
+            "gpu_busy_us": float(tl.get("gpu_busy_us") or 0.0),
+            "gpu_idle_us": float(tl.get("gpu_idle_us") or 0.0),
+            "gpu_busy_pct": tl.get("gpu_busy_pct"),
+            "gpu_idle_pct": tl.get("gpu_idle_pct"),
+            "total_kernel_time_us": float(tl.get("total_kernel_time_us") or 0.0),
+            "total_launches": int(tl.get("kernel_row_count") or sum(k["calls"] for k in kernels)),
+            "graph_launches": int(cg.get("graph_launches") or 0),
+            "eager_launches": int(cg.get("eager_launches") or 0),
+            "graph_kernel_share_pct": cg.get("graph_kernel_share_pct"),
+            "gap_count": int(tl.get("gap_count") or 0),
+            "largest_gap_us": float(tl.get("largest_gap_us") or 0.0),
+            "memory_ops": tl.get("memory_ops") or [],
+            "host_sync_calls": extras["host_sync_calls"],
+            "host_sync_us": extras["host_sync_us"],
+            "sync_events_count": extras["sync_events_count"],
+            "sync_events_us": extras["sync_events_us"],
+            "distinct_streams": extras["distinct_streams"],
+            "top_runtime_apis": extras["top_runtime_apis"],
+            "kernels": kernels,
+        }
+
+    if suf == ".json":
+        obj = json.loads(target_path.read_text(encoding="utf-8"))
+        if isinstance(obj, list):
+            obj = {"kernels": obj}
+        if not isinstance(obj, dict):
+            raise ValueError(f"JSON trace/profile must be a JSON object or kernel list: {target_path}")
+        chip_id = None
+        if isinstance(obj.get("chip"), dict):
+            chip_id = obj["chip"].get("chip_id")
+        elif isinstance(obj.get("chip"), str):
+            chip_id = obj["chip"]
+
+        tl = obj.get("timeline") if isinstance(obj.get("timeline"), dict) else None
+        km = obj.get("kernel_metrics") if isinstance(obj.get("kernel_metrics"), dict) else None
+        ncu_by_name: dict[str, dict[str, Any]] = {}
+        if km and isinstance(km.get("kernels"), list):
+            for krec in km["kernels"]:
+                if isinstance(krec, dict) and krec.get("kernel"):
+                    ncu_by_name[str(krec["kernel"])] = krec
+                    ncu_by_name[demangle_short_name(str(krec["kernel"]))] = krec
+
+        raw_rows: list[dict[str, Any]] = []
+        if tl and isinstance(tl.get("top_kernels"), list) and tl["top_kernels"]:
+            raw_rows = [r for r in tl["top_kernels"] if isinstance(r, dict)]
+        elif km and isinstance(km.get("kernels"), list) and km["kernels"]:
+            raw_rows = [r for r in km["kernels"] if isinstance(r, dict)]
+        elif isinstance(obj.get("kernels"), list):
+            raw_rows = [r for r in obj["kernels"] if isinstance(r, dict)]
+        elif isinstance(obj.get("top_kernels"), list):
+            raw_rows = [r for r in obj["top_kernels"] if isinstance(r, dict)]
+
+        kernels = []
+        for r in raw_rows:
+            kname = str(r.get("kernel") or r.get("name") or r.get("short_name") or "").strip()
+            if not kname:
+                continue
+            sname = str(r.get("short_name") or demangle_short_name(kname))
+            calls = int(r.get("calls") or 1)
+            tot_us = float(r.get("total_us") or r.get("duration_us") or (float(r.get("avg_us") or 0.0) * calls))
+            excl_us = float(r.get("exclusive_us") or tot_us)
+            avg_us = float(r.get("avg_us") or (tot_us / max(1, calls)))
+            ncu_rec = ncu_by_name.get(kname) or ncu_by_name.get(sname) or (r if ("sol_bw_pct" in r or "sol_compute_pct" in r) else None)
+            graph_calls = int(r.get("graph_calls") or 0)
+            kernels.append({
+                "kernel": kname,
+                "short_name": sname,
+                "mangled_name": r.get("mangled_name"),
+                "demangled_name": r.get("demangled_name"),
+                "base_name": extract_unqualified_kernel_base(str(r.get("demangled_name") or kname)),
+                "calls": calls,
+                "graph_calls": graph_calls,
+                "eager_calls": max(0, calls - graph_calls),
+                "total_us": tot_us,
+                "exclusive_us": excl_us,
+                "avg_us": avg_us,
+                "registers_per_thread": r.get("registers_per_thread") or r.get("registers"),
+                "shared_mem_bytes": r.get("shared_mem_bytes") or r.get("smem_bytes"),
+                "local_mem_per_thread": int(r.get("local_mem_per_thread") or r.get("local_mem_bytes") or 0),
+                "local_mem_total": int(r.get("local_mem_total") or 0),
+                "grid": r.get("grid"),
+                "block": r.get("block"),
+                "grid_ctas": r.get("grid_ctas"),
+                "ncu": ncu_rec,
+            })
+
+        cg = (tl.get("cuda_graphs") if isinstance(tl, dict) else None) or {}
+        tot_k = sum(k["exclusive_us"] for k in kernels)
+        wall_us = float((tl.get("wall_span_us") if isinstance(tl, dict) else None) or obj.get("wall_span_us") or tot_k)
+        busy_us = float((tl.get("gpu_busy_us") if isinstance(tl, dict) else None) or obj.get("gpu_busy_us") or tot_k)
+        idle_pct = (tl.get("gpu_idle_pct") if isinstance(tl, dict) else None)
+        if idle_pct is None and wall_us > 0:
+            idle_pct = round(max(0.0, (wall_us - busy_us) / wall_us * 100.0), 2)
+        return {
+            "input_kind": "profile_json",
+            "input_path": str(target_path),
+            "chip": chip_id,
+            "wall_span_us": wall_us,
+            "gpu_busy_us": busy_us,
+            "gpu_idle_us": max(0.0, wall_us - busy_us),
+            "gpu_busy_pct": round(busy_us / wall_us * 100.0, 2) if wall_us > 0 else None,
+            "gpu_idle_pct": idle_pct,
+            "total_kernel_time_us": float((tl.get("total_kernel_time_us") if isinstance(tl, dict) else None) or tot_k),
+            "total_launches": int(
+                (tl.get("kernel_row_count") if isinstance(tl, dict) else None)
+                or sum(k["calls"] for k in kernels)
+            ),
+            "graph_launches": int(cg.get("graph_launches") or sum(k["graph_calls"] for k in kernels)),
+            "eager_launches": int(cg.get("eager_launches") or sum(k["eager_calls"] for k in kernels)),
+            "graph_kernel_share_pct": cg.get("graph_kernel_share_pct"),
+            "gap_count": int((tl.get("gap_count") if isinstance(tl, dict) else None) or 0),
+            "largest_gap_us": float((tl.get("largest_gap_us") if isinstance(tl, dict) else None) or 0.0),
+            "memory_ops": (tl.get("memory_ops") if isinstance(tl, dict) else None) or [],
+            "host_sync_calls": int(obj.get("host_sync_calls") or 0),
+            "host_sync_us": float(obj.get("host_sync_us") or 0.0),
+            "sync_events_count": int(obj.get("sync_events_count") or 0),
+            "sync_events_us": float(obj.get("sync_events_us") or 0.0),
+            "distinct_streams": int(obj.get("distinct_streams") or 1),
+            "top_runtime_apis": obj.get("top_runtime_apis") or [],
+            "kernels": kernels,
+        }
+
+    # CSV / CSV.GZ: detect NCU vs nsys timeline
+    text = read_text_maybe_gz(target_path)
+    first_lines = "\n".join(text.splitlines()[:10]).lower()
+    is_ncu = (
+        "metric name" in first_lines
+        or "gpu__time_duration" in first_lines
+        or "dram__throughput" in first_lines
+        or "sm__throughput" in first_lines
+        or "kernel name" in first_lines
+    )
+    if is_ncu:
+        ncu = parse_ncu_csv(text)
+        kernels = []
+        for krec in ncu.get("kernels") or []:
+            kname = str(krec.get("kernel") or "")
+            if not kname:
+                continue
+            dur_us = float(krec.get("duration_us") or 0.0)
+            kernels.append({
+                "kernel": kname,
+                "short_name": krec.get("short_name") or demangle_short_name(kname),
+                "mangled_name": kname if kname.startswith("_Z") else None,
+                "demangled_name": kname,
+                "base_name": extract_unqualified_kernel_base(kname),
+                "calls": 1,
+                "graph_calls": 0,
+                "eager_calls": 1,
+                "total_us": dur_us,
+                "exclusive_us": dur_us,
+                "avg_us": dur_us,
+                "registers_per_thread": krec.get("registers"),
+                "shared_mem_bytes": krec.get("smem_bytes"),
+                "local_mem_per_thread": int(krec.get("local_mem_bytes") or 0),
+                "local_mem_total": 0,
+                "grid": None,
+                "block": None,
+                "grid_ctas": None,
+                "ncu": krec,
+            })
+        tot_k = sum(k["exclusive_us"] for k in kernels)
+        return {
+            "input_kind": "ncu_csv",
+            "input_path": str(target_path),
+            "chip": None,
+            "wall_span_us": tot_k,
+            "gpu_busy_us": tot_k,
+            "gpu_idle_us": 0.0,
+            "gpu_busy_pct": 100.0 if tot_k > 0 else None,
+            "gpu_idle_pct": 0.0 if tot_k > 0 else None,
+            "total_kernel_time_us": tot_k,
+            "total_launches": len(kernels),
+            "graph_launches": 0,
+            "eager_launches": len(kernels),
+            "graph_kernel_share_pct": 0.0,
+            "gap_count": 0,
+            "largest_gap_us": 0.0,
+            "memory_ops": [],
+            "host_sync_calls": 0,
+            "host_sync_us": 0.0,
+            "sync_events_count": 0,
+            "sync_events_us": 0.0,
+            "distinct_streams": 1,
+            "top_runtime_apis": [],
+            "kernels": kernels,
+        }
+
+    tl = parse_nsys_timeline(text, top_n=200)
+    if not tl.get("ok"):
+        raise ValueError(str(tl.get("error") or f"Failed to parse CSV trace ({name_low})"))
+    kernels = []
+    for row in tl.get("top_kernels") or []:
+        kname = str(row.get("kernel") or "")
+        sname = str(row.get("short_name") or demangle_short_name(kname))
+        calls = int(row.get("calls") or 1)
+        tot_us = float(row.get("total_us") or 0.0)
+        excl_us = float(row.get("exclusive_us") or tot_us)
+        kernels.append({
+            "kernel": kname,
+            "short_name": sname,
+            "mangled_name": kname if kname.startswith("_Z") else None,
+            "demangled_name": kname,
+            "base_name": extract_unqualified_kernel_base(kname),
+            "calls": calls,
+            "graph_calls": 0,
+            "eager_calls": calls,
+            "total_us": tot_us,
+            "exclusive_us": excl_us,
+            "avg_us": float(row.get("avg_us") or (tot_us / max(1, calls))),
+            "registers_per_thread": None,
+            "shared_mem_bytes": None,
+            "local_mem_per_thread": 0,
+            "local_mem_total": 0,
+            "grid": None,
+            "block": None,
+            "grid_ctas": None,
+            "ncu": None,
+        })
+    tot_k = sum(k["exclusive_us"] for k in kernels)
+    wall_us = float(tl.get("wall_span_us") or tot_k)
+    busy_us = float(tl.get("gpu_busy_us") or tot_k)
+    return {
+        "input_kind": "nsys_csv",
+        "input_path": str(target_path),
+        "chip": None,
+        "wall_span_us": wall_us,
+        "gpu_busy_us": busy_us,
+        "gpu_idle_us": float(tl.get("gpu_idle_us") or max(0.0, wall_us - busy_us)),
+        "gpu_busy_pct": tl.get("gpu_busy_pct"),
+        "gpu_idle_pct": tl.get("gpu_idle_pct"),
+        "total_kernel_time_us": float(tl.get("total_kernel_time_us") or tot_k),
+        "total_launches": int(sum(k["calls"] for k in kernels)),
+        "graph_launches": 0,
+        "eager_launches": int(sum(k["calls"] for k in kernels)),
+        "graph_kernel_share_pct": 0.0,
+        "gap_count": int(tl.get("gap_count") or 0),
+        "largest_gap_us": float(tl.get("largest_gap_us") or 0.0),
+        "memory_ops": tl.get("memory_ops") or [],
+        "host_sync_calls": 0,
+        "host_sync_us": 0.0,
+        "sync_events_count": 0,
+        "sync_events_us": 0.0,
+        "distinct_streams": 1,
+        "top_runtime_apis": [],
+        "kernels": kernels,
+    }
+
+
+def _classify_bottleneck_tier(
+    trace: Mapping[str, Any],
+    top_kernel: Mapping[str, Any],
+    top3_kernel_share_pct: float,
+    chip_prof: ChipProfile | None,
+) -> dict[str, Any]:
+    """Classify the #1 bottleneck onto the strict 4-tier optimization ladder."""
+    l2_mib = round((float(chip_prof.l2_cache_mib) if (chip_prof is not None and chip_prof.l2_cache_mib is not None) else 128.0), 1)
+    sm_count = int(chip_prof.sm_count if (chip_prof is not None and chip_prof.sm_count is not None) else 188)
+
+    gpu_idle_pct = float(trace.get("gpu_idle_pct") or 0.0)
+    host_sync_calls = int(trace.get("host_sync_calls") or 0)
+    host_sync_us = float(trace.get("host_sync_us") or 0.0)
+    eager_launches = int(trace.get("eager_launches") or 0)
+    total_launches = max(1, int(trace.get("total_launches") or 1))
+    gpu_busy_us = float(trace.get("gpu_busy_us") or 0.0)
+    graph_share = trace.get("graph_kernel_share_pct")
+
+    k_name = str(top_kernel.get("short_name") or top_kernel.get("kernel") or "")
+    k_calls = int(top_kernel.get("calls") or 0)
+    k_avg_us = float(top_kernel.get("avg_us") or 0.0)
+    k_graph_calls = int(top_kernel.get("graph_calls") or 0)
+    k_regs = top_kernel.get("registers_per_thread")
+    k_lmem = int(top_kernel.get("local_mem_per_thread") or 0)
+    k_smem = int(top_kernel.get("shared_mem_bytes") or 0)
+    k_grid = top_kernel.get("grid_ctas")
+    ncu = top_kernel.get("ncu") if isinstance(top_kernel.get("ncu"), Mapping) else {}
+
+    sol_bw = ncu.get("sol_bw_pct")
+    sol_mem = ncu.get("sol_memory_pct")
+    sol_cmp = ncu.get("sol_compute_pct")
+    ach_occ = ncu.get("achieved_occupancy_pct")
+    l2_hit = ncu.get("l2_hit_pct")
+
+    # Detect signals across tiers
+    tier0_reasons: list[str] = []
+    if gpu_idle_pct >= 35.0 and (host_sync_calls >= 50 or (gpu_busy_us > 0 and host_sync_us >= 0.15 * gpu_busy_us)):
+        tier0_reasons.append(
+            f"{gpu_idle_pct:.1f}% GPU idle bubble with {host_sync_calls:,} host sync calls ({host_sync_us / 1000.0:.1f} ms)"
+        )
+    if k_graph_calls == 0 and k_calls >= 200 and k_avg_us < 30.0:
+        tier0_reasons.append(
+            f"ungraphed micro-kernel loop ({k_calls:,} eager launches @ {k_avg_us:.1f} us/call)"
+        )
+    if k_graph_calls == 0 and k_calls >= 100 and k_grid is not None and int(k_grid) <= 4 and k_avg_us < 100.0:
+        tier0_reasons.append(
+            f"sequential tiny-grid M=1 loop ({k_calls:,} calls, grid={k_grid} CTAs)"
+        )
+    if (
+        eager_launches >= 2000
+        and (graph_share is None or float(graph_share) < 70.0)
+        and gpu_idle_pct >= 30.0
+    ):
+        tier0_reasons.append(
+            f"{eager_launches:,}/{total_launches:,} launches eager (ungraphed)"
+        )
+
+    tier2_reasons: list[str] = []
+    if k_lmem > 0:
+        tier2_reasons.append(f"local-memory spills ({k_lmem} B/thread lmem)")
+    if k_regs is not None and int(k_regs) >= 128:
+        tier2_reasons.append(f"high register pressure ({int(k_regs)} regs/thread -> occupancy cliff)")
+    if k_smem >= 65536:
+        tier2_reasons.append(f"large SMEM footprint ({k_smem // 1024} KiB/CTA -> low active CTAs/SM)")
+    if k_grid is not None and 0 < int(k_grid) < max(8, sm_count // 2) and k_avg_us >= 40.0:
+        tier2_reasons.append(
+            f"grid underfills GPU ({int(k_grid)} CTAs vs {sm_count} SMs -> add split-K / wave-tiling)"
+        )
+    if sol_cmp is not None and float(sol_cmp) >= 65.0:
+        tier2_reasons.append(f"compute-bound ({float(sol_cmp):.1f}% SM SOL)")
+    if ach_occ is not None and float(ach_occ) < 35.0:
+        tier2_reasons.append(f"low achieved occupancy ({float(ach_occ):.1f}%)")
+
+    tier1_reasons: list[str] = []
+    if (sol_bw is not None and float(sol_bw) >= 55.0) or (sol_mem is not None and float(sol_mem) >= 55.0):
+        bw_val = float(sol_bw if sol_bw is not None else sol_mem)
+        tier1_reasons.append(f"memory-bandwidth bound ({bw_val:.1f}% mem/BW SOL)")
+    if l2_hit is not None and float(l2_hit) < 40.0:
+        tier1_reasons.append(f"low L2 hit rate ({float(l2_hit):.1f}% on {l2_mib:.0f} MiB L2)")
+    if _RE_FULL_VOCAB_NAME.search(k_name):
+        tier1_reasons.append(
+            f"vocab/screening streaming kernel `{k_name}` (use shortlist / L2-resident <= {l2_mib:.0f} MiB working set)"
+        )
+    elif _RE_MEM_KERNEL_NAME.search(k_name):
+        tier1_reasons.append(
+            f"memory/bandwidth-sensitive kernel `{k_name}` ({k_avg_us:.1f} us/call; L2={l2_mib:.0f} MiB)"
+        )
+
+    # Hierarchical priority decision: Tier 0 > Tier 2 (if spills/occupancy cliff) / Tier 1 > Tier 3
+    secondary_tier: str | None = None
+    if tier0_reasons:
+        primary_tier = TIER_0
+        diagnosis = "; ".join(tier0_reasons[:2])
+        if tier1_reasons:
+            secondary_tier = TIER_1
+        elif tier2_reasons:
+            secondary_tier = TIER_2
+        hint = (
+            f"Capture decode/step loop into a CUDA Graph and eliminate host sync barriers "
+            f"(cudaStreamSynchronize), or batch repeated `{k_name}` launches; "
+            f"then optimize `{k_name}` kernel body directly."
+        )
+    elif k_lmem > 0 or (tier2_reasons and not (sol_bw is not None and float(sol_bw) >= 65.0)):
+        primary_tier = TIER_2
+        diagnosis = "; ".join(tier2_reasons[:2])
+        if tier1_reasons:
+            secondary_tier = TIER_1
+        hint = (
+            f"Rewrite `{k_name}` to eliminate local-memory spills / cut register pressure "
+            f"(__launch_bounds__, smaller register tile) or increase split-K parallelism to saturate {sm_count} SMs."
+        )
+    elif tier1_reasons or top3_kernel_share_pct >= 50.0:
+        primary_tier = TIER_1
+        diagnosis = "; ".join(tier1_reasons[:2]) if tier1_reasons else (
+            f"top kernel `{k_name}` dominates GPU time ({k_avg_us:.1f} us/call) — inspect memory roofline & L2 reuse"
+        )
+        if tier2_reasons:
+            secondary_tier = TIER_2
+        if _RE_FULL_VOCAB_NAME.search(k_name):
+            hint = (
+                f"Rewrite `{k_name}` with quantized/shortlist pre-screening and L2-pinned weights "
+                f"(<= {l2_mib:.0f} MiB); vectorize global loads to 128b/256b and tag cold streams L2::evict_first."
+            )
+        else:
+            hint = (
+                f"Rewrite `{k_name}` for memory/L2 roofline: vectorize loads (128b/256b), "
+                f"tag streaming weights with L2::evict_first (keep hot tables <= {l2_mib:.0f} MiB in L2), "
+                f"and replace any software fp16/bf16 bit-loops with native cvt/MMA."
+            )
+    else:
+        primary_tier = TIER_3
+        diagnosis = (
+            f"No single kernel or sync/spill bottleneck dominates (top-3 share {top3_kernel_share_pct:.1f}%); "
+            f"bounded parameter/config tuning is admissible."
+        )
+        hint = f"Profile `{k_name}` with NCU counters before tuning launch/tile knobs."
+
+    stop_sweeping_knobs = bool(top3_kernel_share_pct > 50.0 or primary_tier in (TIER_0, TIER_1, TIER_2))
+    stop_reason = (
+        f"{top3_kernel_share_pct:.1f}% of GPU kernel time sits in <=3 kernels ({primary_tier}); "
+        "STOP sweeping CLI flags/knobs and fix the #1 bottleneck directly."
+        if top3_kernel_share_pct > 50.0
+        else (
+            f"#1 bottleneck is {primary_tier}; fix kernel/launch architecture before tuning flags."
+            if primary_tier in (TIER_0, TIER_1, TIER_2)
+            else None
+        )
+    )
+
+    return {
+        "tier": primary_tier,
+        "secondary_tier": secondary_tier,
+        "diagnosis": diagnosis,
+        "rewrite_hint": hint,
+        "stop_sweeping_knobs": stop_sweeping_knobs,
+        "stop_sweeping_reason": stop_reason,
+    }
+
+
+def _build_compare_summary(
+    cand: Mapping[str, Any],
+    base: Mapping[str, Any],
+) -> dict[str, Any]:
+    """Diff candidate trace vs baseline trace by kernel short_name + launch/sync totals."""
+    def _agg_by_short(tr: Mapping[str, Any]) -> dict[str, dict[str, Any]]:
+        agg: dict[str, dict[str, Any]] = {}
+        for k in tr.get("kernels") or []:
+            sn = str(k.get("short_name") or k.get("kernel") or "")
+            rec = agg.setdefault(sn, {"short_name": sn, "exclusive_us": 0.0, "calls": 0})
+            rec["exclusive_us"] += float(k.get("exclusive_us") or 0.0)
+            rec["calls"] += int(k.get("calls") or 0)
+        return agg
+
+    c_map = _agg_by_short(cand)
+    b_map = _agg_by_short(base)
+    all_names = set(c_map.keys()) | set(b_map.keys())
+    deltas: list[dict[str, Any]] = []
+    for sn in all_names:
+        c_us = c_map.get(sn, {}).get("exclusive_us", 0.0)
+        b_us = b_map.get(sn, {}).get("exclusive_us", 0.0)
+        c_calls = c_map.get(sn, {}).get("calls", 0)
+        b_calls = b_map.get(sn, {}).get("calls", 0)
+        d_us = c_us - b_us
+        deltas.append({
+            "short_name": sn,
+            "candidate_us": round(c_us, 2),
+            "baseline_us": round(b_us, 2),
+            "delta_us": round(d_us, 2),
+            "delta_calls": c_calls - b_calls,
+            "status": "new_in_candidate" if b_us == 0.0 else ("removed" if c_us == 0.0 else "changed"),
+        })
+    deltas.sort(key=lambda x: x["delta_us"], reverse=True)
+    regressions = [d for d in deltas if d["delta_us"] > 0][:5]
+    wins = sorted([d for d in deltas if d["delta_us"] < 0], key=lambda x: x["delta_us"])[:3]
+    return {
+        "baseline_path": base.get("input_path"),
+        "delta_gpu_busy_us": round(float(cand.get("gpu_busy_us") or 0.0) - float(base.get("gpu_busy_us") or 0.0), 2),
+        "delta_total_kernel_us": round(
+            float(cand.get("total_kernel_time_us") or 0.0) - float(base.get("total_kernel_time_us") or 0.0), 2
+        ),
+        "delta_wall_span_us": round(float(cand.get("wall_span_us") or 0.0) - float(base.get("wall_span_us") or 0.0), 2),
+        "delta_host_sync_calls": int(cand.get("host_sync_calls") or 0) - int(base.get("host_sync_calls") or 0),
+        "delta_host_sync_ms": round(
+            (float(cand.get("host_sync_us") or 0.0) - float(base.get("host_sync_us") or 0.0)) / 1000.0, 2
+        ),
+        "delta_eager_launches": int(cand.get("eager_launches") or 0) - int(base.get("eager_launches") or 0),
+        "top_regressions": regressions,
+        "top_wins": wins,
+    }
+
+
+def run_next(
+    target_path: str | Path,
+    *,
+    compare_path: str | Path | None = None,
+    chip: str | None = None,
+    src_dir: str | Path | None = None,
+    top_n: int = 5,
+    out_path: str | Path | None = None,
+) -> dict[str, Any]:
+    """Run the hierarchical Amdahl priority engine (`cuda-xray next`)."""
+    tpath = Path(target_path)
+    trace = _load_trace_summary(tpath)
+
+    eff_chip = chip or trace.get("chip")
+    chip_prof = resolve_chip_profile(eff_chip) if eff_chip else None
+    norm_arch = normalize_arch(chip_prof.arch) if chip_prof is not None else "sm_120a"
+
+    kernels = sorted(
+        trace.get("kernels") or [],
+        key=lambda k: (float(k.get("exclusive_us") or 0.0), float(k.get("total_us") or 0.0), int(k.get("calls") or 0)),
+        reverse=True,
+    )
+    if not kernels:
+        return {
+            "schema": NEXT_SCHEMA,
+            "ok": False,
+            "error": f"No CUDA kernels found in {tpath}.",
+            "input_path": str(tpath),
+            "input_kind": trace["input_kind"],
+            "exit_code": 1,
+        }
+
+    # Aggregate denominator for GPU kernel hierarchy
+    total_excl_us = sum(float(k.get("exclusive_us") or 0.0) for k in kernels)
+    gpu_busy_us = float(trace.get("gpu_busy_us") or total_excl_us)
+    wall_span_us = float(trace.get("wall_span_us") or gpu_busy_us)
+
+    # Collapse duplicate short_name variants only for top-3 share check while keeping per-symbol rows
+    ranked: list[dict[str, Any]] = []
+    for idx, k in enumerate(kernels[: max(top_n, 10)], start=1):
+        excl = float(k.get("exclusive_us") or 0.0)
+        k_share = (excl / total_excl_us * 100.0) if total_excl_us > 0 else 0.0
+        b_share = (excl / gpu_busy_us * 100.0) if gpu_busy_us > 0 else 0.0
+        w_share = (excl / wall_span_us * 100.0) if wall_span_us > 0 else 0.0
+        amdahl_max = (1.0 / (1.0 - min(0.99, k_share / 100.0))) if k_share > 0 else 1.0
+        entry = dict(k)
+        entry.update({
+            "rank": idx,
+            "kernel_share_pct": round(k_share, 2),
+            "gpu_busy_share_pct": round(b_share, 2),
+            "wall_share_pct": round(w_share, 2),
+            "max_theoretical_speedup": round(amdahl_max, 2),
+        })
+        ranked.append(entry)
+
+    top3_share_pct = round(sum(r["kernel_share_pct"] for r in ranked[:3]), 2)
+    top3_amdahl = round(1.0 / (1.0 - min(0.99, top3_share_pct / 100.0)), 2) if top3_share_pct > 0 else 1.0
+    top1 = ranked[0]
+
+    tier_info = _classify_bottleneck_tier(trace, top1, top3_share_pct, chip_prof)
+
+    # Optional source mapping for exact `cuda-xray dev-check` command
+    mapped_source: str | None = None
+    if src_dir is not None:
+        indexed = _index_source_root(Path(src_dir))
+        sm = _find_source_matches(
+            kernel_name=str(top1.get("demangled_name") or top1["kernel"]),
+            mangled_name=top1.get("mangled_name"),
+            base_name=str(top1.get("base_name") or top1["short_name"]),
+            indexed=indexed,
+            cu_text_cache={},
+            ptx_entries_cache={},
+            cubin_bytes_cache={},
+        )
+        mapped_source = sm.get("preferred_source_cu") or sm.get("preferred_analyze_target")
+
+    dev_target = mapped_source or "<path/to/kernel.cu>"
+    entry_arg = top1["base_name"] or top1["short_name"]
+    next_cmd = (
+        f'CUDA_VISIBLE_DEVICES="" cuda-xray dev-check {dev_target} '
+        f"--arch {norm_arch} --entry {entry_arg}"
+    )
+
+    compare_info: dict[str, Any] | None = None
+    if compare_path is not None:
+        base_trace = _load_trace_summary(Path(compare_path))
+        compare_info = _build_compare_summary(trace, base_trace)
+
+    result: dict[str, Any] = {
+        "schema": NEXT_SCHEMA,
+        "ok": True,
+        "input_path": str(tpath),
+        "input_kind": trace["input_kind"],
+        "chip": chip_prof.chip_id if chip_prof else None,
+        "arch": norm_arch,
+        "summary": {
+            "wall_span_ms": round(wall_span_us / 1000.0, 2),
+            "gpu_busy_ms": round(gpu_busy_us / 1000.0, 2),
+            "total_kernel_ms": round(total_excl_us / 1000.0, 2),
+            "gpu_busy_pct": trace.get("gpu_busy_pct"),
+            "gpu_idle_pct": trace.get("gpu_idle_pct"),
+            "total_launches": trace["total_launches"],
+            "graph_launches": trace["graph_launches"],
+            "eager_launches": trace["eager_launches"],
+            "graph_kernel_share_pct": trace.get("graph_kernel_share_pct"),
+            "host_sync_calls": trace["host_sync_calls"],
+            "host_sync_ms": round(float(trace["host_sync_us"]) / 1000.0, 2),
+            "distinct_streams": trace["distinct_streams"],
+            "top3_kernel_share_pct": top3_share_pct,
+            "top3_max_theoretical_speedup": top3_amdahl,
+        },
+        "bottleneck": {
+            "kernel": top1["kernel"],
+            "short_name": top1["short_name"],
+            "base_name": top1["base_name"],
+            "exclusive_ms": round(top1["exclusive_us"] / 1000.0, 2),
+            "calls": top1["calls"],
+            "avg_us": round(top1["avg_us"], 2),
+            "kernel_share_pct": top1["kernel_share_pct"],
+            "wall_share_pct": top1["wall_share_pct"],
+            "max_theoretical_speedup": top1["max_theoretical_speedup"],
+            "graph_calls": top1["graph_calls"],
+            "eager_calls": top1["eager_calls"],
+            "registers_per_thread": top1.get("registers_per_thread"),
+            "shared_mem_bytes": top1.get("shared_mem_bytes"),
+            "local_mem_per_thread": top1.get("local_mem_per_thread", 0),
+            "grid_ctas": top1.get("grid_ctas"),
+            "mapped_source": mapped_source,
+        },
+        "tier": tier_info["tier"],
+        "secondary_tier": tier_info["secondary_tier"],
+        "diagnosis": tier_info["diagnosis"],
+        "rewrite_hint": tier_info["rewrite_hint"],
+        "stop_sweeping_knobs": tier_info["stop_sweeping_knobs"],
+        "stop_sweeping_reason": tier_info["stop_sweeping_reason"],
+        "next_command": next_cmd,
+        "top_kernels": ranked[:top_n],
+        "compare": compare_info,
+        "exit_code": 0,
+    }
+    result["action_card"] = format_next_action_card(result)
+
+    if out_path is not None:
+        op = Path(out_path)
+        op.parent.mkdir(parents=True, exist_ok=True)
+        op.write_text(json.dumps(result, indent=2) + "\n", encoding="utf-8")
+
+    return result
+
+
+def format_next_action_card(res: Mapping[str, Any]) -> str:
+    """Format a compact 10-15 line Agent Action Card readable by frontier and local models alike."""
+    if not res.get("ok"):
+        return f"=== CUDA X-Ray NEXT Error ===\n{res.get('error')}\n"
+    s = res["summary"]
+    b = res["bottleneck"]
+    name = Path(str(res["input_path"])).name
+    busy_s = f"{s['gpu_busy_pct']:.1f}%" if s.get("gpu_busy_pct") is not None else "n/a"
+    idle_s = f"{s['gpu_idle_pct']:.1f}%" if s.get("gpu_idle_pct") is not None else "n/a"
+    launch_mode = "graphed" if b["graph_calls"] > 0 and b["eager_calls"] == 0 else (
+        "mixed" if b["graph_calls"] > 0 else "eager"
+    )
+    tier_line = str(res["tier"])
+    if res.get("secondary_tier"):
+        tier_line += f" | Secondary: {res['secondary_tier']}"
+
+    lines = [
+        "=== CUDA X-Ray NEXT Action Card ===",
+        f"Trace: {name} (GPU busy {busy_s}, idle/gap {idle_s}, {s['total_launches']:,} launches, {s['host_sync_calls']:,} host syncs)",
+        f"#1 Bottleneck: {b['short_name']} ({b['exclusive_ms']:.2f} ms | {b['kernel_share_pct']:.1f}% GPU kernel time | {b['calls']:,} calls @ {b['avg_us']:.1f} us | {launch_mode})",
+        f"Amdahl Ceiling: Top-3 = {s['top3_kernel_share_pct']:.1f}% GPU kernel time (max {s['top3_max_theoretical_speedup']:.2f}x) | #1 max = {b['max_theoretical_speedup']:.2f}x",
+        f"Tier: {tier_line}",
+        f"Diagnosis: {res['diagnosis']}",
+    ]
+    if res.get("stop_sweeping_knobs"):
+        lines.append(f"[!] STOP_SWEEPING_KNOBS: {res['stop_sweeping_reason']}")
+    cmp_info = res.get("compare")
+    if isinstance(cmp_info, Mapping):
+        regs = cmp_info.get("top_regressions") or []
+        reg_str = ", ".join(
+            f"{r['short_name']} (+{r['delta_us'] / 1000.0:.1f} ms)" for r in regs[:3]
+        ) or "none"
+        bname = Path(str(cmp_info.get("baseline_path") or "baseline")).name
+        lines.append(
+            f"Compare vs {bname}: {reg_str} | sync {cmp_info['delta_host_sync_ms']:+.1f} ms, eager {cmp_info['delta_eager_launches']:+d}"
+        )
+    top_preview = ", ".join(
+        f"#{k['rank']} {k['short_name']} ({k['kernel_share_pct']:.1f}%)"
+        for k in (res.get("top_kernels") or [])[:3]
+    )
+    if top_preview:
+        lines.append(f"Top-3 Kernels: {top_preview}")
+    lines.append(f"Kernel Rewrite Hint: {res['rewrite_hint']}")
+    lines.append(f"Next Command: {res['next_command']}")
+    return "\n".join(lines)
+
+
+# ---------------------------------------------------------------------------
+# 2. `cuda-xray dev-check`: Fast Zero-Ceremony CPU Inner-Loop Check
+# ---------------------------------------------------------------------------
+
+def _lint_blackwell_antipatterns(
+    *,
+    source_text: str | None,
+    ptx_text: str | None,
+    arch: str,
+    kernel_rec: Mapping[str, Any],
+    allow_spills: bool = False,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Static Blackwell anti-pattern linter returning `(blockers, warnings)`."""
+    blockers: list[dict[str, Any]] = []
+    warnings: list[dict[str, Any]] = []
+
+    lmem = int(kernel_rec.get("local_mem_bytes") or 0)
+    sp_st = int(kernel_rec.get("spill_stores") or 0)
+    sp_ld = int(kernel_rec.get("spill_loads") or 0)
+    stack = int(kernel_rec.get("stack_bytes") or 0)
+    regs = kernel_rec.get("registers")
+
+    if sp_st > 0 or sp_ld > 0 or lmem > 0:
+        item = {
+            "code": "LOCAL_MEM_SPILLS",
+            "severity": "WARNING" if allow_spills else "ERROR",
+            "message": (
+                f"Register/local-memory spills detected (lmem={lmem} B, stack={stack} B, "
+                f"spill_stores={sp_st} B, spill_loads={sp_ld} B, regs={regs}). "
+                "Shrink live accumulator state or adjust __launch_bounds__ before benchmarking on GPU."
+            ),
+        }
+        if allow_spills:
+            warnings.append(item)
+        else:
+            blockers.append(item)
+
+    if source_text and _RE_SW_F16_SOURCE.search(source_text):
+        warnings.append({
+            "code": "SW_FP16_BIT_LOOP",
+            "severity": "WARNING",
+            "message": (
+                "Possible software FP16/BF16 bit-unpacking loop detected in source (0x7c00/0x03ff/0x7fff shift masks); "
+                "replace with native hardware __half2float / cvt.f32.f16 / cvt.rn.f16x2.* instructions."
+            ),
+        })
+    elif ptx_text:
+        bit_hits = len(_RE_PTX_FP16_BITLOOP.findall(ptx_text))
+        cvt_hits = len(_RE_PTX_CVT_F16.findall(ptx_text))
+        if bit_hits >= 2 and cvt_hits == 0:
+            warnings.append({
+                "code": "SW_FP16_BIT_LOOP",
+                "severity": "WARNING",
+                "message": (
+                    f"Detected {bit_hits} FP16-style bitmask ops (0x7c00/0x3ff/0x7fff) with 0 native half cvt ops; "
+                    "verify you are not emulating FP16/BF16 conversion in integer ALU."
+                ),
+            })
+
+    if ptx_text:
+        # Missing L2::evict_first on large Blackwell weight-streaming kernels
+        if arch.startswith(("sm_120", "sm_121")):
+            ld_gl = len(_RE_PTX_LD_GLOBAL.findall(ptx_text))
+            evict_first = len(_RE_PTX_EVICT_FIRST.findall(ptx_text))
+            has_heavy_math = bool(_RE_PTX_COMPUTE_HEAVY.search(ptx_text))
+            if ld_gl >= 12 and has_heavy_math and evict_first == 0:
+                warnings.append({
+                    "code": "MISSING_L2_EVICT_FIRST",
+                    "severity": "WARNING",
+                    "message": (
+                        f"Streaming compute kernel has {ld_gl} global loads on {arch} with 0 L2::evict_first hints; "
+                        "tag cold weight streams with L2::evict_first to avoid thrashing hot activations/KV in L2."
+                    ),
+                })
+
+        # Unguarded shared-memory store+load hazard
+        ext = extract_litmus_params_from_ptx(ptx_text)
+        if "shared_mem_rw_no_barrier" in (ext.get("detected_primitives") or []):
+            blockers.append({
+                "code": "UNGUARDED_SMEM_HAZARD",
+                "severity": "ERROR",
+                "message": (
+                    "Kernel has both st.shared and ld.shared with ZERO bar.sync/bar.red/bar.warp.sync/mbarrier "
+                    "instructions (cross-warp shared-memory data race hazard)."
+                ),
+            })
+
+    return blockers, warnings
+
+
+def run_dev_check(
+    target_path: str | Path,
+    *,
+    arch: str | None = None,
+    chip: str | None = None,
+    entry: str | None = None,
+    baseline_path: str | Path | None = None,
+    block_threads: int = 256,
+    dynamic_smem_bytes: int = 0,
+    include_dirs: Sequence[str] = (),
+    defines: Sequence[str] = (),
+    nvcc_flags: Sequence[str] = (),
+    allow_blackwell_shims: bool = False,
+    strict_bra_uni: bool = False,
+    allow_spills: bool = False,
+    evtchk_bin: str | Path | None = None,
+    cache_dir: str | Path | None = None,
+    use_cache: bool = True,
+    timeout_s: float = DEFAULT_TIMEOUT_S,
+    check_s: int = DEFAULT_CHECK_S,
+    out_path: str | Path | None = None,
+    env: Mapping[str, str] | None = None,
+    run_fn: Callable[..., Any] | None = None,
+) -> dict[str, Any]:
+    """Fast CPU-only inner-loop check (`cuda-xray dev-check`) -> `GO_TO_GPU` or `FIX_BEFORE_GPU`."""
+    t0 = time.perf_counter()
+    path = Path(target_path)
+    if not path.is_file():
+        return {
+            "schema": DEV_CHECK_SCHEMA,
+            "ok": False,
+            "verdict": "INVALID_INPUT",
+            "error": f"Input file not found: {path}",
+            "exit_code": 1,
+        }
+
+    ext = path.suffix.lower()
+    if ext not in (".cu", ".ptx"):
+        return {
+            "schema": DEV_CHECK_SCHEMA,
+            "ok": False,
+            "verdict": "INVALID_INPUT",
+            "error": f"dev-check expects a .cu or .ptx file, got {ext!r}.",
+            "exit_code": 1,
+        }
+
+    norm_arch = normalize_arch(arch or (resolve_chip_profile(chip).arch if chip else "sm_120a"))
+    an = analyze_file(
+        path,
+        arch=norm_arch,
+        chip=chip,
+        block_threads=block_threads,
+        dynamic_smem_bytes=dynamic_smem_bytes,
+        kernel_filter=re.escape(entry) if entry else None,
+        include_dirs=include_dirs,
+        defines=defines,
+        extra_nvcc_flags=nvcc_flags,
+        cache_dir=cache_dir,
+        use_cache=use_cache,
+    )
+    if not an.get("ok"):
+        return {
+            "schema": DEV_CHECK_SCHEMA,
+            "ok": False,
+            "verdict": "FIX_BEFORE_GPU",
+            "input": str(path),
+            "arch": norm_arch,
+            "error": an.get("error") or "Offline compilation/analysis failed.",
+            "blockers": [{"code": "COMPILE_OR_ANALYZE_FAILED", "severity": "ERROR", "message": str(an.get("error"))}],
+            "warnings": [],
+            "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+            "exit_code": 2,
+        }
+
+    kernels = an.get("kernels") or []
+    selected_k = kernels[0]
+    if entry and len(kernels) > 1:
+        for k in kernels:
+            if k["kernel"] == entry or k["short_name"] == entry:
+                selected_k = k
+                break
+
+    source_text = path.read_text(encoding="utf-8", errors="replace") if ext == ".cu" else None
+
+    # Obtain sliced PTX text for linting + gated verify-sync
+    raw_ptx: str | None = None
+    ptx_for_sync: Path | None = path if ext == ".ptx" else None
+    if ext == ".ptx":
+        raw_ptx = path.read_text(encoding="utf-8", errors="replace")
+    else:
+        # Look up cached PTX written by analyze_file
+        from .ptx_cache import compute_cu_cache_key, lookup_cached_ptx
+        nvcc_used = (an.get("tools_used") or {}).get("nvcc")
+        if nvcc_used:
+            pkey = compute_cu_cache_key(
+                path,
+                arch=norm_arch,
+                kind="ptx",
+                include_dirs=include_dirs,
+                defines=defines,
+                nvcc_flags=nvcc_flags,
+                nvcc_bin=nvcc_used,
+            )
+            hit = lookup_cached_ptx(pkey, cache_dir=cache_dir) if use_cache else None
+            if hit is not None:
+                raw_ptx = hit[0]
+
+    sliced_ptx: str | None = None
+    if raw_ptx:
+        sl = slice_ptx_entry(raw_ptx, entry=selected_k["kernel"], cache_dir=cache_dir if use_cache else "off")
+        if sl.get("ok"):
+            sliced_ptx = sl["ptx"]
+
+    blockers, warnings = _lint_blackwell_antipatterns(
+        source_text=source_text,
+        ptx_text=sliced_ptx,
+        arch=norm_arch,
+        kernel_rec=selected_k,
+        allow_spills=allow_spills,
+    )
+
+    # Optional baseline comparison (registers & spill regression detection)
+    baseline_diff: dict[str, Any] | None = None
+    if baseline_path is not None:
+        bp = Path(baseline_path)
+        if not bp.is_file():
+            return {
+                "schema": DEV_CHECK_SCHEMA,
+                "ok": False,
+                "verdict": "INVALID_INPUT",
+                "error": f"Baseline file not found: {bp}",
+                "exit_code": 1,
+            }
+        if bp.suffix.lower() == ".json":
+            b_obj = json.loads(bp.read_text(encoding="utf-8"))
+            b_k = (b_obj.get("kernels") or [b_obj.get("kernel_metrics") or b_obj])[0]
+        else:
+            b_an = analyze_file(
+                bp,
+                arch=norm_arch,
+                chip=chip,
+                block_threads=block_threads,
+                dynamic_smem_bytes=dynamic_smem_bytes,
+                kernel_filter=re.escape(entry) if entry else None,
+                include_dirs=include_dirs,
+                defines=defines,
+                extra_nvcc_flags=nvcc_flags,
+                cache_dir=cache_dir,
+                use_cache=use_cache,
+            )
+            b_k = (b_an.get("kernels") or [{}])[0] if b_an.get("ok") else {}
+
+        b_regs = b_k.get("registers")
+        b_lmem = int(b_k.get("local_mem_bytes") or 0)
+        b_sp_st = int(b_k.get("spill_stores") or 0)
+        b_sp_ld = int(b_k.get("spill_loads") or 0)
+        c_regs = selected_k.get("registers")
+        c_lmem = int(selected_k.get("local_mem_bytes") or 0)
+        c_sp_st = int(selected_k.get("spill_stores") or 0)
+        c_sp_ld = int(selected_k.get("spill_loads") or 0)
+
+        spill_regressed = (c_lmem > b_lmem) or (c_sp_st > b_sp_st) or (c_sp_ld > b_sp_ld)
+        reg_delta = (int(c_regs) - int(b_regs)) if (c_regs is not None and b_regs is not None) else None
+        baseline_diff = {
+            "baseline_path": str(bp),
+            "baseline_registers": b_regs,
+            "candidate_registers": c_regs,
+            "register_delta": reg_delta,
+            "baseline_lmem_bytes": b_lmem,
+            "candidate_lmem_bytes": c_lmem,
+            "baseline_spill_bytes": b_sp_st + b_sp_ld,
+            "candidate_spill_bytes": c_sp_st + c_sp_ld,
+            "spill_regression": spill_regressed,
+        }
+        if spill_regressed:
+            blockers.append({
+                "code": "SPILL_REGRESSION",
+                "severity": "ERROR",
+                "message": (
+                    f"Spill regression vs baseline {bp.name}: lmem {b_lmem}->{c_lmem} B, "
+                    f"spills {b_sp_st + b_sp_ld}->{c_sp_st + c_sp_ld} B."
+                ),
+            })
+        elif reg_delta is not None and reg_delta >= 16:
+            warnings.append({
+                "code": "REGISTER_INCREASE",
+                "severity": "WARNING",
+                "message": f"Register count increased by +{reg_delta} vs baseline ({b_regs} -> {c_regs} regs/thread).",
+            })
+
+    # Auto-gated verify-sync (runs only when sync primitives are detected)
+    vsg = selected_k.get("verify_sync_gate") or {}
+    sync_applicable = bool(vsg.get("applicable"))
+    sync_block: dict[str, Any]
+    if not sync_applicable:
+        sync_block = {
+            "ran": False,
+            "status": "SKIPPED_PURE_ALU",
+            "reason": vsg.get("reason") or "Pure ALU/register kernel; verify-sync skipped.",
+        }
+    else:
+        resolved_evtchk, _ = discover_evtchk(explicit=evtchk_bin, env=env)
+        if not resolved_evtchk:
+            sync_block = {
+                "ran": False,
+                "status": "EVTCHK_NOT_FOUND",
+                "reason": "Sync primitives detected, but Lachesis evtchk binary not found on host.",
+            }
+            warnings.append({
+                "code": "EVTCHK_NOT_FOUND",
+                "severity": "WARNING",
+                "message": "Sync primitives detected, but evtchk was not found; install via patches/build-lachesis-evtchk.sh.",
+            })
+        else:
+            if ptx_for_sync is not None:
+                vs = verify_sync_from_ptx(
+                    ptx_path=ptx_for_sync,
+                    entry=selected_k["kernel"],
+                    allow_blackwell_shims=allow_blackwell_shims,
+                    strict_bra_uni=strict_bra_uni,
+                    timeout_s=timeout_s,
+                    check_s=check_s,
+                    evtchk_bin=resolved_evtchk,
+                    env=env,
+                    run_fn=run_fn,
+                )
+            else:
+                vs = verify_sync_from_ptx(
+                    cu_path=path,
+                    arch=norm_arch,
+                    entry=selected_k["kernel"],
+                    allow_blackwell_shims=allow_blackwell_shims,
+                    strict_bra_uni=strict_bra_uni,
+                    timeout_s=timeout_s,
+                    check_s=check_s,
+                    evtchk_bin=resolved_evtchk,
+                    include_dirs=include_dirs,
+                    defines=defines,
+                    nvcc_flags=nvcc_flags,
+                    env=env,
+                    run_fn=run_fn,
+                )
+            vstat = vs.get("verification_status") or ("VERIFIED_LITMUS_CLEAN" if vs.get("ok") else "BLOCKED_UNSUPPORTED_OP")
+            sync_block = {
+                "ran": True,
+                "ok": bool(vs.get("ok")),
+                "status": vstat,
+                "code": vs.get("code"),
+                "matched_templates": vs.get("matched_templates") or [],
+                "failed_templates": (vs.get("mode_b") or {}).get("failed_templates") or [],
+                "refusal_reason": (vs.get("mode_a") or {}).get("refusal_reason"),
+                "elapsed_ms": vs.get("elapsed_ms"),
+            }
+            if not vs.get("ok"):
+                blockers.append({
+                    "code": f"VERIFY_SYNC_{vstat}",
+                    "severity": "ERROR",
+                    "message": (
+                        f"verify-sync failed ({vstat}, code={vs.get('code')}): "
+                        f"{sync_block['refusal_reason'] or sync_block['failed_templates']}"
+                    ),
+                })
+
+    verdict = "GO_TO_GPU" if not blockers else "FIX_BEFORE_GPU"
+    occ = selected_k.get("occupancy") or {}
+    elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+
+    lim_raw = occ.get("limiter") or occ.get("limiting_factors")
+    occ_limiter = ",".join(str(x) for x in lim_raw) if isinstance(lim_raw, list) else lim_raw
+    result: dict[str, Any] = {
+        "schema": DEV_CHECK_SCHEMA,
+        "ok": verdict == "GO_TO_GPU",
+        "mode": "dev",
+        "verdict": verdict,
+        "input": str(path),
+        "arch": norm_arch,
+        "kernel": selected_k["kernel"],
+        "short_name": selected_k["short_name"],
+        "resources": {
+            "registers": selected_k.get("registers"),
+            "smem_bytes": selected_k.get("smem_bytes"),
+            "local_mem_bytes": selected_k.get("local_mem_bytes"),
+            "stack_bytes": selected_k.get("stack_bytes"),
+            "spill_stores": selected_k.get("spill_stores"),
+            "spill_loads": selected_k.get("spill_loads"),
+            "theoretical_occupancy_pct": occ.get("theoretical_occupancy_pct"),
+            "occupancy_limiter": occ_limiter,
+        },
+        "cache_hits": an.get("cache_hits") or {},
+        "baseline_diff": baseline_diff,
+        "verify_sync": sync_block,
+        "blockers": blockers,
+        "warnings": warnings,
+        "elapsed_ms": elapsed_ms,
+        "runtime_verified": False,
+        "exit_code": 0 if verdict == "GO_TO_GPU" else 2,
+    }
+    result["summary_text"] = format_dev_check_summary(result)
+
+    if out_path is not None:
+        op = Path(out_path)
+        op.parent.mkdir(parents=True, exist_ok=True)
+        op.write_text(json.dumps(result, indent=2) + "\n", encoding="utf-8")
+
+    return result
+
+
+def format_dev_check_summary(res: Mapping[str, Any]) -> str:
+    """Compact human/agent summary for `cuda-xray dev-check`."""
+    verdict = res.get("verdict", "FIX_BEFORE_GPU")
+    if verdict == "INVALID_INPUT":
+        return f"dev-check INVALID_INPUT: {res.get('error')}"
+    r = res.get("resources") or {}
+    vs = res.get("verify_sync") or {}
+    lines = [
+        f"=== CUDA X-Ray DEV-CHECK: {verdict} ({res.get('elapsed_ms', 0):.0f} ms) ===",
+        f"Kernel: {res.get('short_name')} ({res.get('arch')}) | Input: {Path(str(res.get('input', ''))).name}",
+        (
+            f"Resources: regs={r.get('registers')}, smem={r.get('smem_bytes')} B, "
+            f"lmem={r.get('local_mem_bytes')} B, spills={r.get('spill_stores')}/{r.get('spill_loads')} B, "
+            f"occ={r.get('theoretical_occupancy_pct')}% ({r.get('occupancy_limiter')})"
+        ),
+        f"Sync Pre-Gate: {vs.get('status')} (templates={vs.get('matched_templates', [])})",
+    ]
+    bd = res.get("baseline_diff")
+    if isinstance(bd, Mapping):
+        lines.append(
+            f"Baseline Diff: regs {bd.get('baseline_registers')}->{bd.get('candidate_registers')} "
+            f"(delta {bd.get('register_delta')}), spills {bd.get('baseline_spill_bytes')}->{bd.get('candidate_spill_bytes')} B"
+        )
+    for b in res.get("blockers") or []:
+        lines.append(f"[BLOCKER] {b['code']}: {b['message']}")
+    for w in res.get("warnings") or []:
+        lines.append(f"[WARN]    {w['code']}: {w['message']}")
+    if verdict == "GO_TO_GPU":
+        lines.append("Next: Run quick GPU correctness + timing check; run `cuda-xray graduate` ONLY if gain >= +3%.")
+    else:
+        lines.append("Next: Fix blocker(s) above on CPU and re-run `cuda-xray dev-check` before touching a GPU.")
+    return "\n".join(lines)
+
+
+# ---------------------------------------------------------------------------
+# 3. `cuda-xray graduate`: Strict Ship Gate for Winning Candidates (>= +3%)
+# ---------------------------------------------------------------------------
+
+def _extract_speedup_pct(pick_obj: Mapping[str, Any]) -> float | None:
+    """Extract numeric speedup percentage from a `pick` JSON receipt."""
+    for key in ("speedup_pct", "gain_pct", "delta_pct", "improvement_pct"):
+        val = pick_obj.get(key)
+        if isinstance(val, (int, float)) and not isinstance(val, bool):
+            return float(val)
+    # Check nested winner / comparison dicts
+    for sub_key in ("winner", "summary", "comparison"):
+        sub = pick_obj.get(sub_key)
+        if isinstance(sub, Mapping):
+            for key in ("speedup_pct", "gain_pct", "delta_pct"):
+                val = sub.get(key)
+                if isinstance(val, (int, float)) and not isinstance(val, bool):
+                    return float(val)
+            sp = sub.get("speedup")
+            if isinstance(sp, (int, float)) and not isinstance(sp, bool):
+                return (float(sp) - 1.0) * 100.0
+    sp_top = pick_obj.get("speedup")
+    if isinstance(sp_top, (int, float)) and not isinstance(sp_top, bool):
+        return (float(sp_top) - 1.0) * 100.0
+    return None
+
+
+def _extract_kl_divergence(diff_obj: Mapping[str, Any]) -> float | None:
+    for key in ("kl_divergence", "kl", "max_kl", "kl_vs_bf16"):
+        val = diff_obj.get(key)
+        if isinstance(val, (int, float)) and not isinstance(val, bool):
+            return float(val)
+    return None
+
+
+def run_graduate(
+    *,
+    ptx_path: str | Path | None = None,
+    cu_path: str | Path | None = None,
+    arch: str | None = None,
+    entry: str | None = None,
+    pick_json: str | Path | None = None,
+    diff_receipt: str | Path | None = None,
+    binary_path: str | Path | None = None,
+    lean_receipt: str | Path | None = None,
+    min_gain_pct: float = 3.0,
+    max_kl: float = 0.0,
+    require_clean_git: bool = False,
+    agent_tier: str = "auto",
+    lachesis_root: str | Path | None = None,
+    evtchk_bin: str | Path | None = None,
+    allow_blackwell_shims: bool = False,
+    strict_bra_uni: bool = False,
+    include_dirs: Sequence[str] = (),
+    defines: Sequence[str] = (),
+    nvcc_flags: Sequence[str] = (),
+    cache_dir: str | Path | None = None,
+    out_path: str | Path | None = None,
+    env: Mapping[str, str] | None = None,
+    run_fn: Callable[..., Any] | None = None,
+) -> dict[str, Any]:
+    """Strict ship gate (`cuda-xray graduate`) ONLY for winning candidates (>= +3%)."""
+    if bool(ptx_path) == bool(cu_path):
+        return {
+            "schema": GRADUATE_SCHEMA,
+            "ok": False,
+            "verdict": "INVALID_INPUT",
+            "error": "Provide exactly one of --ptx <file.ptx> or --cu <file.cu>.",
+            "exit_code": 1,
+        }
+
+    src_file = Path(ptx_path if ptx_path is not None else cu_path)  # type: ignore[arg-type]
+    if not src_file.is_file():
+        return {
+            "schema": GRADUATE_SCHEMA,
+            "ok": False,
+            "verdict": "INVALID_INPUT",
+            "error": f"Input file not found: {src_file}",
+            "exit_code": 1,
+        }
+
+    norm_arch = normalize_arch(arch or "sm_120a")
+    failed_gates: list[dict[str, Any]] = []
+    warnings: list[str] = []
+
+    # 1. Provenance pinning (commit SHA, source SHA-256, optional binary SHA-256)
+    git_info = _git_provenance(src_file.resolve().parent)
+    src_sha = _sha256_file(src_file)
+    binary_sha: str | None = None
+    if binary_path is not None:
+        bp = Path(binary_path)
+        if not bp.is_file():
+            return {
+                "schema": GRADUATE_SCHEMA,
+                "ok": False,
+                "verdict": "INVALID_INPUT",
+                "error": f"--binary file not found: {bp}",
+                "exit_code": 1,
+            }
+        binary_sha = _sha256_file(bp)
+    if require_clean_git and git_info.get("dirty"):
+        failed_gates.append({
+            "gate": "git_clean",
+            "reason": "Working tree has uncommitted changes (--require-clean-git set).",
+        })
+
+    # 2. ABBA Timing Receipt (`--pick-json`)
+    pick_check: dict[str, Any] = {"ok": False}
+    if pick_json is None:
+        failed_gates.append({
+            "gate": "abba_timing",
+            "reason": "Missing --pick-json ABBA timing receipt (graduation requires measured win >= +3%).",
+        })
+        pick_check["reason"] = "missing --pick-json"
+    else:
+        pp = Path(pick_json)
+        if not pp.is_file():
+            return {
+                "schema": GRADUATE_SCHEMA,
+                "ok": False,
+                "verdict": "INVALID_INPUT",
+                "error": f"--pick-json not found: {pp}",
+                "exit_code": 1,
+            }
+        pick_obj = json.loads(pp.read_text(encoding="utf-8"))
+        pick_ok = pick_obj.get("ok") is True
+        winner_ok = bool(
+            pick_obj.get("winner_selected") is True
+            or str(pick_obj.get("status") or "").upper() == "PICKED"
+            or (pick_ok and bool(pick_obj.get("winner_label")))
+        )
+        gain_pct = _extract_speedup_pct(pick_obj)
+        drift_obj = pick_obj.get("drift") if isinstance(pick_obj.get("drift"), Mapping) else {}
+        drift_ok = drift_obj.get("ok") is not False
+        rounds = pick_obj.get("rounds")
+        rounds_ok = (rounds is None) or (int(rounds) >= 2)
+        gain_ok = (gain_pct is None) or (gain_pct >= float(min_gain_pct))
+
+        issues: list[str] = []
+        if not (pick_ok and winner_ok):
+            issues.append("pick receipt does not show a verified winning pick")
+        if not drift_ok:
+            issues.append("telemetry drift check failed (drift.ok=false)")
+        if not rounds_ok:
+            issues.append(f"insufficient ABBA rounds ({rounds} < 2)")
+        if gain_pct is not None and not gain_ok:
+            issues.append(f"measured gain +{gain_pct:.2f}% is below graduation threshold +{min_gain_pct:.2f}%")
+        if gain_pct is None:
+            warnings.append("pick receipt did not include explicit speedup_pct/speedup field; verified winner flag only.")
+
+        pick_check = {
+            "ok": not issues,
+            "path": str(pp),
+            "winner_label": pick_obj.get("winner_label"),
+            "speedup_pct": gain_pct,
+            "min_gain_pct": float(min_gain_pct),
+            "rounds": rounds,
+            "drift_ok": drift_ok,
+            "issues": issues,
+        }
+        if issues:
+            failed_gates.append({"gate": "abba_timing", "reason": "; ".join(issues)})
+
+    # 3. Parity / KL=0.0 Receipt (`--diff-receipt`)
+    diff_check: dict[str, Any] = {"ok": False}
+    if diff_receipt is None:
+        failed_gates.append({
+            "gate": "parity_kl",
+            "reason": "Missing --diff-receipt parity/KL=0.0 receipt.",
+        })
+        diff_check["reason"] = "missing --diff-receipt"
+    else:
+        dp = Path(diff_receipt)
+        if not dp.is_file():
+            return {
+                "schema": GRADUATE_SCHEMA,
+                "ok": False,
+                "verdict": "INVALID_INPUT",
+                "error": f"--diff-receipt not found: {dp}",
+                "exit_code": 1,
+            }
+        diff_obj = json.loads(dp.read_text(encoding="utf-8"))
+        d_ok = diff_obj.get("ok") is True
+        p_ok = diff_obj.get("parity_passed") is not False
+        bug_cat = diff_obj.get("bug_category")
+        bug_ok = bug_cat in (None, "NONE")
+        kl_val = _extract_kl_divergence(diff_obj)
+        kl_ok = (kl_val is None) or (kl_val <= float(max_kl))
+
+        issues = []
+        if not d_ok:
+            issues.append(f"diff-receipt ok={diff_obj.get('ok')!r}")
+        if not p_ok:
+            issues.append("parity_passed=false")
+        if not bug_ok:
+            issues.append(f"bug_category={bug_cat!r}")
+        if not kl_ok:
+            issues.append(f"KL divergence {kl_val} exceeds max_kl={max_kl}")
+
+        diff_check = {
+            "ok": not issues,
+            "path": str(dp),
+            "parity_passed": diff_obj.get("parity_passed", True),
+            "bug_category": bug_cat,
+            "kl_divergence": kl_val,
+            "max_kl": float(max_kl),
+            "issues": issues,
+        }
+        if issues:
+            failed_gates.append({"gate": "parity_kl", "reason": "; ".join(issues)})
+
+    # 4. Strict CPU-only verify-sync pre-gate
+    an = analyze_file(
+        src_file,
+        arch=norm_arch,
+        kernel_filter=re.escape(entry) if entry else None,
+        include_dirs=include_dirs,
+        defines=defines,
+        extra_nvcc_flags=nvcc_flags,
+        cache_dir=cache_dir,
+    )
+    resolved_entry = entry
+    sync_applicable = True
+    if an.get("ok") and an.get("kernels"):
+        k0 = an["kernels"][0]
+        resolved_entry = k0["kernel"]
+        sync_applicable = bool((k0.get("verify_sync_gate") or {}).get("applicable"))
+
+    sync_check: dict[str, Any]
+    if not sync_applicable:
+        sync_check = {
+            "ok": True,
+            "ran": False,
+            "verification_status": "SKIPPED_PURE_ALU",
+            "reason": "Pure ALU/register kernel; sync pre-gate not applicable.",
+        }
+    else:
+        vs = verify_sync_from_ptx(
+            ptx_path=ptx_path,
+            cu_path=cu_path,
+            arch=norm_arch if cu_path else None,
+            entry=resolved_entry,
+            allow_blackwell_shims=allow_blackwell_shims,
+            strict_bra_uni=strict_bra_uni,
+            evtchk_bin=evtchk_bin,
+            include_dirs=include_dirs,
+            defines=defines,
+            nvcc_flags=nvcc_flags,
+            env=env,
+            run_fn=run_fn,
+        )
+        vstat = vs.get("verification_status") or ("VERIFIED_LITMUS_CLEAN" if vs.get("ok") else "BLOCKED_UNSUPPORTED_OP")
+        sync_ok = bool(vs.get("ok"))
+        sync_check = {
+            "ok": sync_ok,
+            "ran": True,
+            "verification_status": vstat,
+            "code": vs.get("code"),
+            "matched_templates": vs.get("matched_templates") or [],
+            "failed_templates": (vs.get("mode_b") or {}).get("failed_templates") or [],
+            "refusal_reason": (vs.get("mode_a") or {}).get("refusal_reason"),
+        }
+        if not sync_ok:
+            failed_gates.append({
+                "gate": "verify_sync",
+                "reason": f"verify-sync failed ({vstat}, code={vs.get('code')})",
+            })
+
+    # 5. Auto-gated `lean-proof gate` (only invokes Lean obligations if eligible)
+    lp_gate = evaluate_lean_proof_gate(
+        ptx_path=ptx_path,
+        cu_path=cu_path,
+        arch=norm_arch if cu_path else None,
+        entry=resolved_entry,
+        graduation=True,
+        agent_tier=agent_tier,
+        lachesis_root=lachesis_root,
+        max_attempts=DEFAULT_MAX_ATTEMPTS,
+        max_wall_seconds=DEFAULT_MAX_WALL_SECONDS,
+        include_dirs=include_dirs,
+        defines=defines,
+        nvcc_flags=nvcc_flags,
+        env=env,
+    )
+    ptx_sha256 = lp_gate.get("ptx_sha256")
+    lean_check: dict[str, Any] = {
+        "eligible": bool(lp_gate.get("eligible")),
+        "reason_code": lp_gate.get("reason_code"),
+        "proof_linkage": lp_gate.get("proof_linkage"),
+        "recommended_commands": lp_gate.get("recommended_commands") or [],
+    }
+    if lean_receipt is not None:
+        lrp = Path(lean_receipt)
+        if not lrp.is_file():
+            return {
+                "schema": GRADUATE_SCHEMA,
+                "ok": False,
+                "verdict": "INVALID_INPUT",
+                "error": f"--lean-receipt not found: {lrp}",
+                "exit_code": 1,
+            }
+        lrobj = json.loads(lrp.read_text(encoding="utf-8"))
+        lr_ok = (
+            lrobj.get("ok") is True
+            and str(lrobj.get("verdict") or "") == "PROVED"
+            and int(lrobj.get("sorry_count") or 0) == 0
+            and not (lrobj.get("escape_hatches") or [])
+        )
+        lean_check["receipt_verified"] = lr_ok
+        lean_check["receipt_verdict"] = lrobj.get("verdict")
+        lean_check["proof_linkage"] = lrobj.get("proof_linkage") or lean_check.get("proof_linkage")
+        if not lr_ok:
+            failed_gates.append({
+                "gate": "lean_proof_receipt",
+                "reason": f"Supplied --lean-receipt is not a clean PROVED receipt (verdict={lrobj.get('verdict')!r}).",
+            })
+    elif lp_gate.get("eligible"):
+        warnings.append(
+            "Kernel is eligible for a Lean 4 graduation proof (optional on frontier tier); "
+            "run recommended lean-proof scaffold/check commands or supply --lean-receipt to attach proof."
+        )
+
+    verdict = "GRADUATED" if not failed_gates else "BLOCKED_FROM_GRADUATION"
+    result: dict[str, Any] = {
+        "schema": GRADUATE_SCHEMA,
+        "ok": verdict == "GRADUATED",
+        "mode": "graduate",
+        "verdict": verdict,
+        "input": str(src_file),
+        "entry": resolved_entry or lp_gate.get("entry"),
+        "arch": norm_arch,
+        "provenance": {
+            "git_commit_sha": git_info.get("commit_sha"),
+            "git_dirty": git_info.get("dirty"),
+            "source_sha256": src_sha,
+            "ptx_sha256": ptx_sha256,
+            "binary_path": str(binary_path) if binary_path else None,
+            "binary_sha256": binary_sha,
+        },
+        "gates": {
+            "abba_timing": pick_check,
+            "parity_kl": diff_check,
+            "verify_sync": sync_check,
+            "lean_proof": lean_check,
+        },
+        "failed_gates": failed_gates,
+        "warnings": warnings,
+        "runtime_verified": False,
+        "exit_code": 0 if verdict == "GRADUATED" else 2,
+    }
+    result["summary_text"] = format_graduate_summary(result)
+
+    if out_path is not None:
+        op = Path(out_path)
+        op.parent.mkdir(parents=True, exist_ok=True)
+        op.write_text(json.dumps(result, indent=2) + "\n", encoding="utf-8")
+
+    return result
+
+
+def format_graduate_summary(res: Mapping[str, Any]) -> str:
+    verdict = res.get("verdict", "BLOCKED_FROM_GRADUATION")
+    if verdict == "INVALID_INPUT":
+        return f"graduate INVALID_INPUT: {res.get('error')}"
+    prov = res.get("provenance") or {}
+    gates = res.get("gates") or {}
+    commit_s = (prov.get("git_commit_sha") or "none")[:12]
+    ptx_s = (prov.get("ptx_sha256") or "none")[:12]
+    lines = [
+        f"=== CUDA X-Ray GRADUATE: {verdict} ===",
+        f"Kernel: {res.get('entry')} ({res.get('arch')}) | Commit: {commit_s} | PTX SHA: {ptx_s}",
+        f"ABBA Timing: ok={gates.get('abba_timing', {}).get('ok')} (gain={gates.get('abba_timing', {}).get('speedup_pct')}%)",
+        f"Parity / KL: ok={gates.get('parity_kl', {}).get('ok')} (kl={gates.get('parity_kl', {}).get('kl_divergence')})",
+        f"Verify-Sync: ok={gates.get('verify_sync', {}).get('ok')} ({gates.get('verify_sync', {}).get('verification_status')})",
+        f"Lean Proof:  eligible={gates.get('lean_proof', {}).get('eligible')} ({gates.get('lean_proof', {}).get('reason_code')}, linkage={gates.get('lean_proof', {}).get('proof_linkage')})",
+    ]
+    for fg in res.get("failed_gates") or []:
+        lines.append(f"[FAILED GATE] {fg['gate']}: {fg['reason']}")
+    for w in res.get("warnings") or []:
+        lines.append(f"[NOTE]        {w}")
+    return "\n".join(lines)

@@ -70,6 +70,14 @@ CUDA_VISIBLE_DEVICES="" cuda-xray analyze src/cuda_xray/native/cuda_xray_runner.
 
 ---
 
+## Flagship 3-Command Agent Loop (`next` -> `dev-check` -> `graduate`)
+
+- **`cuda-xray next <trace.sqlite|.csv|.json>`** — Hierarchical Amdahl priority engine: ranks the #1 bottleneck, classifies it onto a strict 4-tier ladder (`TIER 0 LAUNCH/SYNC` -> `TIER 1 MEMORY/L2` -> `TIER 2 COMPUTE/SPILLS` -> `TIER 3 KNOBS`), emits `STOP_SWEEPING_KNOBS` when `>50%` of time sits in `<=3` kernels, supports `--compare <baseline>`, and prints a compact Agent Action Card.
+- **`cuda-xray dev-check <kernel.cu|.ptx>`** — Fast (`<5s` warm via `~/.cache/cuda-xray/ptx-cache`) zero-ceremony CPU inner-loop check after every edit: register/spill checks (plus `--baseline` regression detection), static Blackwell anti-pattern linter, and auto-gated `verify-sync` -> `GO_TO_GPU` or `FIX_BEFORE_GPU`.
+- **`cuda-xray graduate`** — Strict ship gate ONLY for winning candidates (`>= +3%`): pins commit/PTX/binary SHA-256, checks strict `verify-sync`, ABBA timing, `KL=0.0` parity, and auto-gated `lean-proof gate`.
+
+---
+
 ## How the Optimization Loop Works
 
 `cuda-xray` enforces a fail-closed, measurement-first loop from live engine profile to end-to-end verification (see the complete step-by-step guide in [`docs/WORKFLOW_WALKTHROUGH.md`](docs/WORKFLOW_WALKTHROUGH.md)):

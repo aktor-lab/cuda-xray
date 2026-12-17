@@ -110,13 +110,36 @@ _RE_PTX_WARP_CTA_RED = re.compile(
 )
 _RE_PTX_MAX_F32 = re.compile(r"\bmax\.(?:ftz\.)?(?:NaN\.)?f(?:32|16|16x2)\b")
 
-_RE_PTX_VOTE_BALLOT = re.compile(r"\bvote\.(?:sync\.)?(?:ballot|any|all)\b")
+_RE_PTX_VOTE_BALLOT = re.compile(r"\bvote\.(?:sync\.)?ballot\b")
 _RE_PTX_REDUX_EXTREMA = re.compile(r"\bredux\.sync\.(?:max|min)\b")
 _RE_PTX_SHFL_SYNC = re.compile(r"\bshfl\.sync\b")
 _RE_PTX_SELP = re.compile(r"\bselp\.[A-Za-z0-9_]+\b")
 _RE_PTX_SETP_ORD = re.compile(r"\bsetp\.(?:gt|ge|lt|le|gtu|geu|ltu|leu)\b")
-_RE_PTX_BIT_UNPACK = re.compile(r"\b(?:bfe|bfi|prmt|lop3|popc|clz|brev|fns)\.[A-Za-z0-9_]+\b")
+_RE_PTX_SETP_ORD_DST = re.compile(
+    r"\bsetp\.(?:gt|ge|lt|le|gtu|geu|ltu|leu)\.[A-Za-z0-9_.]+\s+(%p[A-Za-z0-9_$]+)\s*,"
+)
+_RE_PTX_SELP_PRED = re.compile(
+    r"\bselp\.[A-Za-z0-9_.]+\s+[^,]+,[^,]+,[^,]+,\s*(%p[A-Za-z0-9_$]+)\s*;"
+)
+_RE_PTX_MMA_ANY = re.compile(r"\b(?:mma\.sync|wgmma\.mma_async|tcgen05\.mma)\b")
+_RE_PTX_BIT_SCAN = re.compile(r"\b(?:popc|clz|brev|fns)\.[A-Za-z0-9_]+\b")
+_RE_PTX_BFE = re.compile(r"\bbfe\.[A-Za-z0-9_]+\b")
+_RE_PTX_BFI = re.compile(r"\bbfi\.[A-Za-z0-9_]+\b")
+_RE_PTX_BIT_UNPACK = re.compile(r"\b(?:bfe|bfi|popc|clz|brev|fns)\.[A-Za-z0-9_]+\b")
 _RE_PTX_SHIFT_MASK = re.compile(r"\b(?:shr|shl|and)\.[bu](?:16|32|64)\b")
+_RE_PTX_LINKAGE_MARKERS = re.compile(
+    r"\b(?:decodeKernelText|KLaunch\.Admits|KLaunch\.locate|Instr\.step|Exec\.Clean|Tools\.Check|Tools\.Exact)\b"
+)
+
+PROOF_LINKAGE_ABSTRACT = "abstract_model_only"
+PROOF_LINKAGE_PTX = "ptx_linked"
+ABSTRACT_LINKAGE_NOTE = (
+    "proof_linkage=abstract_model_only: PROVED applies to the Lean mathematical model statements only. "
+    "No theorem links this model to PTX execution, score computation, NaNs, sentinels, or synchronization."
+)
+PTX_LINKAGE_NOTE = (
+    "proof_linkage=ptx_linked: Lean file references Lachesis PTX/execution semantics directly."
+)
 
 # Source fallback patterns when PTX is unavailable (e.g., `cuda-xray analyze` without nvcc).
 _RE_SRC_SPLITKV = re.compile(r"\b(?:atomicAdd|atomicExch|atomicCAS)\b")
@@ -485,27 +508,53 @@ def classify_kernel_for_lean_proof(
             evidence["fused_fp_bound"] = fp_ev
 
         # 3. discrete_exact
+        # Require real discrete winner/routing or pack/unpack invariants — never flag pure
+        # shuffle/permutation/rotation kernels (e.g. Hadamard/t6 rotation) or MMA/dequant loops.
         disc_ev: list[str] = []
+        discrete_subtype: str | None = None
+        has_mma = bool(_RE_PTX_MMA_ANY.search(code))
         n_ballot = len(_RE_PTX_VOTE_BALLOT.findall(code))
         n_redux_ext = len(_RE_PTX_REDUX_EXTREMA.findall(code))
         n_shfl = len(_RE_PTX_SHFL_SYNC.findall(code))
         n_selp = len(_RE_PTX_SELP.findall(code))
         n_setp_ord = len(_RE_PTX_SETP_ORD.findall(code))
+        ord_preds = set(_RE_PTX_SETP_ORD_DST.findall(code))
+        selp_preds = set(_RE_PTX_SELP_PRED.findall(code))
+        linked_ord_selp = len(ord_preds & selp_preds)
+        n_bfe = len(_RE_PTX_BFE.findall(code))
+        n_bfi = len(_RE_PTX_BFI.findall(code))
+        bit_scan_ops = _RE_PTX_BIT_SCAN.findall(code)
         bit_ops = _RE_PTX_BIT_UNPACK.findall(code)
         n_shift_mask = len(_RE_PTX_SHIFT_MASK.findall(code))
         if n_ballot > 0:
-            disc_ev.append(f"warp ballot / predicate compaction ({n_ballot} vote.ballot/any/all)")
+            disc_ev.append(f"warp ballot / predicate compaction ({n_ballot} vote.ballot)")
+            discrete_subtype = discrete_subtype or "argmax_screen"
         if n_redux_ext > 0:
             disc_ev.append(f"top-k / warp extrema routing ({n_redux_ext} redux.sync.max/min)")
-        elif n_shfl >= 2 and n_selp >= 2 and n_setp_ord >= 2 and n_ex2 == 0 and n_rsqrt == 0:
+            discrete_subtype = "argmax_screen"
+        elif (
+            not has_mma
+            and n_shfl >= 2
+            and n_selp >= 2
+            and n_setp_ord >= 2
+            and linked_ord_selp >= 2
+            and n_ex2 == 0
+            and n_rsqrt == 0
+        ):
             disc_ev.append(
-                f"warp argmax / top-k selection ({n_shfl} shfl.sync, {n_selp} selp, {n_setp_ord} ordered setp)"
+                f"warp argmax / top-k winner selection ({n_shfl} shfl.sync, {n_selp} selp, "
+                f"{n_setp_ord} ordered setp, {linked_ord_selp} linked setp->selp preds)"
             )
+            discrete_subtype = "argmax_screen"
         distinct_bit_families = {op.split(".", 1)[0] for op in bit_ops}
-        if len(bit_ops) >= 2 and (len(distinct_bit_families) >= 2 or n_shift_mask >= 2):
+        has_pack_pair = n_bfe > 0 and n_bfi > 0
+        has_discrete_scan = len(bit_scan_ops) >= 2 or (len(bit_scan_ops) >= 1 and (n_bfe > 0 or n_bfi > 0 or n_shift_mask >= 2))
+        if not has_mma and (has_pack_pair or has_discrete_scan):
             disc_ev.append(
-                f"bit-unpacking / discrete index mapping ({len(bit_ops)} ops: {', '.join(sorted(distinct_bit_families))})"
+                f"bit-pack / discrete index mapping ({len(bit_ops)} ops: {', '.join(sorted(distinct_bit_families))})"
             )
+            if discrete_subtype is None:
+                discrete_subtype = "bit_pack"
         if disc_ev:
             matched_classes.append("discrete_exact")
             evidence["discrete_exact"] = disc_ev
@@ -517,11 +566,12 @@ def classify_kernel_for_lean_proof(
             "primary_class": primary,
             "matched_classes": matched_classes,
             "recommended_kind": _CLASS_TO_KIND.get(primary) if primary else None,
+            "discrete_subtype": discrete_subtype,
             "evidence": evidence,
             "reason": (
                 f"High-payoff kernel class detected: {', '.join(matched_classes)}."
                 if matched_classes
-                else "Pure elementwise ALU / register-tiling kernel; low payoff for Lean 4 theorem proving."
+                else "Pure elementwise ALU / shuffle-permutation / tensor-dequant kernel; low payoff for Lean 4 theorem proving."
             ),
         }
 
@@ -1065,6 +1115,8 @@ def evaluate_lean_proof_gate(
             },
         },
         "budget": budget,
+        "proof_linkage": PROOF_LINKAGE_ABSTRACT,
+        "proof_linkage_note": ABSTRACT_LINKAGE_NOTE,
         "recommended_commands": recommended_commands,
         "fallback_recommendation": None if eligible else FALLBACK_RECOMMENDATION,
         "runtime_verified": False,
@@ -1104,6 +1156,7 @@ def _render_lean_skeleton(
     ptx_sha256: str,
     kind: str,
     primary_class: str | None,
+    discrete_subtype: str | None = None,
     imports: Sequence[str],
     max_attempts: int,
     max_wall_seconds: float,
@@ -1119,44 +1172,85 @@ def _render_lean_skeleton(
 
     if kind == "oob_safety":
         theorem_block = (
-            "/-- Memory address-bounds safety obligation for the graduating kernel.\n"
-            "Replace the proof body with a complete zero-escape-hatch proof using the kernel's\n"
-            "address/allocation invariants (e.g., `KLaunch.Admits` / `KLaunch.locate`). -/\n"
+            "/-- Tiled/strided memory address-bounds safety obligation for the graduating kernel.\n"
+            "Establishes that any in-tile access `(row, col)` stays within the backing allocation\n"
+            "without wraparound. Replace `sorry` with a complete zero-escape-hatch proof. -/\n"
             f"theorem {ident}_oob_safety\n"
-            "    (base offset elemBytes allocBytes : Nat)\n"
-            "    (h_in_bounds : offset + elemBytes ≤ allocBytes) :\n"
-            "    base + offset + elemBytes ≤ base + allocBytes := by\n"
+            "    (row rows col stride elemBytes allocBytes : Nat)\n"
+            "    (h_row : row < rows)\n"
+            "    (h_col : col + elemBytes ≤ stride)\n"
+            "    (h_alloc : rows * stride ≤ allocBytes) :\n"
+            "    row * stride + col + elemBytes ≤ allocBytes := by\n"
             "  sorry\n"
         )
     elif kind == "sync_safety":
         theorem_block = (
-            "/-- Synchronization / pipeline staging safety obligation for the graduating kernel.\n"
-            "Replace the proof body with a complete zero-escape-hatch proof linking the kernel's\n"
-            "barrier/fence/pipeline stage invariants (`Model.Model` / `Tools.Check`). -/\n"
+            "/-- Multi-stage ring-buffer / producer-consumer synchronization safety obligation.\n"
+            "Models a `stages`-deep async ring (`cp.async` / TMA + `mbarrier`): waiting until at most\n"
+            "`waitGroup < stages` stages remain in flight guarantees the oldest slot is complete before\n"
+            "reuse and has strictly positive drained-stage headroom. -/\n"
+            "def stageSlot (step stages : Nat) : Nat := step % stages\n\n"
             f"theorem {ident}_sync_safety\n"
-            "    (stages waitGroup : Nat)\n"
-            "    (h_wait : waitGroup < stages) :\n"
-            "    1 ≤ stages - waitGroup := by\n"
+            "    (stages waitGroup issued : Nat)\n"
+            "    (h_wait : waitGroup < stages)\n"
+            "    (h_issued : stages ≤ issued) :\n"
+            "    issued - stages < issued - waitGroup := by\n"
+            "  sorry\n"
+        )
+    elif kind == "discrete_exact" and discrete_subtype == "bit_pack":
+        theorem_block = (
+            "/-- Bit-pack / unpack roundtrip bijection obligation for discrete index/quant packing.\n"
+            "Establishes lossless packing and unpacking of bounded `bits`-wide lanes into one word.\n"
+            "Replace `sorry` with a complete zero-escape-hatch proof. -/\n"
+            "def pack2 (bits lo hi : Nat) : Nat := lo + hi * (2 ^ bits)\n"
+            "def unpackLo (bits word : Nat) : Nat := word % (2 ^ bits)\n"
+            "def unpackHi (bits word : Nat) : Nat := word / (2 ^ bits)\n\n"
+            f"theorem {ident}_pack_roundtrip\n"
+            "    (bits lo hi : Nat)\n"
+            "    (h_lo : lo < 2 ^ bits) :\n"
+            "    unpackLo bits (pack2 bits lo hi) = lo ∧ unpackHi bits (pack2 bits lo hi) = hi := by\n"
             "  sorry\n"
         )
     elif kind == "discrete_exact":
         theorem_block = (
-            "/-- Discrete exactness obligation (routing / argmax / ballot / bit-unpacking).\n"
-            "Replace the proof body with a complete zero-escape-hatch proof establishing\n"
-            "exact discrete equivalence against the reference index/mask specification. -/\n"
-            f"theorem {ident}_discrete_exact\n"
-            "    (lane width : Nat)\n"
-            "    (h_width : 0 < width) :\n"
-            "    lane % width < width := by\n"
+            "/-- Argmax / shortlist screening winner invariants (membership, dominance, deterministic tie-breaking).\n"
+            "Models ranked finalists `(id, score)` where strictly higher score wins and smaller `id` breaks ties.\n"
+            "Note: `proof_linkage = abstract_model_only` unless linked to decoded PTX semantics. -/\n"
+            "structure Candidate where\n"
+            "  id : Nat\n"
+            "  score : Int\n"
+            "  deriving DecidableEq, Repr\n\n"
+            "def dominates (a b : Candidate) : Prop :=\n"
+            "  b.score < a.score ∨ (a.score = b.score ∧ a.id ≤ b.id)\n\n"
+            "def pickBetter (a b : Candidate) : Candidate :=\n"
+            "  if b.score < a.score ∨ (a.score = b.score ∧ a.id ≤ b.id) then a else b\n\n"
+            "def selectWinner (head : Candidate) (tail : List Candidate) : Candidate :=\n"
+            "  tail.foldl pickBetter head\n\n"
+            f"theorem {ident}_winner_member\n"
+            "    (head : Candidate) (tail : List Candidate) :\n"
+            "    selectWinner head tail ∈ head :: tail := by\n"
+            "  sorry\n\n"
+            f"theorem {ident}_winner_dominates\n"
+            "    (head : Candidate) (tail : List Candidate)\n"
+            "    (c : Candidate) (hc : c ∈ head :: tail) :\n"
+            "    dominates (selectWinner head tail) c := by\n"
+            "  sorry\n\n"
+            f"theorem {ident}_tiebreak_smaller_id\n"
+            "    (a b : Candidate)\n"
+            "    (h_eq : a.score = b.score)\n"
+            "    (h_id : a.id ≤ b.id) :\n"
+            "    pickBetter a b = a := by\n"
             "  sorry\n"
         )
     else:  # fp_bound
         theorem_block = (
-            "/-- Fused floating-point error-bound obligation (online softmax / RMSNorm / RoPE).\n"
-            "Replace the proof body with a complete zero-escape-hatch proof bounding the\n"
-            "approximate PTX operator error via `Lachesis.Float` / `Model.Approx`. -/\n"
-            f"theorem {ident}_fp_bound :\n"
-            "    Lachesis.Float.one.pos = true := by\n"
+            "/-- Fused floating-point error-accumulation bound obligation (online softmax / RMSNorm / RoPE).\n"
+            "Establishes linear error accumulation over `n` fused reduction steps when each step\n"
+            "introduces at most `eps` rounding/approximation error. -/\n"
+            f"theorem {ident}_fp_bound\n"
+            "    (n eps errAcc : Nat)\n"
+            "    (h_step : errAcc ≤ n * eps) :\n"
+            "    errAcc + eps ≤ (n + 1) * eps := by\n"
             "  sorry\n"
         )
 
@@ -1168,6 +1262,7 @@ def _render_lean_skeleton(
         f"- Source artifact: `{input_path}`\n"
         f"- Sliced PTX SHA-256: `{ptx_sha256}`\n"
         f"- Detected kernel class: `{primary_class or 'unspecified'}`\n"
+        f"- Proof linkage: `{PROOF_LINKAGE_ABSTRACT}` (PROVED applies to Lean statements only unless PTX-linked)\n"
         f"- Circuit breaker policy: max {int(max_attempts)} attempts, {int(max_wall_seconds)}s wall budget\n"
         "- Rules: zero placeholders, no axioms, no unsafe/implemented_by overrides.\n"
         "-/\n\n"
@@ -1257,6 +1352,7 @@ def scaffold_lean_proof(
         ptx_sha256=ptx_loaded["ptx_sha256"],
         kind=resolved_kind,
         primary_class=kernel_cls["primary_class"],
+        discrete_subtype=kernel_cls.get("discrete_subtype"),
         imports=imports,
         max_attempts=max_attempts,
         max_wall_seconds=max_wall_seconds,
@@ -1302,6 +1398,9 @@ def scaffold_lean_proof(
         "kind": resolved_kind,
         "primary_class": kernel_cls["primary_class"],
         "matched_classes": kernel_cls["matched_classes"],
+        "discrete_subtype": kernel_cls.get("discrete_subtype"),
+        "proof_linkage": PROOF_LINKAGE_ABSTRACT,
+        "proof_linkage_note": ABSTRACT_LINKAGE_NOTE,
         "imports": imports,
         "toolchain_ok": toolchain["ok"],
         "lachesis_root": toolchain["lachesis_root"],
@@ -1390,6 +1489,14 @@ def _strip_lean_comments_and_strings(text: str) -> str:
             i += 1
 
     return "".join(out)
+
+
+def detect_proof_linkage(lean_text: str) -> tuple[str, str]:
+    """Classify whether a Lean 4 proof links to PTX/Lachesis execution semantics or is abstract-model-only."""
+    stripped = _strip_lean_comments_and_strings(lean_text)
+    if _RE_PTX_LINKAGE_MARKERS.search(stripped):
+        return PROOF_LINKAGE_PTX, PTX_LINKAGE_NOTE
+    return PROOF_LINKAGE_ABSTRACT, ABSTRACT_LINKAGE_NOTE
 
 
 def scan_lean_escape_hatches(lean_text: str) -> dict[str, Any]:
@@ -1597,6 +1704,7 @@ def check_lean_proof(
 
     lean_text = lp_abs.read_text(encoding="utf-8", errors="replace")
     static_scan = scan_lean_escape_hatches(lean_text)
+    proof_linkage, proof_linkage_note = detect_proof_linkage(lean_text)
 
     def _record_attempt(verdict: str, elapsed_s: float) -> None:
         if state is not None and sp is not None:
@@ -1624,6 +1732,8 @@ def check_lean_proof(
             "schema": LEAN_PROOF_RECEIPT_SCHEMA,
             "ok": False,
             "verdict": "FORBIDDEN_ESCAPE_HATCH",
+            "proof_linkage": proof_linkage,
+            "proof_linkage_note": proof_linkage_note,
             "lean_file": str(lp_abs),
             "state_file": str(sp) if sp is not None else None,
             "sorry_count": static_scan["sorry_count"],
@@ -1652,6 +1762,8 @@ def check_lean_proof(
             "schema": LEAN_PROOF_RECEIPT_SCHEMA,
             "ok": False,
             "verdict": "SORRY_REMAINING",
+            "proof_linkage": proof_linkage,
+            "proof_linkage_note": proof_linkage_note,
             "lean_file": str(lp_abs),
             "state_file": str(sp) if sp is not None else None,
             "sorry_count": static_scan["sorry_count"],
@@ -1772,6 +1884,8 @@ def check_lean_proof(
             "schema": LEAN_PROOF_RECEIPT_SCHEMA,
             "ok": False,
             "verdict": "COMPILE_ERROR",
+            "proof_linkage": proof_linkage,
+            "proof_linkage_note": proof_linkage_note,
             "lean_file": str(lp_abs),
             "state_file": str(sp) if sp is not None else None,
             "lachesis_root": toolchain["lachesis_root"],
@@ -1797,6 +1911,8 @@ def check_lean_proof(
             "schema": LEAN_PROOF_RECEIPT_SCHEMA,
             "ok": False,
             "verdict": "SORRY_REMAINING",
+            "proof_linkage": proof_linkage,
+            "proof_linkage_note": proof_linkage_note,
             "lean_file": str(lp_abs),
             "state_file": str(sp) if sp is not None else None,
             "lachesis_root": toolchain["lachesis_root"],
@@ -1819,6 +1935,8 @@ def check_lean_proof(
         "schema": LEAN_PROOF_RECEIPT_SCHEMA,
         "ok": True,
         "verdict": "PROVED",
+        "proof_linkage": proof_linkage,
+        "proof_linkage_note": proof_linkage_note,
         "lean_file": str(lp_abs),
         "state_file": str(sp) if sp is not None else None,
         "lachesis_root": toolchain["lachesis_root"],

@@ -33,13 +33,21 @@ from .lachesis import (
     slice_ptx_entry_from_parsed,
 )
 from .lean_proof import assess_lean_proof_analyze_hint
+from .ptx_cache import (
+    compute_cu_cache_key,
+    lookup_cached_cubin,
+    lookup_cached_ptx,
+    store_cached_cubin,
+    store_cached_ptx,
+)
 from .toolchain import discover_cuda_tool
 
 SCHEMA = "cuda-xray-analyze/1"
 SubprocFn = Callable[[list[str]], "tuple[int, str, str]"]
+DEFAULT_COMPILE_TIMEOUT_S = 300
 
 
-def _default_run(cmd: list[str], timeout: int = 120) -> tuple[int, str, str]:
+def _default_run(cmd: list[str], timeout: int = DEFAULT_COMPILE_TIMEOUT_S) -> tuple[int, str, str]:
     try:
         proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, check=False)
         return proc.returncode, proc.stdout or "", proc.stderr or ""
@@ -1120,6 +1128,9 @@ def analyze_file(
     ptx_file: Path | str | None = None,
     ptxas_log: Path | str | None = None,
     runner: SubprocFn | None = None,
+    cache_dir: Path | str | None = None,
+    use_cache: bool = True,
+    compile_timeout_s: int = DEFAULT_COMPILE_TIMEOUT_S,
 ) -> dict[str, Any]:
     """Analyze a `.cu`, `.ptx`, or `.cubin` artifact offline (100% CPU-only)."""
     path = Path(input_path)
@@ -1141,7 +1152,9 @@ def analyze_file(
     if ext not in (".cu", ".ptx", ".cubin"):
         raise ValueError(f"Unsupported input extension {ext!r}; expected .cu, .ptx, or .cubin")
 
-    run_fn = runner or _default_run
+    run_fn = runner or (lambda cmd: _default_run(cmd, timeout=int(compile_timeout_s)))
+    cache_enabled = bool(use_cache and runner is None)
+    cache_hits: dict[str, bool] = {"cubin": False, "ptx": False, "ptx_index": False}
     nvcc = discover_cuda_tool("nvcc", explicit=nvcc_path)
     ptxas = discover_cuda_tool("ptxas", explicit=ptxas_path)
     cuobjdump = discover_cuda_tool("cuobjdump", explicit=cuobjdump_path)
@@ -1211,24 +1224,72 @@ def analyze_file(
                     common_flags.append(f"-D{d}")
                 common_flags.extend(str(f) for f in extra_nvcc_flags)
 
-                cmd_cubin = [nvcc, "-cubin", *common_flags, "-Xptxas=-v", str(path), "-o", str(cubin_path)]
-                commands_run.append(cmd_cubin)
-                rc, out, err = run_fn(cmd_cubin)
-                if rc != 0:
-                    return _fail(f"nvcc compilation failed (rc={rc}): {(err or out).strip()}")
-                if not ptxas_text:
-                    ptxas_text = (err or "") + "\n" + (out or "")
+                cubin_key = (
+                    compute_cu_cache_key(
+                        path,
+                        arch=norm_arch,
+                        kind="cubin",
+                        include_dirs=include_dirs,
+                        defines=defines,
+                        nvcc_flags=extra_nvcc_flags,
+                        nvcc_bin=nvcc,
+                    )
+                    if cache_enabled
+                    else None
+                )
+                cached_cubin = lookup_cached_cubin(cubin_key, cache_dir=cache_dir) if cubin_key else None
+                if cached_cubin is not None:
+                    c_bytes, c_log = cached_cubin
+                    cubin_path.write_bytes(c_bytes)
+                    if not ptxas_text:
+                        ptxas_text = c_log
+                    cache_hits["cubin"] = True
+                else:
+                    cmd_cubin = [nvcc, "-cubin", *common_flags, "-Xptxas=-v", str(path), "-o", str(cubin_path)]
+                    commands_run.append(cmd_cubin)
+                    rc, out, err = run_fn(cmd_cubin)
+                    if rc != 0:
+                        return _fail(f"nvcc compilation failed (rc={rc}): {(err or out).strip()}")
+                    compiled_log = (err or "") + "\n" + (out or "")
+                    if not ptxas_text:
+                        ptxas_text = compiled_log
+                    if cubin_key and cubin_path.is_file():
+                        try:
+                            store_cached_cubin(cubin_key, cubin_path.read_bytes(), ptxas_log=compiled_log, cache_dir=cache_dir)
+                        except OSError:
+                            pass
 
                 if not ptx_available:
-                    ptx_out = tmp / f"{path.stem}_{norm_arch}.ptx"
-                    cmd_ptx = [nvcc, "-ptx", *common_flags, str(path), "-o", str(ptx_out)]
-                    commands_run.append(cmd_ptx)
-                    rc_p, _, err_p = run_fn(cmd_ptx)
-                    if rc_p == 0 and ptx_out.is_file():
-                        ptx_text = ptx_out.read_text(encoding="utf-8", errors="replace")
+                    ptx_key = (
+                        compute_cu_cache_key(
+                            path,
+                            arch=norm_arch,
+                            kind="ptx",
+                            include_dirs=include_dirs,
+                            defines=defines,
+                            nvcc_flags=extra_nvcc_flags,
+                            nvcc_bin=nvcc,
+                        )
+                        if cache_enabled
+                        else None
+                    )
+                    cached_ptx = lookup_cached_ptx(ptx_key, cache_dir=cache_dir) if ptx_key else None
+                    if cached_ptx is not None:
+                        ptx_text = cached_ptx[0]
                         ptx_available = bool(ptx_text.strip())
+                        cache_hits["ptx"] = True
                     else:
-                        limitations.append(f"nvcc -ptx failed (rc={rc_p}): {err_p.strip()}")
+                        ptx_out = tmp / f"{path.stem}_{norm_arch}.ptx"
+                        cmd_ptx = [nvcc, "-ptx", *common_flags, str(path), "-o", str(ptx_out)]
+                        commands_run.append(cmd_ptx)
+                        rc_p, _, err_p = run_fn(cmd_ptx)
+                        if rc_p == 0 and ptx_out.is_file():
+                            ptx_text = ptx_out.read_text(encoding="utf-8", errors="replace")
+                            ptx_available = bool(ptx_text.strip())
+                            if ptx_key and ptx_available:
+                                store_cached_ptx(ptx_key, ptx_text, cache_dir=cache_dir)
+                        else:
+                            limitations.append(f"nvcc -ptx failed (rc={rc_p}): {err_p.strip()}")
 
         elif ext == ".ptx":
             primary_ptx_text = path.read_text(encoding="utf-8", errors="replace")
@@ -1460,7 +1521,13 @@ def analyze_file(
     rx = re.compile(kernel_filter, re.IGNORECASE) if kernel_filter else None
     missing_tools_desc = ", ".join(missing_tools) if missing_tools else "ptxas/cuobjdump"
 
-    parsed_ptx_mod = parse_ptx_module(ptx_text) if ptx_available and ptx_text.strip() else None
+    parsed_ptx_mod = (
+        parse_ptx_module(ptx_text, cache_dir=cache_dir if use_cache else "off")
+        if ptx_available and ptx_text.strip()
+        else None
+    )
+    if parsed_ptx_mod is not None:
+        cache_hits["ptx_index"] = bool(parsed_ptx_mod.get("index_cache_hit", False))
 
     kernels_out: list[dict[str, Any]] = []
     for kname in ordered_names:
@@ -1760,6 +1827,7 @@ def analyze_file(
         "tools_used": {"nvcc": nvcc, "ptxas": ptxas, "cuobjdump": cuobjdump},
         "missing_tools": missing_tools,
         "commands": commands_run,
+        "cache_hits": cache_hits,
         "limitations": limitations,
         "kernel_count": len(kernels_out),
         "verify_sync_applicable": any_sync_applicable,

@@ -248,10 +248,10 @@ class TestLachesisUnitOffline(unittest.TestCase):
         rc_lt, out_lt, _ = _run_cli(["verify-sync", "--list-templates"])
         self.assertEqual(rc_lt, 0)
         lt = json.loads(out_lt)
-        self.assertEqual(lt["template_count"], 4)
+        self.assertEqual(lt["template_count"], 5)
         self.assertEqual(
             {t["name"] for t in lt["templates"]},
-            {"cta-barsync", "cpasync-ring", "tma-mbarrier-ring", "splitkv-cross-cta"},
+            {"cta-barsync", "cpasync-ring", "tma-mbarrier-ring", "splitkv-cross-cta", "atomic-global-reduce"},
         )
 
         rc_le, out_le, _ = _run_cli(["verify-sync", "--ptx", str(ptx_file), "--list-entries"])
@@ -300,7 +300,7 @@ class TestLachesisUnitOffline(unittest.TestCase):
         self.assertTrue(summ["ok"])
         self.assertEqual(summ["out"], str(out_file))
         self.assertTrue(out_file.is_file())
-        self.assertEqual(json.loads(out_file.read_text(encoding="utf-8"))["template_count"], 4)
+        self.assertEqual(json.loads(out_file.read_text(encoding="utf-8"))["template_count"], 5)
 
         # Invalid template param fails with exit 1
         fake_bin = self.root / "fake_evtchk"
