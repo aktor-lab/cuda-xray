@@ -15,7 +15,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from cuda_xray import cli, lachesis
+from cuda_xray import analyzer, cli, lachesis
 
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -320,11 +320,195 @@ class TestLachesisUnitOffline(unittest.TestCase):
         text = raw.decode("utf-8")
         self.assertIn("references/LACHESIS.md", text)
         self.assertIn("verify-sync", text)
+        self.assertIn("--from-ptx", text)
+        self.assertIn("verify_sync_gate", text)
         ref_path = REPO_ROOT / "skills" / "cuda-xray" / "references" / "LACHESIS.md"
         self.assertTrue(ref_path.is_file())
         ref_text = ref_path.read_text(encoding="utf-8")
         self.assertIn("diff-test", ref_text)
         self.assertIn("tma-mbarrier-ring", ref_text)
+        self.assertIn("--from-ptx", ref_text)
+        self.assertIn("heuristic_ptx_pattern_to_litmus", ref_text)
+
+    def test_analyze_pure_alu_kernel_emits_applicable_false(self) -> None:
+        pure_alu_ptx = """\
+.version 8.7
+.target sm_120a
+.address_size 64
+
+.visible .entry pure_axpy(
+    .param .u64 a,
+    .param .u64 b
+)
+{
+    .reg .pred %p<2>;
+    .reg .b32 %r<6>;
+    .reg .b64 %rd<4>;
+    ld.param.u64 %rd1, [a];
+    ld.param.u64 %rd2, [b];
+    ld.global.b32 %r1, [%rd1];
+    fma.rn.f32 %r2, %r1, 0f40000000, %r1;
+    st.global.b32 [%rd2], %r2;
+    bra.uni $L__END;
+$L__END:
+    ret;
+}
+"""
+        ptx_path = self.root / "pure_alu.ptx"
+        ptx_path.write_text(pure_alu_ptx, encoding="utf-8")
+        res = analyzer.analyze_file(
+            ptx_path,
+            arch="sm_120a",
+            ptxas_path="/nonexistent/ptxas",
+            cuobjdump_path="/nonexistent/cuobjdump",
+        )
+        self.assertTrue(res["ok"], res)
+        self.assertFalse(res["verify_sync_applicable"])
+        self.assertFalse(res["verify_sync_gate"]["applicable"])
+        self.assertIn("pure ALU", res["verify_sync_gate"]["reason"])
+        self.assertEqual(res["verify_sync_gate"]["detected_primitives"], [])
+        self.assertEqual(res["verify_sync_gate"]["recommended_templates"], [])
+        self.assertEqual(res["verify_sync_gate"]["recommended_commands"], [])
+        k0 = res["kernels"][0]
+        self.assertFalse(k0["verify_sync_applicable"])
+        self.assertFalse(k0["verify_sync_gate"]["applicable"])
+        self.assertEqual(k0["verify_sync_gate"]["primitive_counts"].get("unguarded_bra_uni"), 1)
+
+        # Guarded bra.uni MUST trigger applicable: true with --strict-bra-uni recommendation
+        guarded_ptx = pure_alu_ptx.replace("bra.uni $L__END;", "@%p1 bra.uni $L__END;")
+        g_path = self.root / "guarded_bra.ptx"
+        g_path.write_text(guarded_ptx, encoding="utf-8")
+        res_g = analyzer.analyze_file(
+            g_path,
+            arch="sm_120a",
+            ptxas_path="/nonexistent/ptxas",
+            cuobjdump_path="/nonexistent/cuobjdump",
+        )
+        self.assertTrue(res_g["verify_sync_applicable"])
+        self.assertIn("bra.uni", res_g["verify_sync_gate"]["detected_primitives"])
+        self.assertTrue(
+            any("--from-ptx" in c and "--strict-bra-uni" in c for c in res_g["verify_sync_gate"]["recommended_commands"])
+        )
+
+    def test_extract_litmus_params_all_four_patterns_and_override_refusal(self) -> None:
+        # 1. cp.async 2-stage kernel (clean wait_group 1 vs mutated wait_group 2)
+        cp_ptx = """\
+.version 8.7
+.target sm_120a
+.address_size 64
+.visible .entry cp2_kern(.param .u64 p0) {
+    .reg .b32 %r<8>;
+    .reg .b64 %rd<4>;
+    cp.async.cg.shared.global [%r1], [%rd1], 16;
+    cp.async.commit_group;
+    cp.async.cg.shared.global [%r2], [%rd2], 16;
+    cp.async.commit_group;
+    cp.async.wait_group 1;
+    bar.warp.sync -1;
+    ld.shared.b32 %r3, [%r1];
+    ret;
+}
+"""
+        ext_ok = lachesis.extract_litmus_params_from_ptx(cp_ptx)
+        self.assertTrue(ext_ok["applicable"])
+        self.assertEqual(ext_ok["extraction_scope"], "heuristic_ptx_pattern_to_litmus")
+        self.assertEqual(ext_ok["matched_templates"], ["cpasync-ring"])
+        self.assertEqual(ext_ok["extracted_params"]["cpasync-ring"]["params"]["stages"], 2)
+        self.assertEqual(ext_ok["extracted_params"]["cpasync-ring"]["params"]["wait_group"], 1)
+        self.assertTrue(ext_ok["extracted_params"]["cpasync-ring"]["params"]["warp_sync"])
+        self.assertEqual(ext_ok["extracted_params"]["cpasync-ring"]["confidence"], "inferred")
+        self.assertTrue(ext_ok["extracted_params"]["cpasync-ring"]["extraction_notes"])
+
+        ext_bug = lachesis.extract_litmus_params_from_ptx(
+            cp_ptx.replace("cp.async.wait_group 1;", "cp.async.wait_group 2;")
+        )
+        self.assertEqual(ext_bug["extracted_params"]["cpasync-ring"]["params"]["stages"], 2)
+        self.assertEqual(ext_bug["extracted_params"]["cpasync-ring"]["params"]["wait_group"], 2)
+
+        # 2. splitkv-cross-cta (membar.gl + after_fence vs membar.cta + before_fence)
+        skv_ptx = """\
+.version 8.7
+.target sm_120a
+.address_size 64
+.visible .entry skv_kern(.param .u64 p0) {
+    .reg .b32 %r<4>;
+    .reg .b64 %rd<4>;
+    st.global.b32 [%rd1], %r1;
+    membar.gl;
+    atom.global.add.u32 %r2, [%rd2], 1;
+    membar.gl;
+    st.global.b32 [%rd2], 0;
+    ld.global.b32 %r3, [%rd1];
+    ret;
+}
+"""
+        ext_skv = lachesis.extract_litmus_params_from_ptx(skv_ptx)
+        self.assertEqual(ext_skv["matched_templates"], ["splitkv-cross-cta"])
+        self.assertEqual(
+            ext_skv["extracted_params"]["splitkv-cross-cta"]["params"],
+            {"fence_scope": "gl", "consumer_fence_scope": "gl", "reset_order": "after_fence"},
+        )
+        self.assertEqual(ext_skv["extracted_params"]["splitkv-cross-cta"]["confidence"], "exact")
+
+        # 3. tma-mbarrier-ring (literal parity 1 + missing expect_tx)
+        tma_bug_ptx = """\
+.version 8.7
+.target sm_120a
+.address_size 64
+.visible .entry tma_kern(.param .u64 p0) {
+    .reg .pred %p<2>;
+    .reg .b32 %r<4>;
+    .reg .b64 %rd<4>;
+    mbarrier.init.shared::cta.b64 [%r1], 1;
+    bar.sync 0;
+    mbarrier.arrive.release.cta.shared::cta.b64 _, [%r1];
+    cp.async.bulk.shared::cta.global.mbarrier::complete_tx::bytes [%r2], [%rd1], 16, [%r1];
+    mbarrier.try_wait.parity.acquire.cta.shared::cta.b64 %p1, [%r1], 1;
+    ret;
+}
+"""
+        ext_tma = lachesis.extract_litmus_params_from_ptx(tma_bug_ptx)
+        self.assertEqual(ext_tma["matched_templates"], ["tma-mbarrier-ring"])
+        tma_p = ext_tma["extracted_params"]["tma-mbarrier-ring"]["params"]
+        self.assertTrue(tma_p["init_barrier"])
+        self.assertEqual(tma_p["expect_tx_bytes"], 0)
+        self.assertEqual(tma_p["consumer_parity"], 1)
+
+        # 4. Hand-typed overrides are REFUSED by default with --from-ptx
+        skv_file = self.root / "skv.ptx"
+        skv_file.write_text(skv_ptx, encoding="utf-8")
+        rc_ref, out_ref, _ = _run_cli([
+            "verify-sync", "--from-ptx", str(skv_file),
+            "--param", "fence_scope=gl",
+        ])
+        self.assertEqual(rc_ref, 1)
+        ref_data = json.loads(out_ref)
+        self.assertFalse(ref_data["ok"])
+        self.assertEqual(ref_data["code"], "PARAM_OVERRIDE_REFUSED")
+        self.assertEqual(ref_data["extraction_scope"], "heuristic_ptx_pattern_to_litmus")
+        self.assertFalse(ref_data["numerical_equivalence_verified"])
+
+        # 5. Missing evtchk on --from-ptx returns graceful EVTCHK_NOT_FOUND exit 1
+        rc_nf, out_nf, _ = _run_cli([
+            "verify-sync", "--from-ptx", str(skv_file),
+            "--evtchk-bin", str(self.root / "no_evtchk"),
+        ])
+        self.assertEqual(rc_nf, 1)
+        nf_data = json.loads(out_nf)
+        self.assertEqual(nf_data["code"], lachesis.EVTCHK_NOT_FOUND_CODE)
+        self.assertEqual(nf_data["extraction_scope"], "heuristic_ptx_pattern_to_litmus")
+
+        # 6. analyze --out summary includes verify_sync_gate
+        an_out = self.root / "analyze_skv.json"
+        rc_an, out_an, _ = _run_cli([
+            "analyze", str(skv_file), "--arch", "sm_120a", "--out", str(an_out),
+        ])
+        self.assertEqual(rc_an, 0, out_an)
+        an_summ = json.loads(out_an)
+        self.assertTrue(an_summ["verify_sync_applicable"])
+        self.assertTrue(an_summ["verify_sync_gate"]["applicable"])
+        self.assertIn("splitkv-cross-cta", an_summ["verify_sync_gate"]["recommended_templates"])
+        self.assertTrue(any("--from-ptx" in c for c in an_summ["verify_sync_gate"]["recommended_commands"]))
 
 
 class TestLachesisLiveCpuIntegration(unittest.TestCase):
@@ -515,6 +699,226 @@ class TestLachesisLiveCpuIntegration(unittest.TestCase):
         self.assertEqual(cu_data["status"], "DECODED")
         self.assertEqual(cu_data["entry"], "example_axpy_vec4")
         self.assertEqual(cu_data["compile"]["arch"], "sm_120a")
+
+        # 3. CPU-only --cu --extract-templates on a real .cu kernel with __syncthreads
+        cu_sync = self.root / "shared_red.cu"
+        cu_sync.write_text(
+            "extern \"C\" __global__ void shared_red_kernel(const float* x, float* out) {\n"
+            "  __shared__ float buf[64];\n"
+            "  int t = threadIdx.x;\n"
+            "  buf[t] = x[t];\n"
+            "  __syncthreads();\n"
+            "  if (t < 32) out[t] = buf[t] + buf[t + 32];\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        rc_ex, out_ex, _ = _run_cli([
+            "verify-sync", "--cu", str(cu_sync), "--arch", "sm_120a",
+            "--entry", "shared_red_kernel", "--extract-templates",
+            "--evtchk-bin", str(self.evtchk_bin),
+        ])
+        self.assertEqual(rc_ex, 0, out_ex)
+        ex_data = json.loads(out_ex)
+        self.assertTrue(ex_data["ok"])
+        self.assertEqual(ex_data["mode"], "from_ptx")
+        self.assertEqual(ex_data["extraction_scope"], "heuristic_ptx_pattern_to_litmus")
+        self.assertFalse(ex_data["numerical_equivalence_verified"])
+        self.assertEqual(ex_data["matched_templates"], ["cta-barsync"])
+        self.assertTrue(ex_data["extracted_params"]["cta-barsync"]["params"]["barrier"])
+        self.assertTrue(ex_data["mode_a"]["ok"])
+        self.assertTrue(ex_data["mode_b"]["all_clean"])
+
+    def test_analyze_auto_gate_and_from_ptx_on_real_eval_kernels_and_injected_bugs(self) -> None:
+        if not EVAL_PTX_DIR.is_dir():
+            self.skipTest("Local /scratch/lachesis-eval/ptx corpus not present")
+        # 1. Pure ALU kernels in real corpus -> analyze emits applicable: false
+        runner_ptx = EVAL_PTX_DIR / "cuda_xray_runner.sm_120a.ptx"
+        if runner_ptx.is_file():
+            an_alu = analyzer.analyze_file(
+                runner_ptx,
+                arch="sm_120a",
+                ptxas_path="/nonexistent/ptxas",
+                cuobjdump_path="/nonexistent/cuobjdump",
+            )
+            self.assertTrue(an_alu["ok"])
+            self.assertFalse(an_alu["verify_sync_applicable"])
+            self.assertFalse(an_alu["verify_sync_gate"]["applicable"])
+
+        # 2. Four real sync kernels -> analyze emits applicable: true with right primitives/templates,
+        #    AND --from-ptx extracts real params + passes Mode A & Mode B!
+        real_cases = [
+            (
+                "basalt_row_norm.sm_120a.ptx",
+                "rms_norm_rows_kernel",
+                "bar.sync",
+                "cta-barsync",
+                {"barrier": True, "placement": "between"},
+            ),
+            (
+                "tf_staged_gemv.sm_120a.ptx",
+                "drama3_staged_gemv",
+                "cp.async.wait_group",
+                "cpasync-ring",
+                {"stages": 3, "wait_group": 2, "warp_sync": True},
+            ),
+            (
+                "basalt_fp4_dense.sm_120a.ptx",
+                "6kernelILb0ELb0ELb0EEEv",
+                "cp.async.bulk",
+                "tma-mbarrier-ring",
+                {"init_barrier": True, "expect_tx_bytes": 16, "consumer_parity": 0},
+            ),
+            (
+                "basalt_mla.sm_120a.ptx",
+                "13attend_kernelINS2_6RowF32ELi8EEEv",
+                "membar.gl",
+                "splitkv-cross-cta",
+                {"fence_scope": "gl", "consumer_fence_scope": "gl", "reset_order": "before_fence"},
+            ),
+        ]
+        use_shims = not PATCHED_EVTCHK.is_file()
+        for fname, entry, expected_prim, expected_tpl, expected_subset in real_cases:
+            ptx_p = EVAL_PTX_DIR / fname
+            if not ptx_p.is_file():
+                continue
+            an = analyzer.analyze_file(
+                ptx_p,
+                arch="sm_120a",
+                kernel_filter=entry,
+                ptxas_path="/nonexistent/ptxas",
+                cuobjdump_path="/nonexistent/cuobjdump",
+            )
+            self.assertTrue(an["ok"], an)
+            self.assertTrue(an["verify_sync_applicable"], f"{fname} {entry} should be applicable")
+            gate = an["verify_sync_gate"]
+            self.assertIn(expected_prim, gate["detected_primitives"])
+            self.assertIn(expected_tpl, gate["recommended_templates"])
+            self.assertTrue(any("--from-ptx" in c for c in gate["recommended_commands"]))
+
+            cli_args = [
+                "verify-sync", "--from-ptx", str(ptx_p), "--entry", entry,
+                "--evtchk-bin", str(self.evtchk_bin),
+            ]
+            if use_shims:
+                cli_args.append("--allow-blackwell-shims")
+            rc, out, _ = _run_cli(cli_args)
+            self.assertEqual(rc, 0, f"--from-ptx failed for {fname} {entry}: {out}")
+            res = json.loads(out)
+            self.assertTrue(res["ok"])
+            self.assertEqual(res["mode"], "from_ptx")
+            self.assertEqual(res["extraction_scope"], "heuristic_ptx_pattern_to_litmus")
+            self.assertFalse(res["numerical_equivalence_verified"])
+            self.assertIn(expected_tpl, res["matched_templates"])
+            actual_params = res["extracted_params"][expected_tpl]["params"]
+            for k, v in expected_subset.items():
+                self.assertEqual(actual_params[k], v, f"{fname} param {k}: {actual_params}")
+            self.assertTrue(res["mode_a"]["ok"])
+            self.assertTrue(res["mode_b"]["all_clean"])
+
+        # 3. Injected bug #1: mutate basalt_mla membar.gl -> membar.cta => caught (exit 2, race)
+        mla_p = EVAL_PTX_DIR / "basalt_mla.sm_120a.ptx"
+        if mla_p.is_file():
+            mut_mla = self.root / "basalt_mla_buggy_cta.ptx"
+            mut_mla.write_text(
+                mla_p.read_text(encoding="utf-8").replace("membar.gl;", "membar.cta;"),
+                encoding="utf-8",
+            )
+            args_mla = [
+                "verify-sync", "--from-ptx", str(mut_mla),
+                "--entry", "13attend_kernelINS2_6RowF32ELi8EEEv",
+                "--evtchk-bin", str(self.evtchk_bin),
+            ]
+            if use_shims:
+                args_mla.append("--allow-blackwell-shims")
+            rc_m, out_m, _ = _run_cli(args_mla)
+            self.assertEqual(rc_m, 2, out_m)
+            dm = json.loads(out_m)
+            self.assertFalse(dm["ok"])
+            self.assertEqual(dm["extracted_params"]["splitkv-cross-cta"]["params"]["fence_scope"], "cta")
+            self.assertIn("splitkv-cross-cta", dm["mode_b"]["failed_templates"])
+            self.assertIn("race", dm["mode_b"]["results"]["splitkv-cross-cta"]["faults"])
+            self.assertTrue(dm["mode_b"]["results"]["splitkv-cross-cta"]["race_witness"])
+
+        # 4. Injected bug #2: mutate tf_staged_gemv wait_group 2 -> wait_group 3 => caught (exit 2, race)
+        gemv_p = EVAL_PTX_DIR / "tf_staged_gemv.sm_120a.ptx"
+        if gemv_p.is_file():
+            mut_gemv = self.root / "tf_staged_gemv_buggy_wg.ptx"
+            mut_gemv.write_text(
+                gemv_p.read_text(encoding="utf-8").replace("cp.async.wait_group 2;", "cp.async.wait_group 3;"),
+                encoding="utf-8",
+            )
+            out_file = self.root / "gemv_bug_report.json"
+            rc_g, out_g, _ = _run_cli([
+                "verify-sync", "--from-ptx", str(mut_gemv),
+                "--evtchk-bin", str(self.evtchk_bin),
+                "--out", str(out_file),
+            ])
+            self.assertEqual(rc_g, 2, out_g)
+            summ_g = json.loads(out_g)
+            self.assertFalse(summ_g["ok"])
+            self.assertEqual(summ_g["failed_templates"], ["cpasync-ring"])
+            full_g = json.loads(out_file.read_text(encoding="utf-8"))
+            self.assertEqual(full_g["extracted_params"]["cpasync-ring"]["params"]["wait_group"], 3)
+            self.assertIn("race", full_g["mode_b"]["results"]["cpasync-ring"]["faults"])
+
+        # 5. Injected bug #3: delete bar.sync 0 from basalt_row_norm rms_norm_rows_kernel => caught (exit 2, race)
+        rn_p = EVAL_PTX_DIR / "basalt_row_norm.sm_120a.ptx"
+        if rn_p.is_file():
+            mut_rn = self.root / "basalt_row_norm_nobar.ptx"
+            mut_rn.write_text(
+                rn_p.read_text(encoding="utf-8").replace("bar.sync \t0;", "// deleted bar.sync"),
+                encoding="utf-8",
+            )
+            an_rn = analyzer.analyze_file(
+                mut_rn,
+                arch="sm_120a",
+                kernel_filter="rms_norm_rows_kernel",
+                ptxas_path="/nonexistent/ptxas",
+                cuobjdump_path="/nonexistent/cuobjdump",
+            )
+            self.assertTrue(an_rn["verify_sync_applicable"])
+            self.assertIn("cta-barsync", an_rn["verify_sync_gate"]["recommended_templates"])
+
+            rc_rn, out_rn, _ = _run_cli([
+                "verify-sync", "--from-ptx", str(mut_rn),
+                "--entry", "rms_norm_rows_kernel",
+                "--evtchk-bin", str(self.evtchk_bin),
+            ])
+            self.assertEqual(rc_rn, 2, out_rn)
+            drn = json.loads(out_rn)
+            self.assertFalse(drn["ok"])
+            self.assertFalse(drn["extracted_params"]["cta-barsync"]["params"]["barrier"])
+            self.assertIn("cta-barsync", drn["mode_b"]["failed_templates"])
+            self.assertIn("race", drn["mode_b"]["results"]["cta-barsync"]["faults"])
+
+        # 6. Injected bug #4: 2-stage cp.async wait_group 1 -> wait_group 2 => caught (exit 2, race)
+        cp2_bug_file = self.root / "cp2_buggy.ptx"
+        cp2_bug_file.write_text(
+            ".version 8.7\n.target sm_120a\n.address_size 64\n"
+            ".visible .entry cp2_bug(.param .u64 p0) {\n"
+            "  .reg .b32 %r<8>;\n"
+            "  .reg .b64 %rd<4>;\n"
+            "  ld.param.u64 %rd1, [p0];\n"
+            "  cp.async.ca.shared.global [%r1], [%rd1], 4;\n"
+            "  cp.async.commit_group;\n"
+            "  cp.async.ca.shared.global [%r2], [%rd1+4], 4;\n"
+            "  cp.async.commit_group;\n"
+            "  cp.async.wait_group 2;\n"
+            "  bar.warp.sync 0xffffffff;\n"
+            "  ld.shared.u32 %r3, [%r1];\n"
+            "  ret;\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        rc_cp2, out_cp2, _ = _run_cli([
+            "verify-sync", "--from-ptx", str(cp2_bug_file),
+            "--evtchk-bin", str(self.evtchk_bin),
+        ])
+        self.assertEqual(rc_cp2, 2, out_cp2)
+        dcp2 = json.loads(out_cp2)
+        self.assertEqual(dcp2["extracted_params"]["cpasync-ring"]["params"]["stages"], 2)
+        self.assertEqual(dcp2["extracted_params"]["cpasync-ring"]["params"]["wait_group"], 2)
+        self.assertIn("race", dcp2["mode_b"]["results"]["cpasync-ring"]["faults"])
 
 
 if __name__ == "__main__":

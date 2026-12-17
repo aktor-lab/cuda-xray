@@ -21,6 +21,45 @@ Every JSON receipt (`cuda-xray-verify-sync/1`) explicitly sets:
 - `"verification_scope": "sync_and_decode_only"`
 - `"numerical_equivalence_verified": false`
 - `"runtime_verified": false`
+- `"extraction_scope": "heuristic_ptx_pattern_to_litmus"` (on `--from-ptx` / `--extract-templates` runs)
+
+---
+
+## Smart Auto-Applicability in `cuda-xray analyze`
+
+`cuda-xray analyze` inspects each kernel's PTX (falling back to `.cu` source or SASS if PTX is unavailable) for synchronization primitives (`bar.sync`, `bar.red`/`barrier.red`, `bar.warp.sync`, `cp.async`, `cp.async.wait_group`, `cp.async.bulk`, `mbarrier.*`, `membar.*`/`fence.*`, `atom.global`, guarded `bra.uni`, and unguarded `st.shared`+`ld.shared`) and emits a structured `verify_sync_gate` / `verify_sync_applicable` block (both per kernel and aggregated at top level in `analyze.json`):
+
+- **`applicable: false`** (pure ALU/register kernels with none of the above primitives): skip `verify-sync` so agents do not waste cycles on pure math edits.
+- **`applicable: true`**: lists `detected_primitives`, `recommended_templates` (`cta-barsync`, `cpasync-ring`, `tma-mbarrier-ring`, `splitkv-cross-cta`), and exact copy-pasteable `recommended_commands` (including `--from-ptx` for `.ptx` inputs and `--cu ... --extract-templates` for `.cu` inputs).
+
+---
+
+## Automatic PTX-to-Template Extraction (`--from-ptx` / `--extract-templates`)
+
+To prevent parameter drift or typos between a real `.cu`/`.ptx` kernel and Mode B templates, run `--from-ptx` (or `--cu ... --extract-templates`):
+
+```bash
+# Slice single .entry, extract real sync params from PTX, run Mode A decode + matched Mode B templates
+CUDA_VISIBLE_DEVICES="" ./scripts/cuda-xray verify-sync \
+  --from-ptx build/mla.sm_120a.ptx \
+  --entry attend_kernel \
+  --out verify_sync.json
+
+# Compile .cu to PTX on CPU and run the same Mode A + extracted Mode B pipeline
+CUDA_VISIBLE_DEVICES="" ./scripts/cuda-xray verify-sync \
+  --cu src/kernel.cu --arch sm_120a --entry my_kernel --extract-templates
+```
+
+What `--from-ptx` deterministically extracts from the sliced PTX entry:
+- **`cta-barsync`**: shared-memory store/load pairs + presence/placement/ID of `bar.sync`/`bar.red` -> `barrier=true|false`, `placement`.
+- **`cpasync-ring`**: `cp.async.ca`/`cp.async.cg`, `cp.async.commit_group`, `cp.async.wait_group N`, and `bar.warp.sync`/`bar.sync` -> exact `wait_group=N`, inferred `stages`, `warp_sync`, `commit_stage0` (honestly tagged `confidence: "exact" | "inferred"` with `extraction_notes`).
+- **`tma-mbarrier-ring`**: `cp.async.bulk`, `mbarrier.init`, post-init `bar.sync`, `mbarrier.arrive.expect_tx`, `mbarrier.try_wait.parity`, and `.relaxed`/default `.release`/`.acquire` modifiers.
+- **`splitkv-cross-cta`**: `atom.global` + producer/consumer `membar.cta`/`membar.gl`/`membar.sys` (or `fence.*`) + counter reset `st.global [addr], 0` ordering -> `fence_scope`, `consumer_fence_scope`, `reset_order` (`before_fence`/`after_fence`/`racy_early`/`none`).
+
+Safety & honesty guarantees:
+- Hand-typed `--param` / `--params-json` overrides are **refused by default** (`PARAM_OVERRIDE_REFUSED`, exit `1`) alongside `--from-ptx`/`--extract-templates` so agents cannot hide PTX bugs behind hand-typed clean parameters; pass `--allow-param-overrides` only when explicitly requested (recorded transparently in `param_overrides_applied`).
+- Exits `2` if Mode A refuses/flags `--strict-bra-uni` OR if any extracted Mode B litmus check finds a `race`, `hang`, `leftover`, `window`, or `invalid` fault.
+- Records `"extraction_scope": "heuristic_ptx_pattern_to_litmus"` and `"numerical_equivalence_verified": false` so no agent overclaims whole-kernel equivalence proof.
 
 ---
 

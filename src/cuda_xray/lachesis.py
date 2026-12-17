@@ -28,6 +28,7 @@ from .chip_profiles import normalize_arch
 from .toolchain import discover_cuda_tool
 
 VERIFY_SYNC_SCHEMA = "cuda-xray-verify-sync/1"
+EXTRACTION_SCOPE = "heuristic_ptx_pattern_to_litmus"
 EVTCHK_NOT_FOUND_CODE = "EVTCHK_NOT_FOUND"
 NVCC_NOT_FOUND_CODE = "NVCC_NOT_FOUND"
 DEFAULT_TIMEOUT_S = 30.0
@@ -291,24 +292,19 @@ def _parse_ptx_top_level(ptx_text: str) -> dict[str, Any]:
     }
 
 
+def parse_ptx_module(ptx_text: str) -> dict[str, Any]:
+    """Parse a PTX module once for efficient multi-entry slicing."""
+    return _parse_ptx_top_level(ptx_text)
+
+
 def list_ptx_entries(ptx_text: str) -> list[str]:
     """Return ordered list of `.entry` kernel names in a PTX module."""
     parsed = _parse_ptx_top_level(ptx_text)
     return [e["name"] for e in parsed["entries"] if not e["is_prototype"]]
 
 
-def slice_ptx_entry(ptx_text: str, entry: str | None = None) -> dict[str, Any]:
-    """Mechanically extract a single `.entry` (+ transitively referenced `.func` helpers).
-
-    Never mutates any external file. Returns dict with keys:
-      - `ok` (bool)
-      - `entry` (resolved exact symbol name)
-      - `available_entries` (list[str])
-      - `included_funcs` (list[str])
-      - `ptx` (sliced PTX text when ok=True)
-      - `code` / `error` (when ok=False)
-    """
-    parsed = _parse_ptx_top_level(ptx_text)
+def slice_ptx_entry_from_parsed(parsed: Mapping[str, Any], entry: str | None = None) -> dict[str, Any]:
+    """Mechanically extract a single `.entry` (+ transitively referenced `.func` helpers) from a pre-parsed module."""
     defs = [e for e in parsed["entries"] if not e["is_prototype"]]
     names = [e["name"] for e in defs]
 
@@ -430,6 +426,20 @@ def slice_ptx_entry(ptx_text: str, entry: str | None = None) -> dict[str, Any]:
         "included_funcs": ordered_funcs + extra_protos,
         "ptx": "".join(out_parts),
     }
+
+
+def slice_ptx_entry(ptx_text: str, entry: str | None = None) -> dict[str, Any]:
+    """Mechanically extract a single `.entry` (+ transitively referenced `.func` helpers).
+
+    Never mutates any external file. Returns dict with keys:
+      - `ok` (bool)
+      - `entry` (resolved exact symbol name)
+      - `available_entries` (list[str])
+      - `included_funcs` (list[str])
+      - `ptx` (sliced PTX text when ok=True)
+      - `code` / `error` (when ok=False)
+    """
+    return slice_ptx_entry_from_parsed(_parse_ptx_top_level(ptx_text), entry=entry)
 
 
 def _extract_brace_vectors(stmt: str) -> list[list[str]]:
@@ -1697,4 +1707,1196 @@ def verify_litmus_sync(
         result["params"] = resolved_params
     if parsed.get("audit") is not None:
         result["audit"] = parsed["audit"]
+    return result
+
+
+# ---------------------------------------------------------------------------
+# Smart Auto-Applicability & Deterministic PTX-to-Template Parameter Extraction
+# ---------------------------------------------------------------------------
+
+_RE_PTX_INST = re.compile(
+    r"^(?:(?P<label>[A-Za-z0-9_$.]+)\s*:\s*)?"
+    r"(?:(?P<guard>@!?%[A-Za-z0-9_$]+)\s+)?"
+    r"(?P<op>[A-Za-z][A-Za-z0-9_.:]+)"
+    r"(?:\s+(?P<operands>[^;]*))?;?\s*$"
+)
+_RE_PTX_ST_SHARED = re.compile(r"^st(?:\.[a-z0-9_:]+)*\.shared(?:::cta)?(?:\.|$)")
+_RE_PTX_LD_SHARED = re.compile(r"^ld(?:\.[a-z0-9_:]+)*\.shared(?:::cta)?(?:\.|$)")
+_RE_PTX_ST_GLOBAL = re.compile(r"^st(?:\.[a-z0-9_:]+)*\.global(?:\.|$)")
+_RE_PTX_LD_GLOBAL = re.compile(r"^ld(?:\.[a-z0-9_:]+)*\.global(?:\.|$)")
+_RE_PTX_ATOM_GLOBAL = re.compile(r"^atom(?:\.[a-z0-9_:]+)*\.global(?:\.|$)")
+_RE_PTX_BAR_SYNC = re.compile(r"^(?:bar|barrier)(?:\.cta)?\.sync(?:\.|$)")
+_RE_PTX_BAR_RED_OP = re.compile(r"^(?:bar|barrier)(?:\.cta)?\.red(?:\.|$)")
+_RE_PTX_BAR_WARP = re.compile(r"^(?:bar|barrier)\.warp\.sync(?:\.|$)")
+_RE_PTX_REQNTID = re.compile(r"\.(?:reqntid|maxntid)\s+(\d+)(?:\s*,\s*(\d+))?(?:\s*,\s*(\d+))?")
+_RE_BRACKET_ADDR = re.compile(r"\[\s*([^\]]+?)\s*\]")
+_RE_INT_LIT = re.compile(r"^(?:0x[0-9a-fA-F]+|-?\d+)$")
+
+_SOURCE_SYNC_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("bar.sync", re.compile(r"\b__syncthreads\s*\(|\bbar\.sync\b|\bbarrier\.sync\b")),
+    ("bar.red", re.compile(r"\b__syncthreads_(?:and|or|count)\s*\(|\bbar\.red\b|\bbarrier\.red\b")),
+    ("bar.warp.sync", re.compile(r"\b__syncwarp\s*\(|\bbar\.warp\.sync\b")),
+    ("cp.async", re.compile(r"\bcp\.async\.(?:ca|cg|commit_group)\b|\b__pipeline_memcpy_async\b|\b__pipeline_commit\b")),
+    ("cp.async.wait_group", re.compile(r"\bcp\.async\.wait_group\b|\b__pipeline_wait_prior\b")),
+    ("cp.async.bulk", re.compile(r"\bcp\.async\.bulk\b|\bcp_async_bulk\b")),
+    ("mbarrier", re.compile(r"\bmbarrier\.[a-z_]+|\bcuda::barrier\b|\bptx::mbarrier")),
+    ("membar.cta", re.compile(r"\b__threadfence_block\s*\(|\bmembar\.cta\b|\bfence\.(?:sc|acq_rel)\.cta\b")),
+    ("membar.gl", re.compile(r"\b__threadfence\s*\(|\bmembar\.gl\b|\bfence\.(?:sc|acq_rel)\.gpu\b")),
+    ("membar.sys", re.compile(r"\b__threadfence_system\s*\(|\bmembar\.sys\b|\bfence\.(?:sc|acq_rel)\.sys\b")),
+    ("atom.global", re.compile(r"\batomic(?:Add|Sub|Exch|Min|Max|Inc|Dec|CAS|And|Or|Xor)\s*\(|\batom(?:\.[a-z0-9_:]+)*\.global\b")),
+)
+
+
+def _parse_int_literal(token: str) -> int | None:
+    s = token.strip()
+    if not _RE_INT_LIT.match(s):
+        return None
+    try:
+        return int(s, 0)
+    except ValueError:
+        return None
+
+
+def _split_operands_top_level(operands: str) -> list[str]:
+    """Split comma-separated PTX operands while preserving `{...}` and `[...]` groups."""
+    parts: list[str] = []
+    cur: list[str] = []
+    depth = 0
+    for ch in operands:
+        if ch in "{[(":
+            depth += 1
+            cur.append(ch)
+        elif ch in "}])":
+            depth = max(0, depth - 1)
+            cur.append(ch)
+        elif ch == "," and depth == 0:
+            tok = "".join(cur).strip()
+            if tok:
+                parts.append(tok)
+            cur = []
+        else:
+            cur.append(ch)
+    tail = "".join(cur).strip()
+    if tail:
+        parts.append(tail)
+    return parts
+
+
+def _parse_ptx_body_instructions(ptx_text: str) -> tuple[list[dict[str, Any]], int | None]:
+    """Parse executable instructions inside `.entry` / `.func` bodies of sliced PTX.
+
+    Returns `(instructions, reqntid_threads)`.
+    """
+    parsed = _parse_ptx_top_level(ptx_text)
+    block_lines: list[str] = []
+    reqntid: int | None = None
+
+    for fn in parsed["func_order"]:
+        block_lines.extend(parsed["funcs"][fn])
+    for ent in parsed["entries"]:
+        if ent.get("is_prototype"):
+            continue
+        ent_lines = ent["lines"]
+        sig_preview = "".join(ent_lines[:20])
+        m_req = _RE_PTX_REQNTID.search(sig_preview)
+        if m_req and reqntid is None:
+            nx = int(m_req.group(1))
+            ny = int(m_req.group(2)) if m_req.group(2) else 1
+            nz = int(m_req.group(3)) if m_req.group(3) else 1
+            reqntid = nx * ny * nz
+        block_lines.extend(ent_lines)
+
+    insts: list[dict[str, Any]] = []
+    in_block_comment = False
+    in_body = False
+    brace_depth = 0
+
+    for raw_line in block_lines:
+        code, in_block_comment = _strip_comments_for_scan(raw_line, in_block_comment)
+        stripped = code.strip()
+        if not stripped:
+            continue
+        if not in_body:
+            if "{" in stripped:
+                in_body = True
+                brace_depth = stripped.count("{") - stripped.count("}")
+            continue
+        brace_depth += stripped.count("{") - stripped.count("}")
+        if brace_depth <= 0:
+            in_body = False
+            brace_depth = 0
+            continue
+        if stripped.startswith((".", "{", "}")):
+            continue
+        # Label-only line
+        if stripped.endswith(":") and " " not in stripped and "\t" not in stripped:
+            continue
+        m = _RE_PTX_INST.match(stripped)
+        if not m:
+            continue
+        op = m.group("op").lower()
+        operands = (m.group("operands") or "").strip()
+        guard = (m.group("guard") or "").strip()
+        insts.append({
+            "idx": len(insts),
+            "guard": guard,
+            "op": op,
+            "operands": operands,
+            "raw": stripped,
+        })
+
+    return insts, reqntid
+
+
+def _fence_scope_from_op(op: str) -> str | None:
+    """Extract normalized memory fence scope (`cta`, `gl`, `sys`) for ordering fences."""
+    if op.startswith("membar."):
+        if ".cta" in op:
+            return "cta"
+        if ".gl" in op or ".gpu" in op:
+            return "gl"
+        if ".sys" in op:
+            return "sys"
+        return None
+    if op.startswith("fence."):
+        if op.startswith(("fence.proxy.", "fence.mbarrier_init.")):
+            return None
+        if ".cta" in op:
+            return "cta"
+        if ".gpu" in op or ".gl" in op:
+            return "gl"
+        if ".sys" in op:
+            return "sys"
+    return None
+
+
+def _atomic_scope_and_sem(op: str) -> tuple[str | None, str | None]:
+    """Extract `(scope, sem)` from PTX 6.0+ scoped atomics like `atom.acq_rel.gpu.global.add.u32`."""
+    toks = set(op.split("."))
+    sem: str | None = None
+    for s in ("acq_rel", "release", "acquire", "relaxed"):
+        if s in toks:
+            sem = s
+            break
+    scope: str | None = None
+    if "sys" in toks:
+        scope = "sys"
+    elif "gpu" in toks or "gl" in toks:
+        scope = "gl"
+    elif "cta" in toks:
+        scope = "cta"
+    return scope, sem
+
+
+def extract_litmus_params_from_ptx(sliced_ptx: str) -> dict[str, Any]:
+    """Deterministically inspect a sliced `.entry` PTX and extract Mode B template parameters.
+
+    Returns a structured dict containing:
+      - `applicable` (bool)
+      - `detected_primitives` (list[str])
+      - `primitive_counts` (dict[str, int])
+      - `matched_templates` (list[str])
+      - `extracted_params` (dict[template_name, {params, confidence, extraction_notes, observed}])
+      - `extraction_scope` (`"heuristic_ptx_pattern_to_litmus"`)
+    """
+    insts, reqntid = _parse_ptx_body_instructions(sliced_ptx)
+
+    bar_sync_ops: list[dict[str, Any]] = []
+    bar_red_ops: list[dict[str, Any]] = []
+    bar_warp_ops: list[dict[str, Any]] = []
+    cp_async_copy_ops: list[dict[str, Any]] = []
+    cp_async_commit_ops: list[dict[str, Any]] = []
+    cp_async_wait_group_ops: list[dict[str, Any]] = []
+    cp_async_wait_all_ops: list[dict[str, Any]] = []
+    cp_async_bulk_data_ops: list[dict[str, Any]] = []
+    cp_async_bulk_ctrl_ops: list[dict[str, Any]] = []
+    mbarrier_init_ops: list[dict[str, Any]] = []
+    mbarrier_expect_tx_ops: list[dict[str, Any]] = []
+    mbarrier_arrive_plain_ops: list[dict[str, Any]] = []
+    mbarrier_wait_parity_ops: list[dict[str, Any]] = []
+    mbarrier_other_ops: list[dict[str, Any]] = []
+    ordering_fences: list[tuple[int, str, str]] = []
+    proxy_fences: list[dict[str, Any]] = []
+    mbarrier_init_fences: list[dict[str, Any]] = []
+    atom_global_ops: list[dict[str, Any]] = []
+    atom_global_add_ops: list[dict[str, Any]] = []
+    guarded_bra_uni_ops: list[dict[str, Any]] = []
+    unguarded_bra_uni_ops: list[dict[str, Any]] = []
+    st_shared_ops: list[dict[str, Any]] = []
+    ld_shared_ops: list[dict[str, Any]] = []
+    st_global_ops: list[dict[str, Any]] = []
+    ld_global_ops: list[dict[str, Any]] = []
+
+    for ins in insts:
+        op = ins["op"]
+        idx = ins["idx"]
+        if _RE_PTX_BAR_WARP.match(op):
+            bar_warp_ops.append(ins)
+        elif _RE_PTX_BAR_SYNC.match(op):
+            bar_sync_ops.append(ins)
+        elif _RE_PTX_BAR_RED_OP.match(op):
+            bar_red_ops.append(ins)
+        elif op.startswith("cp.async.bulk"):
+            if any(c in op for c in (".commit_group", ".wait_group", ".prefetch")):
+                cp_async_bulk_ctrl_ops.append(ins)
+            else:
+                cp_async_bulk_data_ops.append(ins)
+        elif op == "cp.async.commit_group":
+            cp_async_commit_ops.append(ins)
+        elif op == "cp.async.wait_group":
+            cp_async_wait_group_ops.append(ins)
+        elif op == "cp.async.wait_all":
+            cp_async_wait_all_ops.append(ins)
+        elif op.startswith("cp.async.") and not op.startswith("cp.async.mbarrier"):
+            cp_async_copy_ops.append(ins)
+        elif op.startswith("mbarrier."):
+            if op.startswith("mbarrier.init"):
+                mbarrier_init_ops.append(ins)
+            elif "expect_tx" in op:
+                mbarrier_expect_tx_ops.append(ins)
+            elif op.startswith("mbarrier.arrive"):
+                mbarrier_arrive_plain_ops.append(ins)
+            elif "try_wait.parity" in op or "test_wait.parity" in op:
+                mbarrier_wait_parity_ops.append(ins)
+            else:
+                mbarrier_other_ops.append(ins)
+        elif op.startswith(("membar.", "fence.")):
+            scope = _fence_scope_from_op(op)
+            if scope is not None:
+                ordering_fences.append((idx, scope, op))
+            elif op.startswith("fence.proxy."):
+                proxy_fences.append(ins)
+            elif op.startswith("fence.mbarrier_init."):
+                mbarrier_init_fences.append(ins)
+        elif _RE_PTX_ATOM_GLOBAL.match(op):
+            atom_global_ops.append(ins)
+            if ".add." in f"{op}." or ".inc." in f"{op}.":
+                atom_global_add_ops.append(ins)
+        elif op == "bra.uni":
+            if ins["guard"]:
+                guarded_bra_uni_ops.append(ins)
+            else:
+                unguarded_bra_uni_ops.append(ins)
+
+        if _RE_PTX_ST_SHARED.match(op):
+            st_shared_ops.append(ins)
+        elif _RE_PTX_LD_SHARED.match(op):
+            ld_shared_ops.append(ins)
+        elif _RE_PTX_ST_GLOBAL.match(op):
+            st_global_ops.append(ins)
+        elif _RE_PTX_LD_GLOBAL.match(op):
+            ld_global_ops.append(ins)
+
+    cta_bar_ops = sorted(bar_sync_ops + bar_red_ops, key=lambda x: x["idx"])
+    all_mbarrier_ops = (
+        mbarrier_init_ops
+        + mbarrier_expect_tx_ops
+        + mbarrier_arrive_plain_ops
+        + mbarrier_wait_parity_ops
+        + mbarrier_other_ops
+    )
+    cp_async_bulk_total = len(cp_async_bulk_data_ops) + len(cp_async_bulk_ctrl_ops)
+
+    # Normalized primitive list & counts
+    detected_primitives: list[str] = []
+    primitive_counts: dict[str, int] = {}
+
+    def _add_prim(name: str, count: int) -> None:
+        if count > 0:
+            if name not in detected_primitives:
+                detected_primitives.append(name)
+            primitive_counts[name] = primitive_counts.get(name, 0) + count
+
+    _add_prim("bar.sync", len(bar_sync_ops))
+    _add_prim("bar.red", len(bar_red_ops))
+    _add_prim("bar.warp.sync", len(bar_warp_ops))
+    _add_prim("cp.async", len(cp_async_copy_ops) + len(cp_async_commit_ops))
+    _add_prim("cp.async.wait_group", len(cp_async_wait_group_ops))
+    _add_prim("cp.async.wait_all", len(cp_async_wait_all_ops))
+    _add_prim("cp.async.bulk", cp_async_bulk_total)
+    _add_prim("mbarrier.init", len(mbarrier_init_ops))
+    _add_prim("mbarrier.arrive.expect_tx", len(mbarrier_expect_tx_ops))
+    _add_prim("mbarrier.arrive", len(mbarrier_arrive_plain_ops))
+    _add_prim("mbarrier.try_wait.parity", len(mbarrier_wait_parity_ops))
+    _add_prim("mbarrier.other", len(mbarrier_other_ops))
+    for _, scope, op_name in ordering_fences:
+        tag = f"membar.{scope}" if op_name.startswith("membar.") else f"fence.{scope}"
+        _add_prim(tag, 1)
+    _add_prim("fence.proxy.async", len(proxy_fences))
+    _add_prim("fence.mbarrier_init", len(mbarrier_init_fences))
+    _add_prim("atom.global", len(atom_global_ops))
+    _add_prim("bra.uni", len(guarded_bra_uni_ops))
+
+    # Unguarded shared-memory store+load without any barrier still flags cta-barsync!
+    has_shared_rw = bool(st_shared_ops and ld_shared_ops)
+    has_any_barrier = bool(cta_bar_ops or bar_warp_ops or all_mbarrier_ops)
+    if has_shared_rw and not has_any_barrier:
+        _add_prim("shared_mem_rw_no_barrier", min(len(st_shared_ops), len(ld_shared_ops)))
+
+    # Informational counts (do not alone trigger applicability on pure ALU kernels)
+    if unguarded_bra_uni_ops:
+        primitive_counts["unguarded_bra_uni"] = len(unguarded_bra_uni_ops)
+
+    matched_templates: list[str] = []
+    extracted_params: dict[str, dict[str, Any]] = {}
+
+    # ------------------------------------------------------------------
+    # 1. tma-mbarrier-ring
+    # ------------------------------------------------------------------
+    if cp_async_bulk_total > 0 or all_mbarrier_ops:
+        notes: list[str] = []
+        confidence = "exact"
+
+        # Post-init CTA barrier check
+        first_use_candidates = [
+            ins["idx"]
+            for ins in (cp_async_bulk_data_ops + mbarrier_expect_tx_ops + mbarrier_arrive_plain_ops + mbarrier_wait_parity_ops)
+        ]
+        if mbarrier_init_ops:
+            min_init = min(ins["idx"] for ins in mbarrier_init_ops)
+            max_use = max(first_use_candidates) if first_use_candidates else 10**9
+            has_post_init_bar = any(min_init < b["idx"] < max_use for b in cta_bar_ops)
+            init_barrier = has_post_init_bar
+            if not has_post_init_bar:
+                notes.append("mbarrier.init found without a subsequent CTA bar.sync before TMA/mbarrier use.")
+        else:
+            init_barrier = bool(cta_bar_ops)
+            if not mbarrier_init_ops:
+                confidence = "inferred"
+                notes.append("No mbarrier.init in sliced entry (may be initialized in helper or prior stage).")
+
+        # expect_tx and bulk byte size extraction
+        has_expect_tx = bool(mbarrier_expect_tx_ops)
+        expect_tx_operands: list[str] = []
+        expect_tx_lits: list[int] = []
+        for ins in mbarrier_expect_tx_ops:
+            ops = _split_operands_top_level(ins["operands"])
+            if ops:
+                tx_tok = ops[-1]
+                expect_tx_operands.append(tx_tok)
+                lit = _parse_int_literal(tx_tok)
+                if lit is not None:
+                    expect_tx_lits.append(lit)
+
+        bulk_size_operands: list[str] = []
+        bulk_size_lits: list[int] = []
+        is_tensor_tma = any(".tensor." in ins["op"] for ins in cp_async_bulk_data_ops)
+        for ins in cp_async_bulk_data_ops:
+            if ".tensor." in ins["op"]:
+                continue
+            ops = _split_operands_top_level(ins["operands"])
+            if len(ops) >= 3:
+                sz_tok = ops[2]
+                bulk_size_operands.append(sz_tok)
+                lit = _parse_int_literal(sz_tok)
+                if lit is not None:
+                    bulk_size_lits.append(lit)
+
+        if not has_expect_tx:
+            copy_bytes = 16
+            expect_tx_bytes = 0
+            notes.append("No mbarrier.arrive.expect_tx detected alongside TMA/mbarrier ops -> expect_tx_bytes=0.")
+        elif expect_tx_lits and bulk_size_lits:
+            raw_cb = bulk_size_lits[0]
+            raw_tx = expect_tx_lits[0]
+            if raw_cb in (16, 32, 48, 64) and 0 <= raw_tx <= 256:
+                copy_bytes = raw_cb
+                expect_tx_bytes = raw_tx
+            else:
+                confidence = "inferred"
+                copy_bytes = 16
+                if raw_tx == raw_cb:
+                    expect_tx_bytes = 16
+                elif raw_tx == 0:
+                    expect_tx_bytes = 0
+                elif raw_tx > raw_cb:
+                    expect_tx_bytes = 32
+                else:
+                    expect_tx_bytes = 8
+                notes.append(
+                    f"Projected literal TMA copy_bytes={raw_cb} / expect_tx={raw_tx} onto 16B bounded litmus model "
+                    f"(copy_bytes={copy_bytes}, expect_tx_bytes={expect_tx_bytes})."
+                )
+        else:
+            copy_bytes = 16
+            expect_tx_bytes = 16
+            confidence = "inferred"
+            if is_tensor_tma:
+                notes.append(
+                    "Tensor-map TMA (cp.async.bulk.tensor.*) and register expect_tx operand(s) "
+                    f"{expect_tx_operands[:4]} detected; exact runtime tx byte match is dynamic (modeled as 16B == 16B)."
+                )
+            else:
+                notes.append(
+                    f"Dynamic register expect_tx/copy size ({expect_tx_operands[:4]}); modeled as matched 16B transaction."
+                )
+
+        # Parity extraction from mbarrier.try_wait.parity / test_wait.parity
+        parity_operands: list[str] = []
+        parity_lits: list[int] = []
+        for ins in mbarrier_wait_parity_ops:
+            ops = _split_operands_top_level(ins["operands"])
+            if len(ops) >= 3:
+                p_tok = ops[2]
+                parity_operands.append(p_tok)
+                lit = _parse_int_literal(p_tok)
+                if lit is not None:
+                    parity_lits.append(lit)
+
+        if parity_lits:
+            consumer_parity = 1 if (parity_lits[0] & 1) else 0
+            if consumer_parity == 1:
+                notes.append(f"Literal initial parity {parity_lits[0]} extracted from mbarrier.try_wait.parity.")
+        else:
+            consumer_parity = 0
+            confidence = "inferred"
+            if parity_operands:
+                notes.append(
+                    f"mbarrier.try_wait.parity uses register parity operand(s) {parity_operands[:4]}; "
+                    "initial phase polarity is dynamic (modeled as parity=0)."
+                )
+            else:
+                notes.append("No mbarrier.try_wait.parity instruction found; modeled default consumer_parity=0.")
+
+        # Acquire / release memory ordering modifiers
+        all_arrive_ops = mbarrier_expect_tx_ops + mbarrier_arrive_plain_ops
+        arrive_order = "relaxed" if any(".relaxed" in ins["op"] for ins in all_arrive_ops) else "release"
+        wait_order = "relaxed" if any(".relaxed" in ins["op"] for ins in mbarrier_wait_parity_ops) else "acquire"
+        if arrive_order == "relaxed":
+            notes.append("Explicit .relaxed modifier detected on mbarrier.arrive.")
+        if wait_order == "relaxed":
+            notes.append("Explicit .relaxed modifier detected on mbarrier.try_wait.parity.")
+
+        matched_templates.append("tma-mbarrier-ring")
+        extracted_params["tma-mbarrier-ring"] = {
+            "params": {
+                "init_barrier": init_barrier,
+                "copy_bytes": copy_bytes,
+                "expect_tx_bytes": expect_tx_bytes,
+                "consumer_parity": consumer_parity,
+                "arrive_order": arrive_order,
+                "wait_order": wait_order,
+            },
+            "confidence": confidence,
+            "extraction_notes": notes,
+            "observed": {
+                "cp_async_bulk_count": cp_async_bulk_total,
+                "is_tensor_tma": is_tensor_tma,
+                "mbarrier_init_count": len(mbarrier_init_ops),
+                "mbarrier_arrive_expect_tx_count": len(mbarrier_expect_tx_ops),
+                "mbarrier_arrive_count": len(mbarrier_arrive_plain_ops),
+                "mbarrier_try_wait_parity_count": len(mbarrier_wait_parity_ops),
+                "has_expect_tx": has_expect_tx,
+                "expect_tx_operands": expect_tx_operands[:8],
+                "parity_operands": parity_operands[:8],
+                "has_fence_mbarrier_init": bool(mbarrier_init_fences),
+                "has_fence_proxy_async": bool(proxy_fences),
+                "cta_barrier_count": len(cta_bar_ops),
+            },
+        }
+
+    # ------------------------------------------------------------------
+    # 2. cpasync-ring
+    # ------------------------------------------------------------------
+    if cp_async_copy_ops or cp_async_commit_ops or cp_async_wait_group_ops:
+        notes = []
+        wait_pairs: list[tuple[int, int]] = []
+        for ins in cp_async_wait_group_ops:
+            ops = _split_operands_top_level(ins["operands"])
+            lit = _parse_int_literal(ops[0]) if ops else None
+            if lit is not None:
+                wait_pairs.append((ins["idx"], lit))
+        for ins in cp_async_wait_all_ops:
+            wait_pairs.append((ins["idx"], 0))
+
+        # Select steady-state pipeline wait_group: highest N (avoids picking epilogue wait_group 0
+        # when main loop uses wait_group N > 0).
+        if wait_pairs:
+            steady_idx, raw_wg = max(wait_pairs, key=lambda pair: (pair[1], -pair[0]))
+            commits_before = sum(1 for c in cp_async_commit_ops if c["idx"] < steady_idx)
+        else:
+            steady_idx = 10**9
+            raw_wg = None
+            commits_before = len(cp_async_commit_ops)
+
+        total_commits = len(cp_async_commit_ops)
+        observed_stages_est = commits_before if commits_before > 0 else total_commits
+
+        if total_commits == 0:
+            commit_stage0 = False
+            model_stages = 2
+            model_wg = 1 if raw_wg is None else max(0, min(3, raw_wg))
+            confidence = "exact"
+            notes.append("cp.async copies detected with zero cp.async.commit_group instructions -> commit_stage0=false.")
+        elif raw_wg is None:
+            commit_stage0 = True
+            model_stages = 3 if observed_stages_est >= 3 else 2
+            model_wg = model_stages
+            confidence = "inferred"
+            notes.append(
+                f"No cp.async.wait_group / wait_all found for {total_commits} commit_group(s) -> modeling unwaited wait_group={model_wg}."
+            )
+        else:
+            commit_stage0 = True
+            if observed_stages_est == 1:
+                model_stages = 2
+                if raw_wg == 0:
+                    model_wg = 0
+                    confidence = "inferred"
+                    notes.append(
+                        "Single cp.async.commit_group drained by wait_group 0; projected onto 2-stage model with wait_group=0."
+                    )
+                else:
+                    model_wg = 2
+                    confidence = "inferred"
+                    notes.append(
+                        f"Only 1 cp.async.commit_group precedes wait_group {raw_wg} (>= 1 leaves stage 0 unwaited); "
+                        "modeled as stages=2, wait_group=2."
+                    )
+            elif observed_stages_est in (2, 3):
+                model_stages = observed_stages_est
+                model_wg = max(0, min(model_stages + 1, raw_wg))
+                confidence = "inferred"
+                notes.append(
+                    f"Exact cp.async.wait_group {raw_wg} extracted; stage count stages={model_stages} inferred from "
+                    f"{commits_before} commit_group instruction(s) preceding steady-state wait_group."
+                )
+                if raw_wg != model_wg:
+                    notes.append(f"Clamped raw wait_group={raw_wg} to bounded template max {model_wg} (preserves race).")
+            else:
+                # 4+ stages: project preserving exact pipeline margin (stages - wait_group) onto 3-stage bounded model
+                margin = observed_stages_est - raw_wg
+                model_stages = 3
+                model_wg = max(0, min(4, 3 - margin))
+                confidence = "inferred"
+                notes.append(
+                    f"Inferred {observed_stages_est} commit stages with exact wait_group={raw_wg} (margin={margin}); "
+                    f"projected onto 3-stage bounded model as stages=3, wait_group={model_wg}."
+                )
+
+        # Check warp/CTA sync between wait_group and shared load
+        sync_barriers = bar_warp_ops + cta_bar_ops
+        if wait_pairs and ld_shared_ops:
+            max_ld_s = max(ins["idx"] for ins in ld_shared_ops)
+            warp_sync = any(steady_idx < b["idx"] < max_ld_s for b in sync_barriers)
+            if not warp_sync:
+                notes.append("No bar.warp.sync or bar.sync found between cp.async.wait_group and ld.shared.")
+        else:
+            warp_sync = bool(sync_barriers)
+            if not warp_sync:
+                notes.append("No bar.warp.sync or bar.sync detected in cp.async kernel.")
+
+        matched_templates.append("cpasync-ring")
+        extracted_params["cpasync-ring"] = {
+            "params": {
+                "stages": model_stages,
+                "wait_group": model_wg,
+                "warp_sync": warp_sync,
+                "commit_stage0": commit_stage0,
+            },
+            "confidence": confidence,
+            "extraction_notes": notes,
+            "observed": {
+                "cp_async_copy_count": len(cp_async_copy_ops),
+                "commit_group_count": total_commits,
+                "commits_before_steady_wait": commits_before,
+                "observed_wait_groups": [wg for _, wg in wait_pairs],
+                "observed_wait_group": raw_wg,
+                "observed_stages_est": observed_stages_est,
+                "bar_warp_sync_count": len(bar_warp_ops),
+                "cta_barrier_count": len(cta_bar_ops),
+            },
+        }
+
+    # ------------------------------------------------------------------
+    # 3. splitkv-cross-cta
+    # ------------------------------------------------------------------
+    is_splitkv_pattern = bool(
+        atom_global_ops
+        and (
+            ordering_fences
+            or (atom_global_add_ops and st_global_ops and ld_global_ops)
+        )
+    )
+    if is_splitkv_pattern:
+        notes = []
+        primary_atom = atom_global_add_ops[0] if atom_global_add_ops else atom_global_ops[0]
+        atom_idx = primary_atom["idx"]
+        m_addr = _RE_BRACKET_ADDR.search(primary_atom["operands"])
+        atom_addr = m_addr.group(1).strip() if m_addr else None
+        atom_scope, atom_sem = _atomic_scope_and_sem(primary_atom["op"])
+
+        pre_fences = [(idx, sc, op_n) for idx, sc, op_n in ordering_fences if idx < atom_idx]
+        post_fences = [(idx, sc, op_n) for idx, sc, op_n in ordering_fences if idx > atom_idx]
+
+        if pre_fences:
+            _, prod_scope, prod_op = pre_fences[-1]
+        elif atom_scope and atom_sem in ("release", "acq_rel"):
+            prod_scope = atom_scope
+            prod_op = primary_atom["op"]
+        else:
+            prod_scope = "none"
+            prod_op = None
+            notes.append("No membar/fence or release atomic scope found before atom.global publish.")
+
+        consumer_fence_idx: int | None = None
+        if post_fences:
+            consumer_fence_idx, cons_scope, cons_op = post_fences[0]
+        elif atom_scope and atom_sem in ("acquire", "acq_rel"):
+            cons_scope = atom_scope
+            cons_op = primary_atom["op"]
+        else:
+            cons_scope = "none"
+            cons_op = None
+            notes.append("No membar/fence or acquire atomic scope found after atom.global arrival.")
+
+        # Detect counter reset `st.global [atom_addr], 0;` relative to atom_idx and consumer_fence_idx
+        reset_order = "none"
+        reset_idx: int | None = None
+        if atom_addr:
+            for st_ins in st_global_ops:
+                m_sa = _RE_BRACKET_ADDR.search(st_ins["operands"])
+                if not m_sa or m_sa.group(1).strip() != atom_addr:
+                    continue
+                ops = _split_operands_top_level(st_ins["operands"])
+                val_tok = ops[1].strip() if len(ops) >= 2 else ""
+                val_lit = _parse_int_literal(val_tok)
+                if val_lit == 0:
+                    reset_idx = st_ins["idx"]
+                    if reset_idx < atom_idx:
+                        reset_order = "racy_early"
+                        notes.append(
+                            f"Counter reset st.global [{atom_addr}], 0 precedes atom.global (racy_early)."
+                        )
+                    elif consumer_fence_idx is not None and reset_idx < consumer_fence_idx:
+                        reset_order = "before_fence"
+                        notes.append(
+                            f"Counter reset st.global [{atom_addr}], 0 occurs after atom.global and before consumer {cons_op}."
+                        )
+                    else:
+                        reset_order = "after_fence"
+                        notes.append(
+                            f"Counter reset st.global [{atom_addr}], 0 occurs after consumer fence."
+                        )
+                    break
+
+        confidence = "exact" if (pre_fences or post_fences or atom_scope) else "inferred"
+        if prod_op:
+            notes.append(f"Producer fence extracted from `{prod_op}` -> fence_scope={prod_scope}.")
+        if cons_op:
+            notes.append(f"Consumer fence extracted from `{cons_op}` -> consumer_fence_scope={cons_scope}.")
+
+        matched_templates.append("splitkv-cross-cta")
+        extracted_params["splitkv-cross-cta"] = {
+            "params": {
+                "fence_scope": prod_scope,
+                "consumer_fence_scope": cons_scope,
+                "reset_order": reset_order,
+            },
+            "confidence": confidence,
+            "extraction_notes": notes,
+            "observed": {
+                "atom_global_count": len(atom_global_ops),
+                "primary_atom_op": primary_atom["op"],
+                "counter_addr": atom_addr,
+                "producer_fence_op": prod_op,
+                "consumer_fence_op": cons_op,
+                "reset_store_idx": reset_idx,
+                "ordering_fences": [{"idx": i, "scope": s, "op": o} for i, s, o in ordering_fences],
+            },
+        }
+
+    # ------------------------------------------------------------------
+    # 4. cta-barsync
+    # ------------------------------------------------------------------
+    # Match when kernel has shared-memory stores AND loads (whether bar.sync is present or missing!),
+    # avoiding spurious matches on pure-TMA kernels that have 0 st.shared and only an init bar.sync.
+    if has_shared_rw:
+        notes = []
+        has_cta_bar = bool(cta_bar_ops)
+        min_st = min(ins["idx"] for ins in st_shared_ops)
+        max_ld = max(ins["idx"] for ins in ld_shared_ops)
+        barrier_id = 0
+        if has_cta_bar:
+            # Parse barrier ID from first bar.sync / bar.red
+            first_bar = cta_bar_ops[0]
+            ops = _split_operands_top_level(first_bar["operands"])
+            if _RE_PTX_BAR_RED_OP.match(first_bar["op"]):
+                # bar.red.<op>.<ty> dst, bar_id[, count], pred
+                bid_tok = ops[1] if len(ops) >= 2 else "0"
+            else:
+                bid_tok = ops[0] if ops else "0"
+            bid_lit = _parse_int_literal(bid_tok)
+            if bid_lit is not None and 0 <= bid_lit <= 15:
+                barrier_id = bid_lit
+
+            between_bars = [b for b in cta_bar_ops if min_st < b["idx"] < max_ld]
+            if between_bars:
+                placement = "between"
+                confidence = "exact"
+            elif all(b["idx"] < min_st for b in cta_bar_ops):
+                placement = "before"
+                confidence = "inferred"
+                notes.append("All CTA barriers appear before the first st.shared instruction.")
+            elif all(b["idx"] > max_ld for b in cta_bar_ops):
+                placement = "after"
+                confidence = "inferred"
+                notes.append("All CTA barriers appear after the last ld.shared instruction.")
+            else:
+                placement = "between"
+                confidence = "inferred"
+                notes.append("Shared store/load ordering spans control-flow blocks; modeled as placement=between.")
+            if bar_red_ops and not bar_sync_ops:
+                notes.append("CTA barrier provided by bar.red / barrier.red (modeled as CTA bar.sync).")
+        else:
+            placement = "none"
+            confidence = "exact"
+            notes.append(
+                f"Found {len(st_shared_ops)} st.shared and {len(ld_shared_ops)} ld.shared with zero bar.sync/bar.red instructions."
+            )
+
+        if reqntid is not None:
+            notes.append(f"Observed .reqntid/.maxntid={reqntid} threads (litmus uses 2-warp block=64).")
+
+        matched_templates.append("cta-barsync")
+        extracted_params["cta-barsync"] = {
+            "params": {
+                "barrier": has_cta_bar,
+                "placement": placement,
+                "barrier_id": barrier_id,
+                "threads": 64,
+            },
+            "confidence": confidence,
+            "extraction_notes": notes,
+            "observed": {
+                "st_shared_count": len(st_shared_ops),
+                "ld_shared_count": len(ld_shared_ops),
+                "bar_sync_count": len(bar_sync_ops),
+                "bar_red_count": len(bar_red_ops),
+                "barrier_id": barrier_id,
+                "reqntid": reqntid,
+            },
+        }
+
+    applicable = bool(detected_primitives)
+    return {
+        "applicable": applicable,
+        "detected_primitives": detected_primitives,
+        "primitive_counts": primitive_counts,
+        "matched_templates": matched_templates,
+        "extracted_params": extracted_params,
+        "extraction_scope": EXTRACTION_SCOPE,
+    }
+
+
+def _inspect_source_sync_fallback(source_text: str) -> dict[str, Any]:
+    """Fallback synchronization inspection from `.cu` source when PTX is unavailable."""
+    detected: list[str] = []
+    counts: dict[str, int] = {}
+    for name, rx in _SOURCE_SYNC_PATTERNS:
+        n = len(rx.findall(source_text))
+        if n > 0:
+            detected.append(name)
+            counts[name] = n
+
+    templates: list[str] = []
+    if "cp.async.bulk" in detected or "mbarrier" in detected:
+        templates.append("tma-mbarrier-ring")
+    if "cp.async" in detected or "cp.async.wait_group" in detected:
+        templates.append("cpasync-ring")
+    if "atom.global" in detected and any(p.startswith("membar.") for p in detected):
+        templates.append("splitkv-cross-cta")
+    if ("bar.sync" in detected or "bar.red" in detected) and "__shared__" in source_text:
+        templates.append("cta-barsync")
+
+    return {
+        "applicable": bool(detected),
+        "detected_primitives": detected,
+        "primitive_counts": counts,
+        "matched_templates": templates,
+    }
+
+
+def _inspect_sass_sync_fallback(sass_inst: Mapping[str, Any]) -> dict[str, Any]:
+    """Fallback synchronization inspection from SASS instruction stats when PTX is unavailable."""
+    detected: list[str] = []
+    counts: dict[str, int] = {}
+    mapping = [
+        ("bar.sync", int(sass_inst.get("bar_sync_count") or 0)),
+        ("bar.warp.sync", int(sass_inst.get("warpsync_count") or 0)),
+        ("membar", int(sass_inst.get("membar_count") or 0)),
+        ("cp.async", int(sass_inst.get("async_copy_count") or 0)),
+        ("cp.async.bulk", int(sass_inst.get("tma_count") or 0) + int(sass_inst.get("tma_control_count") or 0)),
+        ("atom.global", int(sass_inst.get("atomic_count") or 0)),
+    ]
+    for name, cnt in mapping:
+        if cnt > 0:
+            detected.append(name)
+            counts[name] = cnt
+
+    st_s = int((sass_inst.get("shared_stores") or {}).get("total", 0))
+    ld_s = int((sass_inst.get("shared_loads") or {}).get("total", 0))
+    if st_s > 0 and ld_s > 0 and "bar.sync" not in detected and "bar.warp.sync" not in detected:
+        detected.append("shared_mem_rw_no_barrier")
+        counts["shared_mem_rw_no_barrier"] = min(st_s, ld_s)
+
+    templates: list[str] = []
+    if "cp.async.bulk" in detected:
+        templates.append("tma-mbarrier-ring")
+    if "cp.async" in detected:
+        templates.append("cpasync-ring")
+    if "atom.global" in detected and "membar" in detected:
+        templates.append("splitkv-cross-cta")
+    if st_s > 0 and ld_s > 0:
+        templates.append("cta-barsync")
+
+    return {
+        "applicable": bool(detected),
+        "detected_primitives": detected,
+        "primitive_counts": counts,
+        "matched_templates": templates,
+    }
+
+
+def assess_verify_sync_gate(
+    sliced_ptx: str | None,
+    *,
+    kernel_name: str,
+    arch: str,
+    input_path: str,
+    input_kind: str,
+    ptx_file: str | None = None,
+    source_text: str | None = None,
+    sass_inst: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Build the structured `verify_sync_gate` block emitted in `cuda-xray analyze`."""
+    if sliced_ptx and sliced_ptx.strip():
+        inspection_source = "ptx"
+        info = extract_litmus_params_from_ptx(sliced_ptx)
+    elif source_text and source_text.strip():
+        inspection_source = "source"
+        info = _inspect_source_sync_fallback(source_text)
+    elif sass_inst and sass_inst.get("source") not in (None, "none"):
+        inspection_source = "sass"
+        info = _inspect_sass_sync_fallback(sass_inst)
+    else:
+        return {
+            "applicable": False,
+            "reason": "PTX/source/SASS instruction stream unavailable; cannot inspect synchronization primitives",
+            "inspection_source": "none",
+            "detected_primitives": [],
+            "primitive_counts": {},
+            "recommended_templates": [],
+            "recommended_commands": [],
+        }
+
+    applicable = bool(info["applicable"])
+    detected = list(info["detected_primitives"])
+    counts = dict(info["primitive_counts"])
+    templates = list(info["matched_templates"])
+
+    if not applicable:
+        return {
+            "applicable": False,
+            "reason": "pure ALU/register kernel with no CTA barriers, async copies, or cross-CTA fences",
+            "inspection_source": inspection_source,
+            "detected_primitives": [],
+            "primitive_counts": counts,
+            "recommended_templates": [],
+            "recommended_commands": [],
+        }
+
+    strict_flag = " --strict-bra-uni" if "bra.uni" in detected else ""
+    cmds: list[str] = []
+    if input_kind == "ptx" or ptx_file:
+        ptx_target = ptx_file if ptx_file else input_path
+        cmds.append(
+            f'CUDA_VISIBLE_DEVICES="" cuda-xray verify-sync --from-ptx {ptx_target} '
+            f"--entry {kernel_name}{strict_flag}"
+        )
+    elif input_kind == "cu":
+        cmds.append(
+            f'CUDA_VISIBLE_DEVICES="" cuda-xray verify-sync --cu {input_path} '
+            f"--arch {arch} --entry {kernel_name} --extract-templates{strict_flag}"
+        )
+        cmds.append(
+            f'CUDA_VISIBLE_DEVICES="" cuda-xray verify-sync --from-ptx <compiled.ptx> '
+            f"--entry {kernel_name}{strict_flag}"
+        )
+    else:
+        cmds.append(
+            f'CUDA_VISIBLE_DEVICES="" cuda-xray verify-sync --from-ptx <kernel.ptx> '
+            f"--entry {kernel_name}{strict_flag}"
+        )
+
+    prim_summary = ", ".join(detected[:6])
+    tpl_summary = f" (templates: {', '.join(templates)})" if templates else ""
+    return {
+        "applicable": True,
+        "reason": f"Detected synchronization primitives ({prim_summary}){tpl_summary}; run CPU-only verify-sync pre-gate.",
+        "inspection_source": inspection_source,
+        "detected_primitives": detected,
+        "primitive_counts": counts,
+        "recommended_templates": templates,
+        "recommended_commands": cmds,
+    }
+
+
+def verify_sync_from_ptx(
+    *,
+    ptx_path: str | Path | None = None,
+    cu_path: str | Path | None = None,
+    arch: str | None = None,
+    entry: str | None = None,
+    allow_blackwell_shims: bool = False,
+    strict_bra_uni: bool = False,
+    allow_param_overrides: bool = False,
+    param_overrides: Mapping[str, Any] | None = None,
+    timeout_s: float = DEFAULT_TIMEOUT_S,
+    check_s: int = DEFAULT_CHECK_S,
+    audit: bool = False,
+    evtchk_bin: str | Path | None = None,
+    include_dirs: Sequence[str] = (),
+    defines: Sequence[str] = (),
+    nvcc_flags: Sequence[str] = (),
+    env: Mapping[str, str] | None = None,
+    run_fn: Callable[..., subprocess.CompletedProcess[str]] | None = None,
+) -> dict[str, Any]:
+    """Combined Mode A decode audit + deterministic PTX-to-template parameter extraction + Mode B checks.
+
+    100% CPU-only (`CUDA_VISIBLE_DEVICES=""`). Refuses hand-typed parameter overrides unless
+    `allow_param_overrides=True` is explicitly requested.
+    """
+    t_total = time.perf_counter()
+
+    if bool(ptx_path) == bool(cu_path):
+        return {
+            "schema": VERIFY_SYNC_SCHEMA,
+            "ok": False,
+            "mode": "from_ptx",
+            "code": "INVALID_INPUT",
+            "error": "Provide exactly one of --from-ptx <file.ptx> or --cu <file.cu> --extract-templates.",
+            "verification_scope": "sync_and_decode_only",
+            "extraction_scope": EXTRACTION_SCOPE,
+            "numerical_equivalence_verified": False,
+            "runtime_verified": False,
+            "exit_code": 1,
+        }
+
+    if param_overrides and not allow_param_overrides:
+        return {
+            "schema": VERIFY_SYNC_SCHEMA,
+            "ok": False,
+            "mode": "from_ptx",
+            "code": "PARAM_OVERRIDE_REFUSED",
+            "error": (
+                "Hand-typed --param/--params-json overrides are refused with --from-ptx / --extract-templates "
+                "to prevent drift from PTX. Pass --allow-param-overrides only if explicitly requested."
+            ),
+            "verification_scope": "sync_and_decode_only",
+            "extraction_scope": EXTRACTION_SCOPE,
+            "numerical_equivalence_verified": False,
+            "runtime_verified": False,
+            "exit_code": 1,
+        }
+
+    resolved_bin, bin_source = discover_evtchk(explicit=evtchk_bin, env=env)
+    if not resolved_bin:
+        nf = _not_found_response("from_ptx", evtchk_bin)
+        nf["extraction_scope"] = EXTRACTION_SCOPE
+        return nf
+
+    compile_meta: dict[str, Any] | None = None
+    with tempfile.TemporaryDirectory(prefix="cuda_xray_from_ptx_") as tmpdir:
+        tmp_root = Path(tmpdir)
+        if cu_path is not None:
+            src_cu = Path(cu_path)
+            if not src_cu.is_file():
+                return {
+                    "schema": VERIFY_SYNC_SCHEMA,
+                    "ok": False,
+                    "mode": "from_ptx",
+                    "code": "FILE_NOT_FOUND",
+                    "error": f"CUDA source file not found: {src_cu}",
+                    "verification_scope": "sync_and_decode_only",
+                    "extraction_scope": EXTRACTION_SCOPE,
+                    "numerical_equivalence_verified": False,
+                    "runtime_verified": False,
+                    "exit_code": 1,
+                }
+            target_arch = arch or "sm_120a"
+            compiled_ptx = tmp_root / f"{src_cu.stem}.{target_arch}.ptx"
+            comp = _compile_cu_to_ptx(
+                src_cu,
+                target_arch,
+                compiled_ptx,
+                include_dirs=include_dirs,
+                defines=defines,
+                nvcc_flags=nvcc_flags,
+                timeout_s=max(timeout_s, 60.0),
+                env=env,
+            )
+            if not comp["ok"]:
+                return {
+                    "schema": VERIFY_SYNC_SCHEMA,
+                    "ok": False,
+                    "mode": "from_ptx",
+                    "code": comp["code"],
+                    "error": comp["error"],
+                    "input": str(src_cu),
+                    "arch": target_arch,
+                    "evtchk_bin": resolved_bin,
+                    "verification_scope": "sync_and_decode_only",
+                    "extraction_scope": EXTRACTION_SCOPE,
+                    "numerical_equivalence_verified": False,
+                    "runtime_verified": False,
+                    "exit_code": int(comp["exit_code"]),
+                }
+            compile_meta = comp
+            effective_ptx_path = compiled_ptx
+            raw_ptx_text = compiled_ptx.read_text(encoding="utf-8", errors="replace")
+            input_label = str(src_cu)
+        else:
+            src_ptx = Path(ptx_path)  # type: ignore[arg-type]
+            if not src_ptx.is_file():
+                return {
+                    "schema": VERIFY_SYNC_SCHEMA,
+                    "ok": False,
+                    "mode": "from_ptx",
+                    "code": "FILE_NOT_FOUND",
+                    "error": f"PTX file not found: {src_ptx}",
+                    "verification_scope": "sync_and_decode_only",
+                    "extraction_scope": EXTRACTION_SCOPE,
+                    "numerical_equivalence_verified": False,
+                    "runtime_verified": False,
+                    "exit_code": 1,
+                }
+            effective_ptx_path = src_ptx
+            raw_ptx_text = src_ptx.read_text(encoding="utf-8", errors="replace")
+            input_label = str(src_ptx)
+
+        sliced = slice_ptx_entry(raw_ptx_text, entry=entry)
+        if not sliced["ok"]:
+            return {
+                "schema": VERIFY_SYNC_SCHEMA,
+                "ok": False,
+                "mode": "from_ptx",
+                "code": sliced["code"],
+                "error": sliced["error"],
+                "input": input_label,
+                "requested_entry": entry,
+                "available_entries": sliced.get("available_entries") or sliced.get("matches") or [],
+                "evtchk_bin": resolved_bin,
+                "verification_scope": "sync_and_decode_only",
+                "extraction_scope": EXTRACTION_SCOPE,
+                "numerical_equivalence_verified": False,
+                "runtime_verified": False,
+                "exit_code": 1,
+            }
+
+        resolved_entry = sliced["entry"]
+        extraction = extract_litmus_params_from_ptx(sliced["ptx"])
+
+        # Mode A: PTX decode audit on the compiled/input PTX (exact sliced entry)
+        mode_a_res = verify_ptx_sync(
+            ptx_path=effective_ptx_path,
+            entry=resolved_entry,
+            allow_blackwell_shims=allow_blackwell_shims,
+            strict_bra_uni=strict_bra_uni,
+            timeout_s=timeout_s,
+            evtchk_bin=resolved_bin,
+            env=env,
+            run_fn=run_fn,
+        )
+        if cu_path is not None:
+            mode_a_res["input"] = input_label
+            if compile_meta is not None:
+                mode_a_res["compile"] = compile_meta
+
+        # Mode B: Run every matched litmus template with deterministically extracted params
+        matched_templates = list(extraction["matched_templates"])
+        extracted_params = extraction["extracted_params"]
+        mode_b_results: dict[str, dict[str, Any]] = {}
+        failed_templates: list[str] = []
+        overridden_params: dict[str, dict[str, Any]] = {}
+
+        for tpl_name in matched_templates:
+            tpl_params = dict(extracted_params[tpl_name]["params"])
+            if allow_param_overrides and param_overrides:
+                allowed_keys = set(LITMUS_TEMPLATES[tpl_name]["parameters"].keys())
+                applied = {k: v for k, v in param_overrides.items() if k in allowed_keys}
+                if applied:
+                    tpl_params.update(applied)
+                    overridden_params[tpl_name] = applied
+            lit_res = verify_litmus_sync(
+                template=tpl_name,
+                params=tpl_params,
+                timeout_s=timeout_s,
+                check_s=check_s,
+                audit=audit,
+                evtchk_bin=resolved_bin,
+                env=env,
+                run_fn=run_fn,
+            )
+            mode_b_results[tpl_name] = lit_res
+            if not lit_res.get("ok"):
+                failed_templates.append(tpl_name)
+
+    mode_a_ok = bool(mode_a_res.get("ok"))
+    mode_b_all_clean = len(failed_templates) == 0
+    overall_ok = mode_a_ok and mode_b_all_clean
+
+    if overall_ok:
+        code = "OK"
+    elif not mode_b_all_clean:
+        first_fail = mode_b_results[failed_templates[0]]
+        code = str(first_fail.get("code") or "SYNC_BUG_EXTRACTED")
+    else:
+        code = str(mode_a_res.get("code") or "PTX_REFUSED")
+
+    mode_b_block: dict[str, Any] = {
+        "ran": bool(matched_templates),
+        "all_clean": mode_b_all_clean,
+        "templates_run": matched_templates,
+        "failed_templates": failed_templates,
+        "results": mode_b_results,
+    }
+    if not matched_templates:
+        mode_b_block["reason"] = (
+            "No sync-litmus templates matched this kernel "
+            "(pure ALU/register or sync pattern outside built-in templates)."
+        )
+
+    elapsed_ms = round((time.perf_counter() - t_total) * 1000.0, 2)
+    result: dict[str, Any] = {
+        "schema": VERIFY_SYNC_SCHEMA,
+        "ok": overall_ok,
+        "mode": "from_ptx",
+        "code": code,
+        "input": input_label,
+        "entry": resolved_entry,
+        "total_entries_in_module": sliced["total_entries"],
+        "sliced_single_entry": sliced["total_entries"] > 1,
+        "included_funcs": sliced["included_funcs"],
+        "applicable": extraction["applicable"],
+        "detected_primitives": extraction["detected_primitives"],
+        "primitive_counts": extraction["primitive_counts"],
+        "matched_templates": matched_templates,
+        "extracted_params": extracted_params,
+        "param_overrides_applied": bool(overridden_params),
+        "mode_a": mode_a_res,
+        "mode_b": mode_b_block,
+        "elapsed_ms": elapsed_ms,
+        "evtchk_bin": resolved_bin,
+        "evtchk_source": bin_source,
+        "verification_scope": "sync_and_decode_only",
+        "extraction_scope": EXTRACTION_SCOPE,
+        "numerical_equivalence_verified": False,
+        "runtime_verified": False,
+        "exit_code": 0 if overall_ok else 2,
+    }
+    if overridden_params:
+        result["overridden_params"] = overridden_params
+    if compile_meta is not None:
+        result["compile"] = compile_meta
     return result

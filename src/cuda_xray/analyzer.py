@@ -27,6 +27,11 @@ from .chip_profiles import (
     resolve_chip_profile,
     validate_chip_arch,
 )
+from .lachesis import (
+    assess_verify_sync_gate,
+    parse_ptx_module,
+    slice_ptx_entry_from_parsed,
+)
 from .toolchain import discover_cuda_tool
 
 SCHEMA = "cuda-xray-analyze/1"
@@ -1454,6 +1459,8 @@ def analyze_file(
     rx = re.compile(kernel_filter, re.IGNORECASE) if kernel_filter else None
     missing_tools_desc = ", ".join(missing_tools) if missing_tools else "ptxas/cuobjdump"
 
+    parsed_ptx_mod = parse_ptx_module(ptx_text) if ptx_available and ptx_text.strip() else None
+
     kernels_out: list[dict[str, Any]] = []
     for kname in ordered_names:
         short = demangle_short_name(kname)
@@ -1630,10 +1637,70 @@ def analyze_file(
         }
         k_rec["heuristics"] = build_labeled_heuristics(k_rec, inst, k_arch, source_text=source_text, chip=chip)
         k_rec["fp8_nvfp4_isa_notes"] = build_fp8_nvfp4_isa_notes(k_arch, inst)
+
+        sliced_k_ptx: str | None = None
+        if parsed_ptx_mod is not None:
+            sl_k = slice_ptx_entry_from_parsed(parsed_ptx_mod, entry=kname)
+            if sl_k.get("ok"):
+                sliced_k_ptx = sl_k.get("ptx")
+        k_gate = assess_verify_sync_gate(
+            sliced_k_ptx,
+            kernel_name=kname,
+            arch=k_arch,
+            input_path=str(path),
+            input_kind=ext.lstrip("."),
+            ptx_file=str(ptx_file) if ptx_file is not None else None,
+            source_text=source_text,
+            sass_inst=sass_inst,
+        )
+        k_rec["verify_sync_applicable"] = bool(k_gate["applicable"])
+        k_rec["verify_sync_gate"] = k_gate
         kernels_out.append(k_rec)
 
     if kernel_filter and not kernels_out:
         return _fail(f"No kernels matched filter {kernel_filter!r}.")
+
+    agg_applicable_kernels: list[str] = []
+    agg_skipped_kernels: list[str] = []
+    agg_primitives: list[str] = []
+    agg_templates: list[str] = []
+    agg_commands: list[str] = []
+    for k_item in kernels_out:
+        kg = k_item.get("verify_sync_gate") or {}
+        if kg.get("applicable"):
+            agg_applicable_kernels.append(k_item["kernel"])
+            for p_name in kg.get("detected_primitives") or []:
+                if p_name not in agg_primitives:
+                    agg_primitives.append(p_name)
+            for t_name in kg.get("recommended_templates") or []:
+                if t_name not in agg_templates:
+                    agg_templates.append(t_name)
+            for cmd_s in kg.get("recommended_commands") or []:
+                if cmd_s not in agg_commands:
+                    agg_commands.append(cmd_s)
+        else:
+            agg_skipped_kernels.append(k_item["kernel"])
+
+    any_sync_applicable = bool(agg_applicable_kernels)
+    if any_sync_applicable:
+        agg_reason = (
+            f"{len(agg_applicable_kernels)} of {len(kernels_out)} kernel(s) use synchronization "
+            f"primitives ({', '.join(agg_primitives[:6])}); run CPU-only verify-sync pre-gate."
+        )
+    elif len(kernels_out) == 1:
+        agg_reason = str((kernels_out[0].get("verify_sync_gate") or {}).get("reason") or "")
+    else:
+        agg_reason = "pure ALU/register kernels with no CTA barriers, async copies, or cross-CTA fences"
+
+    verify_sync_gate_summary: dict[str, Any] = {
+        "applicable": any_sync_applicable,
+        "reason": agg_reason,
+        "applicable_kernels": agg_applicable_kernels,
+        "skipped_kernels": agg_skipped_kernels,
+        "detected_primitives": agg_primitives,
+        "recommended_templates": agg_templates,
+        "recommended_commands": agg_commands,
+    }
 
     return {
         "schema": SCHEMA,
@@ -1654,5 +1721,7 @@ def analyze_file(
         "commands": commands_run,
         "limitations": limitations,
         "kernel_count": len(kernels_out),
+        "verify_sync_applicable": any_sync_applicable,
+        "verify_sync_gate": verify_sync_gate_summary,
         "kernels": kernels_out,
     }

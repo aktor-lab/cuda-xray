@@ -59,15 +59,15 @@ CUDA_VISIBLE_DEVICES="" ./scripts/cuda-xray toolchain --compare-parent parent_tc
 
 - Manual `nsys`/`ncu`, non-root Linux (`ERR_NVGPUCTRPERM`), WSL2, zero-admin `--fallback-cmd`/`cuda_xray_hook.h`, and `capture --from-nsys-sqlite`/`replay`: see [`references/WORKFLOWS.md`](./references/WORKFLOWS.md).
 
-### 3. Offline Compiler Forensics & Formal Sync Pre-Gate (`analyze`, `verify-sync`)
+### 3. Offline Forensics & Sync Pre-Gate (`analyze`, `verify-sync`)
 
 ```bash
-CUDA_VISIBLE_DEVICES="" ./scripts/cuda-xray analyze path/to/kernel.cu --arch sm_120a --block-threads 256 --out analyze.json
-CUDA_VISIBLE_DEVICES="" ./scripts/cuda-xray verify-sync --ptx kernel.ptx --entry my_kernel --out sync.json
-CUDA_VISIBLE_DEVICES="" ./scripts/cuda-xray verify-sync --template tma-mbarrier-ring
+CUDA_VISIBLE_DEVICES="" ./scripts/cuda-xray analyze kernel.cu --arch sm_120a --block-threads 256 --out analyze.json
+CUDA_VISIBLE_DEVICES="" ./scripts/cuda-xray verify-sync --from-ptx kernel.ptx --entry my_kernel --out sync.json
+CUDA_VISIBLE_DEVICES="" ./scripts/cuda-xray verify-sync --cu kernel.cu --arch sm_120a --entry my_kernel --extract-templates
 ```
 
-- Zero GPU calls. `analyze` models 1,024 B SMEM/CTA, CC 12.x barriers (`24 / barriers_used`), `256b` loads, cache hints & stack spills (`null` in `unavailable_fields`). `verify-sync` (optional `evtchk`, [`references/LACHESIS.md`](./references/LACHESIS.md)) checks PTX decode/`bra.uni` & sync templates (`cta-barsync`, `cpasync-ring`, `tma-mbarrier-ring`, `splitkv-cross-cta`); does not replace `diff-test`.
+- Zero GPU calls. `analyze` models 1,024 B SMEM/CTA, CC 12.x barriers, `256b` loads, cache hints, spills (`null` in `unavailable_fields`) & `verify_sync_gate` (`applicable: false` skips pure ALU; `true` recommends `--from-ptx`). `verify-sync --from-ptx` ([`references/LACHESIS.md`](./references/LACHESIS.md)) runs Mode A decode + auto-extracted templates (`cta-barsync`, `cpasync-ring`, `tma-mbarrier-ring`, `splitkv-cross-cta`); never replaces `diff-test`.
 
 ### 4. Pre-Gate & Dossier (`dossier`, `world-model`)
 

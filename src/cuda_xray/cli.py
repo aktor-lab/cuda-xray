@@ -66,12 +66,14 @@ from .gpu_guard import check_gpu_status
 from .lachesis import (
     DEFAULT_CHECK_S,
     DEFAULT_TIMEOUT_S,
+    EXTRACTION_SCOPE,
     VERIFY_SYNC_SCHEMA,
     list_litmus_templates,
     list_ptx_entries,
     parse_param_pairs,
     verify_litmus_sync,
     verify_ptx_sync,
+    verify_sync_from_ptx,
 )
 from .llmprobe import run_llmprobe
 from .parallelism import plan_parallelism
@@ -102,7 +104,7 @@ def _summarize_for_out(kind: str, res: dict[str, Any], out_path: str) -> dict[st
             if isinstance(k, dict):
                 occ = k.get("occupancy") if isinstance(k.get("occupancy"), dict) else {}
                 k_summaries.append({
-                    "name": k.get("name"),
+                    "name": k.get("name") or k.get("kernel"),
                     "registers": k.get("registers"),
                     "smem_bytes": k.get("smem_bytes"),
                     "dynamic_smem_bytes": k.get("dynamic_smem_bytes"),
@@ -111,8 +113,10 @@ def _summarize_for_out(kind: str, res: dict[str, Any], out_path: str) -> dict[st
                     "theoretical_occupancy_pct": occ.get("theoretical_occupancy_pct"),
                     "active_blocks_per_sm": occ.get("active_blocks_per_sm"),
                     "limiter": occ.get("limiter"),
+                    "verify_sync_applicable": k.get("verify_sync_applicable"),
                 })
-        return {
+        vsg = res.get("verify_sync_gate") if isinstance(res.get("verify_sync_gate"), dict) else None
+        out_an: dict[str, Any] = {
             "schema": res.get("schema"),
             "ok": bool(res.get("ok")),
             "out": str(out_path),
@@ -122,6 +126,16 @@ def _summarize_for_out(kind: str, res: dict[str, Any], out_path: str) -> dict[st
             "unavailable_fields": res.get("unavailable_fields") or [],
             "errors": res.get("errors") or [],
         }
+        if vsg is not None:
+            out_an["verify_sync_applicable"] = bool(res.get("verify_sync_applicable", vsg.get("applicable", False)))
+            out_an["verify_sync_gate"] = {
+                "applicable": bool(vsg.get("applicable", False)),
+                "reason": vsg.get("reason"),
+                "detected_primitives": vsg.get("detected_primitives") or [],
+                "recommended_templates": vsg.get("recommended_templates") or [],
+                "recommended_commands": (vsg.get("recommended_commands") or [])[:6],
+            }
+        return out_an
     if kind == "profile":
         tl = res.get("timeline") if isinstance(res.get("timeline"), dict) else {}
         fb = res.get("fallback") if isinstance(res.get("fallback"), dict) else {}
@@ -417,6 +431,24 @@ def _summarize_for_out(kind: str, res: dict[str, Any], out_path: str) -> dict[st
                 "bar_red_mode": res.get("bar_red_mode"),
                 "warning_counts": res.get("warning_counts") or {},
                 "refusal_reason": res.get("refusal_reason"),
+            })
+        elif res.get("mode") == "from_ptx":
+            ma = res.get("mode_a") if isinstance(res.get("mode_a"), dict) else {}
+            mb = res.get("mode_b") if isinstance(res.get("mode_b"), dict) else {}
+            ep = res.get("extracted_params") if isinstance(res.get("extracted_params"), dict) else {}
+            summ_vs.update({
+                "entry": res.get("entry"),
+                "applicable": bool(res.get("applicable", False)),
+                "detected_primitives": res.get("detected_primitives") or [],
+                "matched_templates": res.get("matched_templates") or [],
+                "extracted_params": {
+                    k: (v.get("params") if isinstance(v, dict) else v) for k, v in ep.items()
+                },
+                "extraction_scope": res.get("extraction_scope"),
+                "mode_a_ok": ma.get("ok"),
+                "mode_a_status": ma.get("status"),
+                "mode_b_all_clean": mb.get("all_clean"),
+                "failed_templates": mb.get("failed_templates") or [],
             })
         elif res.get("mode") in ("litmus_template", "litmus_file"):
             summ_vs.update({
@@ -1414,22 +1446,45 @@ def _emit_verify_sync(res: dict[str, Any], out_path: str | None) -> int:
     return int(res.get("exit_code", 0 if res.get("ok") else 2))
 
 
+def _parse_verify_sync_params(args: argparse.Namespace) -> tuple[dict[str, Any] | None, str | None]:
+    params: dict[str, Any] = {}
+    if args.params_json:
+        raw_pj = args.params_json.strip()
+        try:
+            if raw_pj.startswith("{"):
+                loaded = json.loads(raw_pj)
+            else:
+                loaded = json.loads(Path(raw_pj).read_text(encoding="utf-8"))
+            if not isinstance(loaded, dict):
+                raise ValueError("--params-json must be a JSON object.")
+            params.update(loaded)
+        except (OSError, ValueError) as exc:
+            return None, f"Failed to parse --params-json: {exc}"
+    if args.param:
+        try:
+            params.update(parse_param_pairs(args.param))
+        except ValueError as exc:
+            return None, str(exc)
+    return params, None
+
+
 def _cmd_verify_sync(args: argparse.Namespace) -> int:
     if args.list_templates:
         return _emit_verify_sync(list_litmus_templates(), args.out)
 
     if args.list_entries:
-        if not args.ptx:
+        ptx_src = args.ptx or args.from_ptx
+        if not ptx_src:
             res_err = {
                 "schema": VERIFY_SYNC_SCHEMA,
                 "ok": False,
                 "mode": "list_entries",
                 "code": "INVALID_INPUT",
-                "error": "--list-entries requires --ptx <file.ptx>.",
+                "error": "--list-entries requires --ptx <file.ptx> or --from-ptx <file.ptx>.",
                 "exit_code": 1,
             }
             return _emit_verify_sync(res_err, args.out)
-        p = Path(args.ptx)
+        p = Path(ptx_src)
         if not p.is_file():
             res_err = {
                 "schema": VERIFY_SYNC_SCHEMA,
@@ -1453,8 +1508,46 @@ def _cmd_verify_sync(args: argparse.Namespace) -> int:
         }
         return _emit_verify_sync(res_le, args.out)
 
+    mode_extract = bool(args.from_ptx or args.extract_templates)
     mode_a = bool(args.ptx or args.cu)
     mode_b = bool(args.template or args.litmus)
+
+    if args.from_ptx and (args.ptx or args.cu or mode_b):
+        res_err = {
+            "schema": VERIFY_SYNC_SCHEMA,
+            "ok": False,
+            "mode": "from_ptx",
+            "code": "INVALID_INPUT",
+            "error": "Cannot combine --from-ptx with --ptx, --cu, --template, or --litmus.",
+            "extraction_scope": EXTRACTION_SCOPE,
+            "exit_code": 1,
+        }
+        return _emit_verify_sync(res_err, args.out)
+
+    if args.extract_templates and not (args.from_ptx or args.ptx or args.cu):
+        res_err = {
+            "schema": VERIFY_SYNC_SCHEMA,
+            "ok": False,
+            "mode": "from_ptx",
+            "code": "INVALID_INPUT",
+            "error": "--extract-templates requires --cu <file.cu>, --ptx <file.ptx>, or --from-ptx <file.ptx>.",
+            "extraction_scope": EXTRACTION_SCOPE,
+            "exit_code": 1,
+        }
+        return _emit_verify_sync(res_err, args.out)
+
+    if mode_extract and mode_b:
+        res_err = {
+            "schema": VERIFY_SYNC_SCHEMA,
+            "ok": False,
+            "mode": "from_ptx",
+            "code": "INVALID_INPUT",
+            "error": "Cannot combine --from-ptx/--extract-templates with manual --template/--litmus.",
+            "extraction_scope": EXTRACTION_SCOPE,
+            "exit_code": 1,
+        }
+        return _emit_verify_sync(res_err, args.out)
+
     if mode_a and mode_b:
         res_err = {
             "schema": VERIFY_SYNC_SCHEMA,
@@ -1465,19 +1558,51 @@ def _cmd_verify_sync(args: argparse.Namespace) -> int:
             "exit_code": 1,
         }
         return _emit_verify_sync(res_err, args.out)
-    if not mode_a and not mode_b:
+    if not mode_a and not mode_b and not mode_extract:
         res_err = {
             "schema": VERIFY_SYNC_SCHEMA,
             "ok": False,
             "mode": "verify_sync",
             "code": "INVALID_INPUT",
             "error": (
-                "Specify --ptx <file.ptx>, --cu <file.cu>, --template <name>, "
-                "--litmus <file.litmus>, --list-templates, or --list-entries."
+                "Specify --from-ptx <file.ptx>, --ptx <file.ptx>, --cu <file.cu>, "
+                "--template <name>, --litmus <file.litmus>, --list-templates, or --list-entries."
             ),
             "exit_code": 1,
         }
         return _emit_verify_sync(res_err, args.out)
+
+    if mode_extract:
+        parsed_overrides, err_msg = _parse_verify_sync_params(args)
+        if err_msg is not None:
+            res_err = {
+                "schema": VERIFY_SYNC_SCHEMA,
+                "ok": False,
+                "mode": "from_ptx",
+                "code": "INVALID_TEMPLATE_PARAM",
+                "error": err_msg,
+                "extraction_scope": EXTRACTION_SCOPE,
+                "exit_code": 1,
+            }
+            return _emit_verify_sync(res_err, args.out)
+        res = verify_sync_from_ptx(
+            ptx_path=args.from_ptx or args.ptx,
+            cu_path=args.cu,
+            arch=args.arch,
+            entry=args.entry,
+            allow_blackwell_shims=bool(args.allow_blackwell_shims),
+            strict_bra_uni=bool(args.strict_bra_uni),
+            allow_param_overrides=bool(args.allow_param_overrides),
+            param_overrides=parsed_overrides or None,
+            timeout_s=float(args.timeout),
+            check_s=int(args.check_s),
+            audit=bool(args.audit),
+            evtchk_bin=args.evtchk_bin,
+            include_dirs=args.include_dir,
+            defines=args.define,
+            nvcc_flags=args.nvcc_flag,
+        )
+        return _emit_verify_sync(res, args.out)
 
     if mode_a:
         res = verify_ptx_sync(
@@ -1495,40 +1620,17 @@ def _cmd_verify_sync(args: argparse.Namespace) -> int:
         )
         return _emit_verify_sync(res, args.out)
 
-    params: dict[str, Any] = {}
-    if args.params_json:
-        raw_pj = args.params_json.strip()
-        try:
-            if raw_pj.startswith("{"):
-                loaded = json.loads(raw_pj)
-            else:
-                loaded = json.loads(Path(raw_pj).read_text(encoding="utf-8"))
-            if not isinstance(loaded, dict):
-                raise ValueError("--params-json must be a JSON object.")
-            params.update(loaded)
-        except (OSError, ValueError) as exc:
-            res_err = {
-                "schema": VERIFY_SYNC_SCHEMA,
-                "ok": False,
-                "mode": "litmus_template",
-                "code": "INVALID_TEMPLATE_PARAM",
-                "error": f"Failed to parse --params-json: {exc}",
-                "exit_code": 1,
-            }
-            return _emit_verify_sync(res_err, args.out)
-    if args.param:
-        try:
-            params.update(parse_param_pairs(args.param))
-        except ValueError as exc:
-            res_err = {
-                "schema": VERIFY_SYNC_SCHEMA,
-                "ok": False,
-                "mode": "litmus_template",
-                "code": "INVALID_TEMPLATE_PARAM",
-                "error": str(exc),
-                "exit_code": 1,
-            }
-            return _emit_verify_sync(res_err, args.out)
+    params, err_msg = _parse_verify_sync_params(args)
+    if err_msg is not None:
+        res_err = {
+            "schema": VERIFY_SYNC_SCHEMA,
+            "ok": False,
+            "mode": "litmus_template",
+            "code": "INVALID_TEMPLATE_PARAM",
+            "error": err_msg,
+            "exit_code": 1,
+        }
+        return _emit_verify_sync(res_err, args.out)
 
     res = verify_litmus_sync(
         template=args.template,
@@ -2019,8 +2121,11 @@ def build_parser() -> argparse.ArgumentParser:
         aliases=["lachesis-check"],
         help="CPU-only formal PTX decode audit and parameterized sync-litmus verification via Lachesis + evtchk (zero hand-written Lean)",
     )
+    p_vs.add_argument("--from-ptx", default=None, help="Auto-extract sync parameters from .ptx entry, run Mode A decode audit, and execute matched Mode B litmus templates")
     p_vs.add_argument("--ptx", default=None, help="Mode A: Path to .ptx module to slice and decode-audit")
-    p_vs.add_argument("--cu", default=None, help="Mode A: Path to .cu source to compile to PTX on CPU and decode-audit")
+    p_vs.add_argument("--cu", default=None, help="Mode A: Path to .cu source to compile to PTX on CPU and decode-audit (add --extract-templates for Mode A+B extraction)")
+    p_vs.add_argument("--extract-templates", action="store_true", help="With --cu or --ptx: deterministically extract Mode B template parameters from PTX and execute matched templates alongside Mode A")
+    p_vs.add_argument("--allow-param-overrides", action="store_true", help="Explicitly permit --param/--params-json overrides on top of --from-ptx/--extract-templates (refused by default to prevent drift)")
     p_vs.add_argument("--arch", default=None, choices=TARGET_ARCHS, help="Target SM architecture for --cu compilation (default: sm_120a)")
     p_vs.add_argument("--entry", default=None, help="Kernel .entry symbol (exact or unambiguous substring) to slice out of multi-entry PTX")
     p_vs.add_argument("--allow-blackwell-shims", action="store_true", help="Apply explicit dependency-preserving shims for unpatched evtchk (Blackwell/INT8 MMA, bar.red, cache hints; transparently reported in receipt)")
