@@ -14,15 +14,16 @@ description: >-
 
 Use [`./scripts/cuda-xray`](./scripts/cuda-xray) for every command (symlink-safe, prefers repo `.venv`).
 
-Supported: **Ampere (`sm_86`)**, **Ada (`sm_89`)**, **Blackwell (`sm_120`/`120a`, live-verified on RTX PRO 6000 Blackwell & RTX PRO 4500 Blackwell)**, and **GB10 (`sm_121`/`121a`)** across **111 primary-source SKUs**. `sm_80`/`sm_90`/`sm_100`/`sm_103`/`sm_75` fail closed.
+Supported: **Ampere (`sm_86`)**, **Ada (`sm_89`)**, **Blackwell (`sm_120`/`120a`, live-verified on RTX PRO 6000 Blackwell & RTX PRO 4500 Blackwell)**, **GB10 (`sm_121`/`121a`)** across **111 primary-source SKUs**. `sm_80`/`sm_90`/`sm_100`/`sm_103`/`sm_75` fail closed.
 
 > **Read references on demand:**
-> - [`references/WORKFLOWS.md`](./references/WORKFLOWS.md) -- Engine loops (`llama.cpp`, `vLLM`, `SGLang`, PyTorch/Triton), manual `nsys`/`ncu`, WSL2 fallback, capture/replay.
-> - [`references/DISTRIBUTED.md`](./references/DISTRIBUTED.md) -- `fabric-info`, `comm-bench`, `analyze-comm`, `fleet` (`fleet.json`), RoCEv2/NCCL/`ibverbs` & clock-sync gate.
-> - [`references/multi_gpu_tp_pp.md`](./references/multi_gpu_tp_pp.md) -- `topo-info`, `parallel-plan`, single-host `analyze-comm`, TP=N/PP/EP, unusual multi-GPU configs & `fleet topo`/`discover`.
-> - [`references/PORTABILITY.md`](./references/PORTABILITY.md) -- `sm_120*` <-> `sm_121*` matrix, host ELF `x86_64`/`aarch64`, roofline/L2/wave shifts, GB10 unified memory & receipt binding.
-> - [`references/PLAYBOOK.md`](./references/PLAYBOOK.md) -- Occupancy cliffs, stall-to-transform menu, 88% SOL pivots, Linux `ERR_NVGPUCTRPERM`, capture caveats.
-> - [`references/RUNNER_CONTRACT.md`](./references/RUNNER_CONTRACT.md) -- `runner_spec.json`, `diff_spec.json`, `cuda_generic_runner.cu`, wall receipt, telemetry & exit codes.
+> - [`references/WORKFLOWS.md`](./references/WORKFLOWS.md) -- Engine loops (`llama.cpp`/`vLLM`/`SGLang`/Triton), manual `nsys`/`ncu`, WSL2, capture/replay.
+> - [`references/DISTRIBUTED.md`](./references/DISTRIBUTED.md) -- `fabric-info`, `comm-bench`, `analyze-comm`, `fleet`, RoCEv2/NCCL/`ibverbs` & clock-sync gate.
+> - [`references/multi_gpu_tp_pp.md`](./references/multi_gpu_tp_pp.md) -- `topo-info`, `parallel-plan`, single-host `analyze-comm`, TP/PP/EP & `fleet topo`/`discover`.
+> - [`references/PORTABILITY.md`](./references/PORTABILITY.md) -- `sm_120*` <-> `sm_121*` matrix, host ELF ISA, roofline/L2/wave shifts, GB10 UMA & receipts.
+> - [`references/LACHESIS.md`](./references/LACHESIS.md) -- CPU-only `verify-sync` (`lachesis-check`) PTX decode & sync-litmus pre-gate (zero Lean).
+> - [`references/PLAYBOOK.md`](./references/PLAYBOOK.md) -- Occupancy cliffs, stall menu, 88% SOL pivots, Linux `ERR_NVGPUCTRPERM`, capture caveats.
+> - [`references/RUNNER_CONTRACT.md`](./references/RUNNER_CONTRACT.md) -- `runner_spec.json`, `diff_spec.json`, generic runner, wall receipt, telemetry & exit codes.
 
 ## Role Split: Optimizing Agent vs. Independent Verification
 
@@ -58,13 +59,15 @@ CUDA_VISIBLE_DEVICES="" ./scripts/cuda-xray toolchain --compare-parent parent_tc
 
 - Manual `nsys`/`ncu`, non-root Linux (`ERR_NVGPUCTRPERM`), WSL2, zero-admin `--fallback-cmd`/`cuda_xray_hook.h`, and `capture --from-nsys-sqlite`/`replay`: see [`references/WORKFLOWS.md`](./references/WORKFLOWS.md).
 
-### 3. Offline Compiler Forensics (`analyze`)
+### 3. Offline Compiler Forensics & Formal Sync Pre-Gate (`analyze`, `verify-sync`)
 
 ```bash
 CUDA_VISIBLE_DEVICES="" ./scripts/cuda-xray analyze path/to/kernel.cu --arch sm_120a --block-threads 256 --out analyze.json
+CUDA_VISIBLE_DEVICES="" ./scripts/cuda-xray verify-sync --ptx kernel.ptx --entry my_kernel --out sync.json
+CUDA_VISIBLE_DEVICES="" ./scripts/cuda-xray verify-sync --template tma-mbarrier-ring
 ```
 
-- Zero GPU calls (`.cu`/`.ptx`/`.cubin`, optional `nvdisasm`). Models 1,024 B runtime SMEM/CTA, CC 12.x barrier caps (`24 / barriers_used`), `256b` (`LDG.256`/`v8.u32`) & cache-policy hints (`L2::evict_first`), and hidden stack-frame LMEM spills (`stack_bytes > 0` with `0` reg spills); never fabricates missing tools (`null` in `unavailable_fields`). Skip vendor blobs (`cuBLAS`/`cuDNN`).
+- Zero GPU calls. `analyze` models 1,024 B SMEM/CTA, CC 12.x barriers (`24 / barriers_used`), `256b` loads, cache hints & stack spills (`null` in `unavailable_fields`). `verify-sync` (optional `evtchk`, [`references/LACHESIS.md`](./references/LACHESIS.md)) checks PTX decode/`bra.uni` & sync templates (`cta-barsync`, `cpasync-ring`, `tma-mbarrier-ring`, `splitkv-cross-cta`); does not replace `diff-test`.
 
 ### 4. Pre-Gate & Dossier (`dossier`, `world-model`)
 
@@ -113,8 +116,8 @@ CUDA_VISIBLE_DEVICES="" ./scripts/cuda-xray parallel-plan --topo-file topo.json 
   --out comm_analysis.json
 ```
 
-- `topo-info` flags ACS P2P blocks, SHM fallback, low-BW x1/x4 risers, downgraded links, non-power-of-two GPU counts, heterogeneous VRAM/CC, cross-NUMA hops, MIG/MPS/WSL2/vGPU/UMA. `parallel-plan` (`runtime_verified: false`) models TP/PP/hybrid/EP VRAM, latency/throughput crossover, `CUDA_VISIBLE_DEVICES` ordering, and KV-head divisibility.
-- `analyze-comm` admits single-host multi-GPU monotonic clocks (`clock_sync_mode: "single_host_monotonic"`) while keeping multi-host clock sync fail-closed (exit `2`). Surfaces small `<= 64 KiB` custom-P2P AllReduce opportunities, PP bubbles/stage skew/un-overlapped P2P handoffs, and MoE EP load skew. Pass `--comm-json` + `--fabric-json` into `dossier` with `--hypothesis-class comm_opt|topology`.
+- `topo-info` flags ACS P2P blocks, SHM fallback, x1/x4 risers, downgraded links, non-power-of-two GPUs, heterogeneous VRAM/CC, cross-NUMA, MIG/MPS/WSL2/vGPU/UMA. `parallel-plan` (`runtime_verified: false`) models TP/PP/hybrid/EP VRAM, crossover, `CUDA_VISIBLE_DEVICES` ordering & KV-head divisibility.
+- `analyze-comm` admits single-host monotonic clocks (`clock_sync_mode: "single_host_monotonic"`) while keeping multi-host clock sync fail-closed (exit `2`). Surfaces small `<= 64 KiB` P2P AllReduce, PP bubbles/skew/handoffs & MoE EP load skew. Pass `--comm-json` + `--fabric-json` into `dossier` with `--hypothesis-class comm_opt|topology`.
 
 ### 7. Multi-Host & Multi-GPU Fleet Orchestration (`fleet`)
 
@@ -152,7 +155,7 @@ CUDA_VISIBLE_DEVICES="" ./scripts/cuda-xray arch-check \
 |---:|---|
 | `0` | Pass / healthy / authorized / valid match |
 | `1` | Runtime, argument, usage, or cache-miss error |
-| `2` | Diff-test, telemetry, drift, toolchain, fabric/TCP-fallback, clock-skew, reservation, quarantine, or cross-arch mismatch |
+| `2` | Diff/sync bug (`verify-sync` refused/race/hang), telemetry, drift, toolchain, fabric/TCP, clock-skew, reservation, quarantine, or cross-arch mismatch |
 | `3` | Policy / physics pre-gate block (`dossier` even with `--force`, or `CROSS_SITE_COLLECTIVE_BLOCKED`) |
 
 Verify before accepting any optimization PR or cached winner:

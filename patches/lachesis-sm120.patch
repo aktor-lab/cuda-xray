@@ -1,0 +1,156 @@
+diff --git a/Lachesis/Front/Async.lean b/Lachesis/Front/Async.lean
+index 87fd671..44e8216 100644
+--- a/Lachesis/Front/Async.lean
++++ b/Lachesis/Front/Async.lean
+@@ -311,9 +311,56 @@ S:34113–34125). Refused by name: `.m16n8k8` at `.f16` and `.bf16`, unmeasured
+ PTX gives (S:34112–34184). -/
+ def mmaSync : Form := do
+   need "aligned" [("aligned", ())]
+-  let some k16 ← one [("m16n8k16", true), ("m16n8k8", false)] | refuse "mma.sync of another shape (S:34112-34184)"
++  -- Blackwell SM120/SM121 block-scaled MMA (mxf8f6f4 / mxf4nvf4 / mxf4):
++  -- decode as dependency-preserving opaque havoc writes (sync/decode verification only).
++  if (← oneOf ["kind::mxf8f6f4", "kind::mxf4nvf4", "kind::mxf4"]).isSome then
++    need "block_scale" [("block_scale", ())]
++    let _ ← oneOf ["scale_vec::1X", "scale_vec::2X", "scale_vec::4X"]
++    let _ ← need "shape" [("m16n8k32", ()), ("m16n8k64", ())]
++    need "A's layout" [("row", ())]
++    need "B's layout" [("col", ())]
++    let _ ← need "D's type" [("f32", ()), ("f16", ()), ("bf16", ())]
++    let _ ← need "A's type" [("e4m3", ()), ("e5m2", ()), ("e3m2", ()), ("e2m3", ()), ("e2m1", ())]
++    let _ ← need "B's type" [("e4m3", ()), ("e5m2", ()), ("e3m2", ()), ("e2m3", ()), ("e2m1", ())]
++    let _ ← need "C's type" [("f32", ()), ("f16", ()), ("bf16", ())]
++    let _ ← need "scale type" [("ue8m0", ()), ("ue4m3", ())]
++    let ds ← (← vecOf 4 (← next)).mapM (dstOf (.bits 32))
++    let as_ ← (← vecOf 4 (← next)).mapM (srcOf (.b 32))
++    let bs ← (← vecOf 2 (← next)).mapM (srcOf (.b 32))
++    let cs ← (← vecOf 4 (← next)).mapM (srcOf (.b 32))
++    let sfArg : R (List (Src Reg)) := do
++      match ← next with
++      | .vec xs => xs.mapM (srcOf (.b 32))
++      | o => do pure [← srcOf (.b 32) o]
++    let metaArg : R (List (Src Reg)) := do
++      match ← next with
++      | .vec xs => xs.mapM (srcOf (.b 16))
++      | o => do pure [← srcOf (.b 16) o]
++    let sfa ← sfArg
++    let metaA ← metaArg
++    let sfb ← sfArg
++    let metaB ← metaArg
++    let allSrcs := as_ ++ bs ++ cs ++ sfa ++ metaA ++ sfb ++ metaB
++    return .ins (ds.map fun d => .havoc 32 d allSrcs)
++  let some shape ← one [("m16n8k16", 16), ("m16n8k8", 8), ("m16n8k32", 32)] | refuse "mma.sync of another shape (S:34112-34184)"
+   need "A's layout" [("row", ())]
+   need "B's layout" [("col", ())]
++  let _ ← flag "satfinite"
++  -- Integer MMA (e.g. m16n8k32.row.col.s32.u8.s8.s32): dependency-preserving opaque havoc writes.
++  if ← flag "s32" then
++    let _ ← need "A's integer type" [("u8", ()), ("s8", ()), ("u4", ()), ("s4", ())]
++    let _ ← need "B's integer type" [("u8", ()), ("s8", ()), ("u4", ()), ("s4", ())]
++    need "C's integer type" [("s32", ())]
++    let aCnt := if shape == 32 then 4 else 2
++    let bCnt := if shape == 32 then 2 else 1
++    let ds ← (← vecOf 4 (← next)).mapM (dstOf (.bits 32))
++    let as_ ← (← vecOf aCnt (← next)).mapM (srcOf (.b 32))
++    let bs ← (← vecOf bCnt (← next)).mapM (srcOf (.b 32))
++    let cs ← (← vecOf 4 (← next)).mapM (srcOf (.b 32))
++    let allSrcs := as_ ++ bs ++ cs
++    return .ins (ds.map fun d => .havoc 32 d allSrcs)
++  if shape == 32 then refuse "mma.sync of another shape (S:34112-34184)"
++  let k16 := shape == 16
+   let fl : List (String × Float.Fmt) := [("f16", Float.f16), ("bf16", Float.bf16), ("tf32", Float.tf32), ("f32", Float.f32)]
+   let fmt := fl.map fun (s, f) => (s, (s, f))
+   let tyOf : R (String × Float.Fmt) := do
+diff --git a/Lachesis/Front/Memory.lean b/Lachesis/Front/Memory.lean
+index 28ebd5e..0f35b95 100644
+--- a/Lachesis/Front/Memory.lean
++++ b/Lachesis/Front/Memory.lean
+@@ -104,6 +104,10 @@ def ld : Form := do
+   if semS.all (· == "weak") then  -- only a weak load names one (S:17779-17800; ptxas rejects .acquire with .cg)
+     ignore (if nc then ["ca", "cg", "cs"] else ["ca", "cg", "cs", "lu", "cv"])
+       "a cache operator, a performance hint that does not change the memory consistency behavior (S:16856-16858)"
++  if w == .sp .global || w == .generic then
++    ignore ["L1::no_allocate", "L1::evict_normal", "L1::evict_first", "L1::evict_last", "L1::evict_unchanged",
++            "L2::evict_normal", "L2::evict_first", "L2::evict_last", "L2::evict_unchanged"]
++      "a cache policy hint that does not change memory consistency behavior (S:16856-16858)"
+   if nc && (semS.isSome || w != .sp .global) then throw "ld.nc is ld.global.nc without .sem"
+   let xs ← vecOf n (← next)
+   if xs.any (· matches .sink) then
+@@ -136,6 +140,10 @@ def st : Form := do
+   let (semS, s, w, n, t) ← access Wr.relaxed ("release", .release) spaceWins
+   if semS.all (· == "weak") then
+     ignore ["wb", "cg", "cs", "wt"] "a cache operator (S:16856-16858)"
++  if w == .sp .global || w == .generic then
++    ignore ["L1::no_allocate", "L1::evict_normal", "L1::evict_first", "L1::evict_last", "L1::evict_unchanged",
++            "L2::evict_normal", "L2::evict_first", "L2::evict_last", "L2::evict_unchanged"]
++      "a cache policy hint (S:16856-16858)"
+   let aO ← next
+   let xs ← vecOf n (← next)
+   let rw ← regWidth t xs
+@@ -243,9 +251,26 @@ def membar : Form := do
+ an omitted count read as 0 (`Env.barCount`). An immediate id or count that no step takes is refused, as ptxas rejects
+ it (S:26691–26696). `.aligned` is dropped: every warp meeting is at one line (D-WARP). -/
+ def barrier (named : Bool) : Form := do
+-  refuseQ (· == "red") "bar.red / barrier.red (S:26675)"
+   ignore ["cta"] "barrier.cta is barrier, the CTA its only scope (S:26668-26677)"
+   if !named then ignore ["aligned"] "every warp meeting is at one line (D-WARP; S:26734, S:26763)"
++  if ← flag "red" then
++    let popc ← need "reduction op" [("popc", true), ("and", false), ("or", false)]
++    if popc then need "type" [("u32", ())] else need "type" [("pred", ())]
++    let d ← if popc then dst (.u 32) else dst .pred
++    let b ← src (.u 32)
++    let o1 ← next
++    let (n, cOp) ← match ← next? with
++      | some o2 => do pure (← srcOf (.u 32) o1, o2)
++      | none => pure (.imm 0, o1)
++    let c ← match cOp with
++      | .neg inner => srcOf .pred inner
++      | inner => srcOf .pred inner
++    let s : TState Reg := { regs := fun _ => none }
++    let idOk := match b with | .imm _ => (s.barId noLaunch b).isSome | _ => true
++    let nOk := match n with | .imm v => (noLaunch.barCount v true).isSome | _ => true
++    if !(idOk && nOk) then
++      refuse "a CTA barrier's immediate id or thread count no step takes (S:26691–26696; ptxas rejects it)"
++    return .ins [.bar b n true, .havoc (if popc then 32 else 1) d [c]]
+   let wait ← need "sync or arrive" [("sync", true), ("arrive", false)]
+   let b ← src (.u 32)
+   let n ← if wait then (do match ← next? with | some o => srcOf (.u 32) o | none => pure (.imm 0)) else src (.u 32)
+diff --git a/Lachesis/Tools/Main.lean b/Lachesis/Tools/Main.lean
+index 379e280..bc420d4 100644
+--- a/Lachesis/Tools/Main.lean
++++ b/Lachesis/Tools/Main.lean
+@@ -38,8 +38,8 @@ D-UNI).
+ open Lachesis Lachesis.Front Lachesis.Runner
+ 
+ /-- A kernel's line: `DECODED`, with its decode's warnings (`warnings`), or why not, refused by name or not covered. -/
+-def kernelLine (text : String) : String :=
+-  match decodeKernelText text with
++def kernelLine (text : String) (entry : Option String := none) : String :=
++  match decodeKernelText text entry with
+   | .ok d => "DECODED" ++ warnings d.warned
+   | .error w => (if w.startsWith "refused" then "REFUSED\t" else "NOTCOV\t") ++ w
+ 
+@@ -187,6 +187,8 @@ def main (args : List String) : IO UInt32 := do
+   let mut secs : Option Nat := none
+   -- `--check-s S`: each run's check stops after `S` seconds (by default 60), `unchecked` past it
+   let mut checkS := 60
++  -- `--entry NAME`: select one `.entry` from a multi-entry `.ptx` module
++  let mut entry : Option String := none
+   -- a search left running past its time
+   let mut left := false
+   let mut files : List String := []
+@@ -201,13 +203,14 @@ def main (args : List String) : IO UInt32 := do
+     | "--audit-ms" :: n :: r => auditMs := n.toNat?.getD auditMs; rest := r
+     | "--time" :: n :: r => secs := n.toNat?; rest := r
+     | "--check-s" :: n :: r => checkS := n.toNat?.getD checkS; rest := r
++    | "--entry" :: nm :: r => entry := some nm; rest := r
+     | f :: r => files := files ++ [f]; rest := r
+     | [] => rest := []
+   let out ← IO.getStdout
+   for f in files do
+     let text ← IO.FS.readFile f
+     if f.endsWith ".ptx" then
+-      let l := kernelLine text
++      let l := kernelLine text entry
+       out.putStrLn s!"{(l.splitOn "\t").headD ""}\t{f}\t-\t{((l.splitOn "\t").drop 1).headD ""}"
+       out.flush
+       continue

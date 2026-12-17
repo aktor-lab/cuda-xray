@@ -63,6 +63,16 @@ from .fleet import (
     run_fleet_topo,
 )
 from .gpu_guard import check_gpu_status
+from .lachesis import (
+    DEFAULT_CHECK_S,
+    DEFAULT_TIMEOUT_S,
+    VERIFY_SYNC_SCHEMA,
+    list_litmus_templates,
+    list_ptx_entries,
+    parse_param_pairs,
+    verify_litmus_sync,
+    verify_ptx_sync,
+)
 from .llmprobe import run_llmprobe
 from .parallelism import plan_parallelism
 from .pick import read_pick, run_pick
@@ -385,6 +395,40 @@ def _summarize_for_out(kind: str, res: dict[str, Any], out_path: str) -> dict[st
             "candidate_count": len(res.get("candidates") or []),
             "warning_codes": res.get("warning_codes") or [],
         }
+    if kind == "verify-sync":
+        summ_vs: dict[str, Any] = {
+            "schema": res.get("schema"),
+            "ok": bool(res.get("ok")),
+            "mode": res.get("mode"),
+            "code": res.get("code"),
+            "out": str(out_path),
+            "elapsed_ms": res.get("elapsed_ms"),
+            "verification_scope": res.get("verification_scope"),
+            "numerical_equivalence_verified": bool(res.get("numerical_equivalence_verified", False)),
+            "runtime_verified": bool(res.get("runtime_verified", False)),
+        }
+        if res.get("mode") == "ptx_decode":
+            summ_vs.update({
+                "status": res.get("status"),
+                "decode_mode": res.get("decode_mode"),
+                "entry": res.get("entry"),
+                "shims_applied": bool(res.get("shims_applied", False)),
+                "opaque_mma_count": res.get("opaque_mma_count", 0),
+                "bar_red_mode": res.get("bar_red_mode"),
+                "warning_counts": res.get("warning_counts") or {},
+                "refusal_reason": res.get("refusal_reason"),
+            })
+        elif res.get("mode") in ("litmus_template", "litmus_file"):
+            summ_vs.update({
+                "template": res.get("template"),
+                "verdict": res.get("verdict"),
+                "faults": res.get("faults") or [],
+                "checked_status": res.get("checked_status"),
+                "race_witness": res.get("race_witness"),
+            })
+        if res.get("error"):
+            summ_vs["error"] = res.get("error")
+        return summ_vs
     return {"schema": res.get("schema"), "ok": bool(res.get("ok")), "out": str(out_path)}
 
 
@@ -1360,6 +1404,146 @@ def _cmd_arch_check(args: argparse.Namespace) -> int:
     return int(res.get("exit_code", 0 if res.get("ok") else 2))
 
 
+def _emit_verify_sync(res: dict[str, Any], out_path: str | None) -> int:
+    if out_path:
+        Path(out_path).parent.mkdir(parents=True, exist_ok=True)
+        Path(out_path).write_text(json.dumps(res, indent=2) + "\n", encoding="utf-8")
+        _emit_json(_summarize_for_out("verify-sync", res, out_path))
+    else:
+        _emit_json(res)
+    return int(res.get("exit_code", 0 if res.get("ok") else 2))
+
+
+def _cmd_verify_sync(args: argparse.Namespace) -> int:
+    if args.list_templates:
+        return _emit_verify_sync(list_litmus_templates(), args.out)
+
+    if args.list_entries:
+        if not args.ptx:
+            res_err = {
+                "schema": VERIFY_SYNC_SCHEMA,
+                "ok": False,
+                "mode": "list_entries",
+                "code": "INVALID_INPUT",
+                "error": "--list-entries requires --ptx <file.ptx>.",
+                "exit_code": 1,
+            }
+            return _emit_verify_sync(res_err, args.out)
+        p = Path(args.ptx)
+        if not p.is_file():
+            res_err = {
+                "schema": VERIFY_SYNC_SCHEMA,
+                "ok": False,
+                "mode": "list_entries",
+                "code": "FILE_NOT_FOUND",
+                "error": f"PTX file not found: {p}",
+                "exit_code": 1,
+            }
+            return _emit_verify_sync(res_err, args.out)
+        entries = list_ptx_entries(p.read_text(encoding="utf-8", errors="replace"))
+        res_le = {
+            "schema": VERIFY_SYNC_SCHEMA,
+            "ok": True,
+            "mode": "list_entries",
+            "input": str(p),
+            "entry_count": len(entries),
+            "entries": entries,
+            "runtime_verified": False,
+            "exit_code": 0,
+        }
+        return _emit_verify_sync(res_le, args.out)
+
+    mode_a = bool(args.ptx or args.cu)
+    mode_b = bool(args.template or args.litmus)
+    if mode_a and mode_b:
+        res_err = {
+            "schema": VERIFY_SYNC_SCHEMA,
+            "ok": False,
+            "mode": "verify_sync",
+            "code": "INVALID_INPUT",
+            "error": "Cannot combine Mode A (--ptx/--cu) with Mode B (--template/--litmus).",
+            "exit_code": 1,
+        }
+        return _emit_verify_sync(res_err, args.out)
+    if not mode_a and not mode_b:
+        res_err = {
+            "schema": VERIFY_SYNC_SCHEMA,
+            "ok": False,
+            "mode": "verify_sync",
+            "code": "INVALID_INPUT",
+            "error": (
+                "Specify --ptx <file.ptx>, --cu <file.cu>, --template <name>, "
+                "--litmus <file.litmus>, --list-templates, or --list-entries."
+            ),
+            "exit_code": 1,
+        }
+        return _emit_verify_sync(res_err, args.out)
+
+    if mode_a:
+        res = verify_ptx_sync(
+            ptx_path=args.ptx,
+            cu_path=args.cu,
+            arch=args.arch,
+            entry=args.entry,
+            allow_blackwell_shims=bool(args.allow_blackwell_shims),
+            strict_bra_uni=bool(args.strict_bra_uni),
+            timeout_s=float(args.timeout),
+            evtchk_bin=args.evtchk_bin,
+            include_dirs=args.include_dir,
+            defines=args.define,
+            nvcc_flags=args.nvcc_flag,
+        )
+        return _emit_verify_sync(res, args.out)
+
+    params: dict[str, Any] = {}
+    if args.params_json:
+        raw_pj = args.params_json.strip()
+        try:
+            if raw_pj.startswith("{"):
+                loaded = json.loads(raw_pj)
+            else:
+                loaded = json.loads(Path(raw_pj).read_text(encoding="utf-8"))
+            if not isinstance(loaded, dict):
+                raise ValueError("--params-json must be a JSON object.")
+            params.update(loaded)
+        except (OSError, ValueError) as exc:
+            res_err = {
+                "schema": VERIFY_SYNC_SCHEMA,
+                "ok": False,
+                "mode": "litmus_template",
+                "code": "INVALID_TEMPLATE_PARAM",
+                "error": f"Failed to parse --params-json: {exc}",
+                "exit_code": 1,
+            }
+            return _emit_verify_sync(res_err, args.out)
+    if args.param:
+        try:
+            params.update(parse_param_pairs(args.param))
+        except ValueError as exc:
+            res_err = {
+                "schema": VERIFY_SYNC_SCHEMA,
+                "ok": False,
+                "mode": "litmus_template",
+                "code": "INVALID_TEMPLATE_PARAM",
+                "error": str(exc),
+                "exit_code": 1,
+            }
+            return _emit_verify_sync(res_err, args.out)
+
+    res = verify_litmus_sync(
+        template=args.template,
+        params=params if args.template else None,
+        litmus_path=args.litmus,
+        timeout_s=float(args.timeout),
+        check_s=int(args.check_s),
+        audit=bool(args.audit),
+        match_expect=bool(args.match_expect),
+        emit_litmus_path=args.emit_litmus,
+        evtchk_bin=args.evtchk_bin,
+    )
+    return _emit_verify_sync(res, args.out)
+
+
 def _add_fleet_common_args(p: argparse.ArgumentParser) -> None:
     p.add_argument("--fleet", required=True, help="Path to cuda-xray-fleet/1 JSON configuration")
     p.add_argument("--site", default=None, help="Optional site ID filter")
@@ -1828,6 +2012,37 @@ def build_parser() -> argparse.ArgumentParser:
     p_arch.add_argument("--out", default=None, help="Write full JSON report to file and print concise summary to stdout")
     p_arch.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON output (default)")
     p_arch.set_defaults(func=_cmd_arch_check)
+
+    # verify-sync (alias: lachesis-check)
+    p_vs = sub.add_parser(
+        "verify-sync",
+        aliases=["lachesis-check"],
+        help="CPU-only formal PTX decode audit and parameterized sync-litmus verification via Lachesis + evtchk (zero hand-written Lean)",
+    )
+    p_vs.add_argument("--ptx", default=None, help="Mode A: Path to .ptx module to slice and decode-audit")
+    p_vs.add_argument("--cu", default=None, help="Mode A: Path to .cu source to compile to PTX on CPU and decode-audit")
+    p_vs.add_argument("--arch", default=None, choices=TARGET_ARCHS, help="Target SM architecture for --cu compilation (default: sm_120a)")
+    p_vs.add_argument("--entry", default=None, help="Kernel .entry symbol (exact or unambiguous substring) to slice out of multi-entry PTX")
+    p_vs.add_argument("--allow-blackwell-shims", action="store_true", help="Apply explicit dependency-preserving shims for unpatched evtchk (Blackwell/INT8 MMA, bar.red, cache hints; transparently reported in receipt)")
+    p_vs.add_argument("--strict-bra-uni", action="store_true", help="Fail closed (exit 2) when guarded bra.uni (D-UNI) warnings are reported")
+    p_vs.add_argument("-I", "--include-dir", action="append", default=[], help="Include directory for --cu compilation")
+    p_vs.add_argument("-D", "--define", action="append", default=[], help="Preprocessor macro for --cu compilation")
+    p_vs.add_argument("--nvcc-flag", action="append", default=[], help="Extra nvcc flag for --cu compilation")
+    p_vs.add_argument("--list-entries", action="store_true", help="List .entry kernel symbols in --ptx as JSON and exit")
+    p_vs.add_argument("--template", default=None, help="Mode B: Parameterized sync-litmus template (cta-barsync, cpasync-ring, tma-mbarrier-ring, splitkv-cross-cta)")
+    p_vs.add_argument("--param", action="append", default=[], help="Repeatable template parameter override: key=value")
+    p_vs.add_argument("--params-json", default=None, help="JSON object string or file path of template parameters")
+    p_vs.add_argument("--emit-litmus", default=None, help="Optional path to write generated .litmus text for inspection")
+    p_vs.add_argument("--litmus", default=None, help="Mode B: Path to an existing .litmus file to check with evtchk")
+    p_vs.add_argument("--audit", action="store_true", help="Run evtchk --audit against the Lean model definitions (Mode B)")
+    p_vs.add_argument("--match-expect", action="store_true", help="For --litmus files: exit 0 when evtchk mark is PASS (including negative expect-bad tests)")
+    p_vs.add_argument("--list-templates", action="store_true", help="List available sync-litmus templates and parameters as JSON")
+    p_vs.add_argument("--evtchk-bin", default=None, help="Explicit path to Lachesis evtchk binary (else CUDA_XRAY_EVTCHK, PATH, or default search)")
+    p_vs.add_argument("--timeout", type=float, default=DEFAULT_TIMEOUT_S, help="Timeout in seconds for evtchk (default: 30)")
+    p_vs.add_argument("--check-s", type=int, default=DEFAULT_CHECK_S, help="Per-run witness certification limit in seconds for evtchk --check-s (default: 5)")
+    p_vs.add_argument("--out", default=None, help="Write full JSON report to file and print concise summary to stdout")
+    p_vs.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON output (default)")
+    p_vs.set_defaults(func=_cmd_verify_sync)
 
     return ap
 

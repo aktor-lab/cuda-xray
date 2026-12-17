@@ -259,6 +259,10 @@ CUDA_VISIBLE_DEVICES="" cuda-xray arch-check --input build/kernel.ptx --entry my
   --source-chip rtx_5090 --source-host-isa x86_64 \
   --target-chip gb10 --target-arch sm_121a --target-host-isa aarch64 \
   --grid-ctas 192 --dynamic-smem-bytes 49152 --out arch_check.json
+
+# 8. Optional CPU-only formal PTX decode & sync-litmus pre-gate (Lachesis + evtchk, zero Lean)
+CUDA_VISIBLE_DEVICES="" cuda-xray verify-sync --ptx build/kernel.ptx --entry my_kernel --out sync.json
+CUDA_VISIBLE_DEVICES="" cuda-xray verify-sync --template tma-mbarrier-ring --param consumer_parity=0
 ```
 
 - **Intra-node topology & unusual CUDA configs:** `topo-info` detects non-power-of-two GPU counts (TP=3/5/6/7), asymmetric PCIe/NUMA topologies, heterogeneous VRAM & mixed compute capabilities, low-BW x1/x4 risers/eGPUs, downgraded links, PCIe ACS P2P blockers, NCCL SHM fallback, GPU-NIC NUMA mismatches, MIG/MPS/WSL2/vGPU/subsetted `CUDA_VISIBLE_DEVICES`, and UMA constraints.
@@ -286,6 +290,7 @@ CUDA_VISIBLE_DEVICES="" cuda-xray arch-check --input build/kernel.ptx --entry my
 - [`skills/cuda-xray/references/DISTRIBUTED.md`](skills/cuda-xray/references/DISTRIBUTED.md) -- Complete reference for `fabric-info`, `comm-bench`, `analyze-comm`, `fleet`, `fleet.json`, and RoCEv2/NCCL/`ibverbs` workflows.
 - [`skills/cuda-xray/references/multi_gpu_tp_pp.md`](skills/cuda-xray/references/multi_gpu_tp_pp.md) -- Complete reference for `topo-info`, `parallel-plan`, single-host `analyze-comm`, TP=N/PP/EP diagnostics, unusual multi-GPU configs, and `fleet topo`/`discover`.
 - [`skills/cuda-xray/references/PORTABILITY.md`](skills/cuda-xray/references/PORTABILITY.md) -- Complete reference for `sm_120`/`sm_120a`/`sm_120f` <-> `sm_121`/`sm_121a`, host ELF `x86_64`/`aarch64`, roofline/L2/wave shifts, GB10 unified-memory pressure, and receipt binding.
+- [`skills/cuda-xray/references/LACHESIS.md`](skills/cuda-xray/references/LACHESIS.md) -- Complete reference for CPU-only `verify-sync` (`lachesis-check`), parameterized sync-litmus templates, and the optional SM120 Lachesis patch (`patches/lachesis-sm120.patch`).
 - [`skills/cuda-xray/references/PLAYBOOK.md`](skills/cuda-xray/references/PLAYBOOK.md) -- Occupancy cliffs, stall-to-transform menu, saturation-veto pivots, and capture caveats.
 - [`skills/cuda-xray/references/RUNNER_CONTRACT.md`](skills/cuda-xray/references/RUNNER_CONTRACT.md) -- Complete `runner_spec.json` / `diff_spec.json`, `cuda_generic_runner.cu`, `cuda-xray-app-wall-receipt/1`, runner JSON, and telemetry schemas.
 
