@@ -1193,6 +1193,86 @@ print(json.dumps(out))
             self.assertEqual(nxt["window"]["dropped_kernels"], 2)
             self.assertEqual(nxt["summary"]["host_sync_calls"], 1)
 
+    def test_p0_3_bench_kernel_graduate_with_chip_resolves_chip_profile(self) -> None:
+        from cuda_xray import diff_tester
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            base_cu = root / "base.cu"
+            cand_cu = root / "cand.cu"
+            base_cu.write_text("__global__ void demo_k(float* x) {}\n", encoding="utf-8")
+            cand_cu.write_text("__global__ void demo_k(float* x) {}\n", encoding="utf-8")
+
+            # 1. Direct `_build_ephemeral_diff_spec` with `--chip` on both sm_120a workstation & sm_121a gb10
+            spec_ws = bench_kernel._build_ephemeral_diff_spec(
+                baseline_bin=base_cu,
+                candidate_bin=cand_cu,
+                resolved_entry="demo_k",
+                arch="sm_120a",
+                base_shape={"N": 1024},
+                output_elements=1024,
+                warmup=1,
+                iters=5,
+                l2_flush_mib=192,
+                atol=1e-4,
+                rtol=1e-4,
+                chip="rtx_pro_6000_blackwell_workstation",
+            )
+            self.assertEqual(spec_ws["device"]["chip"], "rtx_pro_6000_blackwell_workstation")
+            man_ws = diff_tester.build_canonical_spec_manifest(spec_ws)
+            self.assertEqual(man_ws["device"]["chip"], "rtx_pro_6000_blackwell_workstation")
+
+            spec_5090 = bench_kernel._build_ephemeral_diff_spec(
+                baseline_bin=base_cu,
+                candidate_bin=cand_cu,
+                resolved_entry="demo_k",
+                arch="sm_120a",
+                base_shape={"N": 1024},
+                output_elements=1024,
+                warmup=1,
+                iters=5,
+                l2_flush_mib=192,
+                atol=1e-4,
+                rtol=1e-4,
+                chip="rtx_5090",
+            )
+            self.assertEqual(spec_5090["device"]["chip"], "rtx_5090")
+            self.assertGreater(spec_5090["device"]["l2_cache_mib"], 0.0)
+            man_5090 = diff_tester.build_canonical_spec_manifest(spec_5090)
+            self.assertEqual(man_5090["device"]["chip"], "rtx_5090")
+
+            spec_gb10 = bench_kernel._build_ephemeral_diff_spec(
+                baseline_bin=base_cu,
+                candidate_bin=cand_cu,
+                resolved_entry="demo_k",
+                arch="sm_121a",
+                base_shape={"N": 1024},
+                output_elements=1024,
+                warmup=1,
+                iters=5,
+                l2_flush_mib=192,
+                atol=1e-4,
+                rtol=1e-4,
+                chip="gb10",
+            )
+            self.assertEqual(spec_gb10["device"]["chip"], "gb10")
+            man_gb10 = diff_tester.build_canonical_spec_manifest(spec_gb10)
+            self.assertEqual(man_gb10["device"]["chip"], "gb10")
+
+            # 2. `run_bench_kernel_graduate(..., chip=..., dry_run_plan=True)` resolves cleanly without errors
+            plan = bench_kernel.run_bench_kernel_graduate(
+                baseline=base_cu,
+                candidate=cand_cu,
+                entry="demo_k",
+                arch="sm_120a",
+                chip="rtx_pro_6000_blackwell_workstation",
+                shapes=["N=1024"],
+                dry_run_plan=True,
+                analyze_fn=lambda *a, **k: {"ok": True, "entries": ["_Z6demo_kPf"]},
+            )
+            self.assertTrue(plan["ok"], plan)
+            self.assertEqual(plan["ephemeral_diff_spec"]["device"]["chip"], "rtx_pro_6000_blackwell_workstation")
+
 
 if __name__ == "__main__":
     unittest.main()

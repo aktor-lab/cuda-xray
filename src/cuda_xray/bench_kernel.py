@@ -1312,10 +1312,10 @@ def _build_ephemeral_diff_spec(
         "name": "unknown-device",
     }
     if chip:
-        from .chips import resolve_chip_profile
+        from .chip_profiles import resolve_chip_profile
 
         cprof = resolve_chip_profile(chip)
-        device_obj["chip"] = cprof.name if cprof is not None else str(chip)
+        device_obj["chip"] = cprof.chip_id if cprof is not None else str(chip)
         if cprof is not None and cprof.l2_cache_mib is not None:
             device_obj["l2_cache_mib"] = float(cprof.l2_cache_mib)
 
