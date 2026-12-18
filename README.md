@@ -280,6 +280,29 @@ CUDA_VISIBLE_DEVICES="" cuda-xray verify-sync --template tma-mbarrier-ring --par
 - **Fail-closed distributed & fleet guardrails:** Supports per-node `devices`, `node:gpu_index` intra-node `pcie`/`nvlink` clusters, opt-in workstation `allow_gui_procs`/`max_gui_mib`, safe `-J proxy_jump`/`-i identity_file`, N-rank placement metadata, and read-only `fleet discover` / `fleet topo`, while preserving cross-site/WAN/high-RTT blocking (`CROSS_SITE_COLLECTIVE_BLOCKED`, exit `3`) and verified PGID cleanup (`QUARANTINED`, exit `2`).
 - **Cross-arch & receipt binding:** `arch-check` models `rtx_5090` <-> `gb10` roofline ridge-point flips, L2 cliffs, wave quantization, and GB10 unified-memory pressure (`runtime_verified: false`), while `diff-test`, `pick`, `read-pick`, and `dossier` support optional `--expected-host-isa` / `--expected-chip` binding.
 
+### Multi-Kernel Experimentation, Interaction Attribution & Fast Iteration
+
+```bash
+# 1. Plan orthogonal parallel single-kernel slices (flags shared-TU collisions before dispatch)
+CUDA_VISIBLE_DEVICES="" cuda-xray split-plan --sqlite trace.sqlite --src-dir ./src --max-slices 5 --json
+
+# 2. 1-pass attribution across baseline vs merged nsys traces + untouched-kernel spillover detection
+CUDA_VISIBLE_DEVICES="" cuda-xray attribute-nsys --baseline base.sqlite --merged merged.sqlite \
+  --edited-kernels gemv_q4,attn_chunk --spillover-threshold-pct 2.0 --json
+
+# 3. Runtime --exp warm-server ablation (LOO / Plackett-Burman / Resolution IV foldover / 2^k factorial)
+CUDA_VISIBLE_DEVICES="" cuda-xray ablate plan --toggles k1,k2,k3,k4,k5 --design auto --out plan.json --json
+cuda-xray ablate run --plan plan.json --cmd-template './bench_server {exp_flags}' --out results.json
+CUDA_VISIBLE_DEVICES="" cuda-xray ablate analyze --results results.json --json
+CUDA_VISIBLE_DEVICES="" cuda-xray ablate emit-toggle-header --lang cpp --toggles k1,k2,k3 --out xray_exp.hpp
+
+# 4. Multi-variant kernel tournament (CPU dev-check pre-gate + unified interleaved race + shared FP64 oracle)
+CUDA_VISIBLE_DEVICES="" cuda-xray bench-kernel --tournament --baseline base.cu --variants v1.cu,v2.cu --arch sm_120a --dry-run --json
+
+# 5. Fast incremental single-TU compile + relink planner (ccache detection + compile vs link timing log)
+CUDA_VISIBLE_DEVICES="" cuda-xray build-fast --build-dir build --tu src/kernels/foo.cu --plan --json
+```
+
 ### Exit Codes
 
 | Exit Code | Meaning |

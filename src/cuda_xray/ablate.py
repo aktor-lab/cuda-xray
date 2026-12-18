@@ -1,0 +1,1204 @@
+"""Runtime `--exp` warm-server ablation & 2-stage interaction attribution (`cuda-xray ablate`).
+
+Supports four experimental designs on ONE warm resident server (zero rebuilds, zero
+model reloads):
+  1. `loo`         : Leave-One-Out (`All-OFF`, `All-ON`, plus each toggle disabled one at a time; `k + 2` runs).
+  2. `pb`          : Exact Plackett-Burman orthogonal screening (`N=8` for `k<=7`, `N=12` for `k<=11`)
+                     plus explicit `All-OFF` (`y_0`) and `All-ON` (`y_all`) anchors.
+  3. `pb-foldover` : Resolution IV folded Plackett-Burman (`2N` runs + anchors), mathematically
+                     de-aliasing ALL main effects from 2-factor interactions.
+  4. `factorial`   : Full `2^k` factorial (`k<=4`) with exact OLS solving all main effects `beta_i`
+                     and all pairwise 2-factor interaction terms `beta_ij` (`synergy` vs `interference`).
+
+Also includes `emit-toggle-header` (`--lang cpp|zig`) for drop-in zero-overhead runtime
+`--exp` / env toggle headers in C++ and Zig engines.
+
+100% CPU-only (`CUDA_VISIBLE_DEVICES=""`). Pure Python stdlib. Python 3.9+ compatible.
+"""
+from __future__ import annotations
+
+import csv
+import itertools
+import json
+import math
+from pathlib import Path
+import re
+import shlex
+import statistics
+import subprocess
+import time
+from typing import Any, Callable, Mapping, Sequence
+
+ABLATE_PLAN_SCHEMA = "cuda-xray-ablate-plan/1"
+ABLATE_RESULTS_SCHEMA = "cuda-xray-ablate-results/1"
+ABLATE_ANALYSIS_SCHEMA = "cuda-xray-ablate-analysis/1"
+ABLATE_HEADER_SCHEMA = "cuda-xray-ablate-header/1"
+
+VALID_DESIGNS = ("auto", "loo", "pb", "pb-foldover", "factorial")
+VALID_DIRECTIONS = ("lower", "higher")
+
+# Exact Plackett-Burman cyclic generator rows (Plackett & Burman 1946)
+# N=8 (7 columns): cyclic shifts of length 7 + all-minus 8th row
+_PB8_GEN = [1, 1, 1, -1, 1, -1, -1]
+# N=12 (11 columns): cyclic shifts of length 11 + all-minus 12th row
+_PB12_GEN = [1, 1, -1, 1, 1, 1, -1, -1, -1, 1, -1]
+
+
+def _parse_toggles(raw: Sequence[str] | str) -> list[str]:
+    if isinstance(raw, str):
+        items = [raw]
+    else:
+        items = list(raw)
+    out: list[str] = []
+    seen: set[str] = set()
+    for item in items:
+        for part in str(item).split(","):
+            tok = part.strip()
+            if not tok:
+                continue
+            if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_-]*", tok):
+                raise ValueError(
+                    f"Invalid toggle name {tok!r}: must start with letter/underscore and contain only [A-Za-z0-9_-]."
+                )
+            if tok not in seen:
+                out.append(tok)
+                seen.add(tok)
+    if not out:
+        raise ValueError("Provide at least one toggle name via --toggles a,b,c.")
+    return out
+
+
+def _plackett_burman_matrix(k: int) -> tuple[int, list[list[int]]]:
+    """Return `(N, matrix)` of exact orthogonal Plackett-Burman ±1 rows (`N=8` or `N=12`)."""
+    if k <= 0:
+        raise ValueError("k must be positive.")
+    if k <= 7:
+        gen = _PB8_GEN
+        n_runs = 8
+    elif k <= 11:
+        gen = _PB12_GEN
+        n_runs = 12
+    else:
+        raise ValueError(f"Plackett-Burman supports up to 11 toggles (got {k}). Split into <=11 toggles per screen.")
+
+    m = len(gen)
+    rows: list[list[int]] = []
+    for shift in range(m):
+        # Cyclic right-shift of generator
+        full_row = [gen[(j - shift) % m] for j in range(m)]
+        rows.append(full_row[:k])
+    rows.append([-1] * k)
+    return n_runs, rows
+
+
+def _format_exp_flags(toggles_on: Sequence[str], exp_flag_name: str = "--exp") -> tuple[str, str]:
+    csv_val = ",".join(toggles_on)
+    if not csv_val:
+        return "", ""
+    if exp_flag_name:
+        return f"{exp_flag_name} {csv_val}", csv_val
+    return csv_val, csv_val
+
+
+def _make_run_record(
+    *,
+    run_id: str,
+    role: str,
+    x_vec: Sequence[int],
+    toggles: Sequence[str],
+    exp_flag_name: str,
+) -> dict[str, Any]:
+    x_list = [1 if int(v) > 0 else -1 for v in x_vec]
+    on = [t for t, v in zip(toggles, x_list) if v > 0]
+    exp_flags, exp_csv = _format_exp_flags(on, exp_flag_name=exp_flag_name)
+    return {
+        "run_id": run_id,
+        "role": role,
+        "x": x_list,
+        "z": [1 if v > 0 else 0 for v in x_list],
+        "toggles_on": on,
+        "exp_csv": exp_csv,
+        "exp_flags": exp_flags,
+    }
+
+
+def plan_ablation(
+    toggles: Sequence[str] | str,
+    *,
+    design: str = "auto",
+    direction: str = "lower",
+    replicates: int = 1,
+    exp_flag_name: str = "--exp",
+    out_path: str | Path | None = None,
+) -> dict[str, Any]:
+    """Generate an exact warm-server ablation schedule (`loo`, `pb`, `pb-foldover`, `factorial`)."""
+    t_list = _parse_toggles(toggles)
+    k = len(t_list)
+    des = str(design or "auto").strip().lower()
+    if des not in VALID_DESIGNS:
+        raise ValueError(f"Unsupported design {design!r}. Expected one of {VALID_DESIGNS}.")
+    dir_norm = str(direction or "lower").strip().lower()
+    if dir_norm not in VALID_DIRECTIONS:
+        raise ValueError(f"Unsupported direction {direction!r}. Expected 'lower' or 'higher'.")
+    if replicates <= 0:
+        raise ValueError(f"replicates must be positive, got {replicates}")
+
+    resolved_design = des
+    if des == "auto":
+        if k <= 4:
+            resolved_design = "loo"
+        elif k <= 11:
+            resolved_design = "pb"
+        else:
+            raise ValueError(f"auto design supports up to 11 toggles (got {k}).")
+
+    runs: list[dict[str, Any]] = []
+    pb_n: int | None = None
+    resolution: str
+
+    if resolved_design == "loo":
+        resolution = "LOO (main effects + additivity gap)"
+        runs.append(_make_run_record(run_id="anchor_off", role="anchor_off", x_vec=[-1] * k, toggles=t_list, exp_flag_name=exp_flag_name))
+        runs.append(_make_run_record(run_id="anchor_on", role="anchor_on", x_vec=[1] * k, toggles=t_list, exp_flag_name=exp_flag_name))
+        for i, name in enumerate(t_list):
+            xv = [1] * k
+            xv[i] = -1
+            runs.append(_make_run_record(run_id=f"loo_drop_{name}", role="loo", x_vec=xv, toggles=t_list, exp_flag_name=exp_flag_name))
+    elif resolved_design == "pb":
+        pb_n, mat = _plackett_burman_matrix(k)
+        resolution = f"Resolution III (Plackett-Burman N={pb_n} + anchors)"
+        runs.append(_make_run_record(run_id="anchor_off", role="anchor_off", x_vec=[-1] * k, toggles=t_list, exp_flag_name=exp_flag_name))
+        runs.append(_make_run_record(run_id="anchor_on", role="anchor_on", x_vec=[1] * k, toggles=t_list, exp_flag_name=exp_flag_name))
+        for idx, row in enumerate(mat, start=1):
+            runs.append(_make_run_record(run_id=f"pb_{idx:02d}", role="design", x_vec=row, toggles=t_list, exp_flag_name=exp_flag_name))
+    elif resolved_design == "pb-foldover":
+        pb_n, mat = _plackett_burman_matrix(k)
+        resolution = f"Resolution IV (Folded Plackett-Burman 2x{pb_n}={2 * pb_n} + anchors; main effects de-aliased from 2FI)"
+        runs.append(_make_run_record(run_id="anchor_off", role="anchor_off", x_vec=[-1] * k, toggles=t_list, exp_flag_name=exp_flag_name))
+        runs.append(_make_run_record(run_id="anchor_on", role="anchor_on", x_vec=[1] * k, toggles=t_list, exp_flag_name=exp_flag_name))
+        for idx, row in enumerate(mat, start=1):
+            runs.append(_make_run_record(run_id=f"pb_{idx:02d}", role="design", x_vec=row, toggles=t_list, exp_flag_name=exp_flag_name))
+        for idx, row in enumerate(mat, start=1):
+            folded = [-v for v in row]
+            runs.append(_make_run_record(run_id=f"fold_{idx:02d}", role="foldover", x_vec=folded, toggles=t_list, exp_flag_name=exp_flag_name))
+    else:
+        # Full 2^k factorial
+        if k > 4:
+            raise ValueError(f"Full 2^k factorial supports k <= 4 toggles (got {k}); use pb or pb-foldover for k > 4.")
+        resolution = f"Full Factorial 2^{k} ({1 << k} runs; exact main effects + all pairwise 2FI)"
+        for idx, bits in enumerate(itertools.product((-1, 1), repeat=k)):
+            xv = list(bits)
+            if all(v == -1 for v in xv):
+                rid, role = "anchor_off", "anchor_off"
+            elif all(v == 1 for v in xv):
+                rid, role = "anchor_on", "anchor_on"
+            else:
+                rid, role = f"fact_{idx:02d}", "design"
+            runs.append(_make_run_record(run_id=rid, role=role, x_vec=xv, toggles=t_list, exp_flag_name=exp_flag_name))
+
+    plan: dict[str, Any] = {
+        "schema": ABLATE_PLAN_SCHEMA,
+        "ok": True,
+        "toggles": t_list,
+        "k": k,
+        "requested_design": des,
+        "design": resolved_design,
+        "pb_n": pb_n,
+        "resolution": resolution,
+        "direction": dir_norm,
+        "replicates": int(replicates),
+        "exp_flag_name": exp_flag_name,
+        "run_count": len(runs),
+        "total_executions": len(runs) * int(replicates),
+        "runs": runs,
+        "exit_code": 0,
+    }
+    plan["summary_text"] = format_ablate_plan_summary(plan)
+
+    if out_path is not None:
+        op = Path(out_path)
+        op.parent.mkdir(parents=True, exist_ok=True)
+        op.write_text(json.dumps(plan, indent=2) + "\n", encoding="utf-8")
+
+    return plan
+
+
+def format_ablate_plan_summary(plan: Mapping[str, Any]) -> str:
+    lines = [
+        f"=== CUDA X-Ray ABLATE PLAN ({plan['design']}) ===",
+        f"Toggles ({plan['k']}): {', '.join(plan['toggles'])}",
+        f"Design: {plan['resolution']} | Runs: {plan['run_count']} (x{plan['replicates']} rep = {plan['total_executions']} execs) | Direction: {plan['direction']}",
+    ]
+    for r in plan.get("runs") or []:
+        flags = r["exp_flags"] or "<none (All-OFF)>"
+        lines.append(f"  {r['run_id']:18s} [{r['role']:10s}]  {flags}")
+    return "\n".join(lines)
+
+
+# ---------------------------------------------------------------------------
+# 2. `cuda-xray ablate run`: Execute schedule via command template
+# ---------------------------------------------------------------------------
+
+def _extract_metric_from_stdout(stdout: str, metric_key: str | None = None) -> float:
+    """Parse a scalar metric from command stdout (JSON object line or trailing numeric token)."""
+    lines = [ln.strip() for ln in (stdout or "").splitlines() if ln.strip()]
+    if not lines:
+        raise ValueError("Command produced empty stdout; expected JSON object or numeric metric.")
+    candidate_keys = [metric_key] if metric_key else []
+    candidate_keys.extend(["metric", "median_us", "latency_us", "us_per_round", "ms", "tok_s", "value", "y"])
+
+    for ln in reversed(lines):
+        if ln.startswith("{") and ln.endswith("}"):
+            try:
+                obj = json.loads(ln)
+            except json.JSONDecodeError:
+                continue
+            if isinstance(obj, dict):
+                if obj.get("ok") is False:
+                    raise RuntimeError(f"Command reported ok=false: {obj.get('error') or obj}")
+                for key in candidate_keys:
+                    if key and key in obj and obj[key] is not None:
+                        val = float(obj[key])
+                        if math.isfinite(val):
+                            return val
+                raise ValueError(f"JSON output missing metric key {metric_key or '(metric/median_us/value)'}: {obj}")
+
+    # Fallback: parse bare float on last line
+    last = lines[-1]
+    try:
+        val = float(last)
+        if math.isfinite(val):
+            return val
+    except ValueError:
+        pass
+    m = re.search(r"[-+]?\d+(?:\.\d+)?(?:[eE][-+]?\d+)?", last)
+    if m:
+        val = float(m.group(0))
+        if math.isfinite(val):
+            return val
+    raise ValueError(f"Could not parse numeric metric from stdout: {last!r}")
+
+
+def run_ablation(
+    *,
+    plan: Mapping[str, Any] | str | Path,
+    cmd_template: str,
+    replicates: int | None = None,
+    metric_key: str | None = None,
+    timeout_s: float = 120.0,
+    out_path: str | Path | None = None,
+    run_fn: Callable[..., Any] | None = None,
+) -> dict[str, Any]:
+    """Execute an ablation schedule on a warm server via `--cmd-template` and record timings."""
+    if isinstance(plan, (str, Path)):
+        p = Path(plan)
+        if not p.is_file():
+            raise FileNotFoundError(f"Ablation plan file not found: {p}")
+        plan_obj = json.loads(p.read_text(encoding="utf-8"))
+    else:
+        plan_obj = dict(plan)
+
+    if not isinstance(plan_obj, dict) or not isinstance(plan_obj.get("runs"), list):
+        raise ValueError("Invalid ablation plan JSON: missing 'runs' list.")
+    if not str(cmd_template or "").strip():
+        raise ValueError("--cmd-template must be a non-empty command template.")
+
+    reps = int(replicates if replicates is not None else (plan_obj.get("replicates") or 1))
+    if reps <= 0:
+        raise ValueError(f"replicates must be positive, got {reps}")
+
+    runner = run_fn or subprocess.run
+    t0 = time.perf_counter()
+    recorded_runs: list[dict[str, Any]] = []
+    errors: list[str] = []
+
+    for r in plan_obj["runs"]:
+        run_id = str(r["run_id"])
+        exp_flags = str(r.get("exp_flags") or "")
+        exp_csv = str(r.get("exp_csv") or "")
+        samples: list[float] = []
+        run_errs: list[str] = []
+
+        for rep_idx in range(1, reps + 1):
+            rendered = cmd_template.format(
+                exp_flags=exp_flags,
+                exp_csv=exp_csv,
+                toggles=exp_csv,
+                run_id=run_id,
+                replicate=rep_idx,
+            )
+            argv = shlex.split(rendered)
+            proc = runner(argv, capture_output=True, text=True, timeout=float(timeout_s), check=False)
+            rc = proc.returncode if hasattr(proc, "returncode") else int(proc[0])
+            stdout = proc.stdout if hasattr(proc, "stdout") else str(proc[1])
+            stderr = proc.stderr if hasattr(proc, "stderr") else str(proc[2])
+            if rc != 0:
+                msg = f"{run_id} (rep {rep_idx}) exited with rc={rc}: {stderr.strip()[:240]}"
+                run_errs.append(msg)
+                errors.append(msg)
+                continue
+            try:
+                val = _extract_metric_from_stdout(stdout, metric_key=metric_key)
+                samples.append(val)
+            except (ValueError, RuntimeError) as exc:
+                msg = f"{run_id} (rep {rep_idx}) parse error: {exc}"
+                run_errs.append(msg)
+                errors.append(msg)
+
+        rec = dict(r)
+        rec["samples"] = samples
+        rec["metric"] = round(statistics.mean(samples), 9) if samples else None
+        rec["median"] = round(statistics.median(samples), 9) if samples else None
+        rec["std"] = round(statistics.stdev(samples), 9) if len(samples) >= 2 else 0.0
+        rec["errors"] = run_errs
+        recorded_runs.append(rec)
+
+    ok = len(errors) == 0 and all(r["metric"] is not None for r in recorded_runs)
+    result: dict[str, Any] = {
+        "schema": ABLATE_RESULTS_SCHEMA,
+        "ok": ok,
+        "toggles": list(plan_obj["toggles"]),
+        "k": int(plan_obj["k"]),
+        "design": str(plan_obj["design"]),
+        "pb_n": plan_obj.get("pb_n"),
+        "direction": str(plan_obj.get("direction") or "lower"),
+        "replicates": reps,
+        "cmd_template": cmd_template,
+        "metric_key": metric_key,
+        "elapsed_s": round(time.perf_counter() - t0, 3),
+        "runs": recorded_runs,
+        "errors": errors,
+        "exit_code": 0 if ok else 2,
+    }
+    result["summary_text"] = (
+        f"=== CUDA X-Ray ABLATE RUN ({result['design']}) ===\n"
+        f"Completed {sum(1 for r in recorded_runs if r['metric'] is not None)}/{len(recorded_runs)} runs "
+        f"(x{reps} rep) in {result['elapsed_s']:.2f}s | Status: {'OK' if ok else 'ERRORS'}"
+    )
+
+    if out_path is not None:
+        op = Path(out_path)
+        op.parent.mkdir(parents=True, exist_ok=True)
+        op.write_text(json.dumps(result, indent=2) + "\n", encoding="utf-8")
+
+    return result
+
+
+# ---------------------------------------------------------------------------
+# 3. `cuda-xray ablate analyze`: Pure-Python OLS + 2-Stage Interaction Math
+# ---------------------------------------------------------------------------
+
+def _solve_linear_system(a_mat: Sequence[Sequence[float]], b_vec: Sequence[float]) -> tuple[list[float] | None, bool]:
+    """Solve `A x = b` via Gaussian elimination with partial pivoting (pure Python)."""
+    n = len(b_vec)
+    if n == 0:
+        return [], True
+    aug = [list(map(float, row)) + [float(b_vec[i])] for i, row in enumerate(a_mat)]
+    max_entry = max((abs(aug[r][c]) for r in range(n) for c in range(n)), default=0.0)
+    tol = max(1e-12, 1e-10 * max_entry)
+
+    for col in range(n):
+        piv_row = max(range(col, n), key=lambda r: abs(aug[r][col]))
+        piv_val = abs(aug[piv_row][col])
+        if piv_val < tol:
+            return None, False
+        if piv_row != col:
+            aug[col], aug[piv_row] = aug[piv_row], aug[col]
+        pivot = aug[col][col]
+        for r in range(col + 1, n):
+            factor = aug[r][col] / pivot
+            if factor == 0.0:
+                continue
+            for c in range(col, n + 1):
+                aug[r][c] -= factor * aug[col][c]
+
+    x = [0.0] * n
+    for r in range(n - 1, -1, -1):
+        s = aug[r][n] - sum(aug[r][c] * x[c] for c in range(r + 1, n))
+        x[r] = s / aug[r][r]
+    return x, True
+
+
+def _invert_matrix(a_mat: Sequence[Sequence[float]]) -> list[list[float]] | None:
+    """Invert a small square matrix via Gauss-Jordan elimination (for OLS SEs)."""
+    n = len(a_mat)
+    if n == 0:
+        return []
+    aug = [
+        list(map(float, a_mat[r])) + [1.0 if r == c else 0.0 for c in range(n)]
+        for r in range(n)
+    ]
+    max_entry = max((abs(aug[r][c]) for r in range(n) for c in range(n)), default=0.0)
+    tol = max(1e-12, 1e-10 * max_entry)
+
+    for col in range(n):
+        piv_row = max(range(col, n), key=lambda r: abs(aug[r][col]))
+        if abs(aug[piv_row][col]) < tol:
+            return None
+        if piv_row != col:
+            aug[col], aug[piv_row] = aug[piv_row], aug[col]
+        pivot = aug[col][col]
+        for c in range(2 * n):
+            aug[col][c] /= pivot
+        for r in range(n):
+            if r == col:
+                continue
+            factor = aug[r][col]
+            if factor == 0.0:
+                continue
+            for c in range(2 * n):
+                aug[r][c] -= factor * aug[col][c]
+    return [row[n:] for row in aug]
+
+
+def _fit_ols(x_rows: Sequence[Sequence[float]], y_vals: Sequence[float]) -> dict[str, Any]:
+    """Fit ordinary least squares `y = X beta` with full rank check and optional SEs."""
+    n = len(y_vals)
+    if n == 0:
+        return {"ok": False, "error": "Empty observations."}
+    p = len(x_rows[0])
+    if n < p:
+        return {"ok": False, "error": f"Underdetermined OLS: n={n} < p={p}."}
+
+    # Normal equations: (X^T X) beta = X^T y
+    xtx = [[0.0] * p for _ in range(p)]
+    xty = [0.0] * p
+    for row, y in zip(x_rows, y_vals):
+        yf = float(y)
+        for i in range(p):
+            ri = float(row[i])
+            xty[i] += ri * yf
+            for j in range(i, p):
+                xtx[i][j] += ri * float(row[j])
+    for i in range(p):
+        for j in range(i):
+            xtx[i][j] = xtx[j][i]
+
+    beta, full_rank = _solve_linear_system(xtx, xty)
+    if not full_rank or beta is None:
+        return {"ok": False, "error": "Rank-deficient design matrix."}
+
+    preds = [sum(float(row[j]) * beta[j] for j in range(p)) for row in x_rows]
+    resids = [float(y) - yh for y, yh in zip(y_vals, preds)]
+    sse = sum(e * e for e in resids)
+    rmse = math.sqrt(sse / n)
+    max_abs_resid = max((abs(e) for e in resids), default=0.0)
+    df = n - p
+
+    se_list: list[float | None] = [None] * p
+    t_list: list[float | None] = [None] * p
+    if df > 0:
+        inv = _invert_matrix(xtx)
+        if inv is not None:
+            s2 = sse / df
+            for j in range(p):
+                var_j = s2 * inv[j][j]
+                if var_j >= 0.0:
+                    se = math.sqrt(var_j)
+                    se_list[j] = se
+                    if se > 1e-12:
+                        t_list[j] = beta[j] / se
+                    elif abs(beta[j]) > 1e-12:
+                        t_list[j] = math.copysign(float("inf"), beta[j])
+                    else:
+                        t_list[j] = 0.0
+
+    return {
+        "ok": True,
+        "beta": beta,
+        "se": se_list,
+        "t_stat": t_list,
+        "preds": preds,
+        "resids": resids,
+        "sse": sse,
+        "rmse": rmse,
+        "max_abs_resid": max_abs_resid,
+        "df": df,
+    }
+
+
+def _load_results_input(
+    results: Mapping[str, Any] | str | Path,
+) -> dict[str, Any]:
+    """Load ablation measurement results from a dict, JSON file, or CSV file."""
+    if isinstance(results, Mapping):
+        return dict(results)
+    p = Path(results)
+    if not p.is_file():
+        raise FileNotFoundError(f"Ablation results file not found: {p}")
+
+    if p.suffix.lower() == ".csv":
+        with p.open("r", encoding="utf-8", newline="") as fh:
+            reader = csv.DictReader(fh)
+            fieldnames = list(reader.fieldnames or [])
+            if not fieldnames:
+                raise ValueError(f"Empty CSV file: {p}")
+            metric_col = None
+            for cand in ("metric", "y", "median_us", "latency_us", "value", "ms", "tok_s"):
+                if cand in fieldnames:
+                    metric_col = cand
+                    break
+            if metric_col is None:
+                raise ValueError(f"CSV {p} missing metric column (expected metric/y/median_us/value).")
+            reserved = {"run_id", "role", "design", "direction", "samples", metric_col}
+            toggles = [c for c in fieldnames if c not in reserved]
+            if not toggles:
+                raise ValueError(f"CSV {p} has no toggle columns.")
+            runs: list[dict[str, Any]] = []
+            design_hint = None
+            direction_hint = None
+            for idx, row in enumerate(reader, start=1):
+                if row.get("design"):
+                    design_hint = row["design"].strip()
+                if row.get("direction"):
+                    direction_hint = row["direction"].strip()
+                xv: list[int] = []
+                for t in toggles:
+                    raw_v = float(str(row[t]).strip())
+                    xv.append(1 if raw_v > 0 else -1)
+                rid = (row.get("run_id") or f"run_{idx:02d}").strip()
+                role = (row.get("role") or "").strip()
+                if not role:
+                    if all(v == -1 for v in xv):
+                        role = "anchor_off"
+                    elif all(v == 1 for v in xv):
+                        role = "anchor_on"
+                    else:
+                        role = "design"
+                y_val = float(str(row[metric_col]).strip())
+                runs.append({
+                    "run_id": rid,
+                    "role": role,
+                    "x": xv,
+                    "z": [1 if v > 0 else 0 for v in xv],
+                    "toggles_on": [t for t, v in zip(toggles, xv) if v > 0],
+                    "metric": y_val,
+                    "samples": [y_val],
+                })
+            return {
+                "schema": ABLATE_RESULTS_SCHEMA,
+                "toggles": toggles,
+                "k": len(toggles),
+                "design": design_hint or "auto",
+                "direction": direction_hint or "lower",
+                "runs": runs,
+            }
+
+    obj = json.loads(p.read_text(encoding="utf-8"))
+    if not isinstance(obj, dict):
+        raise ValueError(f"Ablation results JSON must be a JSON object: {p}")
+    return obj
+
+
+def _infer_design_from_runs(runs: Sequence[Mapping[str, Any]], k: int) -> str:
+    roles = {str(r.get("role") or "") for r in runs}
+    if "foldover" in roles:
+        return "pb-foldover"
+    if "loo" in roles:
+        return "loo"
+    if len(runs) == (1 << k) and k <= 4:
+        return "factorial"
+    if len(runs) == k + 2:
+        return "loo"
+    return "pb"
+
+
+def _pooled_pure_error_var(runs: Sequence[Mapping[str, Any]]) -> tuple[float | None, int]:
+    """Compute pooled pure-error variance across runs that have >=2 replicate samples."""
+    ss = 0.0
+    df = 0
+    for r in runs:
+        samps = r.get("samples")
+        if isinstance(samps, list) and len(samps) >= 2:
+            vals = [float(v) for v in samps]
+            mu = statistics.mean(vals)
+            ss += sum((v - mu) ** 2 for v in vals)
+            df += len(vals) - 1
+    if df <= 0:
+        return None, 0
+    return ss / df, df
+
+
+def _classify_interaction_sign(beta_ij: float, direction: str) -> str:
+    if abs(beta_ij) <= 1e-9:
+        return "neutral"
+    if direction == "lower":
+        return "synergy" if beta_ij < 0.0 else "interference"
+    return "synergy" if beta_ij > 0.0 else "interference"
+
+
+def _is_beneficial(effect: float, direction: str) -> bool:
+    return (effect < 0.0) if direction == "lower" else (effect > 0.0)
+
+
+def format_ablate_analysis_summary(res: Mapping[str, Any]) -> str:
+    if not res.get("ok"):
+        return f"=== CUDA X-Ray ABLATE ANALYZE Error ===\n{res.get('error')}\n"
+    gap = res["additivity"]
+    rec = res["recommendation"]
+    lines = [
+        f"=== CUDA X-Ray ABLATE ANALYZE ({res['design']} | {res['classification']}) ===",
+        (
+            f"Anchors: All-OFF={gap['y_0']} -> All-ON={gap['y_all']} "
+            f"(observed delta={gap['observed_delta']:+.6g}, sum(E_i)={gap['sum_main_effects']:+.6g})"
+        ),
+        (
+            f"Additivity Gap: Delta_int={gap['delta_int']:+.6g} "
+            f"(rel={gap['relative_gap_pct']:.2f}%, effective_gap={gap['effective_gap_pct']:.2f}%, "
+            f"threshold={gap['threshold_pct']:.2f}%)"
+        ),
+        "Main Effects (E_i = OFF -> ON change):",
+    ]
+    for me in res.get("main_effects") or []:
+        t_str = f", t={me['t_stat']:.2f}" if isinstance(me.get("t_stat"), (int, float)) and math.isfinite(me["t_stat"]) else ""
+        tag = "HELP" if me["beneficial"] else "HURT"
+        lines.append(f"  {me['toggle']:20s}: E={me['main_effect']:+.6g} (beta={me['beta_i']:+.6g}{t_str}) [{tag}]")
+    pairs = res.get("pairwise_interactions") or []
+    if pairs:
+        lines.append("Pairwise 2-Factor Interactions (beta_ij):")
+        for pw in pairs[:6]:
+            lines.append(
+                f"  {pw['pair'][0]} x {pw['pair'][1]}: beta_ij={pw['beta_ij']:+.6g} "
+                f"(binary_delta={pw['binary_beta_ij']:+.6g}) [{pw['kind']}]"
+            )
+    lines.append(f"Recommended Winning Mask: {rec['exp_flags'] or '<All-OFF>'} (predicted={rec['predicted_metric']})")
+    if res.get("stage2_needed") and res.get("stage2_recommended_command"):
+        lines.append(f"[!] Stage-2 Escalation Required: {res['stage2_recommended_command']}")
+    return "\n".join(lines)
+
+
+def analyze_ablation(
+    results: Mapping[str, Any] | str | Path,
+    *,
+    design: str | None = None,
+    direction: str | None = None,
+    gap_threshold_pct: float = 1.5,
+    out_path: str | Path | None = None,
+) -> dict[str, Any]:
+    """Analyze warm-server ablation measurements, test additivity, recover beta_ij, and emit Stage-2 plan."""
+    data = _load_results_input(results)
+    toggles = _parse_toggles(data.get("toggles") or [])
+    k = len(toggles)
+    raw_runs = data.get("runs")
+    if not isinstance(raw_runs, list) or not raw_runs:
+        raise ValueError("Ablation results missing non-empty 'runs' list.")
+
+    dir_norm = str(direction or data.get("direction") or "lower").strip().lower()
+    if dir_norm not in VALID_DIRECTIONS:
+        raise ValueError(f"Unsupported direction {dir_norm!r}. Expected 'lower' or 'higher'.")
+
+    # Normalize each run's x vector and metric
+    runs: list[dict[str, Any]] = []
+    for idx, r in enumerate(raw_runs):
+        if r.get("metric") is None:
+            raise ValueError(f"Run {r.get('run_id', idx)} is missing numeric 'metric'.")
+        xv_raw = r.get("x")
+        if xv_raw is None and r.get("z") is not None:
+            xv_raw = [1 if int(v) > 0 else -1 for v in r["z"]]
+        if xv_raw is None and isinstance(r.get("toggles_on"), list):
+            on_set = set(r["toggles_on"])
+            xv_raw = [1 if t in on_set else -1 for t in toggles]
+        if xv_raw is None or len(xv_raw) != k:
+            raise ValueError(f"Run {r.get('run_id', idx)} has invalid x vector length (expected {k}).")
+        xv = [1 if float(v) > 0 else -1 for v in xv_raw]
+        samps = r.get("samples")
+        if isinstance(samps, list) and samps:
+            samps_f = [float(v) for v in samps]
+            y_val = float(r["metric"])
+        else:
+            y_val = float(r["metric"])
+            samps_f = [y_val]
+        runs.append({
+            "run_id": str(r.get("run_id") or f"run_{idx + 1:02d}"),
+            "role": str(r.get("role") or "design"),
+            "x": xv,
+            "toggles_on": [t for t, v in zip(toggles, xv) if v > 0],
+            "metric": y_val,
+            "samples": samps_f,
+        })
+
+    des = str(design or data.get("design") or "auto").strip().lower()
+    if des == "auto":
+        des = _infer_design_from_runs(runs, k)
+    if des not in ("loo", "pb", "pb-foldover", "factorial"):
+        raise ValueError(f"Unsupported analysis design {des!r}.")
+
+    # Locate anchor_off (All-OFF) and anchor_on (All-ON)
+    off_runs = [r for r in runs if r["role"] == "anchor_off"] or [r for r in runs if all(v == -1 for v in r["x"])]
+    on_runs = [r for r in runs if r["role"] == "anchor_on"] or [r for r in runs if all(v == 1 for v in r["x"])]
+    y_0 = statistics.mean([r["metric"] for r in off_runs]) if off_runs else None
+    y_all = statistics.mean([r["metric"] for r in on_runs]) if on_runs else None
+
+    all_y = [r["metric"] for r in runs]
+    y_range = max(all_y) - min(all_y) if all_y else 0.0
+    pure_var, pure_df = _pooled_pure_error_var(runs)
+
+    # Estimate main effects (and pairwise interactions when design supports them)
+    beta_0: float = 0.0
+    beta_main: list[float] = [0.0] * k
+    se_main_e: list[float | None] = [None] * k
+    t_main: list[float | None] = [None] * k
+    pairwise_interactions: list[dict[str, Any]] = []
+    pairwise_map: dict[tuple[int, int], float] = {}
+    pairwise_identifiable: bool = False
+    curvature_gap: float = 0.0
+    additive_lof_rmse: float = 0.0
+    additive_lof_max_abs: float = 0.0
+    y_bar_design: float | None = None
+
+    if des == "loo":
+        if y_0 is None or y_all is None:
+            raise ValueError("LOO analysis requires explicit All-OFF (y_0) and All-ON (y_all) runs.")
+        n_on = sum(len(r["samples"]) for r in on_runs)
+        for i, tname in enumerate(toggles):
+            matches = [
+                r for r in runs
+                if r["x"][i] == -1 and all(r["x"][j] == 1 for j in range(k) if j != i)
+            ]
+            if not matches:
+                raise ValueError(f"LOO results missing leave-one-out run with toggle {tname!r} disabled.")
+            y_minus_i = statistics.mean([r["metric"] for r in matches])
+            e_i = y_all - y_minus_i
+            beta_main[i] = e_i / 2.0
+            if pure_var is not None:
+                n_mi = sum(len(r["samples"]) for r in matches)
+                se = math.sqrt(pure_var * (1.0 / max(1, n_on) + 1.0 / max(1, n_mi)))
+                se_main_e[i] = se
+                t_main[i] = (e_i / se) if se > 1e-12 else (math.copysign(float("inf"), e_i) if abs(e_i) > 1e-12 else 0.0)
+        beta_0 = 0.5 * (y_0 + y_all)
+
+    elif des in ("pb", "pb-foldover"):
+        if des == "pb":
+            design_runs = [r for r in runs if r["role"] == "design"] or list(runs)
+        else:
+            design_runs = [r for r in runs if r["role"] in ("design", "foldover")] or list(runs)
+
+        # Fit additive main-effects OLS on the orthogonal PB / PB-foldover matrix
+        x_add = [[1.0] + [float(v) for v in r["x"]] for r in design_runs]
+        y_des = [r["metric"] for r in design_runs]
+        ols_add = _fit_ols(x_add, y_des)
+        if not ols_add["ok"]:
+            raise ValueError(f"Failed to fit main effects on {des} design: {ols_add.get('error')}")
+        beta_0 = float(ols_add["beta"][0])
+        y_bar_design = statistics.mean(y_des)
+        for i in range(k):
+            beta_main[i] = float(ols_add["beta"][i + 1])
+            if pure_var is not None:
+                avg_rep = statistics.mean([len(r["samples"]) for r in design_runs])
+                se_e = 2.0 * math.sqrt(pure_var / max(1.0, avg_rep * len(design_runs)))
+                se_main_e[i] = se_e
+                e_i = 2.0 * beta_main[i]
+                t_main[i] = (e_i / se_e) if se_e > 1e-12 else None
+            elif ols_add["se"][i + 1] is not None:
+                se_main_e[i] = 2.0 * float(ols_add["se"][i + 1])
+                t_main[i] = ols_add["t_stat"][i + 1]
+
+        # Additive lack-of-fit across ALL runs (design + anchors) using the additive model
+        all_add_resids = [
+            r["metric"] - (beta_0 + sum(beta_main[i] * r["x"][i] for i in range(k)))
+            for r in runs
+        ]
+        additive_lof_rmse = math.sqrt(sum(e * e for e in all_add_resids) / len(all_add_resids))
+        additive_lof_max_abs = max((abs(e) for e in all_add_resids), default=0.0)
+
+        if y_0 is not None and y_all is not None:
+            curvature_gap = 0.5 * (y_all + y_0) - y_bar_design
+
+        # For pb-foldover (Resolution IV), attempt exact OLS for all pairwise 2FI terms
+        if des == "pb-foldover" and k >= 2:
+            pairs_idx = [(i, j) for i in range(k) for j in range(i + 1, k)]
+            x_2fi = [
+                [1.0]
+                + [float(v) for v in r["x"]]
+                + [float(r["x"][i] * r["x"][j]) for i, j in pairs_idx]
+                for r in runs
+            ]
+            y_all_runs = [r["metric"] for r in runs]
+            ols_2fi = _fit_ols(x_2fi, y_all_runs)
+            if ols_2fi["ok"]:
+                pairwise_identifiable = True
+                beta_0 = float(ols_2fi["beta"][0])
+                for i in range(k):
+                    beta_main[i] = float(ols_2fi["beta"][i + 1])
+                for p_idx, (i, j) in enumerate(pairs_idx):
+                    bij = float(ols_2fi["beta"][1 + k + p_idx])
+                    pairwise_map[(i, j)] = bij
+                    pairwise_interactions.append({
+                        "pair": [toggles[i], toggles[j]],
+                        "beta_ij": round(bij, 9),
+                        "interaction_effect": round(2.0 * bij, 9),
+                        "binary_beta_ij": round(4.0 * bij, 9),
+                        "kind": _classify_interaction_sign(bij, dir_norm),
+                    })
+
+    else:
+        # Full 2^k factorial: exact OLS over [1, x_1..x_k, x_i*x_j]
+        pairs_idx = [(i, j) for i in range(k) for j in range(i + 1, k)]
+        x_add = [[1.0] + [float(v) for v in r["x"]] for r in runs]
+        y_all_runs = [r["metric"] for r in runs]
+        y_bar_design = statistics.mean(y_all_runs)
+        ols_add = _fit_ols(x_add, y_all_runs)
+        if ols_add["ok"]:
+            additive_lof_rmse = float(ols_add["rmse"])
+            additive_lof_max_abs = float(ols_add["max_abs_resid"])
+
+        x_full = [
+            [1.0]
+            + [float(v) for v in r["x"]]
+            + [float(r["x"][i] * r["x"][j]) for i, j in pairs_idx]
+            for r in runs
+        ]
+        ols_full = _fit_ols(x_full, y_all_runs)
+        if not ols_full["ok"]:
+            raise ValueError(f"Full factorial OLS failed: {ols_full.get('error')}")
+        pairwise_identifiable = True
+        beta_0 = float(ols_full["beta"][0])
+        for i in range(k):
+            beta_main[i] = float(ols_full["beta"][i + 1])
+            if pure_var is not None:
+                avg_rep = statistics.mean([len(r["samples"]) for r in runs])
+                se_e = 2.0 * math.sqrt(pure_var / max(1.0, avg_rep * len(runs)))
+                se_main_e[i] = se_e
+                e_i = 2.0 * beta_main[i]
+                t_main[i] = (e_i / se_e) if se_e > 1e-12 else None
+            elif ols_full["se"][i + 1] is not None:
+                se_main_e[i] = 2.0 * float(ols_full["se"][i + 1])
+                t_main[i] = ols_full["t_stat"][i + 1]
+
+        for p_idx, (i, j) in enumerate(pairs_idx):
+            bij = float(ols_full["beta"][1 + k + p_idx])
+            pairwise_map[(i, j)] = bij
+            se_ij = ols_full["se"][1 + k + p_idx]
+            t_ij = ols_full["t_stat"][1 + k + p_idx]
+            pairwise_interactions.append({
+                "pair": [toggles[i], toggles[j]],
+                "beta_ij": round(bij, 9),
+                "interaction_effect": round(2.0 * bij, 9),
+                "binary_beta_ij": round(4.0 * bij, 9),
+                "se": round(float(se_ij), 9) if se_ij is not None else None,
+                "t_stat": round(float(t_ij), 4) if (t_ij is not None and math.isfinite(t_ij)) else None,
+                "kind": _classify_interaction_sign(bij, dir_norm),
+            })
+
+        if y_0 is not None and y_all is not None:
+            curvature_gap = 0.5 * (y_all + y_0) - y_bar_design
+
+    # Sort pairwise interactions by absolute magnitude descending
+    pairwise_interactions.sort(key=lambda pw: abs(pw["beta_ij"]), reverse=True)
+
+    # Assemble main effects list
+    main_effects: list[dict[str, Any]] = []
+    for i, tname in enumerate(toggles):
+        bi = beta_main[i]
+        ei = 2.0 * bi
+        se_v = se_main_e[i]
+        t_v = t_main[i]
+        main_effects.append({
+            "toggle": tname,
+            "beta_i": round(bi, 9),
+            "main_effect": round(ei, 9),
+            "se": round(float(se_v), 9) if se_v is not None else None,
+            "t_stat": round(float(t_v), 4) if (t_v is not None and math.isfinite(t_v)) else None,
+            "beneficial": _is_beneficial(ei, dir_norm),
+        })
+
+    # Compute exact Additivity Gap: Delta_int = (y_all - y_0) - sum_i(E_i)
+    sum_e = sum(2.0 * b for b in beta_main)
+    if y_0 is None:
+        y_0 = beta_0 - sum(beta_main)
+    if y_all is None:
+        y_all = beta_0 + sum(beta_main)
+    observed_delta = y_all - y_0
+    delta_int = observed_delta - sum_e
+    eps = 1e-9
+    denom_exact = max(abs(observed_delta), eps)
+    rel_gap = abs(delta_int) / denom_exact
+    rel_gap_pct = rel_gap * 100.0
+
+    # Secondary orthogonal-design interaction diagnostics (catches symmetric 2FI where y_all - y_0 cancels +beta_12)
+    scale_ref = max(abs(observed_delta), y_range, abs(y_0), eps)
+    curvature_gap_rel_pct = abs(curvature_gap) / scale_ref * 100.0
+    lof_rel_pct = additive_lof_max_abs / scale_ref * 100.0
+    max_pair_rel_pct = (
+        (max(abs(4.0 * pw["beta_ij"]) for pw in pairwise_interactions) / scale_ref * 100.0)
+        if pairwise_interactions
+        else 0.0
+    )
+
+    if des == "loo":
+        effective_gap_pct = rel_gap_pct
+    else:
+        effective_gap_pct = max(rel_gap_pct, curvature_gap_rel_pct, lof_rel_pct, max_pair_rel_pct)
+
+    interaction_detected = effective_gap_pct > float(gap_threshold_pct)
+    classification = "INTERACTION_DETECTED" if interaction_detected else "ORTHOGONAL_ADDITIVE"
+
+    # Recommend winning toggle mask
+    if pairwise_identifiable and k <= 11:
+        best_x: list[int] | None = None
+        best_pred: float | None = None
+        for bits in itertools.product((-1, 1), repeat=k):
+            xv = list(bits)
+            pred = beta_0 + sum(beta_main[i] * xv[i] for i in range(k))
+            for (i, j), bij in pairwise_map.items():
+                pred += bij * xv[i] * xv[j]
+            if best_pred is None or (pred < best_pred if dir_norm == "lower" else pred > best_pred):
+                best_pred = pred
+                best_x = xv
+        assert best_x is not None and best_pred is not None
+        win_toggles = [t for t, v in zip(toggles, best_x) if v > 0]
+        pred_metric = round(best_pred, 6)
+    else:
+        win_x = [1 if _is_beneficial(2.0 * beta_main[i], dir_norm) else -1 for i in range(k)]
+        win_toggles = [t for t, v in zip(toggles, win_x) if v > 0]
+        pred_metric = round(y_0 + sum(2.0 * beta_main[i] for i in range(k) if win_x[i] == 1), 6)
+
+    win_flags, win_csv = _format_exp_flags(win_toggles)
+    best_obs_run = min(runs, key=lambda r: r["metric"]) if dir_norm == "lower" else max(runs, key=lambda r: r["metric"])
+
+    # Automatic Stage-2 Escalation when INTERACTION_DETECTED and pairwise terms not yet fully resolved
+    stage2_needed = bool(interaction_detected and not pairwise_identifiable)
+    stage2_plan: dict[str, Any] | None = None
+    stage2_targeted_factorial: dict[str, Any] | None = None
+    stage2_recommended_command: str | None = None
+
+    if stage2_needed:
+        ranked_by_abs = sorted(main_effects, key=lambda me: abs(me["main_effect"]), reverse=True)
+        top_factors = [me["toggle"] for me in ranked_by_abs[: min(3, k)]]
+        if des == "loo":
+            target_for_fact = toggles if k <= 4 else top_factors
+            stage2_plan = plan_ablation(target_for_fact, design="factorial", direction=dir_norm)
+            stage2_recommended_command = (
+                f"cuda-xray ablate plan --toggles {','.join(target_for_fact)} --design factorial --direction {dir_norm} --json"
+            )
+        elif des == "pb":
+            if k <= 3:
+                stage2_plan = plan_ablation(toggles, design="factorial", direction=dir_norm)
+                stage2_recommended_command = (
+                    f"cuda-xray ablate plan --toggles {','.join(toggles)} --design factorial --direction {dir_norm} --json"
+                )
+            else:
+                stage2_plan = plan_ablation(toggles, design="pb-foldover", direction=dir_norm)
+                stage2_targeted_factorial = plan_ablation(top_factors, design="factorial", direction=dir_norm)
+                stage2_recommended_command = (
+                    f"cuda-xray ablate plan --toggles {','.join(toggles)} --design pb-foldover --direction {dir_norm} --json"
+                )
+        elif des == "pb-foldover":
+            stage2_plan = plan_ablation(top_factors, design="factorial", direction=dir_norm)
+            stage2_recommended_command = (
+                f"cuda-xray ablate plan --toggles {','.join(top_factors)} --design factorial --direction {dir_norm} --json"
+            )
+
+    result: dict[str, Any] = {
+        "schema": ABLATE_ANALYSIS_SCHEMA,
+        "ok": True,
+        "toggles": toggles,
+        "k": k,
+        "design": des,
+        "direction": dir_norm,
+        "classification": classification,
+        "interaction_detected": interaction_detected,
+        "intercept_beta_0": round(beta_0, 9),
+        "pure_error_df": pure_df,
+        "pure_error_std": round(math.sqrt(pure_var), 9) if pure_var is not None else None,
+        "main_effects": main_effects,
+        "pairwise_identifiable": pairwise_identifiable,
+        "pairwise_interactions": pairwise_interactions,
+        "additivity": {
+            "y_0": round(y_0, 9),
+            "y_all": round(y_all, 9),
+            "observed_delta": round(observed_delta, 9),
+            "sum_main_effects": round(sum_e, 9),
+            "delta_int": round(delta_int, 9),
+            "relative_gap": round(rel_gap, 9),
+            "relative_gap_pct": round(rel_gap_pct, 4),
+            "curvature_gap": round(curvature_gap, 9),
+            "curvature_gap_rel_pct": round(curvature_gap_rel_pct, 4),
+            "additive_lof_rmse": round(additive_lof_rmse, 9),
+            "additive_lof_max_abs": round(additive_lof_max_abs, 9),
+            "additive_lof_rel_pct": round(lof_rel_pct, 4),
+            "effective_gap_pct": round(effective_gap_pct, 4),
+            "threshold_pct": float(gap_threshold_pct),
+        },
+        "recommendation": {
+            "winning_toggles": win_toggles,
+            "exp_csv": win_csv,
+            "exp_flags": win_flags,
+            "predicted_metric": pred_metric,
+            "best_observed_run_id": best_obs_run["run_id"],
+            "best_observed_toggles": best_obs_run["toggles_on"],
+            "best_observed_metric": round(best_obs_run["metric"], 9),
+            "safe_to_ship_without_stage2": not stage2_needed,
+        },
+        "stage2_needed": stage2_needed,
+        "stage2_recommended_command": stage2_recommended_command,
+        "stage2_plan": stage2_plan,
+        "stage2_targeted_factorial": stage2_targeted_factorial,
+        "exit_code": 0,
+    }
+    result["summary_text"] = format_ablate_analysis_summary(result)
+
+    if out_path is not None:
+        op = Path(out_path)
+        op.parent.mkdir(parents=True, exist_ok=True)
+        op.write_text(json.dumps(result, indent=2) + "\n", encoding="utf-8")
+
+    return result
+
+
+# ---------------------------------------------------------------------------
+# 4. `cuda-xray ablate emit-toggle-header`: Drop-in C++ / Zig `--exp` toggles
+# ---------------------------------------------------------------------------
+
+def _to_ident(name: str) -> str:
+    s = re.sub(r"[^A-Za-z0-9_]", "_", name.strip())
+    if not s or s[0].isdigit():
+        s = f"exp_{s}"
+    return s
+
+
+def emit_toggle_header(
+    *,
+    lang: str,
+    toggles: Sequence[str] | str,
+    env_var: str = "XRAY_EXP",
+    namespace: str = "xray_exp",
+    out_path: str | Path | None = None,
+) -> dict[str, Any]:
+    """Emit a zero-overhead runtime `--exp` / env toggle header for C++ or Zig inference engines."""
+    lang_norm = str(lang or "").strip().lower()
+    if lang_norm not in ("cpp", "zig"):
+        raise ValueError(f"Unsupported --lang {lang!r}. Expected 'cpp' or 'zig'.")
+    t_list = _parse_toggles(toggles)
+    if len(t_list) > 63:
+        raise ValueError(f"Bitmask toggle header supports up to 63 toggles (got {len(t_list)}).")
+
+    ns = _to_ident(namespace or "xray_exp")
+    env_clean = re.sub(r"[^A-Za-z0-9_]", "_", str(env_var or "XRAY_EXP").strip()) or "XRAY_EXP"
+
+    if lang_norm == "cpp":
+        enum_lines = [
+            f"    {_to_ident(t).upper()} = 1ULL << {idx},  // --exp {t}"
+            for idx, t in enumerate(t_list)
+        ]
+        match_lines = [
+            f'        if (tok == "{t}") mask |= static_cast<uint64_t>(Flag::{_to_ident(t).upper()});'
+            for t in t_list
+        ]
+        code = (
+            "// Auto-generated by `cuda-xray ablate emit-toggle-header --lang cpp`\n"
+            "// Drop-in zero-overhead runtime `--exp` / env toggle switch for warm-server ablation.\n"
+            "#pragma once\n"
+            "#include <cstdint>\n"
+            "#include <cstdlib>\n"
+            "#include <cstring>\n"
+            "#include <string_view>\n\n"
+            f"namespace {ns} {{\n\n"
+            "enum class Flag : uint64_t {\n"
+            + "\n".join(enum_lines)
+            + "\n};\n\n"
+            "inline uint64_t& global_mask() noexcept {\n"
+            "    static uint64_t mask = 0ULL;\n"
+            "    return mask;\n"
+            "}\n\n"
+            "inline uint64_t parse_csv(std::string_view csv) noexcept {\n"
+            "    uint64_t mask = 0ULL;\n"
+            "    size_t pos = 0;\n"
+            "    while (pos < csv.size()) {\n"
+            "        size_t comma = csv.find(',', pos);\n"
+            "        if (comma == std::string_view::npos) comma = csv.size();\n"
+            "        std::string_view tok = csv.substr(pos, comma - pos);\n"
+            "        while (!tok.empty() && tok.front() == ' ') tok.remove_prefix(1);\n"
+            "        while (!tok.empty() && tok.back() == ' ') tok.remove_suffix(1);\n"
+            + "\n".join(match_lines)
+            + "\n        pos = comma + 1;\n"
+            "    }\n"
+            "    return mask;\n"
+            "}\n\n"
+            "inline void init(int argc, char** argv) noexcept {\n"
+            "    uint64_t mask = 0ULL;\n"
+            f'    if (const char* env = std::getenv("{env_clean}")) mask |= parse_csv(env);\n'
+            "    for (int i = 1; i < argc; ++i) {\n"
+            '        if (std::strcmp(argv[i], "--exp") == 0 && i + 1 < argc) {\n'
+            "            mask |= parse_csv(argv[++i]);\n"
+            '        } else if (std::strncmp(argv[i], "--exp=", 6) == 0) {\n'
+            "            mask |= parse_csv(argv[i] + 6);\n"
+            "        }\n"
+            "    }\n"
+            "    global_mask() = mask;\n"
+            "}\n\n"
+            "inline bool enabled(Flag f) noexcept {\n"
+            "    return (global_mask() & static_cast<uint64_t>(f)) != 0ULL;\n"
+            "}\n\n"
+            f"}}  // namespace {ns}\n"
+        )
+    else:
+        # Zig zero-overhead bitmask toggle module
+        enum_lines = [
+            f"    {_to_ident(t)} = @as(u64, 1) << {idx}, // --exp {t}"
+            for idx, t in enumerate(t_list)
+        ]
+        match_lines = [
+            f'        if (std.mem.eql(u8, tok, "{t}")) mask |= @intFromEnum(Flag.{_to_ident(t)});'
+            for t in t_list
+        ]
+        code = (
+            "// Auto-generated by `cuda-xray ablate emit-toggle-header --lang zig`\n"
+            "// Drop-in zero-overhead runtime `--exp` / env toggle switch for warm-server ablation.\n"
+            'const std = @import("std");\n\n'
+            "pub const Flag = enum(u64) {\n"
+            + "\n".join(enum_lines)
+            + "\n};\n\n"
+            "var g_mask: u64 = 0;\n\n"
+            "pub fn parseCsv(csv: []const u8) u64 {\n"
+            "    var mask: u64 = 0;\n"
+            "    var it = std.mem.splitScalar(u8, csv, ',');\n"
+            "    while (it.next()) |raw| {\n"
+            '        const tok = std.mem.trim(u8, raw, " \\t\\r\\n");\n'
+            + "\n".join(match_lines)
+            + "\n    }\n"
+            "    return mask;\n"
+            "}\n\n"
+            "pub fn initFromArgs(args: []const []const u8) void {\n"
+            "    var mask: u64 = 0;\n"
+            f'    if (std.posix.getenv("{env_clean}")) |env_val| mask |= parseCsv(env_val);\n'
+            "    var i: usize = 0;\n"
+            "    while (i < args.len) : (i += 1) {\n"
+            '        if (std.mem.eql(u8, args[i], "--exp") and i + 1 < args.len) {\n'
+            "            i += 1;\n"
+            "            mask |= parseCsv(args[i]);\n"
+            '        } else if (std.mem.startsWith(u8, args[i], "--exp=")) {\n'
+            "            mask |= parseCsv(args[i][6..]);\n"
+            "        }\n"
+            "    }\n"
+            "    g_mask = mask;\n"
+            "}\n\n"
+            "pub inline fn enabled(flag: Flag) bool {\n"
+            "    return (g_mask & @intFromEnum(flag)) != 0;\n"
+            "}\n"
+        )
+
+    written: str | None = None
+    if out_path is not None:
+        op = Path(out_path)
+        op.parent.mkdir(parents=True, exist_ok=True)
+        op.write_text(code, encoding="utf-8")
+        written = str(op)
+
+    return {
+        "schema": ABLATE_HEADER_SCHEMA,
+        "ok": True,
+        "lang": lang_norm,
+        "toggles": t_list,
+        "env_var": env_clean,
+        "namespace": ns,
+        "out_path": written,
+        "bytes": len(code.encode("utf-8")),
+        "code": code,
+        "summary_text": (
+            f"Emitted {lang_norm} runtime --exp toggle header ({len(t_list)} toggles) -> {written}"
+            if written
+            else code
+        ),
+        "exit_code": 0,
+    }

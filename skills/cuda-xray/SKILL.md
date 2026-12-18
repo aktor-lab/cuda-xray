@@ -119,6 +119,22 @@ cuda-xray llmprobe --baseline-cmd "<base>" --candidate-cmd "<cand>" --rounds 3 -
 - `pick --allow-tolerance-parity` authorizes `diff-test` receipts passed in `parity_mode: "tolerance"` with explicit `atol`/`rtol` bounds and zero non-finites.
 - **88% SOL veto** blocks `structural` edits; **2-attempt cap** blocks after 2 failed structural edits in `world_model.json`.
 
+### Multi-Kernel Parallel Experiments, Warm-Server Ablation & Fast Rebuilds
+
+```bash
+CUDA_VISIBLE_DEVICES="" cuda-xray split-plan --sqlite trace.sqlite --src-dir ./src --max-slices 5 --json
+CUDA_VISIBLE_DEVICES="" cuda-xray attribute-nsys --baseline base.sqlite --merged merged.sqlite --edited-kernels k1,k2 --json
+CUDA_VISIBLE_DEVICES="" cuda-xray ablate plan --toggles a,b,c,d,e --design auto --out plan.json --json
+CUDA_VISIBLE_DEVICES="" cuda-xray ablate analyze --results results.json --json
+CUDA_VISIBLE_DEVICES="" cuda-xray ablate emit-toggle-header --lang cpp --toggles a,b,c --out xray_exp.hpp
+CUDA_VISIBLE_DEVICES="" cuda-xray bench-kernel --tournament --baseline base.cu --variants v1.cu,v2.cu --arch sm_120a --dry-run --json
+CUDA_VISIBLE_DEVICES="" cuda-xray build-fast --build-dir build --tu src/foo.cu --plan --json
+```
+
+- `split-plan` selects disjoint single-kernel slices (`<=50K` context, `15 min` target) and flags shared-TU `.cu` collisions.
+- `attribute-nsys` attributes per-kernel deltas in 1 pass and flags untouched-neighbor spillover (`L2` / `pdl_wait()` shifts) -> escalates to `ablate`.
+- `ablate` runs `loo` / `pb` / `pb-foldover` (Res IV) / `factorial` (`2^k`) on one warm server; flags `INTERACTION_DETECTED` when `Delta_int` > 1.5% and auto-emits Stage-2 plans.
+
 ### Multi-GPU, Distributed Fleet & Portability
 
 ```bash
