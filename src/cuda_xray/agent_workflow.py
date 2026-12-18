@@ -80,9 +80,14 @@ _RE_PTX_LD_GLOBAL = re.compile(r"\bld(?:\.[a-z0-9_:]+)*\.global\b")
 _RE_PTX_LD_GLOBAL_LINE = re.compile(r"^\s*(?:@!?%p\d+\s+)?(ld(?:\.[a-z0-9_:]+)*\.global(?:\.[a-z0-9_:]+)*)\b")
 _RE_PTX_LD_V4_32 = re.compile(r"\.v4\.(?:u32|s32|b32|f32)\b")
 _RE_PTX_EVICT_FIRST = re.compile(r"\b(?:L2::evict_first|evict_first)\b")
+_RE_PTX_EVICT_LAST = re.compile(r"\b(?:L2::evict_last|evict_last)\b")
 _RE_PTX_COMPUTE_HEAVY = re.compile(r"\b(?:mma\.sync|wgmma|tcgen05\.mma|dp4a\.|fma\.rn\.)\b")
 _RE_KV_CACHE_KERNEL = re.compile(
     r"(?:gqa|attn|attention|kv_?cache|kv8|kv4|flash_?attn|mla|paged_?attn|splitk|dfly2_qsa|df2q_gqa)",
+    re.IGNORECASE,
+)
+_RE_L2_RESIDENT_KERNEL = re.compile(
+    r"(?:_l2(?:$|[^a-z0-9]|_(?:pin|cached|resident|persist|keep))|l2_resident|l2_persist|l2_cached|pin_l2)",
     re.IGNORECASE,
 )
 
@@ -622,6 +627,13 @@ def _load_trace_summary(
             "gpu_idle_us": float(tl.get("gpu_idle_us") or 0.0),
             "gpu_busy_pct": tl.get("gpu_busy_pct"),
             "gpu_idle_pct": tl.get("gpu_idle_pct"),
+            "active_burst_span_us": tl.get("active_burst_span_us"),
+            "active_burst_busy_pct": tl.get("active_burst_busy_pct"),
+            "active_burst_idle_pct": tl.get("active_burst_idle_pct"),
+            "active_burst_count": int(tl.get("active_burst_count") or 0),
+            "active_burst_windows_ms": tl.get("active_burst_windows_ms") or [],
+            "macro_idle_gap_count": int(tl.get("macro_idle_gap_count") or 0),
+            "macro_idle_gap_us": float(tl.get("macro_idle_gap_us") or 0.0),
             "total_kernel_time_us": float(tl.get("total_kernel_time_us") or 0.0),
             "total_launches": int(tl.get("kernel_row_count") or sum(k["calls"] for k in kernels)),
             "graph_launches": int(cg.get("graph_launches") or 0),
@@ -890,6 +902,16 @@ def _classify_bottleneck_tier(
     sm_count = int(chip_prof.sm_count if (chip_prof is not None and chip_prof.sm_count is not None) else 188)
 
     gpu_idle_pct = float(trace.get("gpu_idle_pct") or 0.0)
+    macro_idle_gap_count = int(trace.get("macro_idle_gap_count") or 0)
+    active_burst_idle_pct = trace.get("active_burst_idle_pct")
+    # Avoid false TIER 0 classification when whole-trace idle% is inflated solely by
+    # macro (>= 100 ms) model-load or inter-request gaps while active GPU bursts are dense.
+    use_active_burst_idle = bool(
+        macro_idle_gap_count > 0
+        and active_burst_idle_pct is not None
+        and float(active_burst_idle_pct) < 25.0
+    )
+    eff_idle_pct = float(active_burst_idle_pct) if use_active_burst_idle else gpu_idle_pct
     host_sync_calls = int(trace.get("host_sync_calls") or 0)
     host_sync_us = float(trace.get("host_sync_us") or 0.0)
     eager_launches = int(trace.get("eager_launches") or 0)
@@ -915,9 +937,9 @@ def _classify_bottleneck_tier(
 
     # Detect signals across tiers
     tier0_reasons: list[str] = []
-    if gpu_idle_pct >= 35.0 and (host_sync_calls >= 50 or (gpu_busy_us > 0 and host_sync_us >= 0.15 * gpu_busy_us)):
+    if eff_idle_pct >= 35.0 and (host_sync_calls >= 50 or (gpu_busy_us > 0 and host_sync_us >= 0.15 * gpu_busy_us)):
         tier0_reasons.append(
-            f"{gpu_idle_pct:.1f}% GPU idle bubble with {host_sync_calls:,} host sync calls ({host_sync_us / 1000.0:.1f} ms)"
+            f"{eff_idle_pct:.1f}% GPU idle bubble with {host_sync_calls:,} host sync calls ({host_sync_us / 1000.0:.1f} ms)"
         )
     if k_graph_calls == 0 and k_calls >= 200 and k_avg_us < 30.0:
         tier0_reasons.append(
@@ -930,7 +952,7 @@ def _classify_bottleneck_tier(
     if (
         eager_launches >= 2000
         and (graph_share is None or float(graph_share) < 70.0)
-        and gpu_idle_pct >= 30.0
+        and eff_idle_pct >= 30.0
     ):
         tier0_reasons.append(
             f"{eager_launches:,}/{total_launches:,} launches eager (ungraphed)"
@@ -1648,6 +1670,12 @@ def run_next(
             "total_critical_path_ms": round(total_crit_us / 1000.0, 2),
             "gpu_busy_pct": trace.get("gpu_busy_pct"),
             "gpu_idle_pct": trace.get("gpu_idle_pct"),
+            "active_burst_busy_pct": trace.get("active_burst_busy_pct"),
+            "active_burst_idle_pct": trace.get("active_burst_idle_pct"),
+            "active_burst_count": int(trace.get("active_burst_count") or 0),
+            "active_burst_windows_ms": trace.get("active_burst_windows_ms") or [],
+            "macro_idle_gap_count": int(trace.get("macro_idle_gap_count") or 0),
+            "macro_idle_gap_ms": round(float(trace.get("macro_idle_gap_us") or 0.0) / 1000.0, 2),
             "total_launches": trace["total_launches"],
             "graph_launches": trace["graph_launches"],
             "eager_launches": trace["eager_launches"],
@@ -1740,6 +1768,27 @@ def format_next_action_card(res: Mapping[str, Any]) -> str:
             f"Window: [{w_s} ms, {w_e} ms] ({win.get('method', 'scoped')}: "
             f"kept {int(win.get('kept_kernels') or 0):,}, dropped {int(win.get('dropped_kernels') or 0):,} kernels)"
         )
+    macro_gaps = int(s.get("macro_idle_gap_count") or 0)
+    ab_busy = s.get("active_burst_busy_pct")
+    ab_idle = s.get("active_burst_idle_pct")
+    if (
+        macro_gaps > 0
+        and ab_busy is not None
+        and ab_idle is not None
+        and s.get("gpu_idle_pct") is not None
+        and (float(s["gpu_idle_pct"]) - float(ab_idle)) >= 10.0
+    ):
+        ab_cnt = int(s.get("active_burst_count") or 0)
+        mg_ms = float(s.get("macro_idle_gap_ms") or 0.0)
+        wins_ms = s.get("active_burst_windows_ms") or []
+        win_hint = ""
+        if wins_ms:
+            best_w = max(wins_ms, key=lambda iv: float(iv[1]) - float(iv[0]))
+            win_hint = f"; isolate main burst via --min-ts-ms {best_w[0]:.1f} --max-ts-ms {best_w[1]:.1f}"
+        lines.append(
+            f"Active Bursts: {ab_cnt} burst(s), {float(ab_busy):.1f}% GPU busy within bursts "
+            f"({macro_gaps} macro gap(s) >=100 ms totaling {mg_ms:.1f} ms excluded from Tier-0 idle check{win_hint})"
+        )
     lines.extend([
         f"#1 Bottleneck: {b['short_name']} ({bn_ms:.2f} ms crit-path | {b['kernel_share_pct']:.1f}% GPU kernel time | {b['calls']:,} calls @ {b['avg_us']:.1f} us | {launch_mode}{inst_note})",
         f"Amdahl Ceiling: Top-3 = {s['top3_kernel_share_pct']:.1f}% GPU kernel time (max {s['top3_max_theoretical_speedup']:.2f}x) | #1 max = {b['max_theoretical_speedup']:.2f}x",
@@ -1779,9 +1828,10 @@ def format_next_action_card(res: Mapping[str, Any]) -> str:
     if isinstance(coach, Mapping) and coach.get("rotated_from_raw_top1"):
         lines.append(f"ROI Rotation: {coach.get('rationale')}")
     lines.append(f"Kernel Rewrite Hint: {res['rewrite_hint']}")
-    lines.append(f"Next Command: {res['next_command']}")
     if res.get("recommended_next_command"):
         lines.append(f"RECOMMENDED_NEXT_COMMAND: {res['recommended_next_command']}")
+    elif res.get("next_command"):
+        lines.append(f"Next Command: {res['next_command']}")
     return "\n".join(lines)
 
 
@@ -1846,11 +1896,19 @@ def _lint_blackwell_antipatterns(
 
     if ptx_text:
         # Missing L2::evict_first on large Blackwell weight-streaming kernels.
-        # Skip L2-beneficial KV-cache/attention kernels and exclude 128-bit .v4.{u32,b32,f32,s32} loads
-        # because sm_120a/sm_121a ptxas forbids .L2::evict_first on 128-bit .v4.u32 vector loads.
-        k_ident = f"{kernel_rec.get('short_name') or ''} {kernel_rec.get('kernel') or ''}"
+        # Skip L2-beneficial KV-cache/attention kernels, intentionally L2-resident `_l2` / evict_last kernels,
+        # and exclude 128-bit .v4.{u32,b32,f32,s32} loads because sm_120a/sm_121a ptxas forbids .L2::evict_first
+        # on 128-bit .v4.u32 vector loads.
+        raw_short = str(kernel_rec.get("short_name") or "")
+        raw_kern = str(kernel_rec.get("kernel") or "")
+        dem_short = demangle_short_name(raw_kern) if raw_kern else ""
+        k_ident = f"{raw_short} {dem_short} {raw_kern}"
         is_kv_cache_kernel = bool(_RE_KV_CACHE_KERNEL.search(k_ident))
-        if arch.startswith(("sm_120", "sm_121")) and not is_kv_cache_kernel:
+        is_l2_resident_kernel = bool(
+            _RE_L2_RESIDENT_KERNEL.search(k_ident)
+            or _RE_PTX_EVICT_LAST.search(ptx_text)
+        )
+        if arch.startswith(("sm_120", "sm_121")) and not is_kv_cache_kernel and not is_l2_resident_kernel:
             eligible_ld_gl = 0
             for ln in ptx_text.splitlines():
                 m_ld = _RE_PTX_LD_GLOBAL_LINE.match(ln)
@@ -2425,9 +2483,12 @@ def run_check(
 
     res["summary_text"] = format_dev_check_summary(res)
     if arch_check_res is not None:
+        ac_verdict = arch_check_res.get("verdict") or (
+            "PORTABLE" if arch_check_res.get("portable", arch_check_res.get("ok")) else "NOT_PORTABLE"
+        )
         res["summary_text"] += (
             f"\nArch-Check ({target_chip or target_arch}): "
-            f"{'PASS' if arch_check_res.get('ok') else 'FAIL'} (verdict={arch_check_res.get('verdict')})"
+            f"{'PASS' if arch_check_res.get('ok') else 'FAIL'} (verdict={ac_verdict})"
         )
     if res.get("recommended_next_command"):
         res["summary_text"] += f"\nRECOMMENDED_NEXT_COMMAND: {res['recommended_next_command']}"

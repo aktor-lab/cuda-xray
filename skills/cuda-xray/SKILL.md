@@ -3,13 +3,13 @@ name: cuda-xray
 description: >-
   Make local AI, inference engines, distributed RoCEv2/NCCL workloads, and CUDA
   kernels run faster on NVIDIA GPUs (sm_86, sm_89, sm_120/120a, sm_121/121a).
-  v0.6.0 4-verb agent loop (inspect -> check -> race [--graduate] -> ablate)
+  v0.6.1 4-verb agent loop (inspect -> check -> race [--graduate] -> ablate)
   with stateful next-step coach, soft ROI priority rotation, <0.5s cached CPU
   pre-gate, warm-server ablation with paired {ms_per_round, tau, tok_s}, and
   multi-build-system build-fast.
 ---
 
-# CUDA X-Ray v0.6.0: 4-Verb Agent Kernel Optimizer
+# CUDA X-Ray v0.6.1: 4-Verb Agent Kernel Optimizer
 
 Use `cuda-xray` (on `$PATH`, or [`./scripts/cuda-xray`](./scripts/cuda-xray)). Supported GPUs: **Ampere (`sm_86`)**, **Ada (`sm_89`)**, **Blackwell (`sm_120`/`120a`, live-verified on RTX PRO 6000 Blackwell & RTX PRO 4500 Blackwell)**, **GB10 (`sm_121`/`121a`)** across **111 SKUs** (`sm_80`/`sm_90`/`sm_100`/`sm_103`/`sm_75` fail closed).
 
@@ -19,6 +19,8 @@ Use `cuda-xray` (on `$PATH`, or [`./scripts/cuda-xray`](./scripts/cuda-xray)). S
 - **Cross-model reuse first:** Before writing new kernels for a model, carry over proven fused kernels whose assumptions match.
 - **Ban manual `>3`-point E2E knob sweeps:** NEVER write bash loops running 10-100 cold-start E2E engine invocations to test flags or toggles. Use warm-server `cuda-xray ablate --design auto` (loads weights ONCE, detects 2-factor interactions).
 - **Prefer `<0.5s` exact `check` over `surrogate score`:** Exact cached `check` (`dev-check`) reads real `ptxas -v` register/spill/SMEM counts and skips full-TU SASS dumps by default; do not rely on raw SSA virtual-reg heuristics when `check` is available.
+- **2-Tier Verification & Hard Roofline-Stop:** Keep explore rounds fast (`<=45 min`: `check` + `race` + warm-server `ablate` or 3-workload smoke + `KL` parity); reserve 10-15 workload matrices and 8-slot rotated ABBA strictly for ship milestones or `>= +5%` E2E winners. Once top kernels hit `>=85%` physical BW/TC roofline (or `ms/rnd` beats the reference anchor), stop micro-kernel grinding and pivot to algorithmic/structural levers (`tau`, acceptance policy, native lower-precision TC MMA, drafter retraining, multi-GPU scaling).
+- **1 Worker per GPU:** Never stack multiple GPU optimization workers behind the same device in the queue.
 
 ---
 
@@ -31,7 +33,7 @@ Replaces guessing among `next` and `attribute-nsys`: strips both initial AND int
 ```bash
 # Baseline or mid-sprint trace -> Action Card + RECOMMENDED_NEXT_COMMAND
 CUDA_VISIBLE_DEVICES="" cuda-xray inspect trace.sqlite --chip rtx_pro_6000_blackwell_workstation \
-  --decode-only --src-dir ./src --state-file .cuda-xray/session_state.json --json-out next.json
+  --decode-only --src-dir ./src --state-file .cuda-xray/session_state.json --out next.json
 
 # Compare candidate vs baseline trace (diff regressions/wins)
 CUDA_VISIBLE_DEVICES="" cuda-xray inspect cand.sqlite --compare base.sqlite --decode-only

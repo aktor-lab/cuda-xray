@@ -816,7 +816,7 @@ class TestV060BuildFastMultiSystemAndArm64Evtchk(unittest.TestCase):
         self.assertGreaterEqual(len(res["steps"]), 3)
 
     def test_v060_version_and_skill_budget(self) -> None:
-        self.assertEqual(cuda_xray.__version__, "0.6.0")
+        self.assertEqual(cuda_xray.__version__, "0.6.1")
         skill_raw = (REPO_ROOT / "skills" / "cuda-xray" / "SKILL.md").read_bytes()
         self.assertLessEqual(len(skill_raw), 11776, f"SKILL.md is {len(skill_raw)} B (> 11.5 KB)")
         skill_txt = skill_raw.decode("utf-8")

@@ -19,24 +19,66 @@ import subprocess
 import time
 from typing import Any, Callable, Mapping, Sequence
 
+from .chip_profiles import normalize_arch
+
 BUILD_FAST_SCHEMA = "cuda-xray-build-fast/1"
 
 _RE_NINJA_BUILD = re.compile(r"^build\s+([^:]+):\s+(\S+)(.*)$")
 _RE_ZIG_STEP = re.compile(r'\.step\(\s*"([^"]+)"')
 _RE_ZIG_OPTION = re.compile(r'\.option\([^,]+,\s*"([^"]+)"')
+_RE_ZIG_INC_PATH = re.compile(r'(?:addIncludePath\(\s*b\.path\(\s*"([^"]+)"\s*\)|"-I([^"]+)"|"-I"\s*,\s*"([^"]+)")')
+_RE_ZIG_CUDA_ARCH = re.compile(r'\b(sm_\d+[af]?)\b')
 _RE_MAKE_TARGET = re.compile(r"^([A-Za-z0-9_./-]+)\s*:(?!=)")
 
 
+def _flatten_flag_tokens(flags: Sequence[str]) -> list[str]:
+    out: list[str] = []
+    for item in flags:
+        s = str(item or "").strip()
+        if not s:
+            continue
+        if any(ch.isspace() for ch in s):
+            out.extend(shlex.split(s))
+        else:
+            out.append(s)
+    return out
+
+
+def _arch_from_sm_flag(val: str) -> str | None:
+    s = str(val or "").strip().lower()
+    if not s:
+        return None
+    if not s.startswith("sm_"):
+        s = f"sm_{s}"
+    try:
+        return normalize_arch(s)
+    except ValueError:
+        return s if re.fullmatch(r"sm_\d+[af]?", s) else None
+
+
 def _inspect_zig_build(zig_path: Path, tu_filter: str | None) -> dict[str, Any]:
-    """Inspect a generic `build.zig` for declared steps, options, and CUDA `.cu` sources."""
+    """Inspect a generic `build.zig` for declared steps, options, include paths, CUDA arch hints, and `.cu` sources."""
     if not zig_path.is_file():
         return {"present": False}
     text = zig_path.read_text(encoding="utf-8", errors="replace")
     steps = list(dict.fromkeys(_RE_ZIG_STEP.findall(text)))
     options = list(dict.fromkeys(_RE_ZIG_OPTION.findall(text)))
+    root = zig_path.parent
+    include_dirs: list[str] = []
+    for m in _RE_ZIG_INC_PATH.finditer(text):
+        rel = (m.group(1) or m.group(2) or m.group(3) or "").strip()
+        if not rel:
+            continue
+        p = Path(rel)
+        cand = p if p.is_absolute() else (root / p)
+        if cand.is_dir():
+            s_cand = str(cand)
+            if s_cand not in include_dirs:
+                include_dirs.append(s_cand)
+    arch_matches = _RE_ZIG_CUDA_ARCH.findall(text)
+    cuda_arch_hint = arch_matches[0] if arch_matches else None
     matched_cu: str | None = None
     if tu_filter:
-        root = zig_path.parent
         cand = Path(tu_filter)
         if cand.is_file():
             matched_cu = str(cand)
@@ -50,9 +92,11 @@ def _inspect_zig_build(zig_path: Path, tu_filter: str | None) -> dict[str, Any]:
     return {
         "present": True,
         "path": str(zig_path),
-        "project_dir": str(zig_path.parent),
+        "project_dir": str(root),
         "steps": steps[:20],
         "options": options[:20],
+        "include_dirs": include_dirs[:20],
+        "cuda_arch_hint": cuda_arch_hint,
         "matched_cu": matched_cu,
     }
 
@@ -376,6 +420,11 @@ def run_build_fast(
     build_dir: str | Path,
     tu: str | None = None,
     target: str | None = None,
+    arch: str | None = None,
+    include_dirs: Sequence[str] = (),
+    defines: Sequence[str] = (),
+    nvcc_flags: Sequence[str] = (),
+    build_flags: Sequence[str] = (),
     ccache_mode: str = "auto",
     dry_run: bool = True,
     execute: bool = False,
@@ -463,6 +512,37 @@ def run_build_fast(
     meson_bin = finder("meson") or "meson"
     nvcc_bin = finder("nvcc") or "nvcc"
 
+    flat_build_flags = _flatten_flag_tokens(build_flags)
+    flat_nvcc_flags = _flatten_flag_tokens(nvcc_flags)
+
+    # Extract optional `-Dsm=...` and `-Dnvcc=...` overrides from Zig build flags
+    inferred_arch_from_flags: str | None = None
+    inferred_nvcc_from_flags: str | None = None
+    for bf in flat_build_flags:
+        if bf.startswith("-Dsm="):
+            inferred_arch_from_flags = _arch_from_sm_flag(bf.split("=", 1)[1])
+        elif bf.startswith("-Dnvcc="):
+            nv_val = bf.split("=", 1)[1].strip()
+            if nv_val:
+                inferred_nvcc_from_flags = nv_val
+
+    eff_zig_nvcc = inferred_nvcc_from_flags or nvcc_bin
+    eff_cuda_arch: str | None = None
+    if arch:
+        eff_cuda_arch = normalize_arch(arch)
+    elif inferred_arch_from_flags:
+        eff_cuda_arch = inferred_arch_from_flags
+    elif zig_info.get("cuda_arch_hint"):
+        eff_cuda_arch = str(zig_info["cuda_arch_hint"])
+
+    is_pure_zig = bool(
+        zig_present
+        and not cmake_info.get("present")
+        and not ninja_info.get("present")
+        and not meson_info.get("present")
+        and not make_info.get("present")
+    )
+
     # Prefer compile_commands.json direct TU compile when we want ccache wrapping or exact single-TU rebuild,
     # paired with ninja/cmake/meson incremental relink; else use ninja, zig, meson, or make.
     matched_cc = cc_db.get("matched_tu") if cc_db.get("present") else None
@@ -508,7 +588,27 @@ def run_build_fast(
         if zig_tu_cu:
             # Fast single-CU nvcc pre-check before triggering Zig incremental link
             cu_obj = str(Path(bdir) / ".cuda_xray_precheck.o")
-            pre_argv = [nvcc_bin, "-O3", "-c", str(zig_tu_cu), "-o", cu_obj]
+            pre_argv = [eff_zig_nvcc, "-O3"]
+            has_explicit_arch_flag = any(
+                fl.startswith(("-arch", "--gpu-architecture", "--generate-code", "-gencode"))
+                for fl in flat_nvcc_flags
+            )
+            if eff_cuda_arch and not has_explicit_arch_flag:
+                pre_argv.append(f"-arch={eff_cuda_arch}")
+            eff_incs: list[str] = []
+            for inc in list(include_dirs) + list(zig_info.get("include_dirs") or []):
+                s_inc = str(inc).strip()
+                if s_inc and s_inc not in eff_incs:
+                    eff_incs.append(s_inc)
+            tu_parent = Path(str(zig_tu_cu)).parent
+            if str(tu_parent) and str(tu_parent) != "." and str(tu_parent) not in eff_incs:
+                eff_incs.append(str(tu_parent))
+            for inc in eff_incs:
+                pre_argv.extend(["-I", inc])
+            for dfn in defines:
+                pre_argv.extend(["-D", str(dfn)])
+            pre_argv.extend(flat_nvcc_flags)
+            pre_argv.extend(["-c", str(zig_tu_cu), "-o", cu_obj])
             if use_ccache_wrap and ccache_info["binary"]:
                 pre_argv = [str(ccache_info["tool"] or ccache_info["binary"])] + pre_argv
             compile_step = {
@@ -528,6 +628,7 @@ def run_build_fast(
             zig_argv = [zig_bin, "build"]
             if target:
                 zig_argv.append(str(target))
+            zig_argv.extend(flat_build_flags)
             compile_step = {
                 "kind": "zig_incremental",
                 "cwd": str(zig_path.parent),
@@ -592,6 +693,7 @@ def run_build_fast(
             zig_argv = [zig_bin, "build"]
             if target:
                 zig_argv.append(str(target))
+            zig_argv.extend(flat_build_flags)
             relink_step = {
                 "kind": "zig_relink",
                 "cwd": str(zig_path.parent),
@@ -612,7 +714,13 @@ def run_build_fast(
             "cmd": _shell_join(make_relink_argv),
         }
 
-    if cc_mode == "on" and not ccache_info["available"]:
+    cc_rec: str | None
+    if is_pure_zig:
+        if cc_mode == "on" and not ccache_info["available"]:
+            cc_rec = "ccache requested (--ccache on) but not found on PATH; install ccache or rely on Zig's built-in incremental cache."
+        else:
+            cc_rec = None
+    elif cc_mode == "on" and not ccache_info["available"]:
         cc_rec = "ccache requested (--ccache on) but not found on PATH. " + ccache_info["cmake_hint"]
     elif already_ccache:
         cc_rec = "ccache/sccache compiler launcher is already configured."
@@ -626,6 +734,7 @@ def run_build_fast(
 
     ccache_summary = {
         **ccache_info,
+        "cmake_hint": None if is_pure_zig else ccache_info["cmake_hint"],
         "already_enabled": already_ccache,
         "wrapped_compile_step": bool(compile_step and compile_step.get("wrapped_with_ccache")),
         "recommendation": cc_rec,
@@ -702,6 +811,8 @@ def run_build_fast(
         "build_dir": str(bdir),
         "tu": tu,
         "target": target,
+        "arch": eff_cuda_arch,
+        "build_flags": flat_build_flags,
         "detected_build_systems": detected,
         "ccache": ccache_summary,
         "cmake": cmake_info,

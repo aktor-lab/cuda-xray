@@ -425,6 +425,43 @@ def _teardown_warm_server(proc: Any) -> dict[str, Any]:
     return info
 
 
+def _render_ablation_argv(
+    template: str,
+    *,
+    exp_flags: str,
+    exp_csv: str,
+    run_id: str,
+    replicate: int,
+) -> list[str]:
+    """Token-aware command template expansion preserving empty `{exp_csv}`/`{toggles}` values for 0-toggle arms.
+
+    When an arm has 0 active toggles (e.g. `anchor_off`), `--exp-csv {exp_csv}` expands to
+    `['--exp-csv', '']` instead of dropping the empty value during `shlex.split`, while
+    `{exp_flags}` still cleanly expands to zero tokens when empty or `['--exp', 'a,b']` when non-empty.
+    """
+    raw_tokens = shlex.split(template)
+    fmt_kwargs = {
+        "exp_flags": exp_flags,
+        "exp_csv": exp_csv,
+        "toggles": exp_csv,
+        "run_id": run_id,
+        "replicate": replicate,
+    }
+    argv: list[str] = []
+    for tok in raw_tokens:
+        if tok == "{exp_flags}":
+            if exp_flags:
+                argv.extend(shlex.split(exp_flags))
+            continue
+        if "{exp_flags}" in tok:
+            expanded = tok.format(**fmt_kwargs)
+            if expanded.strip():
+                argv.extend(shlex.split(expanded))
+            continue
+        argv.append(tok.format(**fmt_kwargs))
+    return argv
+
+
 def run_ablation(
     *,
     plan: Mapping[str, Any] | str | Path,
@@ -502,14 +539,13 @@ def run_ablation(
             run_errs: list[str] = []
 
             for rep_idx in range(1, reps + 1):
-                rendered = eff_cmd_template.format(
+                argv = _render_ablation_argv(
+                    eff_cmd_template,
                     exp_flags=exp_flags,
                     exp_csv=exp_csv,
-                    toggles=exp_csv,
                     run_id=run_id,
                     replicate=rep_idx,
                 )
-                argv = shlex.split(rendered)
                 proc = runner(argv, capture_output=True, text=True, timeout=float(timeout_s), check=False)
                 rc = proc.returncode if hasattr(proc, "returncode") else int(proc[0])
                 stdout = proc.stdout if hasattr(proc, "stdout") else str(proc[1])

@@ -338,23 +338,18 @@ def _ptx_images(text, origin, findings):
     return images
 
 
-def _resolve_cuobjdump_bin() -> str:
-    """Resolve ``cuobjdump`` from PATH, falling back to standard CUDA toolkit bin dirs (e.g. /usr/local/cuda/bin)."""
-    found = shutil.which("cuobjdump")
+def _resolve_cuobjdump_bin(explicit: str | Path | None = None) -> str:
+    """Resolve ``cuobjdump`` via explicit path, CUDA_XRAY_CUOBJDUMP, PATH, nvcc wrapper, or CUDA bin dirs."""
+    if explicit:
+        return str(explicit)
+    found = _toolchain.discover_cuda_tool("cuobjdump")
     if found:
         return found
-    for bin_dir in _toolchain.discover_cuda_bin_dirs():
-        cand = Path(bin_dir) / "cuobjdump"
-        try:
-            if cand.is_file() and os.access(cand, os.X_OK):
-                return str(cand)
-        except OSError:
-            continue
     return "cuobjdump"
 
 
-def _dump(path, flags, run_fn):
-    exe = "cuobjdump" if run_fn else _resolve_cuobjdump_bin()
+def _dump(path, flags, run_fn, *, cuobjdump_path: str | Path | None = None):
+    exe = (str(cuobjdump_path) if cuobjdump_path else "cuobjdump") if run_fn else _resolve_cuobjdump_bin(cuobjdump_path)
     command = [exe, *flags, str(path.resolve())]
     result = (run_fn(command) if run_fn else
               subprocess.run(command, capture_output=True, text=True, timeout=60))
@@ -425,6 +420,7 @@ def inspect_cuda_artifact(
     fallback_ptx_path=None,
     fallback_cu_path=None,
     fallback_arch=None,
+    cuobjdump_path=None,
 ) -> dict:
     path = Path(path)
     elf = inspect_host_elf(path)
@@ -452,9 +448,9 @@ def inspect_cuda_artifact(
     else:
         cuobjdump_err: str | None = None
         try:
-            listing = _dump(path, ["-lelf", "-lptx"], run_fn)
-            dump = _dump(path, ["--dump-elf"], run_fn)
-            ptx = _dump(path, ["-ptx"], run_fn)
+            listing = _dump(path, ["-lelf", "-lptx"], run_fn, cuobjdump_path=cuobjdump_path)
+            dump = _dump(path, ["--dump-elf"], run_fn, cuobjdump_path=cuobjdump_path)
+            ptx = _dump(path, ["-ptx"], run_fn, cuobjdump_path=cuobjdump_path)
         except (OSError, subprocess.SubprocessError) as exc:
             listing = dump = ptx = None
             cuobjdump_err = str(exc)
@@ -1080,7 +1076,7 @@ def check_arch_portability(*, input_path=None, entry=None, analyze_json=None, re
                            target_device_uuid=None, grid_ctas=None, resident_ctas_per_sm=None,
                            dynamic_smem_bytes=None, mem_pressure=None, host_diagnostics=None,
                            fallback_ptx_path=None, fallback_cu_path=None,
-                           run_fn=None) -> dict:
+                           cuobjdump_path=None, run_fn=None) -> dict:
     analysis = _payload(analyze_json) if analyze_json is not None else {}
     source_arch = source_arch or analysis.get("arch")
     src = _hardware(source_chip or source_arch)
@@ -1110,6 +1106,7 @@ def check_arch_portability(*, input_path=None, entry=None, analyze_json=None, re
             fallback_ptx_path=fallback_ptx_path,
             fallback_cu_path=fallback_cu_path,
             fallback_arch=tgt["arch"] or src["arch"],
+            cuobjdump_path=cuobjdump_path,
         )
         metadata_source = str(artifact.get("metadata_source") or "none")
         images = artifact["images"]
@@ -1163,6 +1160,7 @@ def check_arch_portability(*, input_path=None, entry=None, analyze_json=None, re
                    for key, value in obj.items() if value is None]
     changed = any(src[k] != tgt[k] for k in src) or target_device_uuid is not None
     out = dict(schema=ARCH_CHECK_SCHEMA, ok=not errors, portable=not errors,
+               verdict="PORTABLE" if not errors else "NOT_PORTABLE",
                exit_code=2 if errors else 0, runtime_verified=False,
                metadata_source=metadata_source,
                requires_target_reverification=bool(errors or changed or input_path or analysis),

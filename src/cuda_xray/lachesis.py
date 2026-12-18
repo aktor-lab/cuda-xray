@@ -93,6 +93,21 @@ _RE_INT8_MMA = re.compile(
     r"(?P<tail>[^\n]*)$",
     re.MULTILINE,
 )
+_RE_FP8_MMA = re.compile(
+    r"^(?P<indent>[ \t]*)"
+    r"(?P<guard>@!?%[A-Za-z0-9_$]+\s+)?"
+    r"mma\.sync\.aligned\.m16n8k(?:32|16)\.row\.col(?:\.satfinite)?\.(?:f32|f16)\.(?:e4m3|e5m2)\.(?:e4m3|e5m2)\.(?:f32|f16)[^\n;]*;"
+    r"(?P<tail>[^\n]*)$",
+    re.MULTILINE,
+)
+_RE_CVT_TF32 = re.compile(
+    r"^(?P<indent>[ \t]*)"
+    r"(?P<guard>@!?%[A-Za-z0-9_$]+\s+)?"
+    r"cvt(?:\.[a-z0-9_]+)*\.tf32\.f32\s+"
+    r"(?P<dst>%[A-Za-z0-9_$]+)\s*,\s*"
+    r"(?P<src>[^;\n]+);(?P<tail>[^\n]*)$",
+    re.MULTILINE,
+)
 _RE_DP4A = re.compile(
     r"^(?P<indent>[ \t]*)"
     r"(?P<guard>@!?%[A-Za-z0-9_$]+\s+)?"
@@ -673,6 +688,8 @@ def inspect_blackwell_ops(ptx_text: str) -> dict[str, Any]:
     cond_call_cnt = len(_RE_CUDA_GRAPH_COND_CALL.findall(ptx_text))
     block_scaled_mma = len(_RE_BLOCK_SCALED_MMA.findall(ptx_text))
     int8_mma = len(_RE_INT8_MMA.findall(ptx_text))
+    fp8_mma = len(_RE_FP8_MMA.findall(ptx_text))
+    cvt_tf32_cnt = len(_RE_CVT_TF32.findall(ptx_text))
     bar_red = len(_RE_BAR_RED.findall(ptx_text))
     dp4a_cnt = len(_RE_DP4A.findall(ptx_text))
     cvt_float_irnd_cnt = len(_RE_CVT_FLOAT_INT_RND.findall(ptx_text))
@@ -687,7 +704,9 @@ def inspect_blackwell_ops(ptx_text: str) -> dict[str, Any]:
         "device_graph_conditional_count": cond_proto_cnt + cond_call_cnt,
         "block_scaled_mma_count": block_scaled_mma,
         "int8_mma_count": int8_mma,
-        "opaque_mma_count": block_scaled_mma + int8_mma,
+        "fp8_mma_count": fp8_mma,
+        "cvt_tf32_count": cvt_tf32_cnt,
+        "opaque_mma_count": block_scaled_mma + int8_mma + fp8_mma,
         "bar_red_count": bar_red,
         "dp4a_count": dp4a_cnt,
         "cvt_float_irnd_count": cvt_float_irnd_cnt,
@@ -756,6 +775,30 @@ def normalize_safe_blackwell_noops(ptx_text: str) -> tuple[str, dict[str, Any]]:
 
     text = _RE_CUDA_GRAPH_COND_CALL.sub(_strip_cond_call, text)
 
+    cvt_tf32_count = 0
+
+    def _rewrite_cvt_tf32(m: re.Match[str]) -> str:
+        nonlocal cvt_tf32_count
+        cvt_tf32_count += 1
+        indent = m.group("indent")
+        guard = m.group("guard") or ""
+        dst = m.group("dst").strip()
+        src = m.group("src").strip()
+        return f"{indent}{guard}mov.b32 {dst}, {src}; // cuda-xray cvt.tf32.f32 dep shim"
+
+    text = _RE_CVT_TF32.sub(_rewrite_cvt_tf32, text)
+
+    fp8_mma_count = 0
+
+    def _rewrite_fp8_mma(m: re.Match[str]) -> str:
+        nonlocal fp8_mma_count
+        fp8_mma_count += 1
+        return _mma_dep_shim_lines(
+            m.group(0), m.group("indent"), m.group("guard") or "", "fp8_mma"
+        )
+
+    text = _RE_FP8_MMA.sub(_rewrite_fp8_mma, text)
+
     normalized_ops: list[dict[str, Any]] = []
     if stripped_hints:
         normalized_ops.append({
@@ -778,6 +821,18 @@ def normalize_safe_blackwell_noops(ptx_text: str) -> tuple[str, dict[str, Any]]:
             "call_count": cond_call_count,
             "strategy": "strip_noop_device_graph_conditional",
         })
+    if cvt_tf32_count:
+        normalized_ops.append({
+            "kind": "cvt_tf32",
+            "count": cvt_tf32_count,
+            "strategy": "dependency_preserving_mov_b32",
+        })
+    if fp8_mma_count:
+        normalized_ops.append({
+            "kind": "mma_fp8",
+            "count": fp8_mma_count,
+            "strategy": "dependency_preserving_opaque_b32",
+        })
 
     meta = {
         "noops_normalized": bool(normalized_ops),
@@ -787,6 +842,8 @@ def normalize_safe_blackwell_noops(ptx_text: str) -> tuple[str, dict[str, Any]]:
         "device_graph_conditional_count": cond_call_count or cond_proto_count,
         "device_graph_conditional_proto_count": cond_proto_count,
         "device_graph_conditional_call_count": cond_call_count,
+        "cvt_tf32_count": cvt_tf32_count,
+        "fp8_mma_count": fp8_mma_count,
     }
     return text, meta
 
@@ -999,12 +1056,16 @@ def normalize_blackwell_ptx(ptx_text: str) -> tuple[str, dict[str, Any]]:
             "strategy": "dependency_preserving_byte_unpack",
         })
 
+    fp8_mma_count = int(noop_meta.get("fp8_mma_count") or 0)
+    cvt_tf32_count = int(noop_meta.get("cvt_tf32_count") or 0)
     meta = {
         "shims_applied": bool(normalized_ops),
         "normalized_ops": normalized_ops,
-        "opaque_mma_count": block_scaled_count + int8_count,
+        "opaque_mma_count": block_scaled_count + int8_count + fp8_mma_count,
         "block_scaled_mma_count": block_scaled_count,
         "int8_mma_count": int8_count,
+        "fp8_mma_count": fp8_mma_count,
+        "cvt_tf32_count": cvt_tf32_count,
         "dp4a_count": dp4a_count,
         "cvt_float_irnd_count": cvt_irnd_count,
         "abs_int_count": abs_int_count,
@@ -1551,6 +1612,8 @@ def verify_ptx_sync(
                         norm_meta["stripped_cache_hints"] = noop_meta["stripped_cache_hints"]
                         norm_meta["l2_bulk_prefetch_count"] = noop_meta["l2_bulk_prefetch_count"]
                         norm_meta["device_graph_conditional_count"] = noop_meta["device_graph_conditional_count"]
+                        norm_meta["cvt_tf32_count"] = noop_meta.get("cvt_tf32_count", 0)
+                        norm_meta["fp8_mma_count"] = noop_meta.get("fp8_mma_count", 0)
                 except subprocess.TimeoutExpired:
                     pass
 
@@ -3043,9 +3106,12 @@ def extract_litmus_params_from_ptx(sliced_ptx: str) -> dict[str, Any]:
     # ------------------------------------------------------------------
     # 4. cta-barsync
     # ------------------------------------------------------------------
-    # Match when kernel has shared-memory stores AND loads (whether bar.sync is present or missing!),
-    # avoiding spurious matches on pure-TMA kernels that have 0 st.shared and only an init bar.sync.
-    if has_shared_rw:
+    # Match when kernel has shared-memory stores AND loads with CTA barriers (`bar.sync`/`bar.red`),
+    # OR when it has ZERO barriers of any kind (unguarded shared-memory hazard!).
+    # Avoid spurious cross-warp `cta-barsync` (barrier=False) failures on warp-private SMEM kernels
+    # synchronized solely by `__syncwarp()` (`bar.warp.sync`) or `mbarrier` (checked by `tma-mbarrier-ring`).
+    warp_private_smem_sync = bool(has_shared_rw and not cta_bar_ops and bar_warp_ops)
+    if has_shared_rw and (bool(cta_bar_ops) or (not bar_warp_ops and not all_mbarrier_ops)):
         notes = []
         has_cta_bar = bool(cta_bar_ops)
         min_st = min(ins["idx"] for ins in st_shared_ops)
@@ -3119,6 +3185,7 @@ def extract_litmus_params_from_ptx(sliced_ptx: str) -> dict[str, Any]:
         "primitive_counts": primitive_counts,
         "matched_templates": matched_templates,
         "extracted_params": extracted_params,
+        "warp_private_smem_sync": warp_private_smem_sync,
         "extraction_scope": EXTRACTION_SCOPE,
     }
 

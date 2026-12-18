@@ -1444,6 +1444,8 @@ def _analyze_launch_events(
     *,
     top_n: int = 10,
     gap_threshold_us: float = 5.0,
+    burst_intervals_us: Sequence[tuple[float, float]] | None = None,
+    macro_gap_threshold_us: float = 100_000.0,
 ) -> dict[str, Any]:
     if not events:
         return {
@@ -1484,16 +1486,70 @@ def _analyze_launch_events(
     total_gap_count = 0
     max_gap_us = 0.0
     total_overlap_us = 0.0
+    total_macro_gap_count = 0
+    total_macro_gap_us = 0.0
+    total_active_burst_span_us = 0.0
+    active_burst_windows_ms: list[list[float]] = []
+
+    norm_bursts: list[tuple[float, float]] = []
+    if burst_intervals_us:
+        raw_b = sorted((float(a), float(b)) for a, b in burst_intervals_us if float(b) > float(a))
+        for a, b in raw_b:
+            if not norm_bursts or a > norm_bursts[-1][1]:
+                norm_bursts.append((a, b))
+            else:
+                norm_bursts[-1] = (norm_bursts[-1][0], max(norm_bursts[-1][1], b))
 
     for dev, dev_events in by_device.items():
         intervals = [(float(e["start_us"]), float(e["end_us"])) for e in dev_events if float(e["end_us"]) > float(e["start_us"])]
         if not intervals:
             continue
         merged = _merge_intervals(intervals)
-        span = max(1e-9, merged[-1][1] - merged[0][0])
         busy = sum(e - s for s, e in merged)
+
+        if len(norm_bursts) >= 2:
+            # Sum per-burst spans so gaps occupied by excluded prefill bursts or macro inter-request pauses
+            # between kept decode bursts are NOT falsely counted as GPU idle time.
+            burst_groups: dict[int, list[tuple[float, float]]] = {}
+            b_idx = 0
+            for s, e in merged:
+                while b_idx + 1 < len(norm_bursts) and s > norm_bursts[b_idx][1]:
+                    b_idx += 1
+                burst_groups.setdefault(b_idx, []).append((s, e))
+            span = 0.0
+            gaps: list[float] = []
+            for grp in burst_groups.values():
+                span += max(0.0, grp[-1][1] - grp[0][0])
+                for i in range(1, len(grp)):
+                    g = grp[i][0] - grp[i - 1][1]
+                    if g >= gap_threshold_us:
+                        gaps.append(g)
+            span = max(1e-9, span)
+            macro_gaps = [g for g in gaps if g >= macro_gap_threshold_us]
+            macro_gap_sum = sum(macro_gaps)
+            active_span = max(1e-9, span - macro_gap_sum)
+            for grp in burst_groups.values():
+                if len(active_burst_windows_ms) < 16:
+                    active_burst_windows_ms.append([round(grp[0][0] / 1000.0, 3), round(grp[-1][1] / 1000.0, 3)])
+        else:
+            span = max(1e-9, merged[-1][1] - merged[0][0])
+            gaps = [merged[i][0] - merged[i - 1][1] for i in range(1, len(merged)) if (merged[i][0] - merged[i - 1][1]) >= gap_threshold_us]
+            macro_gaps = [g for g in gaps if g >= macro_gap_threshold_us]
+            macro_gap_sum = sum(macro_gaps)
+            active_span = max(1e-9, span - macro_gap_sum)
+            # Split merged intervals on macro idle gaps (>= 100 ms) to report active burst windows
+            cur_bs = merged[0][0]
+            cur_be = merged[0][1]
+            for i in range(1, len(merged)):
+                if merged[i][0] - merged[i - 1][1] >= macro_gap_threshold_us:
+                    if len(active_burst_windows_ms) < 16:
+                        active_burst_windows_ms.append([round(cur_bs / 1000.0, 3), round(cur_be / 1000.0, 3)])
+                    cur_bs = merged[i][0]
+                cur_be = merged[i][1]
+            if len(active_burst_windows_ms) < 16:
+                active_burst_windows_ms.append([round(cur_bs / 1000.0, 3), round(cur_be / 1000.0, 3)])
+
         idle = max(0.0, span - busy)
-        gaps = [merged[i][0] - merged[i - 1][1] for i in range(1, len(merged)) if (merged[i][0] - merged[i - 1][1]) >= gap_threshold_us]
         dev_excl, dev_ov = _sweep_exclusive_durations(dev_events)
         for k, v in dev_excl.items():
             excl_total_by_kernel[k] = excl_total_by_kernel.get(k, 0.0) + v
@@ -1501,6 +1557,9 @@ def _analyze_launch_events(
         total_busy_us += busy
         total_gap_count += len(gaps)
         total_overlap_us += dev_ov
+        total_macro_gap_count += len(macro_gaps)
+        total_macro_gap_us += macro_gap_sum
+        total_active_burst_span_us += active_span
         if gaps:
             max_gap_us = max(max_gap_us, max(gaps))
         per_device_summary[dev] = {
@@ -1509,6 +1568,11 @@ def _analyze_launch_events(
             "gpu_idle_us": round(idle, 3),
             "gpu_busy_pct": 100.0 * busy / span,
             "gpu_idle_pct": 100.0 * idle / span,
+            "active_burst_span_us": round(active_span, 3),
+            "active_burst_busy_pct": round(100.0 * busy / active_span, 2),
+            "active_burst_idle_pct": round(100.0 * max(0.0, active_span - busy) / active_span, 2),
+            "macro_idle_gap_count": len(macro_gaps),
+            "macro_idle_gap_us": round(macro_gap_sum, 3),
             "overlap_us": round(dev_ov, 3),
             "gap_count": len(gaps),
             "largest_gap_us": round(max(gaps, default=0.0), 3),
@@ -1559,9 +1623,13 @@ def _analyze_launch_events(
             rec["graph_calls"] += 1
 
     denom_us = max(total_wall_us, 1e-9)
+    active_denom_us = max(total_active_burst_span_us, 1e-9)
     overlap_ratio = round(total_kernel_us / max(total_busy_us, 1e-9), 4) if total_busy_us > 0 else 1.0
     idle_us = max(0.0, total_wall_us - total_busy_us)
     idle_pct = round(100.0 * idle_us / denom_us, 2)
+    active_idle_us = max(0.0, total_active_burst_span_us - total_busy_us)
+    active_busy_pct = round(100.0 * total_busy_us / active_denom_us, 2)
+    active_idle_pct = round(100.0 * active_idle_us / active_denom_us, 2)
 
     top_rows: list[dict[str, Any]] = []
     for rec in sorted(kern_agg.values(), key=lambda r: r["total_us"], reverse=True)[:top_n]:
@@ -1633,6 +1701,13 @@ def _analyze_launch_events(
         "gpu_idle_pct": idle_pct,
         "host_gap_pct": idle_pct,
         "gpu_idle_us": round(idle_us, 3),
+        "active_burst_span_us": round(total_active_burst_span_us, 3),
+        "active_burst_busy_pct": active_busy_pct,
+        "active_burst_idle_pct": active_idle_pct,
+        "active_burst_count": len(active_burst_windows_ms),
+        "active_burst_windows_ms": active_burst_windows_ms,
+        "macro_idle_gap_count": total_macro_gap_count,
+        "macro_idle_gap_us": round(total_macro_gap_us, 3),
         "overlap_us": round(total_overlap_us, 3),
         "overlap_ratio": overlap_ratio,
         "gap_count": total_gap_count,
@@ -1861,7 +1936,58 @@ def _apply_nsys_sqlite_window(
     kept_decode_bursts = 1 if kept else 0
     excluded_prefill_kernels = 0
     excluded_prefill_ns = 0
+    dropped_warmup_bursts = 0
     kept_intervals: list[list[int]] = []
+
+    def _split_rows_into_bursts(
+        rows_in: Sequence[tuple[Any, ...]],
+        gap_ns: int = 100_000_000,
+    ) -> list[list[tuple[Any, ...]]]:
+        """Split sorted kernel rows into contiguous active clusters whenever an idle gap >= `gap_ns` occurs."""
+        if not rows_in:
+            return []
+        clusters: list[list[tuple[Any, ...]]] = [[rows_in[0]]]
+        cur_end = int(rows_in[0][1])
+        for row_item in rows_in[1:]:
+            st_i = int(row_item[0])
+            en_i = int(row_item[1])
+            if st_i - cur_end >= gap_ns:
+                clusters.append([row_item])
+                cur_end = en_i
+            else:
+                clusters[-1].append(row_item)
+                if en_i > cur_end:
+                    cur_end = en_i
+        return clusters
+
+    def _drop_tiny_pre_gap_warmup_clusters(
+        rows_in: list[tuple[Any, ...]],
+        *,
+        min_gap_ns: int = 1_000_000_000,
+        size_ratio: int = 5,
+    ) -> tuple[list[tuple[Any, ...]], list[list[int]], int]:
+        """Drop isolated tiny warmup clusters separated by >= 1s from a much larger post-prefill steady-state cluster."""
+        clusters = _split_rows_into_bursts(rows_in, gap_ns=100_000_000)
+        if len(clusters) <= 1:
+            ivs = [[int(clusters[0][0][0]), max(int(r[1]) for r in clusters[0])]] if clusters else []
+            return rows_in, ivs, 0
+        c_bounds = [(int(c[0][0]), max(int(r[1]) for r in c), len(c)) for c in clusters]
+        drop_count = 0
+        max_len_after = [0] * len(clusters)
+        run_max = 0
+        for idx_c in range(len(clusters) - 1, -1, -1):
+            run_max = max(run_max, c_bounds[idx_c][2])
+            max_len_after[idx_c] = run_max
+        for idx_c in range(len(clusters) - 1):
+            gap_to_next = c_bounds[idx_c + 1][0] - c_bounds[idx_c][1]
+            if gap_to_next >= min_gap_ns and c_bounds[idx_c][2] * size_ratio <= max_len_after[idx_c + 1]:
+                drop_count = idx_c + 1
+            else:
+                break
+        kept_clusters = clusters[drop_count:]
+        flat_rows = [r for cl in kept_clusters for r in cl]
+        ivs = [[int(cl[0][0]), max(int(r[1]) for r in cl)] for cl in kept_clusters]
+        return flat_rows, ivs, drop_count
 
     if decode_only and kept:
         before_n = len(kept)
@@ -1986,14 +2112,36 @@ def _apply_nsys_sqlite_window(
                         burst_intervals.append([cur_b_start, cur_b_end])
 
                     if new_kept:
+                        new_kept, refined_ivs, n_warm_drop = _drop_tiny_pre_gap_warmup_clusters(new_kept)
+                        dropped_warmup_bursts += n_warm_drop
                         kept = new_kept
-                        kept_decode_bursts = len(burst_intervals)
-                        kept_intervals = burst_intervals
+                        kept_intervals = refined_ivs or burst_intervals
+                        kept_decode_bursts = len(kept_intervals)
                         methods.append("decode_only:cuda_graph_steady_state")
+                        warm_note = (
+                            f"; dropped {n_warm_drop} tiny pre-gap warmup burst(s)"
+                            if n_warm_drop > 0
+                            else ""
+                        )
                         reasons.append(
                             f"Excluded {excluded_prefill_bursts} eager prefill burst(s) "
                             f"({excluded_prefill_kernels:,} kernels, {excluded_prefill_ns / 1e6:.2f} ms) across "
-                            f"{kept_decode_bursts} steady-state decode burst(s) (kept {len(kept):,}/{before_n:,} kernels)."
+                            f"{kept_decode_bursts} steady-state decode burst(s) (kept {len(kept):,}/{before_n:,} kernels{warm_note})."
+                        )
+                        dec_applied = True
+                else:
+                    # Pure graphed trace with no eager prefill segments: still split on >= 100 ms inter-request / model-load gaps
+                    # and drop tiny pre-gap warmup clusters separated by >= 1s from steady-state decode.
+                    cand_kept, cand_ivs, n_warm_drop = _drop_tiny_pre_gap_warmup_clusters(kept)
+                    if n_warm_drop > 0 or len(cand_ivs) > 1:
+                        dropped_warmup_bursts += n_warm_drop
+                        kept = cand_kept
+                        kept_intervals = cand_ivs
+                        kept_decode_bursts = len(kept_intervals)
+                        methods.append("decode_only:cuda_graph_steady_state")
+                        reasons.append(
+                            f"Isolated {kept_decode_bursts} contiguous graphed decode burst(s) across macro idle gaps "
+                            f"(dropped {n_warm_drop} tiny warmup burst(s), kept {len(kept):,}/{before_n:,} kernels)."
                         )
                         dec_applied = True
 
@@ -2089,8 +2237,21 @@ def _apply_nsys_sqlite_window(
                     dec_applied = True
 
         if not dec_applied:
-            methods.append("decode_only:no_prefill_detected")
-            reasons.append("No initial prefill burst detected; kept full trace window.")
+            # Even without explicit prefill bursts, split on >= 100 ms model-load / inter-request gaps
+            cand_kept, cand_ivs, n_warm_drop = _drop_tiny_pre_gap_warmup_clusters(kept)
+            if n_warm_drop > 0 or len(cand_ivs) > 1:
+                dropped_warmup_bursts += n_warm_drop
+                kept = cand_kept
+                kept_intervals = cand_ivs
+                kept_decode_bursts = len(kept_intervals)
+                methods.append("decode_only:active_burst_window")
+                reasons.append(
+                    f"Split trace across macro idle gaps into {kept_decode_bursts} active burst(s) "
+                    f"(dropped {n_warm_drop} tiny warmup burst(s), kept {len(kept):,}/{before_n:,} kernels)."
+                )
+            else:
+                methods.append("decode_only:no_prefill_detected")
+                reasons.append("No initial prefill burst detected; kept full trace window.")
 
     win_start_ns = min((int(r[0]) for r in kept), default=None)
     win_end_ns = max((int(r[1]) for r in kept), default=None)
@@ -2126,6 +2287,7 @@ def _apply_nsys_sqlite_window(
         "dropped_kernels": dropped_kernels,
         "trimmed": trimmed_flag,
         "excluded_prefill_bursts": excluded_prefill_bursts,
+        "dropped_warmup_bursts": dropped_warmup_bursts,
         "kept_decode_bursts": kept_decode_bursts,
         "excluded_prefill_kernels": excluded_prefill_kernels,
         "excluded_prefill_ms": round(excluded_prefill_ns / 1e6, 3),
@@ -2843,7 +3005,15 @@ def parse_nsys_sqlite(
         tl_no_kern["window"] = window_meta
         return tl_no_kern
 
-    tl = _analyze_launch_events(events, top_n=top_n, gap_threshold_us=gap_threshold_us)
+    burst_ivs_us: list[tuple[float, float]] | None = None
+    if app_wall_us is None and decode_only and len(kept_intervals) >= 2:
+        burst_ivs_us = [(float(iv[0]) / 1000.0, float(iv[1]) / 1000.0) for iv in kept_intervals if len(iv) >= 2]
+    tl = _analyze_launch_events(
+        events,
+        top_n=top_n,
+        gap_threshold_us=gap_threshold_us,
+        burst_intervals_us=burst_ivs_us,
+    )
     tl["window"] = window_meta
     tl["mode"] = "nsys_sqlite"
     tl["sqlite_path"] = str(p)

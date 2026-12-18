@@ -573,6 +573,9 @@ def format_attribute_nsys_summary(res: Mapping[str, Any]) -> str:
             f"threshold={sp['threshold_pct']:.2f}%)"
         ),
     ])
+    skew_info = res.get("launch_count_skew") if isinstance(res.get("launch_count_skew"), Mapping) else None
+    if skew_info and skew_info.get("detected"):
+        lines.append(f"[WARN] LAUNCH_COUNT_SKEW: {skew_info['message']}")
     if sp["interaction_detected"]:
         reg_names = ", ".join(
             f"{k['short_name']} ({k['delta_pct']:+.1f}%, {k['delta_us']:+.1f} us)"
@@ -582,6 +585,9 @@ def format_attribute_nsys_summary(res: Mapping[str, Any]) -> str:
         lines.append(f"Diagnosis: {sp['diagnosis']}")
         if sp.get("recommended_command"):
             lines.append(f"Next Command: {sp['recommended_command']}")
+    elif sp.get("skew_guarded"):
+        lines.append(f"Spillover Check: GUARDED (launch-count skew {sp.get('launch_count_skew_pct', 0.0):.1f}% with default rounds=1)")
+        lines.append(f"Diagnosis: {sp['diagnosis']}")
     else:
         lines.append("Spillover Check: CLEAN (untouched neighbor kernels within threshold)")
     return "\n".join(lines)
@@ -761,10 +767,52 @@ def attribute_nsys(
     unexplained_signed_pct = untouched_delta_us / denom * 100.0
     unexplained_abs_shift_pct = untouched_abs_shift_us / denom * 100.0
 
+    # Launch-count skew detection (catches comparing traces with different captured round counts under default rounds=1)
+    base_total_launches = int(base_trace.get("total_launches") or sum(int(k.get("calls") or 0) for k in base_grouped))
+    merg_total_launches = int(merg_trace.get("total_launches") or sum(int(k.get("calls") or 0) for k in merg_grouped))
+    base_launches_per_round = base_total_launches / float(rounds_baseline)
+    merg_launches_per_round = merg_total_launches / float(rounds_merged)
+    launch_count_skew_pct = (
+        abs(merg_launches_per_round - base_launches_per_round) / max(base_launches_per_round, 1.0) * 100.0
+    )
+    default_rounds_skew_detected = bool(
+        rounds_baseline == 1
+        and rounds_merged == 1
+        and base_total_launches > 0
+        and merg_total_launches > 0
+        and launch_count_skew_pct > 10.0
+    )
+    est_round_ratio = round(merg_total_launches / max(base_total_launches, 1), 3)
+    warnings_out: list[dict[str, Any]] = []
+    launch_count_skew_info: dict[str, Any] = {
+        "detected": default_rounds_skew_detected,
+        "baseline_launches": base_total_launches,
+        "merged_launches": merg_total_launches,
+        "rounds_baseline": int(rounds_baseline),
+        "rounds_merged": int(rounds_merged),
+        "skew_pct": round(launch_count_skew_pct, 2),
+        "estimated_round_ratio": est_round_ratio,
+        "message": None,
+    }
+    if default_rounds_skew_detected:
+        skew_msg = (
+            f"Baseline ({base_total_launches:,} launches) and merged ({merg_total_launches:,} launches) differ by "
+            f"{launch_count_skew_pct:.1f}% (>10%) while default rounds=1 is active (ratio={est_round_ratio:.3f}x). "
+            "Faster binaries often complete more decode rounds inside a fixed capture window; "
+            "pass --rounds-baseline <N> --rounds-merged <M> to normalize per-round attribution."
+        )
+        launch_count_skew_info["message"] = skew_msg
+        warnings_out.append({
+            "code": "LAUNCH_COUNT_SKEW",
+            "severity": "WARNING",
+            "message": skew_msg,
+        })
+
     # Spillover / Interaction Detector on untouched kernels
     regressed_neighbors: list[dict[str, Any]] = []
     shifted_neighbors: list[dict[str, Any]] = []
     pdl_shifted_neighbors: list[dict[str, Any]] = []
+    per_call_regressed_neighbors: list[dict[str, Any]] = []
 
     if edited_list:
         for r in untouched_rows:
@@ -772,6 +820,15 @@ def attribute_nsys(
             regressed_raw = r["delta_raw_us_per_round"] > 0.0 and r["raw_delta_pct"] > float(spillover_threshold_pct)
             pdl_shifted = r["pdl_shift_pct"] > float(spillover_threshold_pct)
             shifted_crit = abs(r["delta_pct"]) > float(spillover_threshold_pct)
+
+            b_c = int(r["baseline_calls"])
+            m_c = int(r["merged_calls"])
+            if b_c > 0 and m_c > 0:
+                b_avg = float(r["baseline_us"]) / float(b_c)
+                m_avg = float(r["merged_us"]) / float(m_c)
+                avg_delta_pct = ((m_avg - b_avg) / b_avg * 100.0) if b_avg > 1e-9 else 0.0
+                if abs(avg_delta_pct) > float(spillover_threshold_pct):
+                    per_call_regressed_neighbors.append(r)
 
             if pdl_shifted:
                 pdl_shifted_neighbors.append(r)
@@ -783,7 +840,7 @@ def attribute_nsys(
         regressed_neighbors.sort(key=lambda r: r["delta_us_per_round"], reverse=True)
         shifted_neighbors.sort(key=lambda r: abs(r["delta_us_per_round"]), reverse=True)
 
-    interaction_detected = bool(
+    raw_interaction_detected = bool(
         edited_list
         and (
             unexplained_delta_pct > float(spillover_threshold_pct)
@@ -792,6 +849,15 @@ def attribute_nsys(
             or len(shifted_neighbors) > 0
         )
     )
+    # Guard false spillover alarms caused solely by unnormalized round counts (default rounds=1 with >10% launch skew
+    # while untouched per-call latencies stayed flat and no PDL wait shift occurred).
+    skew_guarded = bool(
+        default_rounds_skew_detected
+        and raw_interaction_detected
+        and not per_call_regressed_neighbors
+        and not pdl_shifted_neighbors
+    )
+    interaction_detected = raw_interaction_detected and not skew_guarded
 
     # Diagnose probable spillover mechanism
     if not edited_list:
@@ -799,7 +865,15 @@ def attribute_nsys(
             "No --edited-kernels were declared; per-kernel deltas are attributed cleanly, "
             "pass --edited-kernels k1,k2,... to separate untouched-neighbor spillover."
         )
-        recommended_action = "SPECIFY_EDITED_KERNELS"
+        recommended_action = "SPECIFY_ROUNDS" if default_rounds_skew_detected else "SPECIFY_EDITED_KERNELS"
+        recommended_command = None
+    elif skew_guarded:
+        diagnosis = (
+            f"Launch counts differ by {launch_count_skew_pct:.1f}% ({base_total_launches:,} vs {merg_total_launches:,}) "
+            f"with default rounds=1 while untouched per-call kernel latencies stayed within +/-{spillover_threshold_pct:.2f}%. "
+            "Spillover alarm guarded against round-count skew; re-run with --rounds-baseline <N> --rounds-merged <M>."
+        )
+        recommended_action = "SPECIFY_ROUNDS"
         recommended_command = None
     elif interaction_detected:
         causes: list[str] = []
@@ -835,6 +909,8 @@ def attribute_nsys(
         "merged_path": str(merg_p),
         "rounds_baseline": int(rounds_baseline),
         "rounds_merged": int(rounds_merged),
+        "launch_count_skew": launch_count_skew_info,
+        "warnings": warnings_out,
         "window": {
             "baseline": base_trace.get("window"),
             "merged": merg_trace.get("window"),
@@ -859,6 +935,9 @@ def attribute_nsys(
         },
         "spillover": {
             "interaction_detected": interaction_detected,
+            "skew_guarded": skew_guarded,
+            "launch_count_skew_warning": default_rounds_skew_detected,
+            "launch_count_skew_pct": round(launch_count_skew_pct, 2),
             "threshold_pct": float(spillover_threshold_pct),
             "unexplained_delta_pct": round(unexplained_delta_pct, 3),
             "unexplained_signed_pct": round(unexplained_signed_pct, 3),

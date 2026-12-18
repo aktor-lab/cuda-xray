@@ -61,6 +61,71 @@ def _is_executable_file(path: Path) -> bool:
         return False
 
 
+def _cuda_bin_dirs_from_nvcc_path(nvcc_path: Path) -> list[Path]:
+    """Derive real CUDA bin dirs from a discovered `nvcc` path (resolving symlinks and shell wrappers)."""
+    dirs: list[Path] = []
+    seen: set[str] = set()
+
+    def _add(d: Path) -> None:
+        s = str(d)
+        if s and s not in seen:
+            seen.add(s)
+            dirs.append(d)
+
+    _add(nvcc_path.parent)
+    try:
+        resolved = nvcc_path.resolve()
+        _add(resolved.parent)
+    except OSError:
+        resolved = nvcc_path
+
+    # Parse lightweight shell wrappers (e.g. ~/.local/bin/nvcc invoking /opt/cuda-13.4/bin/nvcc)
+    for cand_script in (nvcc_path, resolved):
+        try:
+            if not cand_script.is_file() or cand_script.stat().st_size > 65536:
+                continue
+            raw = cand_script.read_bytes()
+            if b"\x00" in raw:
+                continue
+            text = raw.decode("utf-8", errors="ignore")
+        except OSError:
+            continue
+        # Match explicit /path/to/.../nvcc references inside wrapper scripts
+        for m in re.finditer(r"""(?<![A-Za-z0-9_./-])(/[^\s"'`;|&()]+/nvcc)\b""", text):
+            target_nvcc = Path(m.group(1))
+            _add(target_nvcc.parent)
+            try:
+                _add(target_nvcc.resolve().parent)
+            except OSError:
+                pass
+        # Match CUDA_HOME/CUDA_PATH/CUDA_ROOT/CUDA_DIR/CUDA_BIN assignments
+        for m in re.finditer(
+            r"""\b(?:CUDA_HOME|CUDA_PATH|CUDA_ROOT|CUDA_DIR|CUDA_BIN)\s*=\s*["']?(/[^"'\s;]+)["']?""",
+            text,
+        ):
+            base = Path(m.group(1).rstrip("/"))
+            if base.name == "bin":
+                _add(base)
+            else:
+                _add(base / "bin")
+                _add(base)
+    return dirs
+
+
+def nvcc_arch_flags(arch: str, *, for_compile_and_link: bool = True) -> list[str]:
+    """Build nvcc architecture flags preserving `a`/`f` accelerated virtual architectures on CUDA 13.0+.
+
+    Bare `-arch=sm_121a` on CUDA 13.0 can emit base `compute_121` PTX during full compile/link,
+    rejecting `sm_121a`-only instructions such as block-scaled MMA. Emitting
+    `--generate-code=arch=compute_XXa,code=[sm_XXa]` keeps both PTX and cubin in the accelerated ISA.
+    """
+    norm = normalize_arch(arch)
+    if for_compile_and_link and norm.startswith("sm_") and norm.endswith(("a", "f")):
+        compute_arch = "compute_" + norm[len("sm_"):]
+        return [f"--generate-code=arch={compute_arch},code=[{norm}]"]
+    return [f"-arch={norm}"]
+
+
 def discover_cuda_bin_dirs(
     *,
     env: dict[str, str] | None = None,
@@ -75,6 +140,10 @@ def discover_cuda_bin_dirs(
         val = e.get(var)
         if val:
             candidates.append(Path(val) / "bin")
+    # Resolve sibling bin dirs from `nvcc` on PATH (including symlinks and shell wrappers)
+    nvcc_on_path = shutil.which("nvcc", path=e.get("PATH"))
+    if nvcc_on_path:
+        candidates.extend(_cuda_bin_dirs_from_nvcc_path(Path(nvcc_on_path)))
     candidates.append(Path("/usr/local/cuda/bin"))
     usr_local = Path("/usr/local")
     if usr_local.is_dir():
@@ -84,6 +153,16 @@ def discover_cuda_bin_dirs(
             reverse=True,
         )
         candidates.extend(cuda_vers)
+    opt_root = Path("/opt")
+    if opt_root.is_dir():
+        if (opt_root / "cuda" / "bin").is_dir():
+            candidates.append(opt_root / "cuda" / "bin")
+        opt_vers = sorted(
+            (p / "bin" for p in opt_root.glob("cuda-*") if (p / "bin").is_dir()),
+            key=_version_sort_key,
+            reverse=True,
+        )
+        candidates.extend(opt_vers)
     dedup: list[Path] = []
     seen: set[str] = set()
     for p in candidates:
@@ -101,17 +180,22 @@ def discover_cuda_tool(
     env: dict[str, str] | None = None,
     extra_dirs: Sequence[str | Path] = (),
 ) -> str | None:
-    """Locate a CUDA binary (nvcc, ptxas, cuobjdump, nvdisasm) via explicit path, PATH, or /usr/local/cuda/bin."""
+    """Locate a CUDA binary (nvcc, ptxas, cuobjdump, nvdisasm) via explicit path, PATH, nvcc wrapper, or CUDA bin dirs."""
     if explicit:
         p = Path(explicit)
         return str(p) if _is_executable_file(p) else None
     e = os.environ if env is None else env
-    if name == "nvdisasm" and e.get("NVDISASM_PATH"):
-        p = Path(e["NVDISASM_PATH"])
+    env_override_key = {
+        "nvdisasm": "NVDISASM_PATH",
+        "cuobjdump": "CUDA_XRAY_CUOBJDUMP",
+        "nvcc": "CUDA_XRAY_NVCC",
+    }.get(name)
+    if env_override_key and e.get(env_override_key):
+        p = Path(e[env_override_key])
         if _is_executable_file(p):
             return str(p)
-        if _is_executable_file(p / "nvdisasm"):
-            return str(p / "nvdisasm")
+        if _is_executable_file(p / name):
+            return str(p / name)
     found = shutil.which(name, path=e.get("PATH"))
     if found:
         return found

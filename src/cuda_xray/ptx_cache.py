@@ -23,6 +23,7 @@ CUBIN_META_SCHEMA = "cuda-xray-cubin-meta/1"
 CACHE_DIR_ENV = "CUDA_XRAY_CACHE_DIR"
 
 _RE_LOCAL_INCLUDE = re.compile(r'^\s*#\s*include\s*"([^"]+)"', re.MULTILINE)
+_RE_ANGLE_INCLUDE = re.compile(r'^\s*#\s*include\s*<([^>]+)>', re.MULTILINE)
 _NVCC_VERSION_CACHE: dict[str, str] = {}
 
 
@@ -107,11 +108,12 @@ def _collect_local_headers(
     src_path: Path,
     include_dirs: Sequence[str | Path],
     *,
-    max_depth: int = 4,
-    max_files: int = 64,
+    max_depth: int = 8,
+    max_files: int = 128,
 ) -> list[Path]:
-    """Best-effort discovery of quoted `#include "..."` dependencies for cache invalidation."""
-    search_dirs = [src_path.parent] + [Path(d) for d in include_dirs]
+    """Best-effort discovery of local `#include "..."` (and project `-I` `<...>`) dependencies for cache invalidation."""
+    inc_paths = [Path(d) for d in include_dirs]
+    search_dirs = [src_path.parent] + inc_paths
     visited: set[Path] = set()
     found: list[Path] = []
     queue: list[tuple[Path, int]] = [(src_path, 0)]
@@ -133,6 +135,16 @@ def _collect_local_headers(
                     found.append(cand)
                     queue.append((cand, depth + 1))
                     break
+        if inc_paths:
+            for m in _RE_ANGLE_INCLUDE.finditer(text):
+                inc_rel = m.group(1)
+                for base in inc_paths:
+                    cand = (base / inc_rel).resolve()
+                    if cand.is_file() and cand not in visited:
+                        visited.add(cand)
+                        found.append(cand)
+                        queue.append((cand, depth + 1))
+                        break
     found.sort()
     return found
 

@@ -1321,6 +1321,7 @@ def _check_artifact_portability_errors(
     is_device_artifact: bool,
     fallback_ptx_path: Path | None = None,
     fallback_cu_path: Path | None = None,
+    cuobjdump_path: Path | str | None = None,
     metadata_sources_out: list[str] | None = None,
 ) -> list[tuple[str, str]]:
     """Return list of ``(out_code, message)`` for all ERROR-severity compatibility findings.
@@ -1343,6 +1344,8 @@ def _check_artifact_portability_errors(
         port_kwargs["fallback_ptx_path"] = fallback_ptx_path
     if fallback_cu_path is not None:
         port_kwargs["fallback_cu_path"] = fallback_cu_path
+    if cuobjdump_path is not None:
+        port_kwargs["cuobjdump_path"] = cuobjdump_path
 
     port = check_arch_portability(**port_kwargs)
     if metadata_sources_out is not None and port.get("metadata_source"):
@@ -1391,6 +1394,7 @@ def _pre_exec_validate_diff_test(
     exec_fn: VariantExecFn | None,
     expected_host_isa: str | None,
     expected_chip: str | None,
+    cuobjdump_path: Path | str | None = None,
     metadata_sources_out: list[str] | None = None,
 ) -> tuple[list[str], str]:
     """Validate host ISA, chip/arch/toolchain bindings, commands, and local ELF/CUDA artifacts BEFORE any subprocess runs.
@@ -1582,6 +1586,7 @@ def _pre_exec_validate_diff_test(
                                         is_device_artifact=exe_has_cuda,
                                         fallback_ptx_path=variant_fallback_ptx,
                                         fallback_cu_path=variant_fallback_cu,
+                                        cuobjdump_path=cuobjdump_path,
                                         metadata_sources_out=metadata_sources_out,
                                     ):
                                         _add(out_code, f"variant {vlabel!r} {msg}")
@@ -1621,6 +1626,7 @@ def _pre_exec_validate_diff_test(
                     is_device_artifact=is_dev_art,
                     fallback_ptx_path=variant_fallback_ptx,
                     fallback_cu_path=variant_fallback_cu,
+                    cuobjdump_path=cuobjdump_path,
                     metadata_sources_out=metadata_sources_out,
                 ):
                     _add(out_code, f"variant {vlabel!r} {msg}")
@@ -1691,6 +1697,7 @@ def _pre_exec_validate_diff_test(
                             is_device_artifact=is_dev_art,
                             fallback_ptx_path=variant_fallback_ptx,
                             fallback_cu_path=variant_fallback_cu,
+                            cuobjdump_path=cuobjdump_path,
                             metadata_sources_out=metadata_sources_out,
                         ):
                             _add(out_code, f"variant {vlabel!r} {msg}")
@@ -1705,6 +1712,7 @@ def _pre_exec_validate_diff_test(
                     is_device_artifact=is_dev_art,
                     fallback_ptx_path=variant_fallback_ptx,
                     fallback_cu_path=variant_fallback_cu,
+                    cuobjdump_path=cuobjdump_path,
                     metadata_sources_out=metadata_sources_out,
                 ):
                     _add(out_code, f"variant {vlabel!r} {msg}")
@@ -1718,6 +1726,7 @@ def _pre_exec_validate_diff_test(
                         is_device_artifact=True,
                         fallback_ptx_path=variant_fallback_ptx,
                         fallback_cu_path=variant_fallback_cu,
+                        cuobjdump_path=cuobjdump_path,
                         metadata_sources_out=metadata_sources_out,
                     ):
                         _add(out_code, f"variant {vlabel!r} {msg}")
@@ -1738,6 +1747,7 @@ def run_diff_test(
     out_path: Path | str | None = None,
     expected_host_isa: str | None = None,
     expected_chip: str | None = None,
+    cuobjdump_path: Path | str | None = None,
 ) -> dict[str, Any]:
     """Run mandatory deployment + aligned + odd-tail differential tests with dual-side output poison canaries."""
     manifest = build_canonical_spec_manifest(spec)
@@ -1767,6 +1777,7 @@ def run_diff_test(
         exec_fn=exec_fn,
         expected_host_isa=expected_host_isa,
         expected_chip=expected_chip,
+        cuobjdump_path=cuobjdump_path,
         metadata_sources_out=pre_exec_meta_sources,
     )
     resolved_metadata_source = (

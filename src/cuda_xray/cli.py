@@ -793,6 +793,7 @@ def _cmd_bench_kernel(args: argparse.Namespace) -> int:
                 arch=args.arch,
                 chip=getattr(args, "chip", None),
                 shapes=shapes,
+                output_elements=getattr(args, "output_elements", None),
                 rounds=int(getattr(args, "rounds", 3)),
                 warmup=args.warmup,
                 iters=args.iters,
@@ -800,6 +801,8 @@ def _cmd_bench_kernel(args: argparse.Namespace) -> int:
                 atol=args.atol,
                 rtol=args.rtol,
                 min_gain_pct=float(args.min_gain_pct if args.min_gain_pct > 0.0 else 3.0),
+                max_clock_drift_pct=getattr(args, "max_clock_drift_pct", None),
+                cuobjdump_path=getattr(args, "cuobjdump", None),
                 include_dirs=args.include_dir or [],
                 defines=args.define or [],
                 nvcc_flags=args.nvcc_flag or [],
@@ -987,6 +990,11 @@ def _cmd_build_fast(args: argparse.Namespace) -> int:
             build_dir=args.build_dir,
             tu=args.tu,
             target=args.target,
+            arch=getattr(args, "arch", None),
+            include_dirs=getattr(args, "include_dir", None) or [],
+            defines=getattr(args, "define", None) or [],
+            nvcc_flags=getattr(args, "nvcc_flag", None) or [],
+            build_flags=getattr(args, "build_flag", None) or [],
             ccache_mode=args.ccache,
             dry_run=is_dry,
             execute=bool(args.execute and not args.dry_run and not args.plan),
@@ -1355,6 +1363,7 @@ def _cmd_diff_test(args: argparse.Namespace) -> int:
         out_path=args.out,
         expected_host_isa=args.expected_host_isa,
         expected_chip=args.expected_chip,
+        cuobjdump_path=getattr(args, "cuobjdump", None),
     )
     _emit_json(_summarize_for_out("diff-test", res, args.out) if args.out else res)
     return 0 if res["ok"] else 2
@@ -1983,6 +1992,7 @@ def _cmd_arch_check(args: argparse.Namespace) -> int:
         dynamic_smem_bytes=args.dynamic_smem_bytes,
         mem_pressure=mem_pressure,
         host_diagnostics=True if args.host_diagnostics else None,
+        cuobjdump_path=getattr(args, "cuobjdump", None),
     )
     if args.out:
         Path(args.out).parent.mkdir(parents=True, exist_ok=True)
@@ -2462,7 +2472,7 @@ def _add_fleet_common_args(p: argparse.ArgumentParser) -> None:
     p.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON output (default)")
 
 
-_DASHED_VALUE_FLAGS = ("--nvcc-flag",)
+_DASHED_VALUE_FLAGS = ("--nvcc-flag", "--build-flag")
 
 
 def _normalize_dashed_flag_values(argv_list: Sequence[str]) -> list[str]:
@@ -2702,6 +2712,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_dt.add_argument("--candidate", default=None, help="Optional candidate executable/command override (validated pre-exec)")
     p_dt.add_argument("--expected-host-isa", default=None, help="Optional expected host ISA binding (x86_64/aarch64)")
     p_dt.add_argument("--expected-chip", default=None, help="Optional expected curated chip SKU binding")
+    p_dt.add_argument("--cuobjdump", default=None, help="Optional explicit path to cuobjdump binary")
     p_dt.add_argument("--out", default=None, help="Write diff-test integrity receipt JSON (unkeyed SHA-256 manifest checksum)")
     p_dt.set_defaults(func=_cmd_diff_test)
 
@@ -2952,6 +2963,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_arch.add_argument("--dynamic-smem-bytes", type=int, default=None, help="Dynamic shared memory bytes per CTA for launch feasibility check")
     p_arch.add_argument("--mem-pressure-json", default=None, help="Optional host memory/cgroup pressure JSON snapshot (e.g. GB10 unified memory)")
     p_arch.add_argument("--host-diagnostics", action="store_true", help="Include read-only host CPU/L3, 64 KiB UVM/buddyinfo, clock-latch, and RTC-sync diagnostics")
+    p_arch.add_argument("--cuobjdump", default=None, help="Optional explicit path to cuobjdump binary")
     p_arch.add_argument("--out", default=None, help="Write full JSON report to file and print concise summary to stdout")
     p_arch.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON output (default)")
     p_arch.set_defaults(func=_cmd_arch_check)
@@ -3165,6 +3177,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_bk.add_argument("--dry-run-plan", action="store_true", help="With --graduate: resolve entry and emit ephemeral diff_spec + execution plan on CPU without touching GPU")
     p_bk.add_argument("--chip", default=None, help="Optional GPU SKU for --graduate telemetry thresholds (e.g. gb10, rtx_5090)")
     p_bk.add_argument("--rounds", type=int, default=3, help="ABBA pick rounds for --graduate (default: 3)")
+    p_bk.add_argument("--output-elements", default=None, help="Explicit output element count or shape expression (e.g. 2048 or 'T*K') for --graduate")
+    p_bk.add_argument("--max-clock-drift-pct", type=float, default=None, help="Override SM clock drift threshold percent for --graduate ABBA pick")
+    p_bk.add_argument("--cuobjdump", default=None, help="Optional explicit path to cuobjdump binary for --graduate diff-test")
     p_bk.add_argument("--cache-dir", default=None, help="Override PTX/binary cache directory")
     p_bk.add_argument("--out", default=None, help="Write scaffold .cu (with --scaffold) or full JSON report to file")
     p_bk.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON to stdout instead of compact 5-line verdict")
@@ -3372,7 +3387,12 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_bf.add_argument("--build-dir", default=".", help="Path to build directory (default: .)")
     p_bf.add_argument("--tu", default=None, help="Source translation unit file (e.g. src/kernels/foo.cu) to rebuild incrementally")
-    p_bf.add_argument("--target", default=None, help="Optional incremental relink target name")
+    p_bf.add_argument("--target", default=None, help="Optional incremental relink target name (e.g. Zig step like 'native')")
+    p_bf.add_argument("--arch", default=None, choices=TARGET_ARCHS, help="Optional target SM architecture for single-TU nvcc pre-check (e.g. sm_120a)")
+    p_bf.add_argument("-I", "--include-dir", action="append", default=[], help="Include directory for single-TU nvcc pre-check")
+    p_bf.add_argument("-D", "--define", action="append", default=[], help="Preprocessor macro for single-TU nvcc pre-check")
+    p_bf.add_argument("--nvcc-flag", action="append", default=[], help="Extra nvcc flag for single-TU pre-check")
+    p_bf.add_argument("--build-flag", action="append", default=[], help="Extra build-system flag passed to Zig/CMake/Make/Meson (e.g. --build-flag -Dsm=120 --build-flag -Doptimize=fast)")
     p_bf.add_argument("--dry-run", action="store_true", help="Plan only without executing build commands (default)")
     p_bf.add_argument("--plan", action="store_true", help="Alias for --dry-run: emit incremental rebuild plan only")
     p_bf.add_argument("--execute", action="store_true", help="Execute planned single-TU compile + incremental relink and log compile vs link seconds")
@@ -3461,6 +3481,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_rc.add_argument("--warmup", type=int, default=5, help="Warmup iterations (default: 5)")
     p_rc.add_argument("--iters", type=int, default=30, help="Measured timing iterations (default: 30)")
     p_rc.add_argument("--rounds", type=int, default=3, help="ABBA pick rounds for --graduate (default: 3)")
+    p_rc.add_argument("--output-elements", default=None, help="Explicit output element count or shape expression (e.g. 2048 or 'T*K') for --graduate")
+    p_rc.add_argument("--max-clock-drift-pct", type=float, default=None, help="Override SM clock drift threshold percent for --graduate ABBA pick")
+    p_rc.add_argument("--cuobjdump", default=None, help="Optional explicit path to cuobjdump binary for --graduate diff-test")
     p_rc.add_argument("--l2-flush-mib", type=int, default=256, help="Cold-L2 flush size in MiB (default: 256)")
     p_rc.add_argument("--no-gpu", action="store_true", help="CPU-only dry-run mode")
     p_rc.add_argument("--dry-run", action="store_true", help="CPU-only dry-run mode")

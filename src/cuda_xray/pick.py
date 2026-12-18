@@ -682,6 +682,7 @@ def evaluate_telemetry_drift(
     across_round_timing_drift_pct: float | None = None,
     max_timing_drift_pct: float = 2.0,
     require_hardware_telemetry: bool = True,
+    explicit_clock_drift_limit: bool = False,
 ) -> dict[str, Any]:
     """Validate fresh finite telemetry on every slot and reject clock, power, thermal, or timing drift."""
     clocks: list[float] = []
@@ -744,20 +745,51 @@ def evaluate_telemetry_drift(
                 missing_slots.append(str(s.get("slot") or f"slot_{idx}"))
 
     violations: list[str] = []
+    drift_warnings: list[str] = []
     telemetry_complete = len(missing_slots) == 0 and len(samples) > 0
     if require_hardware_telemetry and not telemetry_complete:
         violations.append(
             f"Missing fresh finite hardware telemetry (clock_sm_mhz/power_w/temp_c) on {len(missing_slots)}/{len(samples)} timed slots"
         )
 
+    eff_timing_drift = max(
+        float(within_round_timing_drift_pct or 0.0),
+        float(across_round_timing_drift_pct or 0.0),
+    )
+    has_timing_drift_metrics = (
+        within_round_timing_drift_pct is not None and across_round_timing_drift_pct is not None
+    )
+    temp_ok_for_relax = (
+        (not temps or max(temps) <= max_temp_c)
+        and (len(temps) < 2 or (max(temps) - min(temps)) <= max_temp_drift_c)
+    )
+
     clock_drift_pct: float | None = None
+    clock_drift_relaxed = False
     if len(clocks) >= 2:
         med_c = statistics.median(clocks)
         clock_drift_pct = (max(clocks) - min(clocks)) / med_c * 100.0
         if clock_drift_pct > max_clock_drift_pct:
-            violations.append(
-                f"SM clock drift {clock_drift_pct:.4f}% ({min(clocks):.0f}-{max(clocks):.0f} MHz) > {max_clock_drift_pct:.4f}%"
-            )
+            # Clean unlocked-desktop handling: on non-clock-locked workstation GPUs, a single
+            # 1-2 bin boost step (<= 3.0% SM clock jitter) does NOT invalidate ABBA timing when
+            # both within-round and across-round baseline timing drift are < 0.5% and thermals are stable.
+            if (
+                not explicit_clock_drift_limit
+                and has_timing_drift_metrics
+                and eff_timing_drift < 0.5
+                and clock_drift_pct <= 3.0
+                and temp_ok_for_relax
+            ):
+                clock_drift_relaxed = True
+                drift_warnings.append(
+                    f"Unlocked-desktop SM clock jitter {clock_drift_pct:.4f}% "
+                    f"({min(clocks):.0f}-{max(clocks):.0f} MHz <= 3.0000%) accepted because "
+                    f"ABBA timing drift {eff_timing_drift:.4f}% < 0.5000% (pass --max-clock-drift-pct to override)."
+                )
+            else:
+                violations.append(
+                    f"SM clock drift {clock_drift_pct:.4f}% ({min(clocks):.0f}-{max(clocks):.0f} MHz) > {max_clock_drift_pct:.4f}%"
+                )
 
     # Per-variant across-round power drift on slot means (avoids false REJECTED_DRIFT from
     # intra-slot prefill+decode phase swings or cross-arm Tensor Core vs scalar power differences).
@@ -839,15 +871,11 @@ def evaluate_telemetry_drift(
             f"Across-round baseline timing drift {across_round_timing_drift_pct:.4f}% > {max_timing_drift_pct:.4f}%"
         )
 
-    eff_timing_drift = max(
-        float(within_round_timing_drift_pct or 0.0),
-        float(across_round_timing_drift_pct or 0.0),
-    )
-
     return {
         "ok": len(violations) == 0,
         "telemetry_complete": telemetry_complete,
         "clock_drift_pct": clock_drift_pct,
+        "clock_drift_relaxed": clock_drift_relaxed,
         "power_drift_pct": power_drift_pct,
         "power_drift_scope": "per_variant_across_rounds",
         "per_variant_power_drift_pct": per_variant_power_drift,
@@ -860,6 +888,7 @@ def evaluate_telemetry_drift(
         "within_round_timing_drift_pct": within_round_timing_drift_pct,
         "across_round_timing_drift_pct": across_round_timing_drift_pct,
         "timing_drift_pct": eff_timing_drift,
+        "warnings": drift_warnings,
         "violations": violations,
     }
 
@@ -2311,6 +2340,7 @@ def run_pick(
         across_round_timing_drift_pct=across_drift,
         max_timing_drift_pct=telem_cfg["max_timing_drift_pct"],
         require_hardware_telemetry=True,
+        explicit_clock_drift_limit=(max_clock_drift_pct is not None),
     )
     drift["telemetry_defaults_profile"] = telem_cfg["profile"]
     drift["thresholds"] = {
