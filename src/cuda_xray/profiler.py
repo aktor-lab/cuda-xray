@@ -1726,6 +1726,9 @@ def _apply_nsys_sqlite_window(
     min_ts_ms: float | None = None,
     max_ts_ms: float | None = None,
     decode_only: bool = False,
+    unfiltered_total_raw: int | None = None,
+    unfiltered_min_ns: int | None = None,
+    unfiltered_max_ns: int | None = None,
 ) -> tuple[list[tuple[Any, ...]], dict[str, Any]]:
     """Apply optional decode/NVTX/after-kernel/timestamp window scoping to raw SQLite kernel rows."""
     is_scoped = bool(
@@ -1753,9 +1756,17 @@ def _apply_nsys_sqlite_window(
             raise ValueError(f"Invalid --after-kernel regex {after_kernel!r}: {exc}") from exc
 
     valid_rows = [r for r in raw_rows if int(r[1]) > int(r[0])]
-    total_raw = len(valid_rows)
-    orig_min_ns = min((int(r[0]) for r in valid_rows), default=None)
-    orig_max_ns = max((int(r[1]) for r in valid_rows), default=None)
+    total_raw = int(unfiltered_total_raw) if unfiltered_total_raw is not None else len(valid_rows)
+    orig_min_ns = (
+        int(unfiltered_min_ns)
+        if unfiltered_min_ns is not None
+        else min((int(r[0]) for r in valid_rows), default=None)
+    )
+    orig_max_ns = (
+        int(unfiltered_max_ns)
+        if unfiltered_max_ns is not None
+        else max((int(r[1]) for r in valid_rows), default=None)
+    )
 
     if not is_scoped:
         return valid_rows, {
@@ -1829,14 +1840,16 @@ def _apply_nsys_sqlite_window(
         )
 
     # 3. Explicit --min-ts-ms / --max-ts-ms bounds
+    req_min_ns: int | None = None
+    req_max_ns: int | None = None
     if min_ts_ms is not None or max_ts_ms is not None:
-        before_n = len(kept)
-        min_ns = int(round(float(min_ts_ms) * 1e6)) if min_ts_ms is not None else None
-        max_ns = int(round(float(max_ts_ms) * 1e6)) if max_ts_ms is not None else None
+        before_n = total_raw if (unfiltered_total_raw is not None and not methods) else len(kept)
+        req_min_ns = int(round(float(min_ts_ms) * 1e6)) if min_ts_ms is not None else None
+        req_max_ns = int(round(float(max_ts_ms) * 1e6)) if max_ts_ms is not None else None
         kept = [
             r
             for r in kept
-            if (min_ns is None or int(r[0]) >= min_ns) and (max_ns is None or int(r[1]) <= max_ns)
+            if (req_min_ns is None or int(r[0]) >= req_min_ns) and (req_max_ns is None or int(r[1]) <= req_max_ns)
         ]
         methods.append("ts_bounds")
         lo_s = f"{min_ts_ms:.3f}" if min_ts_ms is not None else "-inf"
@@ -2081,8 +2094,23 @@ def _apply_nsys_sqlite_window(
 
     win_start_ns = min((int(r[0]) for r in kept), default=None)
     win_end_ns = max((int(r[1]) for r in kept), default=None)
-    if not kept_intervals and win_start_ns is not None and win_end_ns is not None:
+    only_ts_bounds = bool(methods == ["ts_bounds"])
+    if only_ts_bounds:
+        bound_start_ns = req_min_ns
+        bound_end_ns = req_max_ns
+    else:
+        bound_start_ns = win_start_ns
+        if req_min_ns is not None:
+            bound_start_ns = max(req_min_ns, bound_start_ns) if bound_start_ns is not None else req_min_ns
+        bound_end_ns = win_end_ns
+        if req_max_ns is not None:
+            bound_end_ns = min(req_max_ns, bound_end_ns) if bound_end_ns is not None else req_max_ns
+    if not kept_intervals and not only_ts_bounds and win_start_ns is not None and win_end_ns is not None:
         kept_intervals = [[win_start_ns, win_end_ns]]
+    elif not kept_intervals and only_ts_bounds and bound_start_ns is not None and bound_end_ns is not None:
+        kept_intervals = [[bound_start_ns, bound_end_ns]]
+    dropped_kernels = max(0, total_raw - len(kept))
+    trimmed_flag = bool(dropped_kernels > 0 or req_min_ns is not None or req_max_ns is not None)
     window_meta = {
         "scoped": True,
         "method": "+".join(methods) if methods else "none",
@@ -2090,11 +2118,13 @@ def _apply_nsys_sqlite_window(
         "end_ms": round(win_end_ns / 1e6, 3) if win_end_ns is not None else None,
         "start_ns": win_start_ns,
         "end_ns": win_end_ns,
+        "bound_start_ns": bound_start_ns,
+        "bound_end_ns": bound_end_ns,
         "original_start_ms": round(orig_min_ns / 1e6, 3) if orig_min_ns is not None else None,
         "original_end_ms": round(orig_max_ns / 1e6, 3) if orig_max_ns is not None else None,
         "kept_kernels": len(kept),
-        "dropped_kernels": total_raw - len(kept),
-        "trimmed": len(kept) < total_raw,
+        "dropped_kernels": dropped_kernels,
+        "trimmed": trimmed_flag,
         "excluded_prefill_bursts": excluded_prefill_bursts,
         "kept_decode_bursts": kept_decode_bursts,
         "excluded_prefill_kernels": excluded_prefill_kernels,
@@ -2308,6 +2338,17 @@ def parse_nsys_sqlite(
                 sql_where.append('k."end" <= ?')
                 sql_params.append(int(round(float(max_ts_ms) * 1e6)))
         where_clause = ("WHERE " + " AND ".join(sql_where)) if sql_where else ""
+        unfiltered_total_raw: int | None = None
+        unfiltered_min_ns: int | None = None
+        unfiltered_max_ns: int | None = None
+        if sql_where:
+            agg_row = cur.execute(
+                'SELECT COUNT(*), MIN(start), MAX("end") FROM CUPTI_ACTIVITY_KIND_KERNEL WHERE "end" > start'
+            ).fetchone()
+            if agg_row is not None:
+                unfiltered_total_raw = int(agg_row[0] or 0)
+                unfiltered_min_ns = int(agg_row[1]) if agg_row[1] is not None else None
+                unfiltered_max_ns = int(agg_row[2]) if agg_row[2] is not None else None
 
         raw_id_rows = cur.execute(
             f"""
@@ -2349,9 +2390,14 @@ def parse_nsys_sqlite(
             min_ts_ms=min_ts_ms,
             max_ts_ms=max_ts_ms,
             decode_only=decode_only,
+            unfiltered_total_raw=unfiltered_total_raw,
+            unfiltered_min_ns=unfiltered_min_ns,
+            unfiltered_max_ns=unfiltered_max_ns,
         )
         win_start_ns = window_meta.get("start_ns")
         win_end_ns = window_meta.get("end_ns")
+        win_bound_start_ns = window_meta.get("bound_start_ns")
+        win_bound_end_ns = window_meta.get("bound_end_ns")
         win_trimmed = bool(window_meta.get("trimmed"))
         kept_intervals = window_meta.get("kept_intervals") or []
 
@@ -2452,15 +2498,28 @@ def parse_nsys_sqlite(
                 grec["last_end_ns"] = en_ns
 
         # Include CUDA memcpy / memset activity tables so GPU span matches cuda_gpu_trace CSV!
+        only_ts_bounds = str(window_meta.get("method") or "") == "ts_bounds"
+        eff_mem_start_ns = win_bound_start_ns if (only_ts_bounds or win_bound_start_ns is not None) else win_start_ns
+        eff_mem_end_ns = win_bound_end_ns if (only_ts_bounds or win_bound_end_ns is not None) else win_end_ns
+        use_burst_intervals = bool(
+            kept_intervals
+            and not only_ts_bounds
+            and (
+                (window_meta.get("excluded_prefill_bursts") or 0) > 0
+                or len(kept_intervals) > 1
+                or (min_ts_ms is None and max_ts_ms is None)
+            )
+        )
+
         def _in_kept_intervals(st_v: int, en_v: int) -> bool:
             if not win_trimmed:
                 return True
-            if kept_intervals:
+            if eff_mem_start_ns is not None and st_v < int(eff_mem_start_ns):
+                return False
+            if eff_mem_end_ns is not None and en_v > int(eff_mem_end_ns):
+                return False
+            if use_burst_intervals:
                 return any(st_v >= iv0 and en_v <= iv1 for iv0, iv1 in kept_intervals)
-            if win_start_ns is not None and st_v < int(win_start_ns):
-                return False
-            if win_end_ns is not None and en_v > int(win_end_ns):
-                return False
             return True
 
         for mem_tbl, label in (("CUPTI_ACTIVITY_KIND_MEMCPY", "[CUDA memcpy]"), ("CUPTI_ACTIVITY_KIND_MEMSET", "[CUDA memset]")):
@@ -2469,11 +2528,16 @@ def parse_nsys_sqlite(
                 if {"start", "end"}.issubset(m_cols):
                     sel_dev = "deviceId" if "deviceId" in m_cols else "'0'"
                     sel_mpid = "globalPid" if "globalPid" in m_cols else ("pid" if "pid" in m_cols else "NULL")
-                    mem_where = ""
+                    mem_clauses: list[str] = []
                     mem_params: list[int] = []
-                    if win_trimmed and win_start_ns is not None and win_end_ns is not None:
-                        mem_where = 'WHERE start >= ? AND "end" <= ?'
-                        mem_params = [int(win_start_ns), int(win_end_ns)]
+                    if win_trimmed:
+                        if eff_mem_start_ns is not None:
+                            mem_clauses.append("start >= ?")
+                            mem_params.append(int(eff_mem_start_ns))
+                        if eff_mem_end_ns is not None:
+                            mem_clauses.append('"end" <= ?')
+                            mem_params.append(int(eff_mem_end_ns))
+                    mem_where = ("WHERE " + " AND ".join(mem_clauses)) if mem_clauses else ""
                     for st_ns, en_ns, d_id, m_gpid in cur.execute(
                         f'SELECT start, "end", {sel_dev}, {sel_mpid} FROM {mem_tbl} {mem_where}',
                         mem_params,

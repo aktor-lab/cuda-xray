@@ -101,6 +101,7 @@ def render_bench_scaffold(kernel_name: str, *, l2_flush_mib: int = 256) -> str:
 #include <cstdlib>
 #include <cstring>
 #include <string>
+#include <utility>
 #include <vector>
 
 #define XRAY_CUDA_CHECK(expr)                                                     \\
@@ -130,13 +131,50 @@ __global__ void {safe_name}(const float* __restrict__ x, float* __restrict__ y, 
     }}
 }}
 
-static int parse_shape_n(const std::string& shape) {{
-    size_t pos = shape.find("N=");
-    if (pos != std::string::npos) {{
-        return std::max(1, std::atoi(shape.c_str() + pos + 2));
+static std::vector<std::pair<std::string, int>> parse_shape_dims(
+    const std::string& shape,
+    const std::string& shape_json
+) {{
+    std::vector<std::pair<std::string, int>> dims;
+    if (!shape_json.empty()) {{
+        size_t pos = 0;
+        while ((pos = shape_json.find('"', pos)) != std::string::npos) {{
+            size_t end_k = shape_json.find('"', pos + 1);
+            if (end_k == std::string::npos) break;
+            std::string k = shape_json.substr(pos + 1, end_k - pos - 1);
+            size_t colon = shape_json.find(':', end_k + 1);
+            if (colon == std::string::npos) break;
+            int v = std::atoi(shape_json.c_str() + colon + 1);
+            if (!k.empty() && v > 0) dims.push_back({{k, v}});
+            pos = colon + 1;
+        }}
     }}
-    int direct = std::atoi(shape.c_str());
-    return direct > 0 ? direct : 32768;
+    if (dims.empty() && !shape.empty()) {{
+        size_t start = 0;
+        while (start < shape.size()) {{
+            size_t comma = shape.find(',', start);
+            std::string tok = shape.substr(start, comma == std::string::npos ? std::string::npos : comma - start);
+            size_t eq = tok.find('=');
+            if (eq != std::string::npos) {{
+                std::string k = tok.substr(0, eq);
+                int v = std::atoi(tok.c_str() + eq + 1);
+                if (!k.empty() && v > 0) dims.push_back({{k, v}});
+            }}
+            if (comma == std::string::npos) break;
+            start = comma + 1;
+        }}
+    }}
+    if (dims.empty()) {{
+        int direct = std::atoi(shape.c_str());
+        dims.push_back({{"N", direct > 0 ? direct : 32768}});
+    }}
+    return dims;
+}}
+
+static int total_shape_elements(const std::vector<std::pair<std::string, int>>& dims) {{
+    int64_t prod = 1;
+    for (const auto& kv : dims) prod *= std::max(1, kv.second);
+    return static_cast<int>(std::max<int64_t>(1, prod));
 }}
 
 static std::string format_cuda_uuid(const cudaUUID_t& u) {{
@@ -158,14 +196,20 @@ static double now_epoch_s() {{
 
 int main(int argc, char** argv) {{
     std::string shape = "N=32768";
+    std::string shape_json;
     int warmup = 5;
     int iters = 30;
     int l2_flush_mib = {flush_mib};
     uint64_t seed = 42;
     std::string dump_out;
+    std::string input_x_path;
+    std::string output_file_path;
+    size_t req_canary_bytes = 256;
+    size_t req_output_bytes = 0;
     bool grad_mode = false;
     std::string mode = "bench";
     std::string variant = "baseline";
+    std::string slot = "r0_s0_baseline";
     std::string run_nonce;
     std::string binary_sha256;
     int device_index = 0;
@@ -173,14 +217,20 @@ int main(int argc, char** argv) {{
     for (int i = 1; i < argc; ++i) {{
         std::string a = argv[i];
         if (a == "--shape" && i + 1 < argc) shape = argv[++i];
+        else if (a == "--shape-json" && i + 1 < argc) shape_json = argv[++i];
         else if (a == "--warmup" && i + 1 < argc) warmup = std::max(0, std::atoi(argv[++i]));
         else if (a == "--iters" && i + 1 < argc) iters = std::max(1, std::atoi(argv[++i]));
         else if (a == "--l2-flush-mib" && i + 1 < argc) l2_flush_mib = std::max(0, std::atoi(argv[++i]));
         else if (a == "--seed" && i + 1 < argc) seed = std::strtoull(argv[++i], nullptr, 10);
         else if (a == "--dump-out" && i + 1 < argc) dump_out = argv[++i];
+        else if (a == "--input-x" && i + 1 < argc) input_x_path = argv[++i];
+        else if (a == "--output-file" && i + 1 < argc) output_file_path = argv[++i];
+        else if (a == "--canary-bytes" && i + 1 < argc) req_canary_bytes = static_cast<size_t>(std::max(0, std::atoi(argv[++i])));
+        else if (a == "--output-bytes" && i + 1 < argc) req_output_bytes = static_cast<size_t>(std::max(0, std::atoi(argv[++i])));
         else if (a == "--grad-mode") grad_mode = true;
         else if (a == "--mode" && i + 1 < argc) mode = argv[++i];
         else if (a == "--variant" && i + 1 < argc) variant = argv[++i];
+        else if (a == "--slot" && i + 1 < argc) slot = argv[++i];
         else if (a == "--run-nonce" && i + 1 < argc) run_nonce = argv[++i];
         else if (a == "--binary-sha256" && i + 1 < argc) binary_sha256 = argv[++i];
         else if (a == "--device-index" && i + 1 < argc) device_index = std::max(0, std::atoi(argv[++i]));
@@ -195,33 +245,59 @@ int main(int argc, char** argv) {{
     char sm_arch_buf[32];
     std::snprintf(sm_arch_buf, sizeof(sm_arch_buf), "sm_%d%d", prop.major, prop.minor);
 
-    const int n = parse_shape_n(shape);
+    const auto shape_dims = parse_shape_dims(shape, shape_json);
+    const int n = total_shape_elements(shape_dims);
     std::vector<float> h_x(n), h_y(n, 0.0f);
-    uint64_t rng = seed ? seed : 1ULL;
-    for (int i = 0; i < n; ++i) {{
-        rng ^= rng << 13;
-        rng ^= rng >> 7;
-        rng ^= rng << 17;
-        h_x[i] = (static_cast<float>(rng & 0xFFFFu) / 32768.0f) - 1.0f;
+    if (!input_x_path.empty()) {{
+        FILE* fin = std::fopen(input_x_path.c_str(), "rb");
+        if (!fin) {{
+            std::fprintf(stderr, "Failed to open read-only --input-x file: %s\\n", input_x_path.c_str());
+            return 2;
+        }}
+        size_t got = std::fread(h_x.data(), sizeof(float), (size_t)n, fin);
+        std::fclose(fin);
+        if (got != (size_t)n) {{
+            std::fprintf(stderr, "Short read from --input-x (%zu != %d)\\n", got, n);
+            return 2;
+        }}
+    }} else {{
+        uint64_t rng = seed ? seed : 1ULL;
+        for (int i = 0; i < n; ++i) {{
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            h_x[i] = (static_cast<float>(rng & 0xFFFFu) / 32768.0f) - 1.0f;
+        }}
     }}
 
-    // Dual-side output poison canaries (64 uint32 words = 256 bytes on each side)
-    constexpr size_t CANARY_WORDS = 64;
-    constexpr uint32_t LEAD_CANARY = 0xDEADBEEFu;
-    constexpr uint32_t TRAIL_CANARY = 0xCAFEBABEu;
-    std::vector<uint32_t> lead_init(CANARY_WORDS, LEAD_CANARY);
-    std::vector<uint32_t> trail_init(CANARY_WORDS, TRAIL_CANARY);
+    // Dual-side output poison canaries (preserving external diff-test canaries when --output-file is provided)
+    const size_t canary_bytes = req_canary_bytes;
+    const size_t y_bytes = req_output_bytes > 0 ? req_output_bytes : ((size_t)n * sizeof(float));
+    std::vector<uint8_t> lead_init(canary_bytes, 0xA5u);
+    std::vector<uint8_t> trail_init(canary_bytes, 0x5Au);
+    if (!output_file_path.empty()) {{
+        FILE* fpre = std::fopen(output_file_path.c_str(), "rb");
+        if (fpre) {{
+            std::vector<uint8_t> pre_buf(canary_bytes + y_bytes + canary_bytes, 0u);
+            size_t got = std::fread(pre_buf.data(), 1, pre_buf.size(), fpre);
+            std::fclose(fpre);
+            if (got == pre_buf.size()) {{
+                std::memcpy(lead_init.data(), pre_buf.data(), canary_bytes);
+                std::memcpy(trail_init.data(), pre_buf.data() + canary_bytes + y_bytes, canary_bytes);
+            }}
+        }}
+    }}
 
     float *d_x = nullptr;
     uint8_t *d_y_raw = nullptr;
-    const size_t canary_bytes = CANARY_WORDS * sizeof(uint32_t);
-    const size_t y_bytes = (size_t)n * sizeof(float);
     XRAY_CUDA_CHECK(cudaMalloc(&d_x, (size_t)n * sizeof(float)));
     XRAY_CUDA_CHECK(cudaMalloc(&d_y_raw, canary_bytes + y_bytes + canary_bytes));
     float *d_y = reinterpret_cast<float*>(d_y_raw + canary_bytes);
     XRAY_CUDA_CHECK(cudaMemcpy(d_x, h_x.data(), (size_t)n * sizeof(float), cudaMemcpyHostToDevice));
-    XRAY_CUDA_CHECK(cudaMemcpy(d_y_raw, lead_init.data(), canary_bytes, cudaMemcpyHostToDevice));
-    XRAY_CUDA_CHECK(cudaMemcpy(d_y_raw + canary_bytes + y_bytes, trail_init.data(), canary_bytes, cudaMemcpyHostToDevice));
+    if (canary_bytes > 0) {{
+        XRAY_CUDA_CHECK(cudaMemcpy(d_y_raw, lead_init.data(), canary_bytes, cudaMemcpyHostToDevice));
+        XRAY_CUDA_CHECK(cudaMemcpy(d_y_raw + canary_bytes + y_bytes, trail_init.data(), canary_bytes, cudaMemcpyHostToDevice));
+    }}
 
     uint32_t* d_flush = nullptr;
     size_t flush_elems = 0;
@@ -260,12 +336,25 @@ int main(int argc, char** argv) {{
     }}
     const double meas_end_s = now_epoch_s();
 
-    std::vector<uint32_t> lead_chk(CANARY_WORDS, 0u), trail_chk(CANARY_WORDS, 0u);
-    XRAY_CUDA_CHECK(cudaMemcpy(lead_chk.data(), d_y_raw, canary_bytes, cudaMemcpyDeviceToHost));
-    XRAY_CUDA_CHECK(cudaMemcpy(h_y.data(), d_y, y_bytes, cudaMemcpyDeviceToHost));
-    XRAY_CUDA_CHECK(cudaMemcpy(trail_chk.data(), d_y_raw + canary_bytes + y_bytes, canary_bytes, cudaMemcpyDeviceToHost));
+    std::vector<uint8_t> lead_chk(canary_bytes, 0u), trail_chk(canary_bytes, 0u);
+    if (canary_bytes > 0) {{
+        XRAY_CUDA_CHECK(cudaMemcpy(lead_chk.data(), d_y_raw, canary_bytes, cudaMemcpyDeviceToHost));
+        XRAY_CUDA_CHECK(cudaMemcpy(trail_chk.data(), d_y_raw + canary_bytes + y_bytes, canary_bytes, cudaMemcpyDeviceToHost));
+    }}
+    XRAY_CUDA_CHECK(cudaMemcpy(h_y.data(), d_y, (size_t)n * sizeof(float), cudaMemcpyDeviceToHost));
     bool canary_ok = (lead_chk == lead_init) && (trail_chk == trail_init);
 
+    if (!output_file_path.empty()) {{
+        FILE* fout = std::fopen(output_file_path.c_str(), "wb");
+        if (!fout) {{
+            std::fprintf(stderr, "Failed to open --output-file: %s\\n", output_file_path.c_str());
+            return 2;
+        }}
+        if (canary_bytes > 0) std::fwrite(lead_chk.data(), 1, canary_bytes, fout);
+        std::fwrite(h_y.data(), 1, y_bytes, fout);
+        if (canary_bytes > 0) std::fwrite(trail_chk.data(), 1, canary_bytes, fout);
+        std::fclose(fout);
+    }}
     if (!dump_out.empty()) {{
         std::vector<double> h_f64(n);
         for (int i = 0; i < n; ++i) h_f64[i] = static_cast<double>(h_y[i]);
@@ -286,21 +375,30 @@ int main(int argc, char** argv) {{
 
     if (grad_mode) {{
         std::printf(
-            "{{\\"ok\\": true, \\"mode\\": \\"%s\\", \\"variant\\": \\"%s\\", \\"kernel\\": \\"{safe_name}\\", "
+            "{{\\"ok\\": true, \\"mode\\": \\"%s\\", \\"variant\\": \\"%s\\", \\"slot\\": \\"%s\\", "
+            "\\"inputs_immutable\\": true, \\"kernel\\": \\"{safe_name}\\", "
             "\\"function_name\\": \\"{safe_name}\\", \\"device\\": \\"%s\\", \\"device_index\\": %d, "
             "\\"device_uuid\\": \\"%s\\", \\"sm_arch\\": \\"%s\\", \\"dtype\\": \\"f32\\", "
-            "\\"shape\\": {{\\"N\\": %d}}, \\"N\\": %d, \\"output_elements\\": %d, "
+            "\\"shape\\": {{",
+            mode.c_str(), variant.c_str(), slot.c_str(), prop.name, device_index, dev_uuid.c_str(), sm_arch_buf
+        );
+        for (size_t di = 0; di < shape_dims.size(); ++di) {{
+            std::printf("%s\\"%s\\": %d", (di > 0 ? ", " : ""), shape_dims[di].first.c_str(), shape_dims[di].second);
+        }}
+        std::printf(
+            "}}, \\"output_elements\\": %d, \\"output_bytes\\": %zu, \\"canary_bytes\\": %zu, "
             "\\"warmup\\": %d, \\"warmup_executed\\": %d, \\"iters\\": %d, "
             "\\"l2_cache_bytes\\": %lld, \\"l2_flushed_bytes\\": %lld, "
             "\\"measurement_start_s\\": %.6f, \\"measurement_end_s\\": %.6f, "
-            "\\"run_nonce\\": \\"%s\\", \\"binary_sha256\\": \\"%s\\", \\"canary_ok\\": %s, "
-            "\\"median_us\\": %.6f, \\"raw_samples_us\\": [",
-            mode.c_str(), variant.c_str(), prop.name, device_index, dev_uuid.c_str(), sm_arch_buf,
-            n, n, n, warmup, warmup, iters,
+            "\\"run_nonce\\": \\"%s\\", \\"canary_ok\\": %s, ",
+            n, y_bytes, canary_bytes, warmup, warmup, iters,
             static_cast<long long>(l2_cache_bytes), static_cast<long long>(l2_flushed_bytes),
-            meas_start_s, meas_end_s, run_nonce.c_str(), binary_sha256.c_str(),
-            canary_ok ? "true" : "false", med
+            meas_start_s, meas_end_s, run_nonce.c_str(), canary_ok ? "true" : "false"
         );
+        if (!binary_sha256.empty()) {{
+            std::printf("\\"binary_sha256\\": \\"%s\\", ", binary_sha256.c_str());
+        }}
+        std::printf("\\"median_us\\": %.6f, \\"raw_samples_us\\": [", med);
     }} else {{
         std::printf(
             "{{\\"ok\\": true, \\"kernel\\": \\"{safe_name}\\", \\"shape\\": \\"%s\\", \\"warmup\\": %d, "
@@ -1163,6 +1261,27 @@ def _resolve_mangled_entry(
     }
 
 
+def _build_ephemeral_toolchain(arch: str, nvcc_flags: Sequence[str] = ()) -> dict[str, Any]:
+    """Build a canonical A/B toolchain record (100% CPU-only) matching `pick.check_ab_toolchains`."""
+    from .toolchain import detect_toolchain
+
+    norm_arch = normalize_arch(arch)
+    det = detect_toolchain(sm_arch=norm_arch)
+    tc: dict[str, Any] = {
+        "cuda_version": det.get("cuda_version") or det.get("cuda_release") or "offline",
+        "sm_arch": norm_arch,
+    }
+    if det.get("cuda_release"):
+        tc["cuda_release"] = det["cuda_release"]
+    if det.get("cxx_id"):
+        tc["cxx_id"] = det["cxx_id"]
+    if det.get("cxx_version"):
+        tc["cxx_version"] = det["cxx_version"]
+    if nvcc_flags:
+        tc["flags"] = [str(f) for f in nvcc_flags]
+    return tc
+
+
 def _build_ephemeral_diff_spec(
     *,
     baseline_bin: Path,
@@ -1177,53 +1296,107 @@ def _build_ephemeral_diff_spec(
     atol: float,
     rtol: float,
     dtype: str = "f32",
+    chip: str | None = None,
+    nvcc_flags: Sequence[str] = (),
+    canary_bytes: int = 256,
+    seed: int = 42,
 ) -> dict[str, Any]:
-    """Generate an ephemeral `diff_spec.json` conforming to RUNNER_CONTRACT for `--grad-mode` binaries."""
+    """Generate an ephemeral `diff_spec.json` 100% aligned with `diff_tester` & `pick` RUNNER_CONTRACT."""
+    norm_arch = normalize_arch(arch)
     spec_id = f"grad_{re.sub(r'[^A-Za-z0-9_]+', '_', resolved_entry)[:48]}"
-    shape_cli = ",".join(f"{k}={v}" for k, v in base_shape.items())
     base_sha = _sha256_file(baseline_bin) if baseline_bin.is_file() else ""
     cand_sha = _sha256_file(candidate_bin) if candidate_bin.is_file() else ""
 
+    device_obj: dict[str, Any] = {
+        "sm_arch": norm_arch,
+        "name": "unknown-device",
+    }
+    if chip:
+        from .chips import resolve_chip_profile
+
+        cprof = resolve_chip_profile(chip)
+        device_obj["chip"] = cprof.name if cprof is not None else str(chip)
+        if cprof is not None and cprof.l2_cache_mib is not None:
+            device_obj["l2_cache_mib"] = float(cprof.l2_cache_mib)
+
+    shape_prod = 1
+    for v in base_shape.values():
+        shape_prod *= int(v)
+    if base_shape and int(output_elements) == shape_prod:
+        output_elements_expr: str | int = "*".join(str(k) for k in base_shape.keys())
+    else:
+        output_elements_expr = int(output_elements)
+
+    shape_tmpl = ",".join(f"{k}={{{k}}}" for k in base_shape.keys()) if base_shape else f"N={int(output_elements)}"
+    tc_obj = _build_ephemeral_toolchain(norm_arch, nvcc_flags=nvcc_flags)
+    parity_mode = "tolerance" if (float(atol) > 0.0 or float(rtol) > 0.0) else "bit_exact"
+
     def _variant_rec(label: str, bin_p: Path, bsha: str) -> dict[str, Any]:
+        diff_cmd = [
+            str(bin_p),
+            "--grad-mode",
+            "--mode", "diff",
+            "--variant", "{variant}",
+            "--shape-json", "{shape_json}",
+            "--input-x", "{input_x}",
+            "--output-file", "{output_file}",
+            "--canary-bytes", "{canary_bytes}",
+            "--output-bytes", "{output_bytes}",
+            "--warmup", "1",
+            "--iters", "1",
+            "--l2-flush-mib", "0",
+        ]
+        bench_cmd = [
+            str(bin_p),
+            "--grad-mode",
+            "--mode", "bench",
+            "--variant", "{variant}",
+            "--slot", "{slot}",
+            "--run-nonce", "{run_nonce}",
+            "--shape", shape_tmpl,
+            "--warmup", "{warmup}",
+            "--iters", str(int(iters)),
+            "--l2-flush-mib", "{l2_flush_mib}",
+        ]
+        if bsha:
+            diff_cmd.extend(["--binary-sha256", bsha])
+            bench_cmd.extend(["--binary-sha256", bsha])
         return {
             "label": label,
             "function_name": resolved_entry,
+            "binary": str(bin_p),
             "binary_path": str(bin_p),
             "binary_sha256": bsha,
-            "diff_cmd": [
-                str(bin_p),
-                "--grad-mode",
-                "--mode", "diff",
-                "--variant", label,
-                "--shape", "{shape_cli}",
-                "--warmup", "1",
-                "--iters", "1",
-                "--l2-flush-mib", "0",
-                "--dump-out", "{out_path}",
-                "--binary-sha256", bsha,
-            ],
-            "bench_cmd": [
-                str(bin_p),
-                "--grad-mode",
-                "--mode", "bench",
-                "--variant", label,
-                "--shape", shape_cli,
-                "--warmup", str(int(warmup)),
-                "--iters", str(int(iters)),
-                "--l2-flush-mib", str(int(l2_flush_mib)),
-                "--run-nonce", "{run_nonce}",
-                "--binary-sha256", bsha,
-            ],
+            "toolchain": dict(tc_obj),
+            "diff_cmd": diff_cmd,
+            "bench_cmd": bench_cmd,
         }
 
     return {
         "schema": "cuda-xray-diff-spec/2",
+        "id": spec_id,
         "spec_id": spec_id,
-        "sm_arch": arch,
+        "sm_arch": norm_arch,
+        "device": device_obj,
+        "toolchain": dict(tc_obj),
         "output_dtype": dtype,
-        "base_shape": base_shape,
-        "base_output_elements": int(output_elements),
+        "parity_mode": parity_mode,
+        "atol": float(atol),
+        "rtol": float(rtol),
         "tolerance": {"atol": float(atol), "rtol": float(rtol)},
+        "canary_bytes": max(32, int(canary_bytes)),
+        "seed": int(seed),
+        "base_shape": dict(base_shape),
+        "output_elements": output_elements_expr,
+        "base_output_elements": int(output_elements),
+        "inputs": [
+            {
+                "name": "x",
+                "elements": output_elements_expr,
+                "dtype": dtype,
+                "init": "rand",
+            }
+        ],
         "variants": [
             _variant_rec("baseline", baseline_bin, base_sha),
             _variant_rec("candidate", candidate_bin, cand_sha),
@@ -1252,6 +1425,7 @@ def run_bench_kernel_graduate(
     cache_dir: str | Path | None = None,
     out_path: str | Path | None = None,
     dry_run_plan: bool = False,
+    auto_telemetry: bool = True,
     analyze_fn: Callable[..., Any] | None = None,
     compile_fn: Callable[..., Any] | None = None,
     diff_fn: Callable[..., Any] | None = None,
@@ -1318,6 +1492,8 @@ def run_bench_kernel_graduate(
             l2_flush_mib=l2_flush_mib,
             atol=atol,
             rtol=rtol,
+            chip=chip,
+            nvcc_flags=nvcc_flags,
         )
         res_plan: dict[str, Any] = {
             "schema": BENCH_GRADUATE_SCHEMA,
@@ -1419,6 +1595,8 @@ def run_bench_kernel_graduate(
             l2_flush_mib=l2_flush_mib,
             atol=atol,
             rtol=rtol,
+            chip=chip,
+            nvcc_flags=nvcc_flags,
         )
         spec_path = td / "ephemeral_diff_spec.json"
         diff_receipt_path = td / "diff_receipt.json"
@@ -1466,11 +1644,12 @@ def run_bench_kernel_graduate(
                 spec_obj,
                 diff_receipt=diff_receipt_path,
                 chip=chip,
+                expected_chip=chip,
                 rounds=int(rounds),
                 warmup=int(warmup),
                 l2_flush_mib=int(l2_flush_mib),
                 rotate_schedule=True,
-                auto_telemetry=True,
+                auto_telemetry=bool(auto_telemetry),
                 allow_tolerance_parity=True,
                 write_cache=False,
             )

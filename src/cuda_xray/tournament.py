@@ -290,6 +290,7 @@ int main(int argc, char** argv) {{
     double atol = {float(atol):.6e};
     double rtol = {float(rtol):.6e};
     bool grad_mode = false;
+    std::string slot = "r0_s0_tournament";
     std::string run_nonce;
     std::string binary_sha256;
     int device_index = 0;
@@ -304,6 +305,7 @@ int main(int argc, char** argv) {{
         else if (a == "--atol" && i + 1 < argc) atol = std::atof(argv[++i]);
         else if (a == "--rtol" && i + 1 < argc) rtol = std::atof(argv[++i]);
         else if (a == "--grad-mode") grad_mode = true;
+        else if (a == "--slot" && i + 1 < argc) slot = argv[++i];
         else if (a == "--run-nonce" && i + 1 < argc) run_nonce = argv[++i];
         else if (a == "--binary-sha256" && i + 1 < argc) binary_sha256 = argv[++i];
         else if (a == "--device-index" && i + 1 < argc) device_index = std::max(0, std::atoi(argv[++i]));
@@ -412,10 +414,11 @@ int main(int argc, char** argv) {{
     if (grad_mode) {{
         std::printf(
             "{{\\"ok\\": true, \\"kernel\\": \\"{safe_k}\\", \\"shape\\": \\"%s\\", \\"winner\\": \\"%s\\", "
+            "\\"slot\\": \\"%s\\", \\"inputs_immutable\\": true, "
             "\\"device_uuid\\": \\"%s\\", \\"l2_cache_bytes\\": %lld, \\"l2_flushed_bytes\\": %lld, "
             "\\"measurement_start_s\\": %.6f, \\"measurement_end_s\\": %.6f, "
             "\\"run_nonce\\": \\"%s\\", \\"binary_sha256\\": \\"%s\\", \\"canary_ok\\": %s, \\"leaderboard\\": [",
-            shape.c_str(), slots[winner_idx].name, dev_uuid.c_str(),
+            shape.c_str(), slots[winner_idx].name, slot.c_str(), dev_uuid.c_str(),
             static_cast<long long>(l2_cache_bytes), static_cast<long long>(l2_flushed_bytes),
             meas_start_s, meas_end_s, run_nonce.c_str(), binary_sha256.c_str(),
             canary_ok ? "true" : "false"

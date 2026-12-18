@@ -824,5 +824,375 @@ class TestV060BuildFastMultiSystemAndArm64Evtchk(unittest.TestCase):
             self.assertIn(verb, skill_txt)
 
 
+class TestV060P0Regressions(unittest.TestCase):
+    def test_p0_1_non_mocked_ephemeral_diff_spec_and_grad_mode_contract(self) -> None:
+        import sys
+        from cuda_xray import diff_tester, tournament
+
+        # 1. Verify --grad-mode scaffolds emit inputs_immutable, slot, and real diff-test CLI flags
+        scaf = bench_kernel.render_bench_scaffold("demo_k")
+        for tok in (
+            "--slot",
+            "--shape-json",
+            "--input-x",
+            "--output-file",
+            "--canary-bytes",
+            "--output-bytes",
+            '\\"inputs_immutable\\": true',
+            '\\"slot\\": \\"%s\\"',
+        ):
+            self.assertIn(tok, scaf, f"Missing {tok!r} in render_bench_scaffold")
+
+        t_scaf = tournament.render_tournament_harness(kernel_name="demo_k", variant_names=["v1"])
+        for tok in ("--slot", '\\"slot\\": \\"%s\\"', '\\"inputs_immutable\\": true'):
+            self.assertIn(tok, t_scaf, f"Missing {tok!r} in render_tournament_harness")
+
+        # 2. Create two real executable --grad-mode stub runners (baseline & faster candidate)
+        stub_src = """#!{py}
+import json, math, os, struct, sys, time
+
+def parse_dims(shape, shape_json):
+    if shape_json:
+        return {{str(k): int(v) for k, v in json.loads(shape_json).items()}}
+    dims = {{}}
+    for part in (shape or "N=1024").split(","):
+        if "=" in part:
+            k, v = part.split("=", 1)
+            dims[k.strip()] = int(v.strip())
+    return dims or {{"N": 1024}}
+
+args = sys.argv[1:]
+kv = {{}}
+i = 0
+while i < len(args):
+    a = args[i]
+    if a == "--grad-mode":
+        kv["grad_mode"] = True
+        i += 1
+    elif a.startswith("--") and i + 1 < len(args):
+        kv[a[2:]] = args[i + 1]
+        i += 2
+    else:
+        i += 1
+
+mode = kv.get("mode", "bench")
+variant = kv.get("variant", "baseline")
+slot = kv.get("slot", "r0_s0_" + variant)
+run_nonce = kv.get("run-nonce", "")
+bsha = kv.get("binary-sha256", "")
+warmup = int(kv.get("warmup", "1"))
+iters = int(kv.get("iters", "5"))
+l2_flush_mib = int(kv.get("l2-flush-mib", "0"))
+canary_bytes = int(kv.get("canary-bytes", "256"))
+dims = parse_dims(kv.get("shape", ""), kv.get("shape-json", ""))
+n = 1
+for v in dims.values():
+    n *= int(v)
+output_bytes = int(kv.get("output-bytes", str(n * 4)))
+dev_uuid = "GPU-11111111-2222-3333-4444-555555555555"
+
+if mode == "diff":
+    with open(kv["input-x"], "rb") as fin:
+        raw_x = fin.read()
+    xs = struct.unpack("<" + "f" * n, raw_x[: n * 4])
+    ys = [x * 1.0001 + 0.25 for x in xs]
+    payload = struct.pack("<" + "f" * n, *ys)
+    with open(kv["output-file"], "rb") as fpre:
+        pre = fpre.read()
+    lead = pre[:canary_bytes]
+    trail = pre[canary_bytes + output_bytes : canary_bytes + output_bytes + canary_bytes]
+    with open(kv["output-file"], "wb") as fout:
+        fout.write(lead + payload + trail)
+    out = {{
+        "ok": True,
+        "mode": "diff",
+        "variant": variant,
+        "slot": slot,
+        "inputs_immutable": True,
+        "kernel": "demo_k",
+        "function_name": "demo_k",
+        "device": "Synthetic Blackwell Test GPU",
+        "device_index": 0,
+        "device_uuid": dev_uuid,
+        "sm_arch": "sm_120a",
+        "dtype": "f32",
+        "shape": dims,
+        "output_elements": n,
+        "output_bytes": output_bytes,
+        "canary_bytes": canary_bytes,
+        "binary_sha256": bsha,
+        "canary_ok": True,
+    }}
+    print(json.dumps(out))
+    sys.exit(0)
+
+t_start = time.time()
+time.sleep(0.004)
+t_req = time.time()
+time.sleep(0.002)
+t_ack = time.time()
+time.sleep(0.004)
+t_end = time.time()
+base_val = {med_us}
+samples = [round(base_val + 0.01 * k, 6) for k in range(iters)]
+med = sorted(samples)[iters // 2] if iters % 2 == 1 else 0.5 * (sorted(samples)[iters // 2 - 1] + sorted(samples)[iters // 2])
+out = {{
+    "ok": True,
+    "mode": "bench",
+    "variant": variant,
+    "slot": slot,
+    "inputs_immutable": True,
+    "kernel": "demo_k",
+    "function_name": "demo_k",
+    "device": "Synthetic Blackwell Test GPU",
+    "device_index": 0,
+    "device_uuid": dev_uuid,
+    "sm_arch": "sm_120a",
+    "dtype": "f32",
+    "shape": dims,
+    "output_elements": n,
+    "warmup": warmup,
+    "warmup_executed": warmup,
+    "iters": iters,
+    "l2_cache_bytes": 96 * 1024 * 1024,
+    "l2_flushed_bytes": l2_flush_mib * 1024 * 1024,
+    "measurement_start_s": t_start,
+    "measurement_end_s": t_end,
+    "run_nonce": run_nonce,
+    "binary_sha256": bsha,
+    "canary_ok": True,
+    "clock_sm_mhz": 2400.0,
+    "power_w": 250.0,
+    "temp_c": 62.0,
+    "telemetry_device_uuid": dev_uuid,
+    "telemetry_sample_intervals_s": [[t_req, t_ack]],
+    "telemetry_samples": [
+        {{"t_req_s": t_req, "t_ack_s": t_ack, "device_uuid": dev_uuid, "clock_sm_mhz": 2400.0, "power_w": 250.0, "temp_c": 62.0}}
+    ],
+    "median_us": med,
+    "raw_samples_us": samples,
+}}
+print(json.dumps(out))
+"""
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            base_bin = root / "base_runner.py"
+            cand_bin = root / "cand_runner.py"
+            base_bin.write_text(stub_src.format(py=sys.executable, med_us=100.0), encoding="utf-8")
+            cand_bin.write_text(stub_src.format(py=sys.executable, med_us=70.0), encoding="utf-8")
+            base_bin.chmod(0o755)
+            cand_bin.chmod(0o755)
+
+            spec = bench_kernel._build_ephemeral_diff_spec(
+                baseline_bin=base_bin,
+                candidate_bin=cand_bin,
+                resolved_entry="demo_k",
+                arch="sm_120a",
+                base_shape={"N": 1024},
+                output_elements=1024,
+                warmup=1,
+                iters=5,
+                l2_flush_mib=192,
+                atol=1e-4,
+                rtol=1e-4,
+            )
+
+            # 3. Non-mocked `build_canonical_spec_manifest` + `run_diff_test` + `run_pick`!
+            manifest = diff_tester.build_canonical_spec_manifest(spec)
+            self.assertEqual(manifest["device"]["sm_arch"], "sm_120a")
+            self.assertEqual(manifest["base_output_elements"], 1024)
+            self.assertEqual(len(manifest["variants"]), 2)
+
+            diff_rec_path = root / "diff_receipt.json"
+            diff_res = diff_tester.run_diff_test(spec, out_path=diff_rec_path)
+            self.assertTrue(diff_res["ok"], diff_res)
+            self.assertTrue(diff_rec_path.is_file())
+
+            pick_res = pick.run_pick(
+                spec,
+                diff_receipt=diff_rec_path,
+                rounds=2,
+                warmup=1,
+                l2_flush_mib=192,
+                rotate_schedule=True,
+                auto_telemetry=False,
+                allow_tolerance_parity=True,
+                write_cache=False,
+            )
+            self.assertTrue(pick_res["ok"], pick_res)
+            self.assertTrue(pick_res["winner_selected"], pick_res)
+            self.assertEqual(pick_res["winner_label"], "candidate")
+
+            # 4. Non-mocked end-to-end `run_bench_kernel_graduate` (ZERO mocking of diff_fn or pick_fn!)
+            grad_out = root / "grad_receipt.json"
+            grad_res = bench_kernel.run_bench_kernel_graduate(
+                baseline=base_bin,
+                candidate=cand_bin,
+                entry="demo_k",
+                arch="sm_120a",
+                shapes=["N=1024"],
+                rounds=2,
+                warmup=1,
+                iters=5,
+                l2_flush_mib=192,
+                auto_telemetry=False,
+                out_path=grad_out,
+                graduate_fn=lambda **kw: {
+                    "ok": True,
+                    "verdict": "GRADUATED",
+                    "entry": kw["entry"],
+                    "pick_json": str(kw["pick_json"]),
+                    "diff_receipt": str(kw["diff_receipt"]),
+                },
+            )
+            self.assertTrue(grad_res["ok"], grad_res)
+            self.assertEqual(grad_res["verdict"], "GRADUATED")
+            self.assertTrue(grad_res["stages"]["diff_test"]["ok"])
+            self.assertTrue(grad_res["stages"]["pick"]["ok"])
+            self.assertEqual(grad_res["stages"]["pick"]["winner_label"], "candidate")
+            self.assertTrue(grad_out.is_file())
+
+    def test_p0_2_sqlite_ts_bounds_pushdown_trims_memcpy_memset_and_extras(self) -> None:
+        from cuda_xray import profiler
+
+        with tempfile.TemporaryDirectory() as td:
+            db_path = Path(td) / "windowed_leak_check.sqlite"
+            con = sqlite3.connect(str(db_path))
+            try:
+                cur = con.cursor()
+                cur.execute("CREATE TABLE StringIds (id INTEGER PRIMARY KEY, value TEXT)")
+                cur.execute(
+                    """
+                    CREATE TABLE CUPTI_ACTIVITY_KIND_KERNEL (
+                        start INTEGER, "end" INTEGER, deviceId INTEGER, contextId INTEGER,
+                        streamId INTEGER, mangledName INTEGER, demangledName INTEGER, shortName INTEGER,
+                        gridX INTEGER, gridY INTEGER, gridZ INTEGER,
+                        blockX INTEGER, blockY INTEGER, blockZ INTEGER,
+                        staticSharedMemory INTEGER, dynamicSharedMemory INTEGER,
+                        graphId INTEGER, graphNodeId INTEGER, registersPerThread INTEGER,
+                        globalPid INTEGER, correlationId INTEGER,
+                        localMemoryPerThread INTEGER, localMemoryTotal INTEGER
+                    )
+                    """
+                )
+                cur.execute(
+                    'CREATE TABLE CUPTI_ACTIVITY_KIND_MEMCPY (start INTEGER, "end" INTEGER, deviceId INTEGER, globalPid INTEGER)'
+                )
+                cur.execute(
+                    'CREATE TABLE CUPTI_ACTIVITY_KIND_MEMSET (start INTEGER, "end" INTEGER, deviceId INTEGER, globalPid INTEGER)'
+                )
+                cur.execute(
+                    'CREATE TABLE CUPTI_ACTIVITY_KIND_SYNCHRONIZATION (start INTEGER, "end" INTEGER)'
+                )
+                cur.execute(
+                    'CREATE TABLE CUPTI_ACTIVITY_KIND_RUNTIME (start INTEGER, "end" INTEGER, nameId INTEGER, correlationId INTEGER)'
+                )
+                strings = [
+                    (1, "pre_kernel"),
+                    (2, "in_kernel"),
+                    (3, "post_kernel"),
+                    (4, "cudaDeviceSynchronize"),
+                    (5, "cudaStreamSynchronize"),
+                ]
+                cur.executemany("INSERT INTO StringIds VALUES (?, ?)", strings)
+
+                ms = 1_000_000
+                # Kernels: 1 pre-window [1, 2]ms, 2 in-window [12, 13]ms & [14, 15]ms, 1 post-window [30, 32]ms
+                kernels = [
+                    (1 * ms, 2 * ms, 0, 1, 1, 1, 1, 1, 16, 1, 1, 128, 1, 1, 0, 0, 0, 0, 32, 100, 1, 0, 0),
+                    (12 * ms, 13 * ms, 0, 1, 1, 2, 2, 2, 16, 1, 1, 128, 1, 1, 0, 0, 0, 0, 32, 100, 2, 0, 0),
+                    (14 * ms, 15 * ms, 0, 1, 1, 2, 2, 2, 16, 1, 1, 128, 1, 1, 0, 0, 0, 0, 32, 100, 3, 0, 0),
+                    (30 * ms, 32 * ms, 0, 1, 1, 3, 3, 3, 16, 1, 1, 128, 1, 1, 0, 0, 0, 0, 32, 100, 4, 0, 0),
+                ]
+                cur.executemany(
+                    "INSERT INTO CUPTI_ACTIVITY_KIND_KERNEL VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                    kernels,
+                )
+                # MEMCPY: pre [2, 5]ms (3000 us), in-window [10.5, 11.0]ms (500 us), post [25, 29]ms (4000 us)
+                cur.executemany(
+                    "INSERT INTO CUPTI_ACTIVITY_KIND_MEMCPY VALUES (?, ?, ?, ?)",
+                    [
+                        (2 * ms, 5 * ms, 0, 100),
+                        (10_500_000, 11_000_000, 0, 100),
+                        (25 * ms, 29 * ms, 0, 100),
+                    ],
+                )
+                # MEMSET: pre [5, 7]ms (2000 us), in-window [16.0, 16.2]ms (200 us), post [35, 38]ms (3000 us)
+                cur.executemany(
+                    "INSERT INTO CUPTI_ACTIVITY_KIND_MEMSET VALUES (?, ?, ?, ?)",
+                    [
+                        (5 * ms, 7 * ms, 0, 100),
+                        (16_000_000, 16_200_000, 0, 100),
+                        (35 * ms, 38 * ms, 0, 100),
+                    ],
+                )
+                # SYNCHRONIZATION & RUNTIME syncs: 1 pre, 1 in-window, 1 post
+                cur.executemany(
+                    "INSERT INTO CUPTI_ACTIVITY_KIND_SYNCHRONIZATION VALUES (?, ?)",
+                    [
+                        (3 * ms, 4 * ms),
+                        (13_000_000, 13_500_000),
+                        (28 * ms, 29 * ms),
+                    ],
+                )
+                cur.executemany(
+                    "INSERT INTO CUPTI_ACTIVITY_KIND_RUNTIME VALUES (?, ?, ?, ?)",
+                    [
+                        (3 * ms, 4 * ms, 4, 1),
+                        (13_000_000, 13_500_000, 5, 2),
+                        (28 * ms, 29 * ms, 4, 4),
+                    ],
+                )
+                con.commit()
+            finally:
+                con.close()
+
+            # 1. Two-sided window [10, 20] ms
+            tl = profiler.parse_nsys_sqlite(db_path, min_ts_ms=10.0, max_ts_ms=20.0)
+            self.assertTrue(tl["ok"], tl)
+            win = tl["window"]
+            self.assertTrue(win["trimmed"])
+            self.assertEqual(win["kept_kernels"], 2)
+            self.assertEqual(win["dropped_kernels"], 2)
+            self.assertEqual(win["original_start_ms"], 1.0)
+            self.assertEqual(win["original_end_ms"], 32.0)
+
+            top_names = [k["kernel"] for k in tl["top_kernels"]]
+            self.assertEqual(top_names, ["in_kernel"])
+
+            mem_by_name = {m["name"]: m["total_us"] for m in tl["memory_ops"]}
+            self.assertAlmostEqual(mem_by_name.get("[CUDA memcpy]", 0.0), 500.0, places=2)
+            self.assertAlmostEqual(mem_by_name.get("[CUDA memset]", 0.0), 200.0, places=2)
+
+            # 2. One-sided --min-ts-ms 10.0 excludes pre-window kernel + pre-window memcpy/memset
+            tl_lo = profiler.parse_nsys_sqlite(db_path, min_ts_ms=10.0)
+            self.assertTrue(tl_lo["window"]["trimmed"])
+            self.assertEqual(tl_lo["window"]["dropped_kernels"], 1)
+            mem_lo = {m["name"]: m["total_us"] for m in tl_lo["memory_ops"]}
+            self.assertAlmostEqual(mem_lo.get("[CUDA memcpy]", 0.0), 4500.0, places=2)
+            self.assertAlmostEqual(mem_lo.get("[CUDA memset]", 0.0), 3200.0, places=2)
+
+            # 3. One-sided --max-ts-ms 20.0 excludes post-window kernel + post-window memcpy/memset
+            tl_hi = profiler.parse_nsys_sqlite(db_path, max_ts_ms=20.0)
+            self.assertTrue(tl_hi["window"]["trimmed"])
+            self.assertEqual(tl_hi["window"]["dropped_kernels"], 1)
+            mem_hi = {m["name"]: m["total_us"] for m in tl_hi["memory_ops"]}
+            self.assertAlmostEqual(mem_hi.get("[CUDA memcpy]", 0.0), 3500.0, places=2)
+            self.assertAlmostEqual(mem_hi.get("[CUDA memset]", 0.0), 2200.0, places=2)
+
+            # 4. `_load_trace_summary` & `run_next` SQLite extras MUST also respect [10, 20] ms bounds (no out-of-window sync leakage!)
+            summary = agent_workflow._load_trace_summary(db_path, min_ts_ms=10.0, max_ts_ms=20.0)
+            self.assertTrue(summary["window"]["trimmed"])
+            self.assertEqual(summary["window"]["dropped_kernels"], 2)
+            self.assertEqual(summary["sync_events_count"], 1)
+            self.assertEqual(summary["host_sync_calls"], 1)
+
+            nxt = agent_workflow.run_next(db_path, min_ts_ms=10.0, max_ts_ms=20.0)
+            self.assertTrue(nxt["ok"], nxt)
+            self.assertTrue(nxt["window"]["trimmed"])
+            self.assertEqual(nxt["window"]["dropped_kernels"], 2)
+            self.assertEqual(nxt["summary"]["host_sync_calls"], 1)
+
+
 if __name__ == "__main__":
     unittest.main()

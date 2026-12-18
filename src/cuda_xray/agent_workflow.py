@@ -521,12 +521,34 @@ def _load_trace_summary(
         if not tl.get("ok"):
             raise ValueError(str(tl.get("error") or f"Failed to parse nsys sqlite: {target_path}"))
         win_meta = tl.get("window") if isinstance(tl.get("window"), dict) else None
-        win_trimmed = bool(win_meta and win_meta.get("trimmed"))
+        win_trimmed = bool(win_meta and (win_meta.get("trimmed") or min_ts_ms is not None or max_ts_ms is not None))
+        only_ts_bounds = bool(win_meta and str(win_meta.get("method") or "") == "ts_bounds")
+        extras_start_ns = None
+        extras_end_ns = None
+        extras_intervals = None
+        if win_trimmed and win_meta is not None:
+            extras_start_ns = (
+                win_meta.get("bound_start_ns")
+                if (only_ts_bounds or win_meta.get("bound_start_ns") is not None)
+                else win_meta.get("start_ns")
+            )
+            extras_end_ns = (
+                win_meta.get("bound_end_ns")
+                if (only_ts_bounds or win_meta.get("bound_end_ns") is not None)
+                else win_meta.get("end_ns")
+            )
+            raw_ivs = win_meta.get("kept_intervals")
+            if raw_ivs and not only_ts_bounds and (
+                (win_meta.get("excluded_prefill_bursts") or 0) > 0
+                or len(raw_ivs) > 1
+                or (min_ts_ms is None and max_ts_ms is None)
+            ):
+                extras_intervals = raw_ivs
         extras = _inspect_nsys_sqlite_extras(
             target_path,
-            window_start_ns=win_meta.get("start_ns") if win_trimmed else None,
-            window_end_ns=win_meta.get("end_ns") if win_trimmed else None,
-            kept_intervals=win_meta.get("kept_intervals") if win_trimmed else None,
+            window_start_ns=extras_start_ns,
+            window_end_ns=extras_end_ns,
+            kept_intervals=extras_intervals,
         )
         lmem_map = extras.get("lmem_by_short_name") or {}
         pdl_map = extras.get("pdl_by_kernel") or {}
