@@ -313,8 +313,8 @@ CUDA_VISIBLE_DEVICES="" cuda-xray evolve grid --archive .cuda-xray/archive/gemv.
 CUDA_VISIBLE_DEVICES="" cuda-xray evolve prompt --archive .cuda-xray/archive/gemv.jsonl --mode crossover --arch sm_120a --json
 
 # 2. Local hardware experience library (curated Blackwell/Ada/Ampere seeds + user JSONL, BM25/tag ranked)
-CUDA_VISIBLE_DEVICES="" cuda-xray experience query --arch sm_120a --bottleneck memory_bw --family gemv --top-k 5 --json
-CUDA_VISIBLE_DEVICES="" cuda-xray experience add --arch sm_120a --bottleneck memory_bw --family gemv \
+CUDA_VISIBLE_DEVICES="" cuda-xray experience query --arch sm_120a --bottleneck memory_bound --family gemv --top-k 5 --json
+CUDA_VISIBLE_DEVICES="" cuda-xray experience add --arch sm_120a --bottleneck memory_bound --family gemv \
   --title "Vectorized 128b LDG + L2 streaming" --do "Use float4 loads with evict_first on streaming weights" \
   --avoid "Scalar fp16 loads causing L1 sector amplification" --gain-pct 18.5 --json
 

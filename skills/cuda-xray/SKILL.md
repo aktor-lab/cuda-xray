@@ -41,7 +41,7 @@ Iterate **5-10x in 2 minutes** on isolated shapes — **DO NOT** rebuild/reload 
 
 ```bash
 # Pre-screen before GPU (<1s CPU): query arch lessons + static PTX roofline + dev-check
-CUDA_VISIBLE_DEVICES="" cuda-xray experience query --arch sm_120a --bottleneck memory_bw --family gemv --json
+CUDA_VISIBLE_DEVICES="" cuda-xray experience query --arch sm_120a --bottleneck memory_bound --family gemv --json
 CUDA_VISIBLE_DEVICES="" cuda-xray surrogate score --ptx cand.ptx --baseline-ptx base.ptx --arch sm_120a --json
 CUDA_VISIBLE_DEVICES="" cuda-xray dev-check kernel.cu --arch sm_120a --entry my_kernel --baseline prev.cu --nvcc-flag "-O3"
 
