@@ -681,6 +681,10 @@ class TestV061AblateAndBuildFastFixes(unittest.TestCase):
                 ["probe", "--exp-csv", ""],
             )
             self.assertEqual(
+                ablate._render_ablation_argv("probe --exp-csv {exp_csv}", exp_flags="--exp a,b", exp_csv="a,b", run_id="r0", replicate=1),
+                ["probe", "--exp-csv", "a,b"],
+            )
+            self.assertEqual(
                 ablate._render_ablation_argv("probe --exp-csv={exp_csv}", exp_flags="", exp_csv="", run_id="anchor_off", replicate=1),
                 ["probe", "--exp-csv="],
             )
@@ -688,6 +692,81 @@ class TestV061AblateAndBuildFastFixes(unittest.TestCase):
                 ablate._render_ablation_argv("probe {exp_flags} --id {run_id}", exp_flags="", exp_csv="", run_id="anchor_off", replicate=1),
                 ["probe", "--id", "anchor_off"],
             )
+            self.assertEqual(
+                ablate._render_ablation_argv("probe {exp_flags} --id {run_id}", exp_flags="--exp a,b", exp_csv="a,b", run_id="r0", replicate=1),
+                ["probe", "--exp", "a,b", "--id", "r0"],
+            )
+
+    def test_ablate_quoted_shell_template_preserves_embedded_exp_flags_as_single_argv(self) -> None:
+        # Compound/quoted tokens embedding `{exp_flags}` must stay a single argv element
+        self.assertEqual(
+            ablate._render_ablation_argv(
+                'bash -c "./run.sh {exp_flags}"',
+                exp_flags="--exp a,b",
+                exp_csv="a,b",
+                run_id="r0",
+                replicate=1,
+            ),
+            ["bash", "-c", "./run.sh --exp a,b"],
+        )
+        # Empty exp_flags on anchor_off must preserve all 3 argv elements for `bash -c`
+        empty_bash = ablate._render_ablation_argv(
+            'bash -c "./run.sh {exp_flags}"',
+            exp_flags="",
+            exp_csv="",
+            run_id="anchor_off",
+            replicate=1,
+        )
+        self.assertEqual(len(empty_bash), 3)
+        self.assertEqual(empty_bash[:2], ["bash", "-c"])
+        self.assertEqual(empty_bash[2].strip(), "./run.sh")
+
+        # Env-var-prefixed quoted `bash -c` template stays intact as 3 argv elements
+        self.assertEqual(
+            ablate._render_ablation_argv(
+                'bash -c "CUDA_VISIBLE_DEVICES=0 ./run.sh {exp_flags}"',
+                exp_flags="--exp a,b",
+                exp_csv="a,b",
+                run_id="r0",
+                replicate=1,
+            ),
+            ["bash", "-c", "CUDA_VISIBLE_DEVICES=0 ./run.sh --exp a,b"],
+        )
+        empty_env_bash = ablate._render_ablation_argv(
+            'bash -c "CUDA_VISIBLE_DEVICES=0 ./run.sh {exp_flags}"',
+            exp_flags="",
+            exp_csv="",
+            run_id="anchor_off",
+            replicate=1,
+        )
+        self.assertEqual(len(empty_env_bash), 3)
+        self.assertEqual(empty_env_bash[:2], ["bash", "-c"])
+        self.assertEqual(empty_env_bash[2].strip(), "CUDA_VISIBLE_DEVICES=0 ./run.sh")
+
+        # Non-mocked end-to-end execution through real `bash -c` verifies flags arrive inside the script
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            probe = root / "probe_flags.py"
+            probe.write_text(
+                "import argparse, json\n"
+                "ap = argparse.ArgumentParser()\n"
+                "ap.add_argument('--exp', default='')\n"
+                "args = ap.parse_args()\n"
+                "on = [t for t in args.exp.split(',') if t]\n"
+                "ms = 12.0 - 2.0 * ('a' in on) - 1.0 * ('b' in on)\n"
+                "print(json.dumps({'ok': True, 'ms_per_round': ms, 'seen_exp': args.exp}))\n",
+                encoding="utf-8",
+            )
+            plan = ablate.plan_ablation(["a", "b"], design="loo")
+            res = ablate.run_ablation(
+                plan=plan,
+                cmd_template=f'bash -c "TEST_ABLATE_ENV=1 {sys.executable} {probe} {{exp_flags}}"',
+            )
+            self.assertTrue(res["ok"], res)
+            self.assertEqual(res["errors"], [])
+            by_id = {r["run_id"]: r for r in res["runs"]}
+            self.assertAlmostEqual(by_id["anchor_off"]["metric"], 12.0, places=4)
+            self.assertAlmostEqual(by_id["anchor_on"]["metric"], 9.0, places=4)
 
     def test_build_fast_zig_arch_includes_target_build_flags_and_no_cmake_hint(self) -> None:
         with tempfile.TemporaryDirectory() as td:

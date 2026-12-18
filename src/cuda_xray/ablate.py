@@ -436,8 +436,10 @@ def _render_ablation_argv(
     """Token-aware command template expansion preserving empty `{exp_csv}`/`{toggles}` values for 0-toggle arms.
 
     When an arm has 0 active toggles (e.g. `anchor_off`), `--exp-csv {exp_csv}` expands to
-    `['--exp-csv', '']` instead of dropping the empty value during `shlex.split`, while
-    `{exp_flags}` still cleanly expands to zero tokens when empty or `['--exp', 'a,b']` when non-empty.
+    `['--exp-csv', '']` instead of dropping the empty value during `shlex.split`. Only a
+    standalone `{exp_flags}` token is split via `shlex.split` (expanding to zero tokens when
+    empty or `['--exp', 'a,b']` when non-empty); compound/quoted tokens containing `{exp_flags}`
+    (such as `bash -c "./run.sh {exp_flags}"`) stay a single formatted argv element.
     """
     raw_tokens = shlex.split(template)
     fmt_kwargs = {
@@ -452,11 +454,6 @@ def _render_ablation_argv(
         if tok == "{exp_flags}":
             if exp_flags:
                 argv.extend(shlex.split(exp_flags))
-            continue
-        if "{exp_flags}" in tok:
-            expanded = tok.format(**fmt_kwargs)
-            if expanded.strip():
-                argv.extend(shlex.split(expanded))
             continue
         argv.append(tok.format(**fmt_kwargs))
     return argv
