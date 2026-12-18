@@ -9,6 +9,14 @@ import sys
 from typing import Any, Sequence
 
 from . import __version__
+from .ablate import (
+    VALID_DESIGNS as ABLATE_VALID_DESIGNS,
+    VALID_DIRECTIONS as ABLATE_VALID_DIRECTIONS,
+    analyze_ablation,
+    emit_toggle_header,
+    plan_ablation,
+    run_ablation,
+)
 from .agent_workflow import (
     run_dev_check,
     run_graduate,
@@ -17,6 +25,7 @@ from .agent_workflow import (
 from .analyzer import analyze_file
 from .arch_check import check_arch_portability
 from .bench_kernel import generate_bench_scaffold, run_bench_kernel
+from .build_fast import run_build_fast
 from .capture import (
     capture_from_command,
     capture_from_jsonl_file,
@@ -93,6 +102,7 @@ from .lean_proof import (
     scaffold_lean_proof,
 )
 from .llmprobe import run_llmprobe
+from .multi_kernel import attribute_nsys, build_split_plan
 from .parallelism import plan_parallelism
 from .pick import read_pick, run_pick
 from .profiler import run_profile
@@ -102,6 +112,7 @@ from .toolchain import (
     validate_compare_args,
 )
 from .topo import probe_topology
+from .tournament import generate_tournament_scaffold, run_bench_tournament
 from .trace_analyzer import analyze_trace
 
 
@@ -619,12 +630,34 @@ def _cmd_graduate(args: argparse.Namespace) -> int:
 
 def _cmd_bench_kernel(args: argparse.Namespace) -> int:
     try:
+        use_tournament = bool(
+            getattr(args, "tournament", False)
+            or getattr(args, "variants", None)
+            or getattr(args, "variants_dir", None)
+        )
         if args.scaffold:
-            res = generate_bench_scaffold(
-                args.scaffold,
-                out_path=args.out,
-                l2_flush_mib=args.l2_flush_mib,
-            )
+            if use_tournament:
+                vnames: list[str] = []
+                for v in (getattr(args, "variants", None) or []):
+                    for part in str(v).split(","):
+                        tok = part.strip()
+                        if tok:
+                            vnames.append(Path(tok).stem)
+                res = generate_tournament_scaffold(
+                    args.scaffold,
+                    variant_names=vnames or ("v1", "v2"),
+                    l2_flush_mib=args.l2_flush_mib,
+                    seed=int(getattr(args, "seed", 42)),
+                    atol=args.atol,
+                    rtol=args.rtol,
+                    out_path=args.out,
+                )
+            else:
+                res = generate_bench_scaffold(
+                    args.scaffold,
+                    out_path=args.out,
+                    l2_flush_mib=args.l2_flush_mib,
+                )
             if args.as_json:
                 _emit_json(res)
             else:
@@ -637,25 +670,173 @@ def _cmd_bench_kernel(args: argparse.Namespace) -> int:
                 tok = part.strip()
                 if tok:
                     shapes.append(tok)
-        res = run_bench_kernel(
-            baseline=args.baseline,
-            candidate=args.candidate,
-            runner=args.runner,
-            shapes=shapes,
-            entry=args.entry,
+
+        if use_tournament:
+            res = run_bench_tournament(
+                baseline=args.baseline,
+                variants=getattr(args, "variants", None) or [],
+                variants_dir=getattr(args, "variants_dir", None),
+                runner=args.runner,
+                shapes=shapes,
+                entry=args.entry,
+                arch=args.arch,
+                include_dirs=args.include_dir or [],
+                defines=args.define or [],
+                nvcc_flags=args.nvcc_flag or [],
+                atol=args.atol,
+                rtol=args.rtol,
+                min_gain_pct=args.min_gain_pct,
+                warmup=args.warmup,
+                iters=args.iters,
+                l2_flush_mib=args.l2_flush_mib,
+                seed=int(getattr(args, "seed", 42)),
+                no_gpu=bool(args.no_gpu),
+                dry_run=bool(getattr(args, "dry_run", False)),
+                allow_spills=args.allow_spills,
+                skip_dev_check=args.skip_dev_check,
+                harness_out=getattr(args, "harness_out", None),
+                cache_dir=args.cache_dir,
+                out_path=args.out,
+            )
+        else:
+            res = run_bench_kernel(
+                baseline=args.baseline,
+                candidate=args.candidate,
+                runner=args.runner,
+                shapes=shapes,
+                entry=args.entry,
+                arch=args.arch,
+                include_dirs=args.include_dir or [],
+                defines=args.define or [],
+                nvcc_flags=args.nvcc_flag or [],
+                atol=args.atol,
+                rtol=args.rtol,
+                min_gain_pct=args.min_gain_pct,
+                warmup=args.warmup,
+                iters=args.iters,
+                no_gpu=bool(args.no_gpu or getattr(args, "dry_run", False)),
+                allow_spills=args.allow_spills,
+                skip_dev_check=args.skip_dev_check,
+                cache_dir=args.cache_dir,
+                out_path=args.out,
+            )
+    except (FileNotFoundError, ValueError) as exc:
+        _emit_error(str(exc))
+        return 1
+    if args.as_json:
+        _emit_json(res)
+    else:
+        print(res.get("summary_text") or json.dumps(res, indent=2))
+    return int(res.get("exit_code", 0 if res.get("ok") else 2))
+
+
+def _cmd_split_plan(args: argparse.Namespace) -> int:
+    try:
+        res = build_split_plan(
+            next_json_path=args.next_json,
+            sqlite_path=args.sqlite,
+            src_dir=args.src_dir,
+            chip=args.chip,
             arch=args.arch,
-            include_dirs=args.include_dir or [],
-            defines=args.define or [],
-            nvcc_flags=args.nvcc_flag or [],
-            atol=args.atol,
-            rtol=args.rtol,
-            min_gain_pct=args.min_gain_pct,
-            warmup=args.warmup,
-            iters=args.iters,
-            no_gpu=args.no_gpu,
-            allow_spills=args.allow_spills,
-            skip_dev_check=args.skip_dev_check,
-            cache_dir=args.cache_dir,
+            max_slices=int(args.max_slices),
+            context_budget_tokens=int(args.context_budget_tokens),
+            timeout_min=int(args.timeout_min),
+            min_share_pct=float(args.min_share_pct),
+            min_standalone_gain_pct=float(args.min_standalone_gain_pct),
+            out_path=args.out,
+        )
+    except (FileNotFoundError, ValueError) as exc:
+        _emit_error(str(exc))
+        return 1
+    if args.as_json:
+        _emit_json(res)
+    else:
+        print(res.get("summary_text") or json.dumps(res, indent=2))
+    return int(res.get("exit_code", 0 if res.get("ok") else 1))
+
+
+def _cmd_attribute_nsys(args: argparse.Namespace) -> int:
+    try:
+        res = attribute_nsys(
+            baseline_sqlite=args.baseline,
+            merged_sqlite=args.merged,
+            edited_kernels=args.edited_kernels or [],
+            spillover_threshold_pct=float(args.spillover_threshold_pct),
+            rounds_baseline=int(args.rounds_baseline),
+            rounds_merged=int(args.rounds_merged),
+            out_path=args.out,
+        )
+    except (FileNotFoundError, ValueError) as exc:
+        _emit_error(str(exc))
+        return 1
+    if args.as_json:
+        _emit_json(res)
+    else:
+        print(res.get("summary_text") or json.dumps(res, indent=2))
+    return int(res.get("exit_code", 0 if res.get("ok") else 1))
+
+
+def _cmd_ablate(args: argparse.Namespace) -> int:
+    subcmd = args.ablate_cmd
+    try:
+        if subcmd == "plan":
+            res = plan_ablation(
+                args.toggles,
+                design=args.design,
+                direction=args.direction,
+                replicates=int(args.replicates),
+                exp_flag_name=args.exp_flag_name,
+                out_path=args.out,
+            )
+        elif subcmd == "run":
+            res = run_ablation(
+                plan=args.plan,
+                cmd_template=args.cmd_template,
+                replicates=args.replicates,
+                metric_key=args.metric_key,
+                timeout_s=float(args.timeout_s),
+                out_path=args.out,
+            )
+        elif subcmd == "analyze":
+            res = analyze_ablation(
+                args.results,
+                design=args.design,
+                direction=args.direction,
+                gap_threshold_pct=float(args.gap_threshold_pct),
+                out_path=args.out,
+            )
+        elif subcmd == "emit-toggle-header":
+            res = emit_toggle_header(
+                lang=args.lang,
+                toggles=args.toggles,
+                env_var=args.env_var,
+                namespace=args.namespace,
+                out_path=args.out,
+            )
+        else:
+            _emit_error(f"Unknown ablate subcommand: {subcmd!r}")
+            return 1
+    except (FileNotFoundError, ValueError, RuntimeError) as exc:
+        _emit_error(str(exc))
+        return 1
+    if args.as_json:
+        _emit_json(res)
+    else:
+        print(res.get("summary_text") or json.dumps(res, indent=2))
+    return int(res.get("exit_code", 0 if res.get("ok") else 2))
+
+
+def _cmd_build_fast(args: argparse.Namespace) -> int:
+    try:
+        is_dry = bool(args.dry_run or args.plan or not args.execute)
+        res = run_build_fast(
+            build_dir=args.build_dir,
+            tu=args.tu,
+            target=args.target,
+            ccache_mode=args.ccache,
+            dry_run=is_dry,
+            execute=bool(args.execute and not args.dry_run and not args.plan),
+            log_path=args.log_path,
             out_path=args.out,
         )
     except (FileNotFoundError, ValueError) as exc:
@@ -2631,13 +2812,112 @@ def build_parser() -> argparse.ArgumentParser:
     p_bk.add_argument("--iters", type=int, default=30, help="Measured timing iterations (default: 30)")
     p_bk.add_argument("--l2-flush-mib", type=int, default=256, help="Default L2 flush size in MiB for --scaffold (default: 256)")
     p_bk.add_argument("--no-gpu", action="store_true", help="Dry-run / CPU-only mode: run dev-check pre-gate without executing on GPU")
+    p_bk.add_argument("--dry-run", action="store_true", help="CPU-only dry-run mode (for tournament: pre-gate variants + emit unified harness without GPU execution)")
+    p_bk.add_argument("--tournament", action="store_true", help="Multi-variant tournament mode: CPU pre-gate all variants, race survivors in randomized interleaved order against shared FP64 oracle")
+    p_bk.add_argument("--variants", action="append", default=[], help="Comma-separated or repeatable candidate variant .cu/.ptx paths for --tournament")
+    p_bk.add_argument("--variants-dir", default=None, help="Directory of candidate variant .cu/.ptx files for --tournament")
+    p_bk.add_argument("--seed", type=int, default=42, help="Deterministic PRNG seed for randomized interleaved tournament schedule (default: 42)")
+    p_bk.add_argument("--harness-out", default=None, help="Optional output path for generated unified single-binary tournament .cu harness")
     p_bk.add_argument("--allow-spills", action="store_true", help="Downgrade non-zero spills to warning in dev-check pre-gate")
     p_bk.add_argument("--skip-dev-check", action="store_true", help="Skip CPU dev-check pre-gate (for precompiled binaries)")
-    p_bk.add_argument("--scaffold", default=None, help="Emit a ready-to-fill standalone .cu benchmark harness for <kernel_name>")
+    p_bk.add_argument("--scaffold", default=None, help="Emit a ready-to-fill standalone .cu benchmark harness (or unified tournament harness with --tournament)")
     p_bk.add_argument("--cache-dir", default=None, help="Override PTX/binary cache directory")
     p_bk.add_argument("--out", default=None, help="Write scaffold .cu (with --scaffold) or full JSON report to file")
     p_bk.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON to stdout instead of compact 5-line verdict")
     p_bk.set_defaults(func=_cmd_bench_kernel)
+
+    # Multi-kernel parallel authoring: split-plan & attribute-nsys
+    p_sp = sub.add_parser(
+        "split-plan",
+        help="Plan orthogonal parallel single-kernel worker slices from `next` JSON or `nsys` SQLite with shared-TU collision detection",
+    )
+    p_sp.add_argument("--next-json", default=None, help="Path to `cuda-xray next --json` output file")
+    p_sp.add_argument("--sqlite", default=None, help="Path to Nsight Systems `.sqlite` trace")
+    p_sp.add_argument("--src-dir", default=None, help="Optional source root directory to map kernels to `.cu` translation units")
+    p_sp.add_argument("--chip", default=None, help="Optional curated GPU SKU")
+    p_sp.add_argument("--arch", default=None, choices=TARGET_ARCHS, help="Target SM architecture")
+    p_sp.add_argument("--max-slices", type=int, default=5, help="Maximum orthogonal worker slices to emit (default: 5)")
+    p_sp.add_argument("--context-budget-tokens", type=int, default=50000, help="Per-worker context budget in tokens (default: 50000)")
+    p_sp.add_argument("--timeout-min", type=int, default=15, help="Per-worker target timeout in minutes (default: 15)")
+    p_sp.add_argument("--min-share-pct", type=float, default=0.0, help="Minimum GPU kernel share percent to include a slice (default: 0.0)")
+    p_sp.add_argument("--min-standalone-gain-pct", type=float, default=10.0, help="Standalone bench-kernel win exit criterion percent (default: 10.0)")
+    p_sp.add_argument("--out", default=None, help="Write full JSON split-plan to file")
+    p_sp.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON to stdout")
+    p_sp.set_defaults(func=_cmd_split_plan)
+
+    p_an_ns = sub.add_parser(
+        "attribute-nsys",
+        help="1-pass attribution across baseline vs merged `nsys` SQLite traces with untouched-kernel spillover / interaction detection",
+    )
+    p_an_ns.add_argument("--baseline", required=True, help="Baseline Nsight Systems `.sqlite` trace")
+    p_an_ns.add_argument("--merged", required=True, help="Merged Nsight Systems `.sqlite` trace")
+    p_an_ns.add_argument("--edited-kernels", action="append", default=[], help="Comma-separated or repeatable edited kernel names to separate from untouched neighbors")
+    p_an_ns.add_argument("--spillover-threshold-pct", type=float, default=2.0, help="Percent shift threshold on untouched kernels to flag spillover/interaction (default: 2.0)")
+    p_an_ns.add_argument("--rounds-baseline", type=int, default=1, help="Number of decode rounds in baseline trace for us/round normalization (default: 1)")
+    p_an_ns.add_argument("--rounds-merged", type=int, default=1, help="Number of decode rounds in merged trace for us/round normalization (default: 1)")
+    p_an_ns.add_argument("--out", default=None, help="Write full JSON attribution report to file")
+    p_an_ns.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON to stdout")
+    p_an_ns.set_defaults(func=_cmd_attribute_nsys)
+
+    # Warm-server runtime `--exp` ablation & 2-stage interaction attribution
+    p_ab = sub.add_parser(
+        "ablate",
+        help="Runtime `--exp` warm-server ablation (LOO, Plackett-Burman, Resolution IV foldover, 2^k factorial) & interaction attribution",
+    )
+    ab_sub = p_ab.add_subparsers(dest="ablate_cmd", required=True)
+
+    p_ab_plan = ab_sub.add_parser("plan", help="Emit an exact warm-server ablation schedule (`loo`, `pb`, `pb-foldover`, `factorial`)")
+    p_ab_plan.add_argument("--toggles", required=True, action="append", help="Comma-separated or repeatable toggle names (e.g. a,b,c)")
+    p_ab_plan.add_argument("--design", default="auto", choices=ABLATE_VALID_DESIGNS, help="Experimental design (default: auto)")
+    p_ab_plan.add_argument("--direction", default="lower", choices=ABLATE_VALID_DIRECTIONS, help="Optimization direction: lower (latency) or higher (tok/s) (default: lower)")
+    p_ab_plan.add_argument("--replicates", type=int, default=1, help="Replicates per design row (default: 1)")
+    p_ab_plan.add_argument("--exp-flag-name", default="--exp", help="CLI flag name for experiment toggles (default: --exp)")
+    p_ab_plan.add_argument("--out", default=None, help="Write plan JSON to file")
+    p_ab_plan.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON to stdout")
+
+    p_ab_run = ab_sub.add_parser("run", help="Execute an ablation plan via `--cmd-template` supporting `{exp_flags}` and `{run_id}`")
+    p_ab_run.add_argument("--plan", required=True, help="Path to `ablate plan` JSON file")
+    p_ab_run.add_argument("--cmd-template", required=True, help="Command template supporting {exp_flags}, {exp_csv}, {run_id}, {replicate}")
+    p_ab_run.add_argument("--replicates", type=int, default=None, help="Override replicate count per row")
+    p_ab_run.add_argument("--metric-key", default=None, help="Optional JSON key to extract from command stdout")
+    p_ab_run.add_argument("--timeout-s", type=float, default=120.0, help="Per-invocation timeout in seconds (default: 120)")
+    p_ab_run.add_argument("--out", default=None, help="Write results JSON to file")
+    p_ab_run.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON to stdout")
+
+    p_ab_an = ab_sub.add_parser("analyze", help="Compute main effects, additivity gap, pairwise beta_ij, winning mask, and Stage-2 escalation plan")
+    p_ab_an.add_argument("--results", required=True, help="Path to ablation results JSON or CSV file")
+    p_ab_an.add_argument("--design", default=None, choices=ABLATE_VALID_DESIGNS, help="Optional design override (auto-detected from results)")
+    p_ab_an.add_argument("--direction", default=None, choices=ABLATE_VALID_DIRECTIONS, help="Optional direction override: lower or higher")
+    p_ab_an.add_argument("--gap-threshold-pct", type=float, default=1.5, help="Relative additivity gap percent threshold for INTERACTION_DETECTED (default: 1.5)")
+    p_ab_an.add_argument("--out", default=None, help="Write analysis JSON to file")
+    p_ab_an.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON to stdout")
+
+    p_ab_hdr = ab_sub.add_parser("emit-toggle-header", help="Emit a drop-in zero-overhead runtime `--exp` / env toggle header for C++ or Zig")
+    p_ab_hdr.add_argument("--lang", required=True, choices=("cpp", "zig"), help="Target language: cpp or zig")
+    p_ab_hdr.add_argument("--toggles", required=True, action="append", help="Comma-separated or repeatable toggle names")
+    p_ab_hdr.add_argument("--env-var", default="XRAY_EXP", help="Environment variable fallback name (default: XRAY_EXP)")
+    p_ab_hdr.add_argument("--namespace", default="xray_exp", help="C++ namespace name (default: xray_exp)")
+    p_ab_hdr.add_argument("--out", default=None, help="Optional output path to write generated header/module")
+    p_ab_hdr.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON wrapper to stdout")
+
+    p_ab.set_defaults(func=_cmd_ablate)
+
+    # Fast incremental single-TU rebuild & relink helper
+    p_bf = sub.add_parser(
+        "build-fast",
+        help="Inspect build.ninja / compile_commands.json / CMake / Zig build dirs, detect ccache, plan/run single-TU compile + incremental relink, and log compile vs link time",
+    )
+    p_bf.add_argument("--build-dir", default=".", help="Path to build directory (default: .)")
+    p_bf.add_argument("--tu", default=None, help="Source translation unit file (e.g. src/kernels/foo.cu) to rebuild incrementally")
+    p_bf.add_argument("--target", default=None, help="Optional incremental relink target name")
+    p_bf.add_argument("--dry-run", action="store_true", help="Plan only without executing build commands (default)")
+    p_bf.add_argument("--plan", action="store_true", help="Alias for --dry-run: emit incremental rebuild plan only")
+    p_bf.add_argument("--execute", action="store_true", help="Execute planned single-TU compile + incremental relink and log compile vs link seconds")
+    p_bf.add_argument("--ccache", default="auto", choices=("auto", "on", "off"), help="ccache wrapping mode (default: auto)")
+    p_bf.add_argument("--log-path", default=None, help="Optional JSONL timing log path (default: <build-dir>/.cuda_xray_build_fast.jsonl)")
+    p_bf.add_argument("--out", default=None, help="Write full JSON build-fast report to file")
+    p_bf.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON to stdout")
+    p_bf.set_defaults(func=_cmd_build_fast)
 
     return ap
 
