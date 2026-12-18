@@ -4,7 +4,7 @@ description: >-
   Make local AI, inference engines, distributed RoCEv2/NCCL workloads, and CUDA
   kernels run faster on NVIDIA GPUs (sm_86, sm_89, sm_120/120a, sm_121/121a).
   Leads with the fast 4-step inner/outer loop (next -> bench-kernel + dev-check
-  -> relink only on >=10-15% wins -> graduate) plus v0.5.1 multi-kernel
+  -> relink only on >=10-15% wins -> graduate) plus v0.5.2 multi-kernel
   tournaments/ablation, MAP-Elites evolve, experience DB, static PTX surrogate,
   fuzz-spec, Lachesis sync verification, Nsight profiling, and fleet/ABBA tools.
 ---
@@ -17,7 +17,9 @@ Use `cuda-xray` (on `$PATH`, or [`./scripts/cuda-xray`](./scripts/cuda-xray)). S
 
 ## The Fast 4-Step Inner/Outer Loop (Start Here)
 
-Stop rebuilding full engines and reloading 60 GB models for every kernel tweak, and stop tweaking CLI flags when time sits in 1-3 kernels.
+Stop rebuilding full engines and reloading 60 GB models for every kernel tweak, or tweaking flags when time sits in 1-3 kernels.
+- **Single-device default:** If a model fits on 1 GPU (`parallel-plan`), optimize single-device (`TP=1`) and run orthogonal tracks across spare GPUs; shard (`TP`/`PP`) ONLY on VRAM overflow or explicit multi-GPU latency requests.
+- **Cross-model reuse first:** Before writing new kernels for a model, carry over proven fused kernels whose assumptions match.
 
 ### Step 1: Identify `#1` Kernel & Fusion / Parallel Plan (`next`, `split-plan`, `surrogate fusion-hints`)
 
@@ -56,14 +58,14 @@ CUDA_VISIBLE_DEVICES="" cuda-xray evolve record --archive .cuda-xray/archive/k.j
 CUDA_VISIBLE_DEVICES="" cuda-xray evolve prompt --archive .cuda-xray/archive/k.jsonl --mode crossover --arch sm_120a --json
 ```
 
-- `surrogate score` rejects dominated PTX in `<1s` (`PROMISING`/`NEUTRAL`/`DOMINATED_REJECT`); `dev-check` gates spills, Blackwell anti-patterns, and auto-gated Lachesis `verify-sync` (`GO_TO_GPU` `0` / `FIX_BEFORE_GPU` `2`).
-- `bench-kernel` (1v1 or `--tournament`, repeatable or `;`-separated `--shapes`) prints **`KEEP`** / **`REVERT`** (or ranked tournament leaderboard); use `fuzz-spec --emit-header` to test prime/odd tails, non-pow2 shapes, non-contiguous strides, and adversarial distributions against reward hacking.
-- Use `evolve` (`record`/`grid`/`prompt`) when iterating across multiple structural islands, and `experience add` to persist proven hardware lessons.
+- `surrogate score` rejects dominated PTX in `<1s` (`PROMISING`/`NEUTRAL`/`DOMINATED_REJECT`); `dev-check` gates spills, Blackwell anti-patterns, and auto-gated `verify-sync` (`GO_TO_GPU` `0` / `FIX_BEFORE_GPU` `2`).
+- `bench-kernel` (1v1 or `--tournament`, repeatable or `;`-separated `--shapes`) prints **`KEEP`** / **`REVERT`** (or tournament leaderboard); `fuzz-spec --emit-header` tests prime/odd tails, non-pow2 shapes, non-contiguous strides, and adversarial inputs.
+- Use `evolve` (`record`/`grid`/`prompt`) across structural islands, and `experience add` to persist proven hardware lessons.
 
 ### Step 3: Fast Relink, 1-Pass Attribution & Warm-Server Ablation (`build-fast`, `attribute-nsys`, `ablate`)
 
 - Relink the full engine **ONLY** after `bench-kernel` confirms a `>= 10-15%` standalone win with clean numeric parity (`max_abs`, `rel_l2`, `cos`).
-- Use `build-fast` for single-TU `ccache` compile + incremental relink; when merging multiple kernel wins, verify 1-pass per-kernel deltas with `attribute-nsys` and resolve L2/`pdl_wait()` interactions on a single warm server with `ablate` (`loo`/`pb`/`pb-foldover`/`factorial`):
+- Use `build-fast` for single-TU `ccache` compile + incremental relink; verify 1-pass per-kernel deltas with `attribute-nsys` and resolve L2/`pdl_wait()` interactions on a warm server with `ablate` (`loo`/`pb`/`pb-foldover`/`factorial`):
 
 ```bash
 CUDA_VISIBLE_DEVICES="" cuda-xray build-fast --build-dir build --tu src/kernels/foo.cu --plan --json

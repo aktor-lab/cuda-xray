@@ -71,7 +71,7 @@ Multi-GPU traces captured on **one host** share a single monotonic clock domain 
 
 ## 3. Analytical Parallelism Advisor (`parallel-plan`)
 
-Strictly offline and analytical (`cuda-xray-parallel-plan/1`, **`runtime_verified: false`**). Evaluates `single_gpu`, `tp`, `pp`, `hybrid_tp_pp`, and `tp_ep` (when `--moe-experts` is given), reporting per-GPU VRAM headroom, TP-vs-PP latency/throughput crossover, exact `CUDA_VISIBLE_DEVICES` peer ordering, proportional PP layer splits for heterogeneous GPUs, and KV-head/vocab divisibility for non-power-of-two TP:
+Strictly offline and analytical (`cuda-xray-parallel-plan/1`, **`runtime_verified: false`**). Evaluates `single_gpu`, `tp`, `pp`, `hybrid_tp_pp`, and `tp_ep` (when `--moe-experts` is given), reporting per-GPU VRAM headroom, TP-vs-PP latency/throughput crossover, exact `CUDA_VISIBLE_DEVICES` peer ordering, proportional PP layer splits for heterogeneous GPUs, and KV-head/vocab divisibility for non-power-of-two TP. Defaults to `--optimize-for single_device_default` (prefers `single_gpu` `tp=1` whenever a model fits on one GPU and emits `parallel_utilization_advice` for spare GPUs); pass `--optimize-for multi_gpu_latency` only when explicitly sharding a fitting model for lower single-stream latency:
 
 ```bash
 # From live/offline topo-info JSON

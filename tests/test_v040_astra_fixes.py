@@ -253,7 +253,13 @@ class TopologyTests(unittest.TestCase):
         self.assertTrue(probe(query_csv=QUERY)["ok"])
 
     def test_visibility(self):
-        plan = parallelism.plan_parallelism(gpus_spec="rtx5090:3")
+        plan_default = parallelism.plan_parallelism(gpus_spec="rtx5090:3")
+        self.assertEqual(plan_default["recommended"]["layout"], "single_gpu")
+        self.assertEqual(plan_default["recommended_cuda_visible_devices"], "0")
+        self.assertIsNotNone(plan_default["parallel_utilization_advice"])
+        self.assertEqual(cli._summarize_for_out("parallel-plan", plan_default, "plan.json")["recommended_cuda_visible_devices"],
+                         plan_default["recommended"]["cuda_visible_devices"])
+        plan = parallelism.plan_parallelism(gpus_spec="rtx5090:3", optimize_for="multi_gpu_latency")
         self.assertEqual(plan["recommended_cuda_visible_devices"], "0,1")
         self.assertEqual(cli._summarize_for_out("parallel-plan", plan, "plan.json")["recommended_cuda_visible_devices"],
                          plan["recommended"]["cuda_visible_devices"])

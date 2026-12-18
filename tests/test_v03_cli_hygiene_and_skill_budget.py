@@ -186,16 +186,16 @@ def _sample_clock_sync_receipt() -> dict:
 class TestV03HygieneVersionAndSkillBudget(unittest.TestCase):
     def test_version_consistency_pyproject_init_and_cli(self) -> None:
         pyproject = (REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8")
-        self.assertIn('version = "0.5.1"', pyproject)
+        self.assertIn('version = "0.5.2"', pyproject)
         self.assertIn("dependencies = []", pyproject)
-        self.assertEqual(cuda_xray.__version__, "0.5.1")
+        self.assertEqual(cuda_xray.__version__, "0.5.2")
 
         buf = io.StringIO()
         with contextlib.redirect_stdout(buf):
             with self.assertRaises(SystemExit) as cm:
                 cli.build_parser().parse_args(["--version"])
         self.assertEqual(cm.exception.code, 0)
-        self.assertIn("cuda-xray 0.5.1", buf.getvalue())
+        self.assertIn("cuda-xray 0.5.2", buf.getvalue())
 
     def test_skill_md_byte_budget_and_required_references(self) -> None:
         skill_path = REPO_ROOT / "skills" / "cuda-xray" / "SKILL.md"

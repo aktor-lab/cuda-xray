@@ -15,6 +15,7 @@ from .chip_profiles import resolve_chip_profile
 from .topo import compute_optimal_gpu_ordering, pcie_effective_bw_gbs, visible_gpus
 
 PARALLEL_PLAN_SCHEMA = "cuda-xray-parallel-plan/1"
+VALID_OPTIMIZE_FOR = ("single_device_default", "multi_gpu_latency")
 
 # Analytical interconnect profiles: (effective_unidir_bw_gbs, base_allreduce_alpha_us, p2p_handoff_alpha_us)
 INTERCONNECT_PROFILES: dict[str, tuple[float, float, float]] = {
@@ -617,11 +618,14 @@ def plan_parallelism(
     moe_experts: int | None = None,
     active_experts: int | None = None,
     interconnect: str | None = "auto",
+    optimize_for: str = "single_device_default",
     out_path: Path | str | None = None,
 ) -> dict[str, Any]:
     """Build an offline analytical `cuda-xray-parallel-plan/1` (`runtime_verified: false`)."""
     if topo_info is None and not gpus_spec:
         raise ValueError("Provide either topo_info (--topo-file) or gpus_spec (--gpus).")
+    if optimize_for not in VALID_OPTIMIZE_FOR:
+        raise ValueError(f"Invalid optimize_for {optimize_for!r}; expected one of {VALID_OPTIMIZE_FOR}.")
     for label, value in (("params_b", params_b), ("quant_bits", quant_bits), ("kv_bits", kv_bits)):
         _positive(value, label)
     for label, value in (("layers", layers), ("hidden_size", hidden_size), ("kv_heads", kv_heads),
@@ -737,14 +741,39 @@ def plan_parallelism(
         interconnect=interconnect,
     )
 
-    # 1. single_gpu (pick largest VRAM / highest BW GPU)
-    best_single = max(ordered_gpus, key=lambda g: (_usable_vram_gib(g), float(g.get("peak_dram_bw_gbs") or 0.0)))
-    candidates.append(_evaluate_candidate(
-        layout="single_gpu",
-        tp=1, pp=1, ep=1,
-        selected_gpus=[best_single],
-        **common_kw,
-    ))
+    # 1. single_gpu: pick the fitting single GPU with best memory bandwidth / headroom
+    #    (falling back to largest usable VRAM / bandwidth if no single GPU fits).
+    single_gpu_evals = [
+        (
+            g,
+            _evaluate_candidate(
+                layout="single_gpu",
+                tp=1, pp=1, ep=1,
+                selected_gpus=[g],
+                **common_kw,
+            ),
+        )
+        for g in ordered_gpus
+    ]
+    fitting_singles = [(g, c) for g, c in single_gpu_evals if c["fits"]]
+    if fitting_singles:
+        _, best_single_cand = max(
+            fitting_singles,
+            key=lambda pair: (
+                float(pair[0].get("peak_dram_bw_gbs") or 0.0),
+                float(pair[1].get("min_headroom_gib") or 0.0),
+                _usable_vram_gib(pair[0]),
+            ),
+        )
+    else:
+        _, best_single_cand = max(
+            single_gpu_evals,
+            key=lambda pair: (
+                _usable_vram_gib(pair[0]),
+                float(pair[0].get("peak_dram_bw_gbs") or 0.0),
+            ),
+        )
+    candidates.append(best_single_cand)
 
     if n_gpus >= 2:
         # 2. Full TP=N
@@ -850,9 +879,9 @@ def plan_parallelism(
         }
 
     # Rank feasible candidates deterministically
-    def _rank_score(c: Mapping[str, Any]) -> tuple[int, float, float]:
+    def _rank_score(c: Mapping[str, Any]) -> tuple[int, int, float, float]:
         if not c["fits"]:
-            return (0, float(c.get("min_headroom_gib") or -1e9), 0.0)
+            return (0, 0, float(c.get("min_headroom_gib") or -1e9), 0.0)
         perf = c["analytical_perf"]
         # Favor low latency at low concurrency (<=2), aggregate throughput at higher concurrency
         primary = perf["per_stream_tok_per_s"] if concurrency <= 2 else perf["aggregate_tok_per_s"]
@@ -863,8 +892,8 @@ def plan_parallelism(
             penalty *= 0.65
         if c["tp"] > 1 and not c["divisibility"]["clean"]:
             penalty *= 0.80
-        # Slight preference for single_gpu when it fits comfortably and beats multi-GPU comm overhead
-        return (1, round(primary * penalty, 4), float(c.get("min_headroom_pct") or 0.0))
+        prefer_single = 1 if (optimize_for == "single_device_default" and c["layout"] == "single_gpu") else 0
+        return (1, prefer_single, round(primary * penalty, 4), float(c.get("min_headroom_pct") or 0.0))
 
     feasible = [c for c in candidates if c["fits"]]
     ranked = sorted(candidates, key=_rank_score, reverse=True)
@@ -872,12 +901,28 @@ def plan_parallelism(
     if recommended is None:
         _warn("NO_LAYOUT_FITS_VRAM", "None of the evaluated layouts fit in available GPU VRAM at the requested quant/context/concurrency.")
 
+    parallel_utilization_advice: str | None = None
+    if n_gpus > 1 and recommended is not None and recommended["layout"] == "single_gpu":
+        rec_gpu = recommended["per_gpu"][0]
+        used_gib = float(rec_gpu["used_vram_gib"])
+        usable_gib = float(rec_gpu["usable_vram_gib"])
+        headroom_pct = float(rec_gpu["headroom_pct"])
+        spare_gpus = n_gpus - 1
+        parallel_utilization_advice = (
+            f"Model fits on 1 GPU ({used_gib:.1f} / {usable_gib:.1f} GiB, {headroom_pct:.1f}% headroom): "
+            f"default to single-device optimization (tp=1) and use the remaining {spare_gpus} GPU(s) "
+            f"for parallel orthogonal kernel search / independent replicas (split-plan / fleet dispatch). "
+            f"Pass --optimize-for multi_gpu_latency only when explicitly asked to shard a fitting model "
+            f"across GPUs for lower single-stream latency."
+        )
+
     result: dict[str, Any] = {
         "schema": PARALLEL_PLAN_SCHEMA,
         "ok": True,
         "runtime_verified": False,
         "exit_code": 0,
         "hardware_source": hardware_source,
+        "optimize_for": optimize_for,
         "gpu_count": n_gpus,
         "gpus": ordered_gpus,
         "interconnect": link_info,
@@ -901,6 +946,7 @@ def plan_parallelism(
             "active_experts": active_experts,
         },
         "recommended": recommended,
+        "parallel_utilization_advice": parallel_utilization_advice,
         "tp_vs_pp_crossover": crossover,
         "candidates": ranked,
         "warnings": global_warnings,

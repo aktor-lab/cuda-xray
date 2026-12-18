@@ -1771,12 +1771,12 @@ def probe_fabric(
         eff_board_id = s_rec.get("board_id") or i_rec.get("board_id")
         eff_phys_port_id = s_rec.get("phys_port_id")
         if eff_phys_port_id is None and netdev:
-            _npid = read_file_fn(f"/sys/class/net/{netdev}/phys_port_id")
+            _npid = reader(f"/sys/class/net/{netdev}/phys_port_id")
             if _npid is not None and _npid.strip():
                 eff_phys_port_id = _npid.strip()
         eff_phys_switch_id = s_rec.get("phys_switch_id")
         if eff_phys_switch_id is None and netdev:
-            _nswid = read_file_fn(f"/sys/class/net/{netdev}/phys_switch_id")
+            _nswid = reader(f"/sys/class/net/{netdev}/phys_switch_id")
             if _nswid is not None and _nswid.strip():
                 eff_phys_switch_id = _nswid.strip()
         eff_hca_type = s_rec.get("hca_type")

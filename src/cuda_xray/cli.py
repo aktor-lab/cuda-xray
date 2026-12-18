@@ -128,7 +128,7 @@ from .lean_proof import (
 )
 from .llmprobe import run_llmprobe
 from .multi_kernel import attribute_nsys, build_split_plan
-from .parallelism import plan_parallelism
+from .parallelism import VALID_OPTIMIZE_FOR, plan_parallelism
 from .pick import read_pick, run_pick
 from .profiler import run_profile
 from .toolchain import (
@@ -467,12 +467,14 @@ def _summarize_for_out(kind: str, res: dict[str, Any], out_path: str) -> dict[st
             "ok": bool(res.get("ok")),
             "runtime_verified": bool(res.get("runtime_verified", False)),
             "out": str(out_path),
+            "optimize_for": res.get("optimize_for"),
             "gpu_count": res.get("gpu_count"),
             "recommended_layout": rec.get("layout") if rec else None,
             "recommended_tp": rec.get("tp") if rec else None,
             "recommended_pp": rec.get("pp") if rec else None,
             "recommended_ep": rec.get("ep") if rec else None,
             "recommended_cuda_visible_devices": res.get("recommended_cuda_visible_devices"),
+            "parallel_utilization_advice": res.get("parallel_utilization_advice"),
             "candidate_count": len(res.get("candidates") or []),
             "warning_codes": res.get("warning_codes") or [],
         }
@@ -1628,6 +1630,7 @@ def _cmd_parallel_plan(args: argparse.Namespace) -> int:
         moe_experts=args.moe_experts,
         active_experts=args.active_experts,
         interconnect=args.interconnect,
+        optimize_for=args.optimize_for,
         out_path=args.out,
     )
     _emit_json(_summarize_for_out("parallel-plan", res, args.out) if args.out else res)
@@ -2239,8 +2242,17 @@ def _cmd_experience(args: argparse.Namespace) -> int:
 def _cmd_surrogate(args: argparse.Namespace) -> int:
     subcmd = args.surrogate_cmd
     if subcmd == "score":
+        ptx_opt = getattr(args, "ptx_opt", None)
+        ptx_pos = getattr(args, "ptx_path", None)
+        if ptx_opt and ptx_pos and ptx_opt != ptx_pos:
+            _emit_error("Pass candidate PTX either positionally or via --ptx, not two different paths.")
+            return 1
+        ptx_target = ptx_opt or ptx_pos
+        if not ptx_target:
+            _emit_error("Missing candidate PTX path: pass a positional ptx_path or --ptx <file.ptx>.")
+            return 1
         res = score_ptx(
-            args.ptx,
+            ptx_target,
             arch=args.arch,
             baseline_ptx_path=args.baseline_ptx,
             entry=args.entry,
@@ -2713,6 +2725,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_pp.add_argument("--moe-experts", type=int, default=None, help="Optional total MoE experts per layer")
     p_pp.add_argument("--active-experts", type=int, default=None, help="Optional active MoE experts per token")
     p_pp.add_argument("--interconnect", default="auto", help="Interconnect profile (auto, pcie5_x16, pcie4_x16, pcie3_x4, nvlink, shm, rocev2_200g, ib_400g)")
+    p_pp.add_argument(
+        "--optimize-for",
+        default="single_device_default",
+        choices=VALID_OPTIMIZE_FOR,
+        help="Placement policy: single_device_default (default: prefer single_gpu tp=1 whenever a model fits on 1 GPU) or multi_gpu_latency (shard fitting models across GPUs for lower single-stream latency)",
+    )
     p_pp.add_argument("--out", default=None, help="Write full JSON plan to file and print concise summary to stdout")
     p_pp.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON output (default)")
     p_pp.set_defaults(func=_cmd_parallel_plan)
@@ -3075,7 +3093,8 @@ def build_parser() -> argparse.ArgumentParser:
     sur_sub = p_sur.add_subparsers(dest="surrogate_cmd", required=True)
 
     p_sur_sc = sur_sub.add_parser("score", help="Score a PTX file on CPU (<1s) and emit PROMISING/NEUTRAL/DOMINATED_REJECT")
-    p_sur_sc.add_argument("--ptx", required=True, help="Candidate PTX file path")
+    p_sur_sc.add_argument("ptx_path", nargs="?", default=None, help="Candidate PTX file path (positional or via --ptx)")
+    p_sur_sc.add_argument("--ptx", dest="ptx_opt", default=None, help="Candidate PTX file path (alternative to positional ptx_path)")
     p_sur_sc.add_argument("--arch", default="sm_120a", choices=TARGET_ARCHS, help="Target SM architecture (default: sm_120a)")
     p_sur_sc.add_argument("--baseline-ptx", default=None, help="Optional baseline PTX file for relative pre-screening")
     p_sur_sc.add_argument("--entry", default=None, help="Optional kernel .entry symbol selector")
