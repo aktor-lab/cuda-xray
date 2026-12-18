@@ -47,6 +47,31 @@ from .dossier import (
     load_world_model,
     record_attempt,
 )
+from .evolution import (
+    PROMPT_MODES,
+    build_evolution_prompt,
+    format_grid_text,
+    inspect_grid,
+    record_candidate,
+)
+from .experience import (
+    VALID_BOTTLENECKS,
+    VALID_FAMILIES,
+    add_experience,
+    format_experience_query_text,
+    query_experiences,
+)
+from .fuzz_harness import (
+    SUPPORTED_OPS as FUZZ_SUPPORTED_OPS,
+    format_fuzz_spec_text,
+    generate_fuzz_spec,
+)
+from .surrogate import (
+    analyze_fusion_hints,
+    format_fusion_hints_text,
+    format_surrogate_score_text,
+    score_ptx,
+)
 from .fabric import (
     VALID_POLICY_MODES,
     compare_comm_benches,
@@ -1935,6 +1960,142 @@ def _cmd_lean_proof(args: argparse.Namespace) -> int:
     return 1
 
 
+def _cmd_evolve(args: argparse.Namespace) -> int:
+    subcmd = args.evolve_cmd
+    if subcmd == "record":
+        res = record_candidate(
+            archive_path=args.archive,
+            variant_id=args.variant_id,
+            us=float(args.us),
+            regs=int(args.regs),
+            smem_bytes=int(args.smem_bytes),
+            spills=int(args.spills),
+            parity_pass=bool(args.parity_pass),
+            source_path=args.source,
+            island=args.island,
+            notes=args.notes or "",
+        )
+        if args.as_json:
+            _emit_json(res)
+        else:
+            niche = res["niche"]
+            print(
+                f"[{res['action']}] {args.variant_id} -> {niche['niche_key']} "
+                f"(us={args.us}, parity_pass={bool(args.parity_pass)}, "
+                f"occupied={res['archive_stats']['occupied_cells']})"
+            )
+        return 0
+    if subcmd == "grid":
+        res = inspect_grid(args.archive)
+        if args.as_json:
+            _emit_json(res)
+        else:
+            print(format_grid_text(res))
+        return 0
+    if subcmd == "prompt":
+        res = build_evolution_prompt(
+            archive_path=args.archive,
+            mode=args.mode,
+            arch=args.arch,
+            bottleneck=args.bottleneck,
+            family=args.family,
+            experience_db_path=args.experience_db,
+            top_k_tricks=int(args.top_k),
+        )
+        if args.as_json:
+            _emit_json(res)
+        else:
+            print(res["prompt_text"], end="")
+        return 0
+    _emit_error(f"Unknown evolve subcommand: {subcmd!r}")
+    return 1
+
+
+def _cmd_experience(args: argparse.Namespace) -> int:
+    subcmd = args.experience_cmd
+    if subcmd == "query":
+        res = query_experiences(
+            arch=args.arch,
+            bottleneck=args.bottleneck,
+            family=args.family,
+            query_text=args.query,
+            top_k=int(args.top_k),
+            db_path=args.db,
+        )
+        if args.as_json:
+            _emit_json(res)
+        else:
+            print(format_experience_query_text(res))
+        return 0
+    if subcmd == "add":
+        res = add_experience(
+            arch=args.arch,
+            bottleneck=args.bottleneck,
+            family=args.family,
+            title=args.title,
+            do_text=args.do_text,
+            avoid_text=args.avoid_text,
+            gain_pct=float(args.gain_pct),
+            evidence=args.evidence or "",
+            db_path=args.db,
+        )
+        if args.as_json:
+            _emit_json(res)
+        else:
+            ent = res["entry"]
+            print(f"Added experience [{ent['id']}] to {res['db_path']}: {ent['title']}")
+        return 0
+    _emit_error(f"Unknown experience subcommand: {subcmd!r}")
+    return 1
+
+
+def _cmd_surrogate(args: argparse.Namespace) -> int:
+    subcmd = args.surrogate_cmd
+    if subcmd == "score":
+        res = score_ptx(
+            args.ptx,
+            arch=args.arch,
+            baseline_ptx_path=args.baseline_ptx,
+            entry=args.entry,
+            block_threads=int(args.block_threads),
+            dynamic_smem_bytes=int(args.dynamic_smem_bytes),
+        )
+        if args.as_json:
+            _emit_json(res)
+        else:
+            print(format_surrogate_score_text(res))
+        return 0
+    if subcmd == "fusion-hints":
+        res = analyze_fusion_hints(
+            args.sqlite,
+            min_gap_us=float(args.min_gap_us),
+            top_k=int(args.top_k),
+            arch=args.arch,
+            max_kernel_us=float(args.max_kernel_us),
+        )
+        if args.as_json:
+            _emit_json(res)
+        else:
+            print(format_fusion_hints_text(res))
+        return 0
+    _emit_error(f"Unknown surrogate subcommand: {subcmd!r}")
+    return 1
+
+
+def _cmd_fuzz_spec(args: argparse.Namespace) -> int:
+    res = generate_fuzz_spec(
+        op=args.op,
+        shapes=args.shapes,
+        seed=int(args.seed),
+        emit_header=args.emit_header,
+    )
+    if args.as_json:
+        _emit_json(res)
+    else:
+        print(format_fuzz_spec_text(res))
+    return 0
+
+
 def _add_fleet_common_args(p: argparse.ArgumentParser) -> None:
     p.add_argument("--fleet", required=True, help="Path to cuda-xray-fleet/1 JSON configuration")
     p.add_argument("--site", default=None, help="Optional site ID filter")
@@ -2638,6 +2799,112 @@ def build_parser() -> argparse.ArgumentParser:
     p_bk.add_argument("--out", default=None, help="Write scaffold .cu (with --scaffold) or full JSON report to file")
     p_bk.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON to stdout instead of compact 5-line verdict")
     p_bk.set_defaults(func=_cmd_bench_kernel)
+
+    # evolve (MAP-Elites multi-island evolutionary archive)
+    p_ev = sub.add_parser(
+        "evolve",
+        help="MAP-Elites multi-island evolutionary kernel archive (record, grid, prompt)",
+    )
+    ev_sub = p_ev.add_subparsers(dest="evolve_cmd", required=True)
+
+    p_ev_rec = ev_sub.add_parser("record", help="Record a candidate kernel into its MAP-Elites behavioral niche")
+    p_ev_rec.add_argument("--archive", required=True, help="Path to MAP-Elites JSONL archive (e.g. .cuda-xray/archive/<kernel>.jsonl)")
+    p_ev_rec.add_argument("--variant-id", required=True, help="Unique candidate variant identifier")
+    p_ev_rec.add_argument("--source", default=None, help="Path to candidate .cu or .ptx source file")
+    p_ev_rec.add_argument("--us", type=float, required=True, help="Measured kernel latency in microseconds")
+    p_ev_rec.add_argument("--regs", type=int, required=True, help="Registers per thread")
+    p_ev_rec.add_argument("--smem-bytes", type=int, required=True, help="Shared memory bytes per CTA")
+    p_ev_rec.add_argument("--spills", type=int, default=0, help="Local-memory spill bytes/ops (default: 0)")
+    p_ev_par = p_ev_rec.add_mutually_exclusive_group(required=True)
+    p_ev_par.add_argument("--parity-pass", dest="parity_pass", action="store_true", help="Mark candidate as parity-verified")
+    p_ev_par.add_argument("--parity-fail", dest="parity_pass", action="store_false", help="Mark candidate as parity-failed (stored for contrastive reflection)")
+    p_ev_rec.add_argument("--island", default=None, help="Optional explicit strategy island (auto-classified if omitted)")
+    p_ev_rec.add_argument("--notes", default="", help="Optional candidate notes or failure diagnosis")
+    p_ev_rec.add_argument("--json", action="store_true", dest="as_json", help="Emit structured JSON output")
+
+    p_ev_grid = ev_sub.add_parser("grid", help="Display occupied MAP-Elites niches, island champions, and unexplored targets")
+    p_ev_grid.add_argument("--archive", required=True, help="Path to MAP-Elites JSONL archive")
+    p_ev_grid.add_argument("--json", action="store_true", dest="as_json", help="Emit structured JSON output")
+
+    p_ev_pr = ev_sub.add_parser("prompt", help="Generate crossover/mutate/contrastive optimization prompt with experience tricks")
+    p_ev_pr.add_argument("--archive", required=True, help="Path to MAP-Elites JSONL archive")
+    p_ev_pr.add_argument("--mode", default="crossover", choices=PROMPT_MODES, help="Prompt synthesis mode (default: crossover)")
+    p_ev_pr.add_argument("--arch", default="sm_120a", choices=TARGET_ARCHS, help="Target SM architecture (default: sm_120a)")
+    p_ev_pr.add_argument("--bottleneck", default=None, choices=VALID_BOTTLENECKS, help="Optional bottleneck filter for experience retrieval")
+    p_ev_pr.add_argument("--family", default=None, choices=VALID_FAMILIES, help="Optional kernel family filter for experience retrieval")
+    p_ev_pr.add_argument("--experience-db", default=None, help="Optional custom experience JSONL DB path")
+    p_ev_pr.add_argument("--top-k", type=int, default=4, help="Number of experience tricks to embed (default: 4)")
+    p_ev_pr.add_argument("--json", action="store_true", dest="as_json", help="Emit structured JSON output")
+
+    p_ev.set_defaults(func=_cmd_evolve)
+
+    # experience (local hardware optimization experience library)
+    p_exp = sub.add_parser(
+        "experience",
+        help="Local hardware optimization experience library with BM25/tag ranking (query, add)",
+    )
+    exp_sub = p_exp.add_subparsers(dest="experience_cmd", required=True)
+
+    p_exp_q = exp_sub.add_parser("query", help="Query built-in Blackwell/Ada/Ampere + local optimization lessons")
+    p_exp_q.add_argument("--arch", required=True, choices=TARGET_ARCHS, help="Target SM architecture (e.g. sm_120a, sm_121a)")
+    p_exp_q.add_argument("--bottleneck", required=True, choices=VALID_BOTTLENECKS, help="Primary bottleneck class")
+    p_exp_q.add_argument("--family", default=None, choices=VALID_FAMILIES, help="Optional kernel family filter")
+    p_exp_q.add_argument("--query", default=None, help="Optional extra free-text keywords for BM25 ranking")
+    p_exp_q.add_argument("--top-k", type=int, default=5, help="Maximum lessons to return (default: 5)")
+    p_exp_q.add_argument("--db", default=None, help="Optional local user experience JSONL path")
+    p_exp_q.add_argument("--json", action="store_true", dest="as_json", help="Emit structured JSON output")
+
+    p_exp_add = exp_sub.add_parser("add", help="Append a verified optimization lesson to the local experience JSONL")
+    p_exp_add.add_argument("--arch", required=True, help="Target SM architecture(s), comma-separated (e.g. sm_120a or sm_120a,sm_121a)")
+    p_exp_add.add_argument("--bottleneck", required=True, choices=VALID_BOTTLENECKS, help="Primary bottleneck class")
+    p_exp_add.add_argument("--family", required=True, choices=VALID_FAMILIES, help="Kernel family")
+    p_exp_add.add_argument("--title", required=True, help="Short lesson title")
+    p_exp_add.add_argument("--do", dest="do_text", required=True, help="Recommended optimization action")
+    p_exp_add.add_argument("--avoid", dest="avoid_text", required=True, help="Anti-pattern to avoid")
+    p_exp_add.add_argument("--gain-pct", type=float, required=True, help="Measured speedup percentage")
+    p_exp_add.add_argument("--evidence", default="", help="Optional measurement/profiling provenance note")
+    p_exp_add.add_argument("--db", default=None, help="Optional local user experience JSONL path")
+    p_exp_add.add_argument("--json", action="store_true", dest="as_json", help="Emit structured JSON output")
+
+    p_exp.set_defaults(func=_cmd_experience)
+
+    # surrogate (static PTX roofline surrogate & uGraph CTA fusion hints)
+    p_sur = sub.add_parser(
+        "surrogate",
+        help="CPU-only static PTX roofline pre-screening (score) and nsys uGraph CTA fusion detector (fusion-hints)",
+    )
+    sur_sub = p_sur.add_subparsers(dest="surrogate_cmd", required=True)
+
+    p_sur_sc = sur_sub.add_parser("score", help="Score a PTX file on CPU (<1s) and emit PROMISING/NEUTRAL/DOMINATED_REJECT")
+    p_sur_sc.add_argument("--ptx", required=True, help="Candidate PTX file path")
+    p_sur_sc.add_argument("--arch", default="sm_120a", choices=TARGET_ARCHS, help="Target SM architecture (default: sm_120a)")
+    p_sur_sc.add_argument("--baseline-ptx", default=None, help="Optional baseline PTX file for relative pre-screening")
+    p_sur_sc.add_argument("--entry", default=None, help="Optional kernel .entry symbol selector")
+    p_sur_sc.add_argument("--block-threads", type=int, default=256, help="Assumed threads/block if PTX lacks .maxntid (default: 256)")
+    p_sur_sc.add_argument("--dynamic-smem-bytes", type=int, default=0, help="Dynamic shared memory bytes/CTA (default: 0)")
+    p_sur_sc.add_argument("--json", action="store_true", dest="as_json", help="Emit structured JSON output")
+
+    p_sur_fh = sur_sub.add_parser("fusion-hints", help="Scan nsys SQLite trace for consecutive short memory-bound CTA fusion candidates")
+    p_sur_fh.add_argument("--sqlite", required=True, help="Path to Nsight Systems .sqlite trace")
+    p_sur_fh.add_argument("--min-gap-us", "--max-gap-us", dest="min_gap_us", type=float, default=15.0, help="Inter-kernel gap threshold window in microseconds (default: 15.0)")
+    p_sur_fh.add_argument("--top-k", type=int, default=8, help="Maximum ranked fusion chains to return (default: 8)")
+    p_sur_fh.add_argument("--arch", default="sm_120a", choices=TARGET_ARCHS, help="Target SM architecture for analytical DRAM traffic estimate (default: sm_120a)")
+    p_sur_fh.add_argument("--max-kernel-us", type=float, default=150.0, help="Maximum single-kernel duration (us) eligible for CTA fusion (default: 150.0)")
+    p_sur_fh.add_argument("--json", action="store_true", dest="as_json", help="Emit structured JSON output")
+
+    p_sur.set_defaults(func=_cmd_surrogate)
+
+    # fuzz-spec (anti-reward-hacking multi-shape & edge-case fuzz suite)
+    p_fz = sub.add_parser(
+        "fuzz-spec",
+        help="Generate KernelBench-style anti-reward-hacking fuzz cases and optional standalone C++/CUDA verification header",
+    )
+    p_fz.add_argument("--op", required=True, choices=FUZZ_SUPPORTED_OPS, help="Target kernel operator family")
+    p_fz.add_argument("--shapes", required=True, help="Nominal shape spec (e.g. '128,4096,4096' or 'M=1,N=4096,K=14336')")
+    p_fz.add_argument("--seed", type=int, default=42, help="Deterministic master RNG seed (default: 42)")
+    p_fz.add_argument("--emit-header", default=None, help="Optional output path for standalone C++/CUDA verification header (.cuh)")
+    p_fz.add_argument("--json", action="store_true", dest="as_json", help="Emit structured JSON output")
+    p_fz.set_defaults(func=_cmd_fuzz_spec)
 
     return ap
 
