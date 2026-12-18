@@ -38,6 +38,36 @@ SCAFFOLD_SCHEMA = "cuda-xray-bench-scaffold/1"
 _RE_VALID_IDENT = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 
 
+def parse_shapes_spec(shapes: Sequence[str] | str | None) -> list[str]:
+    """Normalize single, repeatable, or semicolon-separated `--shapes` specs into an ordered list.
+
+    Supports:
+      - Single shape: `"M=1,N=4096"` or `["M=1,N=4096"]`
+      - Repeatable shapes: `["M=1,N=4096", "M=4,N=4096"]`
+      - Semicolon-separated shapes: `"M=1,N=4096;M=4,N=4096"` or `["M=1,N=4096;M=4,N=4096"]`
+      - Mixed combinations of both.
+    """
+    if shapes is None:
+        return ["default"]
+    raw_items: list[str]
+    if isinstance(shapes, str):
+        raw_items = [shapes]
+    else:
+        raw_items = []
+        for item in shapes:
+            if isinstance(item, (list, tuple)):
+                raw_items.extend(str(sub) for sub in item)
+            elif item is not None:
+                raw_items.append(str(item))
+    parsed: list[str] = []
+    for raw in raw_items:
+        for part in str(raw).split(";"):
+            tok = part.strip()
+            if tok:
+                parsed.append(tok)
+    return parsed or ["default"]
+
+
 def _sha256_bytes(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
@@ -542,13 +572,24 @@ def format_bench_kernel_verdict(res: Mapping[str, Any]) -> str:
     rl_s = f"{float(rel_l2):.3e}" if isinstance(rel_l2, (int, float)) and math.isfinite(float(rel_l2)) else "n/a"
     cs_s = f"{float(cos):.6f}" if isinstance(cos, (int, float)) and math.isfinite(float(cos)) else "n/a"
 
-    return "\n".join([
+    lines = [
         f"=== CUDA X-Ray BENCH-KERNEL: {detail} ===",
         dc_line,
         f"Timing (warm={res.get('warmup')}, iters={res.get('iters')}): base={b_us:.2f} us -> cand={c_us:.2f} us ({sp:+.1f}% standalone)",
+    ]
+    per_shape = res.get("per_shape")
+    if isinstance(per_shape, list) and len(per_shape) > 1:
+        parts = [
+            f"{ps.get('shape')}: {float(ps.get('speedup_pct') or 0.0):+.1f}%"
+            for ps in per_shape
+            if isinstance(ps, Mapping)
+        ]
+        lines.append(f"Shapes ({len(per_shape)}): {', '.join(parts)}")
+    lines.extend([
         f"Parity: {'PASS' if p_ok else 'FAIL'} (max_abs={ma_s}, rel_l2={rl_s}, cos={cs_s}, atol={parity.get('atol')}, rtol={parity.get('rtol')})",
         f"Verdict: {detail} | Elapsed: {elapsed_s:.2f}s",
     ])
+    return "\n".join(lines)
 
 
 def run_bench_kernel(
@@ -556,7 +597,7 @@ def run_bench_kernel(
     baseline: str | Path | None = None,
     candidate: str | Path | None = None,
     runner: str | None = None,
-    shapes: Sequence[str] = (),
+    shapes: Sequence[str] | str = (),
     entry: str | None = None,
     arch: str | None = None,
     include_dirs: Sequence[str] = (),
@@ -578,7 +619,7 @@ def run_bench_kernel(
     """Run the <10s standalone kernel inner loop: CPU dev-check -> compile/run -> parity + verdict."""
     t0 = time.perf_counter()
     norm_arch = normalize_arch(arch or "sm_120a")
-    eff_shapes = [s.strip() for s in shapes if str(s).strip()] or ["default"]
+    eff_shapes = parse_shapes_spec(shapes)
 
     if not runner and (baseline is None or candidate is None):
         return {

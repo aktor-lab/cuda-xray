@@ -327,6 +327,170 @@ BUILTIN_EXPERIENCES: tuple[dict[str, Any], ...] = (
         "source": "builtin",
     },
     {
+        "id": "gb10-planar-v8-streaming-bw",
+        "archs": ["sm_121a", "sm_121"],
+        "bottlenecks": ["memory_bound"],
+        "families": ["gemv", "quant", "moe"],
+        "title": "Planar 32B-aligned layout + 256-bit ld.global.L1::no_allocate.L2::evict_first.v8.u32 on GB10 UMA",
+        "do": (
+            "Pack streaming quantized weights (planar MXFP8/MXFP4) into 32-byte-aligned planar arrays "
+            "and issue 256-bit ld.global.L1::no_allocate.L2::evict_first.v8.u32 (or .v8.b32) loads directly "
+            "into registers on sm_121a GB10 UMA to saturate LPDDR5X peak bandwidth without polluting L1/L2."
+        ),
+        "avoid": (
+            "Staging streaming weight matrices through 128-bit cp.async into SMEM on GB10 UMA, which "
+            "caps memory throughput near ~60% of peak LPDDR5X bandwidth and wastes SMEM/barrier cycles."
+        ),
+        "gain_pct": 65.0,
+        "evidence": (
+            "Verified on sm_121a GB10 UMA planar MXFP8 streaming kernels: 256-bit L1::no_allocate + "
+            "L2::evict_first .v8.u32 achieves ~99% of LPDDR5X peak BW vs ~60% on 128-bit cp.async "
+            "(measured via lts__d_sectors_fill_sysmem.sum * 32)."
+        ),
+        "tags": ["gb10", "sm_121a", "uma", "planar", "mxfp8", "v8", "256bit", "evict_first", "no_allocate", "bandwidth"],
+        "source": "builtin",
+    },
+    {
+        "id": "bw-mxfp4-block-scale-grouped-moe",
+        "archs": ["sm_120a", "sm_120", "sm_121a", "sm_121"],
+        "bottlenecks": ["compute_bound", "memory_bound"],
+        "families": ["moe", "gemm", "quant"],
+        "title": "Native Blackwell mma.sync.aligned.kind::mxf8f6f4.block_scale (e2m1 x e4m3) grouped MoE",
+        "do": (
+            "Keep MXFP4 weights packed as e2m1 nibbles and feed Blackwell native "
+            "mma.sync.aligned.kind::mxf8f6f4.block_scale (e2m1 x e4m3 with ue8m0 block scales) "
+            "in-place using a 2-instruction nibble unpack directly in registers for grouped MoE GEMMs."
+        ),
+        "avoid": (
+            "Expanding MXFP4 nibbles via shared-memory lookup tables (LUTs) or converting weights "
+            "to BF16/FP16 before MMA, which multiplies ALU instructions and register/SMEM pressure."
+        ),
+        "gain_pct": 80.0,
+        "evidence": (
+            "Verified on Blackwell sm_120a/sm_121a grouped MXFP4 MoE kernels: native block-scaled "
+            "e2m1 x e4m3 MMA with 2-instruction nibble unpack and zero LUT/BF16 conversion delivers 1.75-1.88x speedup."
+        ),
+        "tags": ["mxfp4", "mxf8f6f4", "block_scale", "e2m1", "e4m3", "moe", "grouped_gemm", "nibble_unpack", "blackwell"],
+        "source": "builtin",
+    },
+    {
+        "id": "bw-sparse-gqa-mma-splitk-2bar",
+        "archs": ["sm_120a", "sm_120", "sm_121a", "sm_121"],
+        "bottlenecks": ["compute_bound", "latency_bound"],
+        "families": ["gqa", "general"],
+        "title": "128-thread 2-barrier 256-bit mma.m16n8k16 split-K sparse GQA with SM-wave-aligned splits",
+        "do": (
+            "Use a compact 128-thread CTA with 2 barriers, 256-bit vectorized loads, and Tensor Core "
+            "mma.sync.aligned.m16n8k16 for sparse GQA decode, sizing split-K partitions to integer "
+            "multiples of the target SM count for full wave occupancy."
+        ),
+        "avoid": (
+            "Running scalar FP32 dot-product attention loops or choosing arbitrary split-K counts "
+            "that leave tail waves underfilling SMs and trigger excessive __syncthreads barriers."
+        ),
+        "gain_pct": 95.0,
+        "evidence": (
+            "Verified on Blackwell sm_120a/sm_121a sparse GQA decode kernels: 128-thread 2-barrier "
+            "256-bit mma.m16n8k16 with SM-wave-aligned split-K yields 3.39x-7.55x speedup over scalar paths."
+        ),
+        "tags": ["sparse_gqa", "gqa", "mma", "m16n8k16", "split_k", "wave_aligned", "256bit", "blackwell"],
+        "source": "builtin",
+    },
+    {
+        "id": "bw-tc-fp8-sparse-mqa-indexer",
+        "archs": ["sm_120a", "sm_120", "sm_121a", "sm_121"],
+        "bottlenecks": ["compute_bound", "latency_bound"],
+        "families": ["gqa", "gemm"],
+        "title": "Tensor-Core FP8 Flash sparse MQA + Tensor-Core FP8 indexer scoring",
+        "do": (
+            "Execute both sparse MQA attention tiles and sparse token-indexer relevance scoring on "
+            "FP8 (e4m3) Tensor Cores with Flash online-softmax register accumulation, fusing "
+            "block-max/top-k filtering before global writeback."
+        ),
+        "avoid": (
+            "Computing sparse attention indexer scores or MQA QK^T dot products on FP32/FP16 SIMT "
+            "cores or materializing full dense score matrices to global memory."
+        ),
+        "gain_pct": 98.0,
+        "evidence": (
+            "Verified on Blackwell sm_120a/sm_121a sparse attention stacks: Tensor-Core FP8 Flash "
+            "sparse MQA plus TC FP8 indexer scoring achieves 2.6x-10.4x speedup over SIMT baselines."
+        ),
+        "tags": ["fp8", "mqa", "sparse_attention", "indexer", "flash_attention", "tensor_core", "blackwell"],
+        "source": "builtin",
+    },
+    {
+        "id": "bw-2row-ilp-smem-recurrence-prefill",
+        "archs": ["sm_120a", "sm_120", "sm_121a", "sm_121"],
+        "bottlenecks": ["latency_bound", "compute_bound"],
+        "families": ["general", "elementwise"],
+        "title": "2-row-ILP SMEM-tiled recurrence prefill hiding serial state dependency",
+        "do": (
+            "Tile recurrent/state-space prefill chunks into SMEM and interleave 2 independent state "
+            "rows per thread (2-row ILP) so FMA pipeline latency and bank-conflict-free SMEM loads "
+            "from row B hide the serial state-update dependency chain of row A."
+        ),
+        "avoid": (
+            "Updating a single recurrent state lane per thread in sequence, which exposes full FMA "
+            "dependent-instruction latency stalls every timestep and underutilizes SM math pipes."
+        ),
+        "gain_pct": 70.0,
+        "evidence": (
+            "Verified on Blackwell sm_120a/sm_121a recurrent prefill kernels: 2-row ILP over "
+            "SMEM-tiled chunk states hides serial recurrence dependency for a 1.70x speedup."
+        ),
+        "tags": ["recurrence", "ssm", "ilp", "2row", "smem_tiling", "prefill", "latency_hiding", "blackwell"],
+        "source": "builtin",
+    },
+    {
+        "id": "bw-cuda-graph-conditional-if",
+        "archs": ["sm_120a", "sm_120", "sm_121a", "sm_121"],
+        "bottlenecks": ["sync_bound", "latency_bound"],
+        "families": ["general", "moe", "gqa"],
+        "title": "Blackwell CUDA Graph Conditional IF (cudaGraphNodeTypeConditional) zero-host-sync dynamic pruning",
+        "do": (
+            "Use cudaGraphNodeTypeConditional IF nodes with device-side cudaGraphSetConditional() "
+            "inside captured CUDA Graphs to skip inactive experts, pruned layers, or early-exit "
+            "draft branches entirely on the GPU with zero host-device synchronization."
+        ),
+        "avoid": (
+            "Breaking CUDA Graph capture with cudaStreamSynchronize + host D2H branch checks or "
+            "unconditionally launching zero-work kernels on pruned branches."
+        ),
+        "gain_pct": 25.0,
+        "evidence": (
+            "Verified on Blackwell sm_120a/sm_121a dynamic decode graphs: device-controlled "
+            "cudaGraphSetConditional IF pruning removes host sync stalls and wasted branch launches."
+        ),
+        "tags": ["cuda_graph", "conditional_if", "cudaGraphNodeTypeConditional", "cudaGraphSetConditional", "pruning", "zero_host_sync", "blackwell"],
+        "source": "builtin",
+    },
+    {
+        "id": "bw-l2-budget-pinning-lowbit-proj",
+        "archs": ["sm_120a", "sm_120", "sm_121a", "sm_121"],
+        "bottlenecks": ["memory_bound"],
+        "families": ["gemv", "quant", "general"],
+        "title": "L2-budget-aware <=50% L2 pinning for repeated low-bit projection matrices on 96-128 MiB L2 GPUs",
+        "do": (
+            "Pin hot repeated low-bit projection/screening matrices (e.g. 2-bit LM screen or small "
+            "shared projections) in L2 via access-policy persisting windows ONLY when their total "
+            "footprint fits within <=50% of the GPU's 96-128 MiB L2 cache, leaving >=50% headroom "
+            "for streaming weights and activations."
+        ),
+        "avoid": (
+            "Over-committing L2 persisting windows above 50% of L2 capacity, which induces thrashing "
+            "and slows down untouched neighbor kernels sharing the same decode graph."
+        ),
+        "gain_pct": 30.0,
+        "evidence": (
+            "Verified on 96-128 MiB L2 Blackwell sm_120a GPUs: capping persistent L2 pinning at "
+            "<=50% of L2 capacity accelerates repeated 2-bit projection/screening steps without "
+            "L2 thrashing regressions on adjacent layers."
+        ),
+        "tags": ["l2_pinning", "l2_budget", "2bit", "lm_screen", "projection", "persisting", "blackwell"],
+        "source": "builtin",
+    },
+    {
         "id": "ampere-ada-cpasync-swizzle",
         "archs": ["sm_86", "sm_89"],
         "bottlenecks": ["memory_bound", "compute_bound"],

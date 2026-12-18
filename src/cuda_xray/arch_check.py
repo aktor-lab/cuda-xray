@@ -8,6 +8,7 @@ import platform
 import re
 import shutil
 import subprocess
+import tempfile
 from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
 
@@ -230,6 +231,92 @@ def _uncomment(text):
     return re.sub(r"/\*.*?\*/|//[^\n]*", " ", text, flags=re.S)
 
 
+def _ptx_version_supported_for_sm12x(ver_str: str) -> bool:
+    """Return True if PTX ISA version supports sm_120/sm_121 (8.7..8.9 and all 9.x)."""
+    parts = str(ver_str or "").strip().split(".")
+    if len(parts) != 2 or not (parts[0].isdigit() and parts[1].isdigit()):
+        return False
+    major, minor = int(parts[0]), int(parts[1])
+    return (major == 8 and minor >= 7) or (major == 9)
+
+
+def _demangle_entry_base(sym: str) -> str:
+    """Extract the unqualified C++ function/kernel base name from an Itanium-mangled or plain symbol."""
+    s = str(sym or "").strip()
+    if not s:
+        return ""
+    if s.startswith("_Z"):
+        body = s[2:]
+        if body.startswith("N"):
+            # Nested name: _ZN[CV-qual]<len><part>...E...
+            pos = 1
+            while pos < len(body) and body[pos] in "rVK":
+                pos += 1
+            parts: list[str] = []
+            while pos < len(body) and body[pos].isdigit():
+                n_start = pos
+                while pos < len(body) and body[pos].isdigit():
+                    pos += 1
+                length = int(body[n_start:pos])
+                if length <= 0 or pos + length > len(body):
+                    break
+                parts.append(body[pos : pos + length])
+                pos += length
+                if pos < len(body) and body[pos] == "I":
+                    # Template args follow the unqualified name
+                    break
+            if parts:
+                return parts[-1]
+        elif body and body[0].isdigit():
+            pos = 0
+            while pos < len(body) and body[pos].isdigit():
+                pos += 1
+            length = int(body[:pos])
+            if length > 0 and pos + length <= len(body):
+                return body[pos : pos + length]
+    return s.split("(")[0].split("<")[0].rsplit("::", 1)[-1].strip()
+
+
+def resolve_entry_symbol(
+    entries: Sequence[str],
+    query: str,
+) -> tuple[str | None, str | None, list[str]]:
+    """Resolve an exact, demangled base-name, or unambiguous substring entry query.
+
+    Fails closed on 0 matches (`ENTRY_NOT_FOUND`) or >1 ambiguous matches (`AMBIGUOUS_ENTRY`).
+    """
+    uniq = sorted({str(e) for e in entries if e})
+    q = str(query or "").strip()
+    if not q:
+        return None, "ENTRY_NOT_FOUND", []
+    if q in uniq:
+        return q, None, [q]
+    q_clean = q.rstrip("(").strip()
+    if q_clean in uniq:
+        return q_clean, None, [q_clean]
+
+    # 1. Exact demangled unqualified base-name match (e.g. `gqa_trunk_mma_splitk` -> `_Z20gqa_trunk_mma_splitk...`)
+    base_matches = [s for s in uniq if _demangle_entry_base(s) == q_clean]
+    if len(base_matches) == 1:
+        return base_matches[0], None, base_matches
+    if len(base_matches) > 1:
+        return None, "AMBIGUOUS_ENTRY", base_matches
+
+    # 2. Unambiguous substring match (require >= 3 chars to avoid spurious single-char hits like 'B')
+    if len(q_clean) >= 3:
+        sub_matches = [s for s in uniq if q_clean in s]
+        if len(sub_matches) == 1:
+            return sub_matches[0], None, sub_matches
+        if len(sub_matches) > 1:
+            tok_rx = re.compile(rf"(?:^|[0-9_]){re.escape(q_clean)}(?:$|E)")
+            tok_matches = [s for s in sub_matches if tok_rx.search(s)]
+            if len(tok_matches) == 1:
+                return tok_matches[0], None, tok_matches
+            return None, "AMBIGUOUS_ENTRY", sub_matches
+
+    return None, "ENTRY_NOT_FOUND", []
+
+
 def _ptx_images(text, origin, findings):
     images = []
     for block in re.split(r"(?m)(?=^[ \t]*\.version\b)", _uncomment(text)):
@@ -238,10 +325,10 @@ def _ptx_images(text, origin, findings):
         if not targets and not version:
             continue
         if len(targets) != 1 or not version or (
-                targets[0].startswith("sm_12") and version[1] not in ("8.7", "8.8", "9.0", "9.1")):
+                targets[0].startswith("sm_12") and not _ptx_version_supported_for_sm12x(version[1])):
             findings.append(_finding("PTX_METADATA_UNVERIFIED", "Missing or unsupported PTX target/version."))
             continue
-        entries = sorted(set(re.findall(r"\.entry\s+([\w$]+)", block)))
+        entries = sorted(set(re.findall(r"\.entry\s+([\w$.]+)", block)))
         images.append(dict(kind="ptx", target=targets[0], ptx_version=version[1],
                            entries=entries, origin=origin))
         if targets[0] == "sm_120f":
@@ -280,15 +367,75 @@ def _dump(path, flags, run_fn):
     return output if rc == 0 else None
 
 
-def inspect_cuda_artifact(path, *, run_fn=None) -> dict:
+def _try_ptx_fallback_metadata(
+    path: Path,
+    *,
+    fallback_ptx_path: str | Path | None = None,
+    fallback_cu_path: str | Path | None = None,
+    fallback_arch: str | None = None,
+) -> tuple[str | None, str | None]:
+    """Attempt CPU-only PTX metadata fallback when `cuobjdump` is unavailable.
+
+    Search order:
+      1. Explicit `fallback_ptx_path`
+      2. Sibling `.ptx` file (`<path>.ptx` or `<stem>.ptx`)
+      3. CPU-only `nvcc -ptx` compile of explicit `fallback_cu_path` (when `nvcc` is available)
+    """
+    candidates: list[Path] = []
+    if fallback_ptx_path is not None:
+        candidates.append(Path(fallback_ptx_path))
+    candidates.append(path.with_suffix(".ptx"))
+    candidates.append(Path(str(path) + ".ptx"))
+    for cand in candidates:
+        try:
+            if cand.is_file() and cand.resolve() != path.resolve():
+                return cand.read_text(encoding="utf-8", errors="replace"), str(cand.name)
+        except OSError:
+            continue
+
+    if fallback_cu_path is not None:
+        cu_p = Path(fallback_cu_path)
+        nvcc_bin = _toolchain.discover_cuda_tool("nvcc")
+        if cu_p.is_file() and nvcc_bin:
+            eff_arch = normalize_arch(fallback_arch or "sm_120a")
+            env = dict(os.environ)
+            env["CUDA_VISIBLE_DEVICES"] = ""
+            try:
+                with tempfile.TemporaryDirectory(prefix="cuda_xray_ptx_fb_") as td:
+                    out_ptx = Path(td) / f"{cu_p.stem}.ptx"
+                    proc = subprocess.run(
+                        [nvcc_bin, "-O3", "-ptx", f"-arch={eff_arch}", "-o", str(out_ptx), str(cu_p)],
+                        capture_output=True,
+                        text=True,
+                        timeout=60,
+                        check=False,
+                        env=env,
+                    )
+                    if proc.returncode == 0 and out_ptx.is_file():
+                        return out_ptx.read_text(encoding="utf-8", errors="replace"), f"{cu_p.name} (nvcc -ptx)"
+            except (OSError, subprocess.SubprocessError):
+                pass
+    return None, None
+
+
+def inspect_cuda_artifact(
+    path,
+    *,
+    run_fn=None,
+    fallback_ptx_path=None,
+    fallback_cu_path=None,
+    fallback_arch=None,
+) -> dict:
     path = Path(path)
     elf = inspect_host_elf(path)
     findings, images, features = [], [], []
     host = elf["host_isa"] if elf["e_machine"] != 190 else None
     suffix_l = path.suffix.lower()
+    metadata_source = "none"
     if elf["is_elf"] and not elf["ok"]:
         findings.append(_finding("HOST_ELF_UNVERIFIED", "Unsupported or truncated ELF header."))
     elif not elf["is_elf"] and suffix_l == ".cu":
+        metadata_source = "source"
         source = _uncomment(path.read_text())
         patterns = {"sm_120a": "sm_120a", "sm_121a": "sm_121a", "tcgen05": "tcgen05",
                     "nvfp4": r"nvfp4|mxf4nvf4|block_scale|kind::mxf4", "x86_intrinsics": r"immintrin\.h|__rdtsc",
@@ -297,37 +444,71 @@ def inspect_cuda_artifact(path, *, run_fn=None) -> dict:
         findings.append(_finding("SOURCE_REBUILD_REQUIRED",
             "Compile and inspect native images. Source indicators: " + ", ".join(features), "WARN"))
     elif not elf["is_elf"] and suffix_l == ".ptx":
+        metadata_source = "ptx_direct"
         images = _ptx_images(path.read_text(), path.name, findings)
     elif not elf["is_elf"] and not is_fatbin_magic(path) and suffix_l != ".fatbin" and not is_ar_archive(path):
         # Non-ELF, non-fatbin, non-archive, non-PTX/CU file cannot contain verifiable CUDA images
         pass
     else:
+        cuobjdump_err: str | None = None
         try:
             listing = _dump(path, ["-lelf", "-lptx"], run_fn)
             dump = _dump(path, ["--dump-elf"], run_fn)
             ptx = _dump(path, ["-ptx"], run_fn)
         except (OSError, subprocess.SubprocessError) as exc:
             listing = dump = ptx = None
-            findings.append(_finding("CUOBJDUMP_UNAVAILABLE", str(exc)))
-        # Only the CUDA ELF metadata preserves accelerated suffixes reliably.
-        sections = re.split(r"\bsm\s*=\s*(\d+[af]?)\b", dump or "")
-        for target, block in zip(sections[1::2], sections[2::2]):
-            # CUDA STO_ENTRY (0x10) distinguishes kernels from device helpers.
-            symbols = re.findall(r"(?m)^\s*\S+\s+\S+\s+\S+\s+0x[12]2\s+0x10\s+\S+\s+([\w$]+)$", block)
-            entries = sorted(set(symbols or re.findall(
-                r"(?:^|\s)(?:\.text\.|Function\s*:\s*)([\w$]+)", block)))
-            images.append(dict(kind="cubin", target="sm_" + target, entries=entries,
-                               origin=path.name, ptx_version=None))
-        images.extend(_ptx_images(ptx or "", path.name, findings))
-        for label, kind in (("ELF", "cubin"), ("PTX", "ptx")):
-            count = len(re.findall(rf"(?m)^{label} file\s+\d+:", listing or ""))
-            if count > sum(i["kind"] == kind for i in images):
-                findings.append(_finding("IMAGE_INVENTORY_INCOMPLETE", f"Missing {kind} metadata."))
-        if host and listing is None:
-            findings.append(_finding("IMAGE_INVENTORY_INCOMPLETE", "Cannot inventory host ELF."))
+            cuobjdump_err = str(exc)
+
+        if cuobjdump_err is not None:
+            fb_ptx_text, fb_origin = _try_ptx_fallback_metadata(
+                path,
+                fallback_ptx_path=fallback_ptx_path,
+                fallback_cu_path=fallback_cu_path,
+                fallback_arch=fallback_arch,
+            )
+            if fb_ptx_text is not None:
+                fb_findings: list[dict[str, Any]] = []
+                fb_images = _ptx_images(fb_ptx_text, fb_origin or path.name, fb_findings)
+                fb_has_err = any(f.get("severity") == "ERROR" for f in fb_findings)
+                if fb_images and not fb_has_err:
+                    images.extend(fb_images)
+                    findings.extend(fb_findings)
+                    metadata_source = "ptx_fallback"
+                    findings.append(_finding(
+                        "PTX_FALLBACK_METADATA",
+                        f"cuobjdump unavailable; verified CUDA image metadata via PTX fallback ({fb_origin}).",
+                        "INFO",
+                    ))
+                else:
+                    findings.extend(fb_findings)
+                    findings.append(_finding("CUOBJDUMP_UNAVAILABLE", cuobjdump_err))
+                    if host:
+                        findings.append(_finding("IMAGE_INVENTORY_INCOMPLETE", "Cannot inventory host ELF."))
+            else:
+                findings.append(_finding("CUOBJDUMP_UNAVAILABLE", cuobjdump_err))
+                if host:
+                    findings.append(_finding("IMAGE_INVENTORY_INCOMPLETE", "Cannot inventory host ELF."))
+        else:
+            metadata_source = "cuobjdump"
+            # Only the CUDA ELF metadata preserves accelerated suffixes reliably.
+            sections = re.split(r"\bsm\s*=\s*(\d+[af]?)\b", dump or "")
+            for target, block in zip(sections[1::2], sections[2::2]):
+                # CUDA STO_ENTRY (0x10) distinguishes kernels from device helpers.
+                symbols = re.findall(r"(?m)^\s*\S+\s+\S+\s+\S+\s+0x[12]2\s+0x10\s+\S+\s+([\w$]+)$", block)
+                entries = sorted(set(symbols or re.findall(
+                    r"(?:^|\s)(?:\.text\.|Function\s*:\s*)([\w$]+)", block)))
+                images.append(dict(kind="cubin", target="sm_" + target, entries=entries,
+                                   origin=path.name, ptx_version=None))
+            images.extend(_ptx_images(ptx or "", path.name, findings))
+            for label, kind in (("ELF", "cubin"), ("PTX", "ptx")):
+                count = len(re.findall(rf"(?m)^{label} file\s+\d+:", listing or ""))
+                if count > sum(i["kind"] == kind for i in images):
+                    findings.append(_finding("IMAGE_INVENTORY_INCOMPLETE", f"Missing {kind} metadata."))
+            if host and listing is None:
+                findings.append(_finding("IMAGE_INVENTORY_INCOMPLETE", "Cannot inventory host ELF."))
     if not images and not host and (elf["is_elf"] or suffix_l != ".cu"):
         findings.append(_finding("NO_CUDA_IMAGE", "No verifiable CUDA image."))
-    return dict(images=images, host_isa=host, features=features, findings=findings)
+    return dict(images=images, host_isa=host, features=features, findings=findings, metadata_source=metadata_source)
 
 
 def _hardware(value):
@@ -499,9 +680,22 @@ def _incompatible(image, target):
 
 
 def _coverage(images, entry, target, findings):
-    symbols = [entry] if entry else sorted({s for image in images for s in image["entries"]})
-    if not symbols:
-        symbols = [None]
+    all_entries = sorted({s for image in images for s in image["entries"]})
+    if entry:
+        resolved, err_code, matched = resolve_entry_symbol(all_entries, entry)
+        if err_code == "AMBIGUOUS_ENTRY":
+            preview = ", ".join(matched[:5])
+            findings.append(_finding(
+                "AMBIGUOUS_ENTRY",
+                f"Entry {entry!r} ambiguously matched {len(matched)} symbols ({preview}); specify an exact symbol.",
+            ))
+            return
+        if err_code == "ENTRY_NOT_FOUND" or resolved is None:
+            findings.append(_finding("ENTRY_NOT_FOUND", f"No image defines {entry}."))
+            return
+        symbols = [resolved]
+    else:
+        symbols = all_entries or [None]
     for symbol in symbols:
         candidates = [i for i in images if symbol is None or symbol in i["entries"]]
         if not candidates:
@@ -885,6 +1079,7 @@ def check_arch_portability(*, input_path=None, entry=None, analyze_json=None, re
                            target_chip=None, target_arch=None, target_host_isa=None,
                            target_device_uuid=None, grid_ctas=None, resident_ctas_per_sm=None,
                            dynamic_smem_bytes=None, mem_pressure=None, host_diagnostics=None,
+                           fallback_ptx_path=None, fallback_cu_path=None,
                            run_fn=None) -> dict:
     analysis = _payload(analyze_json) if analyze_json is not None else {}
     source_arch = source_arch or analysis.get("arch")
@@ -907,8 +1102,16 @@ def check_arch_portability(*, input_path=None, entry=None, analyze_json=None, re
     images = []
     if analysis.get("ok") is False:
         findings.append(_finding("ANALYSIS_FAILED", "Source analysis failed."))
+    metadata_source = "none"
     if input_path is not None:
-        artifact = inspect_cuda_artifact(input_path, run_fn=run_fn)
+        artifact = inspect_cuda_artifact(
+            input_path,
+            run_fn=run_fn,
+            fallback_ptx_path=fallback_ptx_path,
+            fallback_cu_path=fallback_cu_path,
+            fallback_arch=tgt["arch"] or src["arch"],
+        )
+        metadata_source = str(artifact.get("metadata_source") or "none")
         images = artifact["images"]
         findings.extend(artifact["findings"])
         if artifact["host_isa"]:
@@ -961,6 +1164,7 @@ def check_arch_portability(*, input_path=None, entry=None, analyze_json=None, re
     changed = any(src[k] != tgt[k] for k in src) or target_device_uuid is not None
     out = dict(schema=ARCH_CHECK_SCHEMA, ok=not errors, portable=not errors,
                exit_code=2 if errors else 0, runtime_verified=False,
+               metadata_source=metadata_source,
                requires_target_reverification=bool(errors or changed or input_path or analysis),
                source=src, target=tgt, images=images, shifts=shifts, findings=findings,
                unavailable_fields=unavailable, errors=errors)

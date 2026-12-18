@@ -26,6 +26,7 @@ import os
 import re
 import shutil
 import sqlite3
+import statistics
 import subprocess
 import tempfile
 import time
@@ -1642,6 +1643,298 @@ def _analyze_launch_events(
     return out_tl
 
 
+_RE_DECODE_NVTX_HINT = re.compile(
+    r"\b(?:decode|decode_step|decode_round|token_gen|gen_step)\b",
+    re.IGNORECASE,
+)
+_RE_PREFILL_KERNEL_HINT = re.compile(
+    r"(?:prefill|prompt|\bKernel2\b|cutlass.*gemm.*(?:128x|256x)|ampere_.*gemm|sm80_xmma|sm90_xmma|sm120_.*gemm|nvjet.*tn|cublas.*gemm)",
+    re.IGNORECASE,
+)
+
+
+def _fetch_nvtx_intervals(
+    cur: sqlite3.Cursor,
+    tables: set[str],
+    pattern: re.Pattern[str],
+) -> list[tuple[int, int]]:
+    """Return sorted `(start_ns, end_ns)` intervals from `NVTX_EVENTS` matching `pattern`."""
+    if "NVTX_EVENTS" not in tables:
+        return []
+    n_cols = {str(r[1]) for r in cur.execute("PRAGMA table_info(NVTX_EVENTS)").fetchall()}
+    if not {"start", "end"}.issubset(n_cols):
+        return []
+    has_text = "text" in n_cols
+    has_tid = "textId" in n_cols and "StringIds" in tables
+    sel_nt = "n.text" if has_text else "NULL"
+    sel_ns = "s_n.value" if has_tid else "NULL"
+    join_n = "LEFT JOIN StringIds s_n ON n.textId = s_n.id" if has_tid else ""
+    intervals: list[tuple[int, int]] = []
+    for st_v, en_v, txt_v, sid_v in cur.execute(
+        f'SELECT n.start, n."end", {sel_nt}, {sel_ns} FROM NVTX_EVENTS n {join_n} '
+        'WHERE n.start IS NOT NULL AND n."end" IS NOT NULL ORDER BY n.start ASC'
+    ).fetchall():
+        st = int(st_v)
+        en = int(en_v)
+        if en <= st:
+            continue
+        label = str(txt_v or "").strip() or str(sid_v or "").strip()
+        if label and pattern.search(label):
+            intervals.append((st, en))
+    return intervals
+
+
+def _correlated_ids_for_intervals(
+    cur: sqlite3.Cursor,
+    tables: set[str],
+    intervals: Sequence[tuple[int, int]],
+) -> set[int]:
+    """Return runtime API `correlationId`s overlapping any `[start, end]` NVTX interval."""
+    if not intervals or "CUPTI_ACTIVITY_KIND_RUNTIME" not in tables:
+        return set()
+    rt_cols = {str(r[1]) for r in cur.execute("PRAGMA table_info(CUPTI_ACTIVITY_KIND_RUNTIME)").fetchall()}
+    if not {"start", "end", "correlationId"}.issubset(rt_cols):
+        return set()
+    matched: set[int] = set()
+    for st_v, en_v, cid_v in cur.execute(
+        'SELECT start, "end", correlationId FROM CUPTI_ACTIVITY_KIND_RUNTIME WHERE correlationId IS NOT NULL'
+    ).fetchall():
+        if st_v is None or en_v is None or cid_v is None:
+            continue
+        st, en = int(st_v), int(en_v)
+        if any(st < n_en and en > n_st for n_st, n_en in intervals):
+            matched.add(int(cid_v))
+    return matched
+
+
+def _apply_nsys_sqlite_window(
+    cur: sqlite3.Cursor,
+    tables: set[str],
+    raw_rows: list[tuple[Any, ...]],
+    *,
+    has_graph: bool,
+    has_gnode: bool,
+    has_corr: bool,
+    sqlite_name: str,
+    nvtx_range: str | None = None,
+    after_kernel: str | None = None,
+    min_ts_ms: float | None = None,
+    max_ts_ms: float | None = None,
+    decode_only: bool = False,
+) -> tuple[list[tuple[Any, ...]], dict[str, Any]]:
+    """Apply optional decode/NVTX/after-kernel/timestamp window scoping to raw SQLite kernel rows."""
+    is_scoped = bool(
+        nvtx_range is not None
+        or after_kernel is not None
+        or min_ts_ms is not None
+        or max_ts_ms is not None
+        or decode_only
+    )
+    if min_ts_ms is not None and max_ts_ms is not None and float(min_ts_ms) > float(max_ts_ms):
+        raise ValueError(f"--min-ts-ms ({min_ts_ms}) cannot exceed --max-ts-ms ({max_ts_ms}).")
+
+    nvtx_rx: re.Pattern[str] | None = None
+    if nvtx_range is not None:
+        try:
+            nvtx_rx = re.compile(str(nvtx_range), re.IGNORECASE)
+        except re.error as exc:
+            raise ValueError(f"Invalid --nvtx-range regex {nvtx_range!r}: {exc}") from exc
+
+    after_rx: re.Pattern[str] | None = None
+    if after_kernel is not None:
+        try:
+            after_rx = re.compile(str(after_kernel), re.IGNORECASE)
+        except re.error as exc:
+            raise ValueError(f"Invalid --after-kernel regex {after_kernel!r}: {exc}") from exc
+
+    valid_rows = [r for r in raw_rows if int(r[1]) > int(r[0])]
+    total_raw = len(valid_rows)
+    orig_min_ns = min((int(r[0]) for r in valid_rows), default=None)
+    orig_max_ns = max((int(r[1]) for r in valid_rows), default=None)
+
+    if not is_scoped:
+        return valid_rows, {
+            "scoped": False,
+            "method": "none",
+            "start_ms": round(orig_min_ns / 1e6, 3) if orig_min_ns is not None else None,
+            "end_ms": round(orig_max_ns / 1e6, 3) if orig_max_ns is not None else None,
+            "start_ns": orig_min_ns,
+            "end_ns": orig_max_ns,
+            "original_start_ms": round(orig_min_ns / 1e6, 3) if orig_min_ns is not None else None,
+            "original_end_ms": round(orig_max_ns / 1e6, 3) if orig_max_ns is not None else None,
+            "kept_kernels": total_raw,
+            "dropped_kernels": 0,
+            "trimmed": False,
+            "reasons": [],
+        }
+
+    kept = list(valid_rows)
+    methods: list[str] = []
+    reasons: list[str] = []
+
+    def _row_names(r: tuple[Any, ...]) -> tuple[str, str, str]:
+        return (str(r[4] or "").strip(), str(r[5] or "").strip(), str(r[6] or "").strip())
+
+    def _row_short(r: tuple[Any, ...]) -> str:
+        m_n, d_n, s_n = _row_names(r)
+        return s_n or demangle_short_name(d_n or m_n or "<unknown>")
+
+    def _row_is_graph(r: tuple[Any, ...]) -> bool:
+        if not (has_graph or has_gnode):
+            return False
+        gid, gnode = r[15], r[16]
+        return bool((gid is not None and int(gid) > 0) or (gnode is not None and int(gnode) > 0))
+
+    # 1. Explicit --nvtx-range scoping
+    if nvtx_rx is not None:
+        nvtx_intervals = _fetch_nvtx_intervals(cur, tables, nvtx_rx)
+        if not nvtx_intervals:
+            raise ValueError(f"No NVTX ranges matched --nvtx-range {nvtx_range!r} in {sqlite_name}.")
+        corr_ids = _correlated_ids_for_intervals(cur, tables, nvtx_intervals) if has_corr else set()
+        before_n = len(kept)
+        next_kept: list[tuple[Any, ...]] = []
+        for r in kept:
+            st, en = int(r[0]), int(r[1])
+            cid = int(r[19]) if (has_corr and len(r) > 19 and r[19] is not None) else None
+            in_corr = cid is not None and cid in corr_ids
+            in_span = any(st < n_en and en > n_st for n_st, n_en in nvtx_intervals)
+            if in_corr or in_span:
+                next_kept.append(r)
+        kept = next_kept
+        methods.append("nvtx_range")
+        reasons.append(
+            f"Scoped to {len(nvtx_intervals)} NVTX range(s) matching {nvtx_range!r} (kept {len(kept)}/{before_n} kernels)."
+        )
+
+    # 2. Explicit --after-kernel scoping (starts after the LAST occurrence of matching kernel)
+    if after_rx is not None:
+        matched_ends = [
+            int(r[1])
+            for r in kept
+            if any(nm and after_rx.search(nm) for nm in _row_names(r))
+        ]
+        if not matched_ends:
+            raise ValueError(f"No kernel matched --after-kernel {after_kernel!r} in {sqlite_name}.")
+        cutoff_ns = max(matched_ends)
+        before_n = len(kept)
+        kept = [r for r in kept if int(r[0]) >= cutoff_ns]
+        methods.append("after_kernel")
+        reasons.append(
+            f"Dropped kernels before last {after_kernel!r} end at {cutoff_ns / 1e6:.3f} ms (kept {len(kept)}/{before_n})."
+        )
+
+    # 3. Explicit --min-ts-ms / --max-ts-ms bounds
+    if min_ts_ms is not None or max_ts_ms is not None:
+        before_n = len(kept)
+        min_ns = int(round(float(min_ts_ms) * 1e6)) if min_ts_ms is not None else None
+        max_ns = int(round(float(max_ts_ms) * 1e6)) if max_ts_ms is not None else None
+        kept = [
+            r
+            for r in kept
+            if (min_ns is None or int(r[0]) >= min_ns) and (max_ns is None or int(r[1]) <= max_ns)
+        ]
+        methods.append("ts_bounds")
+        lo_s = f"{min_ts_ms:.3f}" if min_ts_ms is not None else "-inf"
+        hi_s = f"{max_ts_ms:.3f}" if max_ts_ms is not None else "+inf"
+        reasons.append(f"Bounded timestamps to [{lo_s}, {hi_s}] ms (kept {len(kept)}/{before_n}).")
+
+    # 4. --decode-only automatic prefill-burst trimmer
+    if decode_only and kept:
+        before_n = len(kept)
+        dec_applied = False
+        # 4a. Prefer explicit decode NVTX ranges when present and no manual --nvtx-range was supplied
+        if nvtx_rx is None:
+            dec_nvtx = _fetch_nvtx_intervals(cur, tables, _RE_DECODE_NVTX_HINT)
+            if dec_nvtx:
+                dec_corr = _correlated_ids_for_intervals(cur, tables, dec_nvtx) if has_corr else set()
+                nv_kept = [
+                    r
+                    for r in kept
+                    if (
+                        (has_corr and len(r) > 19 and r[19] is not None and int(r[19]) in dec_corr)
+                        or any(int(r[0]) < n_en and int(r[1]) > n_st for n_st, n_en in dec_nvtx)
+                    )
+                ]
+                if nv_kept:
+                    kept = nv_kept
+                    methods.append("decode_only:nvtx_decode")
+                    reasons.append(
+                        f"Auto-scoped to {len(dec_nvtx)} decode NVTX range(s) (kept {len(kept)}/{before_n})."
+                    )
+                    dec_applied = True
+
+        # 4b. Eager prefill -> CUDA Graph steady-state decode transition
+        if not dec_applied and (has_graph or has_gnode):
+            graph_flags = [_row_is_graph(r) for r in kept]
+            graph_count = sum(1 for g in graph_flags if g)
+            if graph_count >= 4 and not graph_flags[0]:
+                first_graph_idx = graph_flags.index(True)
+                if first_graph_idx > 0:
+                    kept = kept[first_graph_idx:]
+                    methods.append("decode_only:cuda_graph_steady_state")
+                    reasons.append(
+                        f"Skipped {first_graph_idx} eager pre-graph kernel(s) before first CUDA Graph replay at "
+                        f"{int(kept[0][0]) / 1e6:.3f} ms."
+                    )
+                    dec_applied = True
+
+        # 4c. Prefix prefill marker or large-M outlier burst followed by steady-state tail
+        if not dec_applied and len(kept) >= 6:
+            n_k = len(kept)
+            prefix_limit = max(1, int(n_k * 0.6))
+            tail_start = max(prefix_limit, int(n_k * 0.7))
+            tail_rows = kept[tail_start:]
+            tail_durs = [int(r[1]) - int(r[0]) for r in tail_rows]
+            tail_med_ns = float(statistics.median(tail_durs)) if tail_durs else 0.0
+            tail_names = {_row_short(r) for r in tail_rows}
+
+            marker_indices: list[int] = []
+            for idx_r in range(prefix_limit):
+                r = kept[idx_r]
+                sname = _row_short(r)
+                if sname in tail_names:
+                    continue
+                dur_ns = int(r[1]) - int(r[0])
+                is_named_prefill = any(nm and _RE_PREFILL_KERNEL_HINT.search(nm) for nm in _row_names(r))
+                is_dur_outlier = dur_ns >= max(5.0 * tail_med_ns, 500_000.0)
+                if is_named_prefill or is_dur_outlier:
+                    marker_indices.append(idx_r)
+
+            if marker_indices:
+                cut_idx = max(marker_indices) + 1
+                if cut_idx < n_k:
+                    last_marker = _row_short(kept[cut_idx - 1])
+                    kept = kept[cut_idx:]
+                    methods.append("decode_only:after_prefill_burst")
+                    reasons.append(
+                        f"Skipped {cut_idx} initial prefill kernel(s) ending at `{last_marker}` "
+                        f"(decode window starts at {int(kept[0][0]) / 1e6:.3f} ms)."
+                    )
+                    dec_applied = True
+
+        if not dec_applied:
+            methods.append("decode_only:no_prefill_detected")
+            reasons.append("No initial prefill burst detected; kept full trace window.")
+
+    win_start_ns = min((int(r[0]) for r in kept), default=None)
+    win_end_ns = max((int(r[1]) for r in kept), default=None)
+    window_meta = {
+        "scoped": True,
+        "method": "+".join(methods) if methods else "none",
+        "start_ms": round(win_start_ns / 1e6, 3) if win_start_ns is not None else None,
+        "end_ms": round(win_end_ns / 1e6, 3) if win_end_ns is not None else None,
+        "start_ns": win_start_ns,
+        "end_ns": win_end_ns,
+        "original_start_ms": round(orig_min_ns / 1e6, 3) if orig_min_ns is not None else None,
+        "original_end_ms": round(orig_max_ns / 1e6, 3) if orig_max_ns is not None else None,
+        "kept_kernels": len(kept),
+        "dropped_kernels": total_raw - len(kept),
+        "trimmed": len(kept) < total_raw,
+        "reasons": reasons,
+    }
+    return kept, window_meta
+
+
 def parse_nsys_sqlite(
     sqlite_path: Path | str,
     *,
@@ -1650,6 +1943,11 @@ def parse_nsys_sqlite(
     app_wall_us: float | None = None,
     app_wall_receipt: dict[str, Any] | Path | str | None = None,
     is_wsl2: bool | None = None,
+    nvtx_range: str | None = None,
+    after_kernel: str | None = None,
+    min_ts_ms: float | None = None,
+    max_ts_ms: float | None = None,
+    decode_only: bool = False,
 ) -> dict[str, Any]:
     """Read-only Nsight Systems SQLite parser joining CUPTI_ACTIVITY_KIND_KERNEL with StringIds.
 
@@ -1808,6 +2106,7 @@ def parse_nsys_sqlite(
         has_regs = "registersPerThread" in k_cols
         has_k_gpid = "globalPid" in k_cols
         has_k_pid = "pid" in k_cols
+        has_corr = "correlationId" in k_cols
 
         sel_m = "s_m.value" if has_mangled else "NULL"
         sel_d = "s_d.value" if has_demangled else "NULL"
@@ -1817,6 +2116,7 @@ def parse_nsys_sqlite(
         sel_gnode = "k.graphNodeId" if has_gnode else "NULL"
         sel_regs = "k.registersPerThread" if has_regs else "NULL"
         sel_kpid = "k.globalPid" if has_k_gpid else ("k.pid" if has_k_pid else "NULL")
+        sel_corr = "k.correlationId" if has_corr else "NULL"
 
         join_m = "LEFT JOIN StringIds s_m ON k.mangledName = s_m.id" if has_mangled else ""
         join_d = "LEFT JOIN StringIds s_d ON k.demangledName = s_d.id" if has_demangled else ""
@@ -1828,7 +2128,7 @@ def parse_nsys_sqlite(
                    {sel_m}, {sel_d}, {sel_s},
                    k.gridX, k.gridY, k.gridZ, k.blockX, k.blockY, k.blockZ,
                    k.staticSharedMemory, k.dynamicSharedMemory,
-                   {sel_gid}, {sel_gnode}, {sel_regs}, {sel_kpid}
+                   {sel_gid}, {sel_gnode}, {sel_regs}, {sel_kpid}, {sel_corr}
             FROM CUPTI_ACTIVITY_KIND_KERNEL k
             {join_m}
             {join_d}
@@ -1836,6 +2136,24 @@ def parse_nsys_sqlite(
             ORDER BY k.start ASC
             """
         ).fetchall()
+
+        rows, window_meta = _apply_nsys_sqlite_window(
+            cur,
+            tables,
+            rows,
+            has_graph=has_graph,
+            has_gnode=has_gnode,
+            has_corr=has_corr,
+            sqlite_name=p.name,
+            nvtx_range=nvtx_range,
+            after_kernel=after_kernel,
+            min_ts_ms=min_ts_ms,
+            max_ts_ms=max_ts_ms,
+            decode_only=decode_only,
+        )
+        win_start_ns = window_meta.get("start_ns")
+        win_end_ns = window_meta.get("end_ns")
+        win_trimmed = bool(window_meta.get("trimmed"))
 
         events: list[dict[str, Any]] = []
         meta_by_key: dict[str, dict[str, Any]] = {}
@@ -1936,6 +2254,11 @@ def parse_nsys_sqlite(
                     sel_mpid = "globalPid" if "globalPid" in m_cols else ("pid" if "pid" in m_cols else "NULL")
                     for st_ns, en_ns, d_id, m_gpid in cur.execute(f"SELECT start, end, {sel_dev}, {sel_mpid} FROM {mem_tbl}").fetchall():
                         if en_ns > st_ns:
+                            if win_trimmed and (
+                                (win_start_ns is not None and int(st_ns) < int(win_start_ns))
+                                or (win_end_ns is not None and int(en_ns) > int(win_end_ns))
+                            ):
+                                continue
                             mpid = _decode_nsys_pid(m_gpid)
                             if mpid is not None:
                                 observed_pids.add(mpid)
@@ -2226,9 +2549,11 @@ def parse_nsys_sqlite(
         tl_no_kern["analysis_duration_us"] = analysis_duration_us
         tl_no_kern["app_wall_receipt_verified"] = False
         tl_no_kern["provenance_bound"] = False
+        tl_no_kern["window"] = window_meta
         return tl_no_kern
 
     tl = _analyze_launch_events(events, top_n=top_n, gap_threshold_us=gap_threshold_us)
+    tl["window"] = window_meta
     tl["mode"] = "nsys_sqlite"
     tl["sqlite_path"] = str(p)
     tl["kernel_row_count"] = kernel_event_count

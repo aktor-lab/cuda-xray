@@ -179,6 +179,9 @@ def _compute_sqlite_pdl_and_critical_path(
     con: sqlite3.Connection,
     cols: set[str],
     tables: set[str],
+    *,
+    window_start_ns: int | None = None,
+    window_end_ns: int | None = None,
 ) -> dict[str, dict[str, Any]]:
     """Compute per-kernel Blackwell PDL same-stream overlap and non-overlapping critical-path time.
 
@@ -202,6 +205,16 @@ def _compute_sqlite_pdl_and_critical_path(
     join_d = "LEFT JOIN StringIds s_d ON k.demangledName = s_d.id" if has_d else ""
     join_s = "LEFT JOIN StringIds s_s ON k.shortName = s_s.id" if has_s else ""
 
+    where_clauses: list[str] = []
+    params: list[int] = []
+    if window_start_ns is not None:
+        where_clauses.append("k.start >= ?")
+        params.append(int(window_start_ns))
+    if window_end_ns is not None:
+        where_clauses.append('k."end" <= ?')
+        params.append(int(window_end_ns))
+    where_sql = ("WHERE " + " AND ".join(where_clauses)) if where_clauses else ""
+
     rows = con.execute(
         f"""
         SELECT k.start, k.end, {sel_dev}, {sel_str}, {sel_m}, {sel_d}, {sel_s}
@@ -209,8 +222,10 @@ def _compute_sqlite_pdl_and_critical_path(
         {join_m}
         {join_d}
         {join_s}
+        {where_sql}
         ORDER BY k.start ASC, k.end ASC
-        """
+        """,
+        params,
     ).fetchall()
 
     # Pass 1: Track same-stream frontier per (deviceId, streamId) to isolate PDL predecessor wait
@@ -295,7 +310,12 @@ def _compute_sqlite_pdl_and_critical_path(
     return stats
 
 
-def _inspect_nsys_sqlite_extras(sqlite_path: Path) -> dict[str, Any]:
+def _inspect_nsys_sqlite_extras(
+    sqlite_path: Path,
+    *,
+    window_start_ns: int | None = None,
+    window_end_ns: int | None = None,
+) -> dict[str, Any]:
     """Read-only SQLite side-queries for spills, host syncs, stream counts, PDL overlaps, and runtime APIs."""
     out: dict[str, Any] = {
         "lmem_by_short_name": {},
@@ -310,6 +330,19 @@ def _inspect_nsys_sqlite_extras(sqlite_path: Path) -> dict[str, Any]:
         "top_runtime_apis": [],
     }
     con: sqlite3.Connection | None = None
+
+    def _win_where(alias: str = "") -> tuple[str, list[int]]:
+        pfx = f"{alias}." if alias else ""
+        clauses: list[str] = []
+        p_args: list[int] = []
+        if window_start_ns is not None:
+            clauses.append(f"{pfx}start >= ?")
+            p_args.append(int(window_start_ns))
+        if window_end_ns is not None:
+            clauses.append(f'{pfx}"end" <= ?')
+            p_args.append(int(window_end_ns))
+        return (("WHERE " + " AND ".join(clauses)) if clauses else ""), p_args
+
     try:
         con = sqlite3.connect(f"file:{sqlite_path}?mode=ro", uri=True)
         tables = {
@@ -321,20 +354,33 @@ def _inspect_nsys_sqlite_extras(sqlite_path: Path) -> dict[str, Any]:
                 r[1]
                 for r in con.execute("PRAGMA table_info(CUPTI_ACTIVITY_KIND_KERNEL)").fetchall()
             }
+            kw_sql, kw_params = _win_where("k")
+            kw_plain_sql, kw_plain_params = _win_where("")
             if "streamId" in cols:
-                row = con.execute("SELECT COUNT(DISTINCT streamId) FROM CUPTI_ACTIVITY_KIND_KERNEL").fetchone()
+                row = con.execute(
+                    f"SELECT COUNT(DISTINCT streamId) FROM CUPTI_ACTIVITY_KIND_KERNEL {kw_plain_sql}",
+                    kw_plain_params,
+                ).fetchone()
                 if row and row[0] is not None:
                     out["distinct_streams"] = int(row[0])
-            out["pdl_by_kernel"] = _compute_sqlite_pdl_and_critical_path(con, cols, tables)
+            out["pdl_by_kernel"] = _compute_sqlite_pdl_and_critical_path(
+                con,
+                cols,
+                tables,
+                window_start_ns=window_start_ns,
+                window_end_ns=window_end_ns,
+            )
             if "localMemoryPerThread" in cols and "shortName" in cols and "StringIds" in tables:
                 rows = con.execute(
-                    """
+                    f"""
                     SELECT s.value, MAX(k.localMemoryPerThread), MAX(k.localMemoryTotal),
                            AVG(k.gridX * k.gridY * k.gridZ)
                     FROM CUPTI_ACTIVITY_KIND_KERNEL k
                     JOIN StringIds s ON k.shortName = s.id
+                    {kw_sql}
                     GROUP BY s.value
-                    """
+                    """,
+                    kw_params,
                 ).fetchall()
                 lmem_map: dict[str, dict[str, Any]] = {}
                 for sname, lpt, ltot, avg_grid in rows:
@@ -348,23 +394,28 @@ def _inspect_nsys_sqlite_extras(sqlite_path: Path) -> dict[str, Any]:
                 out["lmem_by_short_name"] = lmem_map
 
         if "CUPTI_ACTIVITY_KIND_SYNCHRONIZATION" in tables:
+            sw_sql, sw_params = _win_where("")
             row = con.execute(
-                "SELECT COUNT(*), COALESCE(SUM(end - start), 0) FROM CUPTI_ACTIVITY_KIND_SYNCHRONIZATION"
+                f'SELECT COUNT(*), COALESCE(SUM("end" - start), 0) FROM CUPTI_ACTIVITY_KIND_SYNCHRONIZATION {sw_sql}',
+                sw_params,
             ).fetchone()
             if row:
                 out["sync_events_count"] = int(row[0] or 0)
                 out["sync_events_us"] = round(float(row[1] or 0.0) / 1000.0, 2)
 
         if "CUPTI_ACTIVITY_KIND_RUNTIME" in tables and "StringIds" in tables:
+            rw_sql, rw_params = _win_where("r")
             rows = con.execute(
-                """
-                SELECT s.value, COUNT(*), COALESCE(SUM(r.end - r.start), 0)
+                f"""
+                SELECT s.value, COUNT(*), COALESCE(SUM(r."end" - r.start), 0)
                 FROM CUPTI_ACTIVITY_KIND_RUNTIME r
                 JOIN StringIds s ON r.nameId = s.id
+                {rw_sql}
                 GROUP BY s.value
-                ORDER BY SUM(r.end - r.start) DESC
+                ORDER BY SUM(r."end" - r.start) DESC
                 LIMIT 15
-                """
+                """,
+                rw_params,
             ).fetchall()
             top_rt: list[dict[str, Any]] = []
             for api_name, cnt, dur_ns in rows:
@@ -391,7 +442,15 @@ def _inspect_nsys_sqlite_extras(sqlite_path: Path) -> dict[str, Any]:
     return out
 
 
-def _load_trace_summary(target_path: Path) -> dict[str, Any]:
+def _load_trace_summary(
+    target_path: Path,
+    *,
+    nvtx_range: str | None = None,
+    after_kernel: str | None = None,
+    min_ts_ms: float | None = None,
+    max_ts_ms: float | None = None,
+    decode_only: bool = False,
+) -> dict[str, Any]:
     """Ingest nsys `.sqlite`, NCU/nsys `.csv[.gz]`, or `cuda-xray` profile `.json` into a unified trace view."""
     if not target_path.is_file():
         raise FileNotFoundError(f"Trace/profile file not found: {target_path}")
@@ -400,10 +459,24 @@ def _load_trace_summary(target_path: Path) -> dict[str, Any]:
     suf = target_path.suffix.lower()
 
     if suf in (".sqlite", ".db", ".sqlite3"):
-        tl = parse_nsys_sqlite(target_path, top_n=200)
+        tl = parse_nsys_sqlite(
+            target_path,
+            top_n=200,
+            nvtx_range=nvtx_range,
+            after_kernel=after_kernel,
+            min_ts_ms=min_ts_ms,
+            max_ts_ms=max_ts_ms,
+            decode_only=decode_only,
+        )
         if not tl.get("ok"):
             raise ValueError(str(tl.get("error") or f"Failed to parse nsys sqlite: {target_path}"))
-        extras = _inspect_nsys_sqlite_extras(target_path)
+        win_meta = tl.get("window") if isinstance(tl.get("window"), dict) else None
+        win_trimmed = bool(win_meta and win_meta.get("trimmed"))
+        extras = _inspect_nsys_sqlite_extras(
+            target_path,
+            window_start_ns=win_meta.get("start_ns") if win_trimmed else None,
+            window_end_ns=win_meta.get("end_ns") if win_trimmed else None,
+        )
         lmem_map = extras.get("lmem_by_short_name") or {}
         pdl_map = extras.get("pdl_by_kernel") or {}
 
@@ -490,6 +563,7 @@ def _load_trace_summary(target_path: Path) -> dict[str, Any]:
             "sync_events_us": extras["sync_events_us"],
             "distinct_streams": extras["distinct_streams"],
             "top_runtime_apis": extras["top_runtime_apis"],
+            "window": win_meta,
             "kernels": kernels,
         }
 
@@ -1030,11 +1104,23 @@ def run_next(
     chip: str | None = None,
     src_dir: str | Path | None = None,
     top_n: int = 5,
+    nvtx_range: str | None = None,
+    after_kernel: str | None = None,
+    min_ts_ms: float | None = None,
+    max_ts_ms: float | None = None,
+    decode_only: bool = False,
     out_path: str | Path | None = None,
 ) -> dict[str, Any]:
     """Run the hierarchical Amdahl priority engine (`cuda-xray next`)."""
     tpath = Path(target_path)
-    trace = _load_trace_summary(tpath)
+    trace = _load_trace_summary(
+        tpath,
+        nvtx_range=nvtx_range,
+        after_kernel=after_kernel,
+        min_ts_ms=min_ts_ms,
+        max_ts_ms=max_ts_ms,
+        decode_only=decode_only,
+    )
 
     eff_chip = chip or trace.get("chip")
     chip_prof = resolve_chip_profile(eff_chip) if eff_chip else None
@@ -1132,8 +1218,17 @@ def run_next(
 
     compare_info: dict[str, Any] | None = None
     if compare_path is not None:
-        base_trace = _load_trace_summary(Path(compare_path))
+        base_trace = _load_trace_summary(
+            Path(compare_path),
+            nvtx_range=nvtx_range,
+            after_kernel=after_kernel,
+            min_ts_ms=min_ts_ms,
+            max_ts_ms=max_ts_ms,
+            decode_only=decode_only,
+        )
         compare_info = _build_compare_summary(trace, base_trace)
+        if base_trace.get("window") is not None:
+            compare_info["baseline_window"] = base_trace["window"]
 
     result: dict[str, Any] = {
         "schema": NEXT_SCHEMA,
@@ -1142,6 +1237,7 @@ def run_next(
         "input_kind": trace["input_kind"],
         "chip": chip_prof.chip_id if chip_prof else None,
         "arch": norm_arch,
+        "window": trace.get("window"),
         "summary": {
             "wall_span_ms": round(wall_span_us / 1000.0, 2),
             "gpu_busy_ms": round(gpu_busy_us / 1000.0, 2),
@@ -1228,11 +1324,21 @@ def format_next_action_card(res: Mapping[str, Any]) -> str:
     lines = [
         "=== CUDA X-Ray NEXT Action Card ===",
         f"Trace: {name} (GPU busy {busy_s}, idle/gap {idle_s}, {s['total_launches']:,} launches, {s['host_sync_calls']:,} host syncs)",
+    ]
+    win = res.get("window")
+    if isinstance(win, Mapping) and win.get("scoped"):
+        w_s = f"{float(win['start_ms']):.2f}" if win.get("start_ms") is not None else "n/a"
+        w_e = f"{float(win['end_ms']):.2f}" if win.get("end_ms") is not None else "n/a"
+        lines.append(
+            f"Window: [{w_s} ms, {w_e} ms] ({win.get('method', 'scoped')}: "
+            f"kept {int(win.get('kept_kernels') or 0):,}, dropped {int(win.get('dropped_kernels') or 0):,} kernels)"
+        )
+    lines.extend([
         f"#1 Bottleneck: {b['short_name']} ({bn_ms:.2f} ms crit-path | {b['kernel_share_pct']:.1f}% GPU kernel time | {b['calls']:,} calls @ {b['avg_us']:.1f} us | {launch_mode}{inst_note})",
         f"Amdahl Ceiling: Top-3 = {s['top3_kernel_share_pct']:.1f}% GPU kernel time (max {s['top3_max_theoretical_speedup']:.2f}x) | #1 max = {b['max_theoretical_speedup']:.2f}x",
         f"Tier: {tier_line}",
         f"Diagnosis: {res['diagnosis']}",
-    ]
+    ])
     pdl_list = res.get("pdl_overlaps") or []
     if pdl_list:
         pdl_desc = ", ".join(
@@ -1656,14 +1762,17 @@ def run_dev_check(
                     run_fn=run_fn,
                 )
             vstat = vs.get("verification_status") or ("VERIFIED_LITMUS_CLEAN" if vs.get("ok") else "BLOCKED_UNSUPPORTED_OP")
+            mode_a = vs.get("mode_a") if isinstance(vs.get("mode_a"), Mapping) else {}
             sync_block = {
                 "ran": True,
                 "ok": bool(vs.get("ok")),
                 "status": vstat,
                 "code": vs.get("code"),
+                "decode_mode": mode_a.get("decode_mode"),
+                "normalized_ops": mode_a.get("normalized_ops") or [],
                 "matched_templates": vs.get("matched_templates") or [],
                 "failed_templates": (vs.get("mode_b") or {}).get("failed_templates") or [],
-                "refusal_reason": (vs.get("mode_a") or {}).get("refusal_reason"),
+                "refusal_reason": mode_a.get("refusal_reason"),
                 "elapsed_ms": vs.get("elapsed_ms"),
             }
             if not vs.get("ok"):

@@ -550,6 +550,17 @@ def format_attribute_nsys_summary(res: Mapping[str, Any]) -> str:
             f"Baseline: {Path(str(res['baseline_path'])).name} -> "
             f"Merged: {Path(str(res['merged_path'])).name}"
         ),
+    ]
+    win = res.get("window") if isinstance(res.get("window"), Mapping) else None
+    if win:
+        bw = win.get("baseline") if isinstance(win.get("baseline"), Mapping) else None
+        mw = win.get("merged") if isinstance(win.get("merged"), Mapping) else None
+        if (bw and bw.get("scoped")) or (mw and mw.get("scoped")):
+            b_s = f"[{bw.get('start_ms')}..{bw.get('end_ms')} ms]" if bw else "n/a"
+            m_s = f"[{mw.get('start_ms')}..{mw.get('end_ms')} ms]" if mw else "n/a"
+            method = (mw or bw or {}).get("method", "scoped")
+            lines.append(f"Window ({method}): baseline {b_s} | merged {m_s}")
+    lines.extend([
         (
             f"Total GPU Kernel Time: {tot['baseline_ms']:.3f} ms -> {tot['merged_ms']:.3f} ms "
             f"({tot['delta_ms']:+.3f} ms, {tot['delta_pct']:+.2f}% | "
@@ -561,7 +572,7 @@ def format_attribute_nsys_summary(res: Mapping[str, Any]) -> str:
             f"(unexplained_delta={sp['unexplained_delta_pct']:.2f}%, "
             f"threshold={sp['threshold_pct']:.2f}%)"
         ),
-    ]
+    ])
     if sp["interaction_detected"]:
         reg_names = ", ".join(
             f"{k['short_name']} ({k['delta_pct']:+.1f}%, {k['delta_us']:+.1f} us)"
@@ -584,6 +595,11 @@ def attribute_nsys(
     spillover_threshold_pct: float = 2.0,
     rounds_baseline: int = 1,
     rounds_merged: int = 1,
+    nvtx_range: str | None = None,
+    after_kernel: str | None = None,
+    min_ts_ms: float | None = None,
+    max_ts_ms: float | None = None,
+    decode_only: bool = False,
     out_path: str | Path | None = None,
 ) -> dict[str, Any]:
     """Attribute per-kernel deltas across baseline vs merged nsys SQLite traces and detect spillover."""
@@ -600,8 +616,22 @@ def attribute_nsys(
 
     edited_list = _parse_kernel_list(edited_kernels)
 
-    base_trace = _load_trace_summary(base_p)
-    merg_trace = _load_trace_summary(merg_p)
+    base_trace = _load_trace_summary(
+        base_p,
+        nvtx_range=nvtx_range,
+        after_kernel=after_kernel,
+        min_ts_ms=min_ts_ms,
+        max_ts_ms=max_ts_ms,
+        decode_only=decode_only,
+    )
+    merg_trace = _load_trace_summary(
+        merg_p,
+        nvtx_range=nvtx_range,
+        after_kernel=after_kernel,
+        min_ts_ms=min_ts_ms,
+        max_ts_ms=max_ts_ms,
+        decode_only=decode_only,
+    )
 
     base_grouped = _group_kernels_by_base_symbol(base_trace.get("kernels") or [])
     merg_grouped = _group_kernels_by_base_symbol(merg_trace.get("kernels") or [])
@@ -805,6 +835,10 @@ def attribute_nsys(
         "merged_path": str(merg_p),
         "rounds_baseline": int(rounds_baseline),
         "rounds_merged": int(rounds_merged),
+        "window": {
+            "baseline": base_trace.get("window"),
+            "merged": merg_trace.get("window"),
+        },
         "edited_kernels_declared": edited_list,
         "totals": {
             "baseline_us": round(total_base_us, 3),

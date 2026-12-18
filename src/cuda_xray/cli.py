@@ -24,7 +24,7 @@ from .agent_workflow import (
 )
 from .analyzer import analyze_file
 from .arch_check import check_arch_portability
-from .bench_kernel import generate_bench_scaffold, run_bench_kernel
+from .bench_kernel import generate_bench_scaffold, parse_shapes_spec, run_bench_kernel
 from .build_fast import run_build_fast
 from .capture import (
     capture_from_command,
@@ -573,6 +573,11 @@ def _cmd_next(args: argparse.Namespace) -> int:
             chip=args.chip,
             src_dir=args.src_dir,
             top_n=args.top_n,
+            nvtx_range=args.nvtx_range,
+            after_kernel=args.after_kernel,
+            min_ts_ms=args.min_ts_ms,
+            max_ts_ms=args.max_ts_ms,
+            decode_only=bool(args.decode_only),
             out_path=args.out,
         )
     except (FileNotFoundError, ValueError) as exc:
@@ -689,12 +694,7 @@ def _cmd_bench_kernel(args: argparse.Namespace) -> int:
                 print(res.get("summary_text") or json.dumps(res, indent=2))
             return int(res.get("exit_code", 0 if res.get("ok") else 1))
 
-        shapes: list[str] = []
-        for s in (args.shapes or []):
-            for part in str(s).split(";"):
-                tok = part.strip()
-                if tok:
-                    shapes.append(tok)
+        shapes = parse_shapes_spec(args.shapes) if args.shapes else []
 
         if use_tournament:
             res = run_bench_tournament(
@@ -789,6 +789,11 @@ def _cmd_attribute_nsys(args: argparse.Namespace) -> int:
             spillover_threshold_pct=float(args.spillover_threshold_pct),
             rounds_baseline=int(args.rounds_baseline),
             rounds_merged=int(args.rounds_merged),
+            nvtx_range=args.nvtx_range,
+            after_kernel=args.after_kernel,
+            min_ts_ms=args.min_ts_ms,
+            max_ts_ms=args.max_ts_ms,
+            decode_only=bool(args.decode_only),
             out_path=args.out,
         )
     except (FileNotFoundError, ValueError) as exc:
@@ -1236,6 +1241,7 @@ def _cmd_pick(args: argparse.Namespace) -> int:
     res = run_pick(
         spec,
         diff_receipt=args.diff_receipt,
+        chip=args.chip,
         expected_host_isa=args.expected_host_isa,
         expected_chip=args.expected_chip,
         expected_arch=args.expected_arch,
@@ -2546,6 +2552,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_pk = sub.add_parser("pick", help="Warm palindromic ABBA variant picker with cold-L2 flush, telemetry & drift guard")
     p_pk.add_argument("--spec", required=True)
     p_pk.add_argument("--diff-receipt", required=True, help="Path to verified diff-test receipt JSON")
+    p_pk.add_argument("--chip", default=None, help="Optional target GPU SKU (e.g. gb10) for chip-aware ABBA telemetry defaults")
     p_pk.add_argument("--expected-host-isa", default=None, help="Optional expected host ISA binding (x86_64/aarch64)")
     p_pk.add_argument("--expected-chip", default=None, help="Optional expected curated chip SKU binding")
     p_pk.add_argument("--expected-arch", default=None, help="Optional expected SM architecture binding")
@@ -2553,9 +2560,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_pk.add_argument("--rounds", type=int, default=3)
     p_pk.add_argument("--warmup", type=int, default=2)
     p_pk.add_argument("--l2-flush-mib", type=int, default=None)
-    p_pk.add_argument("--max-clock-drift-pct", type=float, default=2.0)
-    p_pk.add_argument("--max-power-drift-pct", type=float, default=10.0)
-    p_pk.add_argument("--max-temp-drift-c", type=float, default=5.0)
+    p_pk.add_argument("--max-clock-drift-pct", type=float, default=None, help="Max SM clock drift %% (default: 2.0 discrete, 5.0 on GB10)")
+    p_pk.add_argument("--max-power-drift-pct", type=float, default=None, help="Max power drift %% (default: 10.0 discrete, 50.0 on GB10)")
+    p_pk.add_argument("--max-temp-drift-c", type=float, default=None, help="Max temp drift C (default: 5.0 discrete, 10.0 on GB10)")
     p_pk.add_argument("--max-temp-c", type=float, default=85.0)
     p_pk.add_argument("--max-timing-drift-pct", type=float, default=2.0)
     p_pk.add_argument("--min-speedup-pct", type=float, default=0.0)
@@ -2892,7 +2899,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_nxt.add_argument("--chip", default=None, help="Optional GPU SKU for L2/SM sizing (e.g. rtx_pro_6000_blackwell, rtx_5090, gb10)")
     p_nxt.add_argument("--src-dir", default=None, help="Optional source root to map #1 hotspot directly to a .cu/.ptx file")
     p_nxt.add_argument("--top-n", type=int, default=5, help="Number of top kernels to include in report (default: 5)")
-    p_nxt.add_argument("--out", default=None, help="Write full JSON report to file")
+    p_nxt.add_argument("--decode-only", action="store_true", help="Auto-trim initial prefill burst (NVTX decode / CUDA Graph steady state / large-M prefill prefix) and report trimmed [start_ms, end_ms] window")
+    p_nxt.add_argument("--nvtx-range", default=None, help="Scope strictly to kernels inside NVTX ranges matching this regex")
+    p_nxt.add_argument("--after-kernel", default=None, help="Scope strictly to kernels starting after the last occurrence of a kernel matching this regex")
+    p_nxt.add_argument("--min-ts-ms", type=float, default=None, help="Lower timestamp bound in trace milliseconds")
+    p_nxt.add_argument("--max-ts-ms", type=float, default=None, help="Upper timestamp bound in trace milliseconds")
+    p_nxt.add_argument("--out", "--json-out", dest="out", default=None, help="Write full JSON report to file")
     p_nxt.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON to stdout instead of the plain-text Agent Action Card")
     p_nxt.set_defaults(func=_cmd_next)
 
@@ -2960,7 +2972,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_bk.add_argument("--baseline", default=None, help="Baseline standalone .cu source or compiled executable")
     p_bk.add_argument("--candidate", default=None, help="Candidate standalone .cu source or compiled executable")
     p_bk.add_argument("--runner", default=None, help="Optional runner command template (supports {variant}, {binary}, {shape}, {warmup}, {iters}, {out_bin})")
-    p_bk.add_argument("--shapes", action="append", default=[], help="Workload shape spec(s) (repeatable or semicolon-separated, e.g. N=32768)")
+    p_bk.add_argument("--shapes", "--shape", dest="shapes", action="append", default=[], help="Workload shape spec(s): repeatable (--shapes 'M=1,N=4096' --shapes 'M=4,N=4096') or semicolon-separated (--shapes 'M=1,N=4096;M=4,N=4096')")
     p_bk.add_argument("--entry", "--kernel", dest="entry", default=None, help="Kernel entry symbol for CPU dev-check pre-gate")
     p_bk.add_argument("--arch", default="sm_120a", choices=TARGET_ARCHS, help="Target SM architecture (default: sm_120a)")
     p_bk.add_argument("-I", "--include-dir", action="append", default=[], help="Include directory for .cu compilation")
@@ -3122,6 +3134,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_an_ns.add_argument("--spillover-threshold-pct", type=float, default=2.0, help="Percent shift threshold on untouched kernels to flag spillover/interaction (default: 2.0)")
     p_an_ns.add_argument("--rounds-baseline", type=int, default=1, help="Number of decode rounds in baseline trace for us/round normalization (default: 1)")
     p_an_ns.add_argument("--rounds-merged", type=int, default=1, help="Number of decode rounds in merged trace for us/round normalization (default: 1)")
+    p_an_ns.add_argument("--decode-only", action="store_true", help="Auto-trim initial prefill burst on both traces before attribution")
+    p_an_ns.add_argument("--nvtx-range", default=None, help="Scope both traces strictly to NVTX ranges matching this regex")
+    p_an_ns.add_argument("--after-kernel", default=None, help="Scope both traces strictly after the last kernel matching this regex")
+    p_an_ns.add_argument("--min-ts-ms", type=float, default=None, help="Lower timestamp bound in trace milliseconds")
+    p_an_ns.add_argument("--max-ts-ms", type=float, default=None, help="Upper timestamp bound in trace milliseconds")
     p_an_ns.add_argument("--out", default=None, help="Write full JSON attribution report to file")
     p_an_ns.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON to stdout")
     p_an_ns.set_defaults(func=_cmd_attribute_nsys)

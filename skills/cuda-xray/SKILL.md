@@ -4,7 +4,7 @@ description: >-
   Make local AI, inference engines, distributed RoCEv2/NCCL workloads, and CUDA
   kernels run faster on NVIDIA GPUs (sm_86, sm_89, sm_120/120a, sm_121/121a).
   Leads with the fast 4-step inner/outer loop (next -> bench-kernel + dev-check
-  -> relink only on >=10-15% wins -> graduate) plus v0.5.0 multi-kernel
+  -> relink only on >=10-15% wins -> graduate) plus v0.5.1 multi-kernel
   tournaments/ablation, MAP-Elites evolve, experience DB, static PTX surrogate,
   fuzz-spec, Lachesis sync verification, Nsight profiling, and fleet/ABBA tools.
 ---
@@ -22,13 +22,13 @@ Stop rebuilding full engines and reloading 60 GB models for every kernel tweak, 
 ### Step 1: Identify `#1` Kernel & Fusion / Parallel Plan (`next`, `split-plan`, `surrogate fusion-hints`)
 
 ```bash
-CUDA_VISIBLE_DEVICES="" cuda-xray next trace.sqlite --chip rtx_pro_6000_blackwell_workstation
-CUDA_VISIBLE_DEVICES="" cuda-xray next cand.sqlite --compare baseline.sqlite --src-dir ./src
+CUDA_VISIBLE_DEVICES="" cuda-xray next trace.sqlite --chip rtx_pro_6000_blackwell_workstation --decode-only --json-out next.json
+CUDA_VISIBLE_DEVICES="" cuda-xray next cand.sqlite --compare baseline.sqlite --decode-only --src-dir ./src
 CUDA_VISIBLE_DEVICES="" cuda-xray split-plan --sqlite trace.sqlite --src-dir ./src --max-slices 5 --json
 CUDA_VISIBLE_DEVICES="" cuda-xray surrogate fusion-hints --sqlite trace.sqlite --arch sm_120a --json
 ```
 
-- `next` ingests `nsys` `.sqlite`, `ncu`/`nsys` `.csv`, or profile `.json`, groups C++ templates, computes **Blackwell PDL-corrected critical-path time**, and prints an **Agent Action Card** on the **4-Tier Ladder**:
+- `next` ingests `nsys` `.sqlite`, `ncu`/`nsys` `.csv`, or profile `.json` (use `--decode-only`, `--nvtx-range`, `--after-kernel`, `--min-ts-ms`/`--max-ts-ms` to strip prefill bursts on `next` & `attribute-nsys`), groups C++ templates, computes **Blackwell PDL-corrected critical-path time**, and prints an **Agent Action Card** on the **4-Tier Ladder**:
   - **TIER 0 (LAUNCH/SYNC/BATCHING):** Idle bubbles, `cudaStreamSynchronize`, ungraphed loops -> CUDA Graph or fuse (`surrogate fusion-hints`).
   - **TIER 1 (MEMORY/L2 ROOFLINE):** BW/L2-bound GEMV/attention, repeated weight streaming, software FP16/BF16 loops -> 128b/256b loads, `L2::evict_first`/`evict_last` (retain KV cache), native `cvt`/MMA.
   - **TIER 2 (COMPUTE/SPILLS/OCCUPANCY):** `lmem > 0` spills, reg/SMEM cliffs, grid `< SMs` -> eliminate spills, tune `__launch_bounds__`, split-K.
@@ -47,7 +47,7 @@ CUDA_VISIBLE_DEVICES="" cuda-xray dev-check kernel.cu --arch sm_120a --entry my_
 
 # Scaffold, race 1v1 or N-way tournament (shared FP64 oracle + cold-L2 flush), and fuzz edge shapes
 cuda-xray bench-kernel --scaffold my_kernel --out bench_base.cu
-cuda-xray bench-kernel --baseline bench_base.cu --candidate bench_cand.cu --arch sm_120a --entry my_kernel --shapes N=32768
+cuda-xray bench-kernel --baseline bench_base.cu --candidate bench_cand.cu --arch sm_120a --entry my_kernel --shapes "M=1,N=4096;M=4,N=4096"
 cuda-xray bench-kernel --tournament --baseline base.cu --variants v1.cu,v2.cu --arch sm_120a --entry my_kernel --json
 CUDA_VISIBLE_DEVICES="" cuda-xray fuzz-spec --op gemv --shapes M=1,N=4096,K=4096 --emit-header fuzz_gemv.cuh --json
 
@@ -57,7 +57,7 @@ CUDA_VISIBLE_DEVICES="" cuda-xray evolve prompt --archive .cuda-xray/archive/k.j
 ```
 
 - `surrogate score` rejects dominated PTX in `<1s` (`PROMISING`/`NEUTRAL`/`DOMINATED_REJECT`); `dev-check` gates spills, Blackwell anti-patterns, and auto-gated Lachesis `verify-sync` (`GO_TO_GPU` `0` / `FIX_BEFORE_GPU` `2`).
-- `bench-kernel` (1v1 or `--tournament` for multi-variant races) prints **`KEEP`** / **`REVERT`** (or ranked tournament leaderboard); use `fuzz-spec --emit-header` to test prime/odd tails, non-pow2 shapes, non-contiguous strides, and adversarial distributions against reward hacking.
+- `bench-kernel` (1v1 or `--tournament`, repeatable or `;`-separated `--shapes`) prints **`KEEP`** / **`REVERT`** (or ranked tournament leaderboard); use `fuzz-spec --emit-header` to test prime/odd tails, non-pow2 shapes, non-contiguous strides, and adversarial distributions against reward hacking.
 - Use `evolve` (`record`/`grid`/`prompt`) when iterating across multiple structural islands, and `experience add` to persist proven hardware lessons.
 
 ### Step 3: Fast Relink, 1-Pass Attribution & Warm-Server Ablation (`build-fast`, `attribute-nsys`, `ablate`)
@@ -120,6 +120,7 @@ cuda-xray llmprobe --baseline-cmd "<base>" --candidate-cmd "<cand>" --rounds 3 -
 ```
 
 - `analyze` emits `verify_sync_gate` (`applicable: false` skips pure ALU) and `lean_proof_eligible` (`graduation_only: true`).
+- `pick --chip gb10` auto-applies GB10 SoC telemetry defaults (`clock 5%`, `power 50%`, `temp 10 C`, strict `2%` timing drift); on GB10 (`gb20b`), use `lts__d_sectors_fill_sysmem.sum*32` for NCU sysmem bytes (`dram__*` absent).
 - `dossier` accepts `--next-json` when `ncu` is blocked; **88% SOL veto** blocks `structural` edits; **2-attempt cap** blocks after 2 failed structural edits in `world_model.json`.
 
 ### Multi-GPU, Distributed Fleet & Portability

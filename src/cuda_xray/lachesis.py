@@ -52,6 +52,33 @@ DEFAULT_EVTCHK_CANDIDATES: tuple[Path, ...] = (
 _RE_CACHE_HINT = re.compile(
     r"\.(?:L1::no_allocate|L1::evict_(?:normal|first|last|unchanged)|L2::evict_(?:normal|first|last|unchanged))"
 )
+_RE_LD_ST_L2_CACHE_HINT = re.compile(
+    r"^(?P<indent>[ \t]*)"
+    r"(?P<guard>@!?%[A-Za-z0-9_$]+\s+)?"
+    r"(?P<op>(?:ld|st)(?:\.[A-Za-z0-9_:]+)*)\.L2::cache_hint(?P<op_tail>(?:\.[A-Za-z0-9_:]+)*)\s+"
+    r"(?P<operands>[^;\n]+),\s*%[A-Za-z0-9_$]+\s*;(?P<tail>[^\n]*)$",
+    re.MULTILINE,
+)
+_RE_L2_BULK_PREFETCH = re.compile(
+    r"^(?P<indent>[ \t]*)"
+    r"(?P<guard>@!?%[A-Za-z0-9_$]+\s+)?"
+    r"cp\.async\.bulk\.prefetch(?:\.[A-Za-z0-9_:]+)*\s+[^\n;]*;"
+    r"(?P<tail>[^\n]*)$",
+    re.MULTILINE,
+)
+_RE_CUDA_GRAPH_COND_PROTO = re.compile(
+    r"^(?P<indent>[ \t]*)"
+    r"(?:(?:\.extern|\.visible|\.weak)\s+)*"
+    r"\.func\s+(?:\([^)]*\)\s+)?cudaGraphSetConditional\s*\([^;]*\)\s*;",
+    re.MULTILINE,
+)
+_RE_CUDA_GRAPH_COND_CALL = re.compile(
+    r"^(?P<indent>[ \t]*)"
+    r"(?P<guard>@!?%[A-Za-z0-9_$]+\s+)?"
+    r"call(?:\.uni)?\s+(?:\([^)]*\)\s*,\s*)?cudaGraphSetConditional\b[^\n;]*;"
+    r"(?P<tail>[^\n]*)$",
+    re.MULTILINE,
+)
 _RE_BLOCK_SCALED_MMA = re.compile(
     r"^(?P<indent>[ \t]*)"
     r"(?P<guard>@!?%[A-Za-z0-9_$]+\s+)?"
@@ -632,12 +659,18 @@ def _mma_dep_shim_lines(stmt: str, indent: str, guard: str, label: str) -> str:
 
 
 def inspect_blackwell_ops(ptx_text: str) -> dict[str, Any]:
-    """Count Blackwell/INT8 MMA ops, `bar.red` ops, and cache policy hints in PTX."""
+    """Count Blackwell/INT8 MMA ops, `bar.red` ops, cache policy hints, L2 prefetches, and device-graph conditionals."""
     cache_hints: dict[str, int] = {}
     for m in _RE_CACHE_HINT.finditer(ptx_text):
         key = m.group(0).lstrip(".")
         cache_hints[key] = cache_hints.get(key, 0) + 1
+    l2_cache_hint_cnt = len(_RE_LD_ST_L2_CACHE_HINT.findall(ptx_text))
+    if l2_cache_hint_cnt:
+        cache_hints["L2::cache_hint"] = cache_hints.get("L2::cache_hint", 0) + l2_cache_hint_cnt
 
+    l2_bulk_prefetch_cnt = len(_RE_L2_BULK_PREFETCH.findall(ptx_text))
+    cond_proto_cnt = len(_RE_CUDA_GRAPH_COND_PROTO.findall(ptx_text))
+    cond_call_cnt = len(_RE_CUDA_GRAPH_COND_CALL.findall(ptx_text))
     block_scaled_mma = len(_RE_BLOCK_SCALED_MMA.findall(ptx_text))
     int8_mma = len(_RE_INT8_MMA.findall(ptx_text))
     bar_red = len(_RE_BAR_RED.findall(ptx_text))
@@ -648,6 +681,10 @@ def inspect_blackwell_ops(ptx_text: str) -> dict[str, Any]:
     mov_vec4_cnt = len(_RE_MOV_VEC4_UNPACK.findall(ptx_text))
     return {
         "cache_hints": cache_hints,
+        "l2_bulk_prefetch_count": l2_bulk_prefetch_cnt,
+        "device_graph_conditional_proto_count": cond_proto_cnt,
+        "device_graph_conditional_call_count": cond_call_cnt,
+        "device_graph_conditional_count": cond_proto_cnt + cond_call_cnt,
         "block_scaled_mma_count": block_scaled_mma,
         "int8_mma_count": int8_mma,
         "opaque_mma_count": block_scaled_mma + int8_mma,
@@ -660,23 +697,114 @@ def inspect_blackwell_ops(ptx_text: str) -> dict[str, Any]:
     }
 
 
-def normalize_blackwell_ptx(ptx_text: str) -> tuple[str, dict[str, Any]]:
-    """Apply explicit, dependency-preserving Blackwell/SM120 PTX shims for unpatched evtchk.
+def normalize_safe_blackwell_noops(ptx_text: str) -> tuple[str, dict[str, Any]]:
+    """Transparently normalize strictly memory-consistency no-op Blackwell PTX constructs.
 
-    Transforms:
-      1. Strips memory-consistency no-op cache policy hints (`.L1::no_allocate`, `.L1/L2::evict_*`).
-      2. Rewrites `bar.red` / `barrier.red` into `bar.sync` + predicate/u32 dependency op.
-      3. Rewrites Blackwell block-scaled MMA (`mxf8f6f4`, `mxf4nvf4`, `mxf4`) and INT8 MMA
-         (`m16n8k32...s32.{u8|s8}.{u8|s8}.s32`) into dependency-preserving `.b32` register ops.
+    Preserves every barrier, fence, atomic, shared-memory, MMA, and branch edge intact:
+      1. Strips memory-consistency no-op load/store cache-policy hints
+         (`.L1::no_allocate`, `.L1::evict_*`, `.L2::evict_*`, and `.L2::cache_hint` policy arg).
+      2. Strips `cp.async.bulk.prefetch.*` L2 cache prefetch hints (zero memory writes/barriers).
+      3. Strips `.func cudaGraphSetConditional` prototypes and `call[.uni] cudaGraphSetConditional`
+         device-graph conditional handle updates (no intra-kernel barrier/memory-ordering edge).
     """
     stripped_hints: dict[str, int] = {}
+
+    def _strip_l2_cache_hint_op(m: re.Match[str]) -> str:
+        stripped_hints["L2::cache_hint"] = stripped_hints.get("L2::cache_hint", 0) + 1
+        indent = m.group("indent")
+        guard = m.group("guard") or ""
+        op = m.group("op") + m.group("op_tail")
+        operands = m.group("operands").strip()
+        return f"{indent}{guard}{op} {operands}; // cuda-xray L2::cache_hint stripped"
+
+    text = _RE_LD_ST_L2_CACHE_HINT.sub(_strip_l2_cache_hint_op, ptx_text)
 
     def _strip_hint(m: re.Match[str]) -> str:
         key = m.group(0).lstrip(".")
         stripped_hints[key] = stripped_hints.get(key, 0) + 1
         return ""
 
-    text = _RE_CACHE_HINT.sub(_strip_hint, ptx_text)
+    text = _RE_CACHE_HINT.sub(_strip_hint, text)
+
+    l2_prefetch_count = 0
+
+    def _strip_l2_prefetch(m: re.Match[str]) -> str:
+        nonlocal l2_prefetch_count
+        l2_prefetch_count += 1
+        indent = m.group("indent")
+        return f"{indent}// cuda-xray cp.async.bulk.prefetch L2 hint normalized"
+
+    text = _RE_L2_BULK_PREFETCH.sub(_strip_l2_prefetch, text)
+
+    cond_proto_count = 0
+
+    def _strip_cond_proto(m: re.Match[str]) -> str:
+        nonlocal cond_proto_count
+        cond_proto_count += 1
+        indent = m.group("indent")
+        return f"{indent}// cuda-xray device-graph conditional prototype (cudaGraphSetConditional) normalized"
+
+    text = _RE_CUDA_GRAPH_COND_PROTO.sub(_strip_cond_proto, text)
+
+    cond_call_count = 0
+
+    def _strip_cond_call(m: re.Match[str]) -> str:
+        nonlocal cond_call_count
+        cond_call_count += 1
+        indent = m.group("indent")
+        return f"{indent}// cuda-xray device-graph conditional call (cudaGraphSetConditional) normalized"
+
+    text = _RE_CUDA_GRAPH_COND_CALL.sub(_strip_cond_call, text)
+
+    normalized_ops: list[dict[str, Any]] = []
+    if stripped_hints:
+        normalized_ops.append({
+            "kind": "cache_policy_hint",
+            "count": sum(stripped_hints.values()),
+            "hints": dict(stripped_hints),
+            "strategy": "strip_noop_cache_hint",
+        })
+    if l2_prefetch_count:
+        normalized_ops.append({
+            "kind": "l2_bulk_prefetch",
+            "count": l2_prefetch_count,
+            "strategy": "strip_noop_l2_prefetch",
+        })
+    if cond_proto_count or cond_call_count:
+        normalized_ops.append({
+            "kind": "device_graph_conditional",
+            "count": cond_call_count or cond_proto_count,
+            "proto_count": cond_proto_count,
+            "call_count": cond_call_count,
+            "strategy": "strip_noop_device_graph_conditional",
+        })
+
+    meta = {
+        "noops_normalized": bool(normalized_ops),
+        "normalized_ops": normalized_ops,
+        "stripped_cache_hints": stripped_hints,
+        "l2_bulk_prefetch_count": l2_prefetch_count,
+        "device_graph_conditional_count": cond_call_count or cond_proto_count,
+        "device_graph_conditional_proto_count": cond_proto_count,
+        "device_graph_conditional_call_count": cond_call_count,
+    }
+    return text, meta
+
+
+def normalize_blackwell_ptx(ptx_text: str) -> tuple[str, dict[str, Any]]:
+    """Apply explicit, dependency-preserving Blackwell/SM120 PTX shims for unpatched evtchk.
+
+    Transforms:
+      1. Applies `normalize_safe_blackwell_noops` (cache policy hints, `cp.async.bulk.prefetch.*`,
+         and `cudaGraphSetConditional` device-graph conditional calls).
+      2. Rewrites `bar.red` / `barrier.red` into `bar.sync` + predicate/u32 dependency op.
+      3. Rewrites Blackwell block-scaled MMA (`mxf8f6f4`, `mxf4nvf4`, `mxf4`) and INT8 MMA
+         (`m16n8k32...s32.{u8|s8}.{u8|s8}.s32`) into dependency-preserving `.b32` register ops.
+    """
+    text, noop_meta = normalize_safe_blackwell_noops(ptx_text)
+    stripped_hints: dict[str, int] = dict(noop_meta["stripped_cache_hints"])
+    l2_prefetch_count = int(noop_meta["l2_bulk_prefetch_count"])
+    cond_count = int(noop_meta["device_graph_conditional_count"])
 
     bar_red_count = 0
 
@@ -821,14 +949,7 @@ def normalize_blackwell_ptx(ptx_text: str) -> tuple[str, dict[str, Any]]:
 
     text = _RE_MOV_VEC4_UNPACK.sub(_rewrite_mov_vec4, text)
 
-    normalized_ops: list[dict[str, Any]] = []
-    if stripped_hints:
-        normalized_ops.append({
-            "kind": "cache_policy_hint",
-            "count": sum(stripped_hints.values()),
-            "hints": dict(stripped_hints),
-            "strategy": "strip_noop_cache_hint",
-        })
+    normalized_ops: list[dict[str, Any]] = list(noop_meta["normalized_ops"])
     if bar_red_count:
         normalized_ops.append({
             "kind": "bar_red",
@@ -890,6 +1011,8 @@ def normalize_blackwell_ptx(ptx_text: str) -> tuple[str, dict[str, Any]]:
         "cvt_fp4_packed_count": cvt_fp4_count,
         "mov_vec4_unpack_count": mov_vec4_count,
         "stripped_cache_hints": stripped_hints,
+        "l2_bulk_prefetch_count": l2_prefetch_count,
+        "device_graph_conditional_count": cond_count,
         "bar_red_count": bar_red_count,
         "bar_red_mode": "shim_bar_sync_dep" if bar_red_count else "none",
     }
@@ -1345,11 +1468,14 @@ def verify_ptx_sync(
             final_ptx = sliced_ptx
             norm_meta = {
                 "shims_applied": False,
+                "noops_normalized": False,
                 "normalized_ops": [],
                 "opaque_mma_count": inspected["opaque_mma_count"],
                 "block_scaled_mma_count": inspected["block_scaled_mma_count"],
                 "int8_mma_count": inspected["int8_mma_count"],
                 "stripped_cache_hints": {},
+                "l2_bulk_prefetch_count": inspected["l2_bulk_prefetch_count"],
+                "device_graph_conditional_count": inspected["device_graph_conditional_count"],
                 "bar_red_count": inspected["bar_red_count"],
                 "bar_red_mode": "native" if inspected["bar_red_count"] else "none",
             }
@@ -1396,6 +1522,38 @@ def verify_ptx_sync(
         combined = (proc.stdout or "") + ("\n" + proc.stderr if proc.stderr else "")
         parsed = parse_evtchk_ptx_output(combined)
 
+        # Transparently retry with strictly memory-consistency no-op normalization ONLY when native
+        # evtchk rejects combined cache-policy hints (L1::no_allocate.L2::evict_first), L2 bulk
+        # prefetches (cp.async.bulk.prefetch.*), or device-graph conditional calls
+        # (cudaGraphSetConditional). Never touches barriers, fences, atomics, SMEM, MMA, or branches.
+        if not allow_blackwell_shims and parsed["status"] in ("NOTCOV", "REFUSED"):
+            noop_ptx, noop_meta = normalize_safe_blackwell_noops(sliced_ptx)
+            if noop_meta["noops_normalized"] and noop_ptx != final_ptx:
+                work_ptx.write_text(noop_ptx, encoding="utf-8")
+                try:
+                    proc2 = runner(
+                        [resolved_bin, str(work_ptx)],
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.PIPE,
+                        text=True,
+                        timeout=timeout_s,
+                        check=False,
+                        cwd=cwd,
+                        env=_cpu_only_env(env),
+                    )
+                    elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+                    combined2 = (proc2.stdout or "") + ("\n" + proc2.stderr if proc2.stderr else "")
+                    parsed2 = parse_evtchk_ptx_output(combined2)
+                    if parsed2["status"] == "DECODED":
+                        parsed = parsed2
+                        norm_meta["noops_normalized"] = True
+                        norm_meta["normalized_ops"] = noop_meta["normalized_ops"]
+                        norm_meta["stripped_cache_hints"] = noop_meta["stripped_cache_hints"]
+                        norm_meta["l2_bulk_prefetch_count"] = noop_meta["l2_bulk_prefetch_count"]
+                        norm_meta["device_graph_conditional_count"] = noop_meta["device_graph_conditional_count"]
+                except subprocess.TimeoutExpired:
+                    pass
+
     status = parsed["status"]
     warning_counts = parsed["warning_counts"]
     ok = status == "DECODED"
@@ -1411,7 +1569,19 @@ def verify_ptx_sync(
         )
     elif not ok and not allow_blackwell_shims:
         reason = (parsed.get("refusal_reason") or "").lower()
-        if any(k in reason for k in ("mma.sync", "bar.red", "barrier.red", "l1::no_allocate", "evict_")):
+        if any(
+            k in reason
+            for k in (
+                "mma.sync",
+                "bar.red",
+                "barrier.red",
+                "l1::no_allocate",
+                "evict_",
+                "l2::cache_hint",
+                "cp.async.bulk.prefetch",
+                "cudagraphsetconditional",
+            )
+        ):
             hint = (
                 "Re-run with --allow-blackwell-shims for dependency-preserving sync/decode "
                 "normalization, or build patched evtchk via patches/build-lachesis-evtchk.sh."
@@ -1421,7 +1591,12 @@ def verify_ptx_sync(
     if ok and not allow_blackwell_shims and inspected["bar_red_count"] > 0:
         bar_red_mode = "native_havoc"
 
-    decode_mode = "blackwell_shims" if norm_meta["shims_applied"] else "native_evtchk"
+    if norm_meta["shims_applied"]:
+        decode_mode = "blackwell_shims"
+    elif norm_meta.get("noops_normalized"):
+        decode_mode = "native_evtchk_normalized_noops"
+    else:
+        decode_mode = "native_evtchk"
     ptx_verif_status = "DECODED_NO_LITMUS_MATCH" if ok else "BLOCKED_UNSUPPORTED_OP"
     result: dict[str, Any] = {
         "schema": VERIFY_SYNC_SCHEMA,
@@ -1443,9 +1618,12 @@ def verify_ptx_sync(
         "warning_counts": warning_counts,
         "refusal_reason": parsed["refusal_reason"],
         "shims_applied": norm_meta["shims_applied"],
+        "noops_normalized": bool(norm_meta.get("noops_normalized", False)),
         "normalized_ops": norm_meta["normalized_ops"],
         "opaque_mma_count": norm_meta["opaque_mma_count"],
         "stripped_cache_hints": norm_meta["stripped_cache_hints"],
+        "l2_bulk_prefetch_count": norm_meta.get("l2_bulk_prefetch_count", 0),
+        "device_graph_conditional_count": norm_meta.get("device_graph_conditional_count", 0),
         "bar_red_mode": bar_red_mode,
         "verification_scope": "sync_and_decode_only",
         "numerical_equivalence_verified": False,
@@ -2324,6 +2502,7 @@ def extract_litmus_params_from_ptx(sliced_ptx: str) -> dict[str, Any]:
     cp_async_wait_all_ops: list[dict[str, Any]] = []
     cp_async_bulk_data_ops: list[dict[str, Any]] = []
     cp_async_bulk_ctrl_ops: list[dict[str, Any]] = []
+    l2_bulk_prefetch_ops: list[dict[str, Any]] = []
     mbarrier_init_ops: list[dict[str, Any]] = []
     mbarrier_expect_tx_ops: list[dict[str, Any]] = []
     mbarrier_arrive_plain_ops: list[dict[str, Any]] = []
@@ -2350,8 +2529,11 @@ def extract_litmus_params_from_ptx(sliced_ptx: str) -> dict[str, Any]:
             bar_sync_ops.append(ins)
         elif _RE_PTX_BAR_RED_OP.match(op):
             bar_red_ops.append(ins)
+        elif op.startswith("cp.async.bulk.prefetch"):
+            # Pure L2 cache prefetch hint (no shared-memory write, no mbarrier transaction)
+            l2_bulk_prefetch_ops.append(ins)
         elif op.startswith("cp.async.bulk"):
-            if any(c in op for c in (".commit_group", ".wait_group", ".prefetch")):
+            if any(c in op for c in (".commit_group", ".wait_group")):
                 cp_async_bulk_ctrl_ops.append(ins)
             else:
                 cp_async_bulk_data_ops.append(ins)
@@ -2450,6 +2632,8 @@ def extract_litmus_params_from_ptx(sliced_ptx: str) -> dict[str, Any]:
     # Informational counts (do not alone trigger applicability on pure ALU kernels)
     if unguarded_bra_uni_ops:
         primitive_counts["unguarded_bra_uni"] = len(unguarded_bra_uni_ops)
+    if l2_bulk_prefetch_ops:
+        primitive_counts["cp.async.bulk.prefetch"] = len(l2_bulk_prefetch_ops)
 
     matched_templates: list[str] = []
     extracted_params: dict[str, dict[str, Any]] = {}

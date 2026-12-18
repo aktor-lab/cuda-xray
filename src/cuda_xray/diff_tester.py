@@ -1319,6 +1319,9 @@ def _check_artifact_portability_errors(
     target_host_isa: str | None,
     function_name: str,
     is_device_artifact: bool,
+    fallback_ptx_path: Path | None = None,
+    fallback_cu_path: Path | None = None,
+    metadata_sources_out: list[str] | None = None,
 ) -> list[tuple[str, str]]:
     """Return list of ``(out_code, message)`` for all ERROR-severity compatibility findings.
 
@@ -1330,12 +1333,20 @@ def _check_artifact_portability_errors(
     """
     eff_entry = (function_name or None) if is_device_artifact else None
 
-    port = check_arch_portability(
-        input_path=path,
-        entry=eff_entry,
-        target_arch=sm_arch,
-        target_host_isa=target_host_isa,
-    )
+    port_kwargs: dict[str, Any] = {
+        "input_path": path,
+        "entry": eff_entry,
+        "target_arch": sm_arch,
+        "target_host_isa": target_host_isa,
+    }
+    if fallback_ptx_path is not None:
+        port_kwargs["fallback_ptx_path"] = fallback_ptx_path
+    if fallback_cu_path is not None:
+        port_kwargs["fallback_cu_path"] = fallback_cu_path
+
+    port = check_arch_portability(**port_kwargs)
+    if metadata_sources_out is not None and port.get("metadata_source"):
+        metadata_sources_out.append(str(port["metadata_source"]))
     blocking: list[tuple[str, str]] = []
     for fnd in port.get("findings") or []:
         if str(fnd.get("severity") or "").upper() != "ERROR":
@@ -1380,6 +1391,7 @@ def _pre_exec_validate_diff_test(
     exec_fn: VariantExecFn | None,
     expected_host_isa: str | None,
     expected_chip: str | None,
+    metadata_sources_out: list[str] | None = None,
 ) -> tuple[list[str], str]:
     """Validate host ISA, chip/arch/toolchain bindings, commands, and local ELF/CUDA artifacts BEFORE any subprocess runs.
 
@@ -1466,11 +1478,27 @@ def _pre_exec_validate_diff_test(
         # Validate per-variant explicit toolchain.sm_arch binding
         _validate_toolchain_sm_arch(mv.get("toolchain"), sm_arch, label=f"variant {vlabel!r}", add_fn=_add)
 
-        # Canonical resolved artifact path covers binary / binary_path / cubin / source aliases uniformly
+        # Canonical resolved artifact path covers binary / binary_path / cubin / ptx / source aliases uniformly
         bin_path = Path(str(mv["binary_path"])).resolve() if mv.get("binary_path") else None
+        # Optional PTX / CU fallback paths for hosts without `cuobjdump`
+        variant_fallback_ptx: Path | None = None
+        variant_fallback_cu: Path | None = None
+        raw_ptx = v.get("ptx")
+        if raw_ptx:
+            p_cand = Path(str(raw_ptx)).resolve()
+            if p_cand.is_file():
+                variant_fallback_ptx = p_cand
+        raw_src = v.get("source")
+        if raw_src:
+            s_cand = Path(str(raw_src)).resolve()
+            if s_cand.is_file():
+                if s_cand.suffix.lower() == ".ptx" and variant_fallback_ptx is None:
+                    variant_fallback_ptx = s_cand
+                elif s_cand.suffix.lower() == ".cu":
+                    variant_fallback_cu = s_cand
         # Track declared separate device artifacts so external cubin/PTX runners don't require linking fn_name into diff_cmd[0]
         separate_device_paths: set[str] = set()
-        for kind_key in ("binary", "cubin", "source"):
+        for kind_key in ("binary", "cubin", "ptx", "source"):
             raw_art = v.get(kind_key)
             if not raw_art:
                 continue
@@ -1479,7 +1507,7 @@ def _pre_exec_validate_diff_test(
                 ap_suf = ap_cand.suffix.lower()
                 ap_elf = inspect_host_elf(ap_cand)
                 if (
-                    kind_key == "cubin"
+                    kind_key in ("cubin", "ptx")
                     or ap_suf in (".ptx", ".cubin", ".fatbin")
                     or is_fatbin_magic(ap_cand)
                     or (ap_elf["is_elf"] and ap_elf["ok"] and (ap_elf["e_machine"] == 190 or elf_has_cuda_device_sections(ap_cand)))
@@ -1552,6 +1580,9 @@ def _pre_exec_validate_diff_test(
                                         target_host_isa=target_host_isa,
                                         function_name=exe_fn_name,
                                         is_device_artifact=exe_has_cuda,
+                                        fallback_ptx_path=variant_fallback_ptx,
+                                        fallback_cu_path=variant_fallback_cu,
+                                        metadata_sources_out=metadata_sources_out,
                                     ):
                                         _add(out_code, f"variant {vlabel!r} {msg}")
 
@@ -1588,13 +1619,16 @@ def _pre_exec_validate_diff_test(
                     target_host_isa=(None if is_raw_cubin else target_host_isa),
                     function_name=rp_fn_name,
                     is_device_artifact=is_dev_art,
+                    fallback_ptx_path=variant_fallback_ptx,
+                    fallback_cu_path=variant_fallback_cu,
+                    metadata_sources_out=metadata_sources_out,
                 ):
                     _add(out_code, f"variant {vlabel!r} {msg}")
 
         # Inspect ALL declared variant binary/cubin/source artifacts, merging requirements by resolved path
         # so a generic `binary` field NEVER erases a stricter `cubin` declaration for the same path.
         merged_artifacts: dict[str, tuple[Path, set[str]]] = {}
-        for kind_key in ("binary", "cubin", "source"):
+        for kind_key in ("binary", "cubin", "ptx", "source"):
             raw_art = v.get(kind_key)
             if not raw_art:
                 continue
@@ -1655,6 +1689,9 @@ def _pre_exec_validate_diff_test(
                             target_host_isa=(None if is_raw_cubin else target_host_isa),
                             function_name=fn_name,
                             is_device_artifact=is_dev_art,
+                            fallback_ptx_path=variant_fallback_ptx,
+                            fallback_cu_path=variant_fallback_cu,
+                            metadata_sources_out=metadata_sources_out,
                         ):
                             _add(out_code, f"variant {vlabel!r} {msg}")
             elif is_ar_archive(art_path):
@@ -1666,6 +1703,9 @@ def _pre_exec_validate_diff_test(
                     target_host_isa=None,
                     function_name=fn_name,
                     is_device_artifact=is_dev_art,
+                    fallback_ptx_path=variant_fallback_ptx,
+                    fallback_cu_path=variant_fallback_cu,
+                    metadata_sources_out=metadata_sources_out,
                 ):
                     _add(out_code, f"variant {vlabel!r} {msg}")
             else:
@@ -1676,6 +1716,9 @@ def _pre_exec_validate_diff_test(
                         target_host_isa=None,
                         function_name=fn_name,
                         is_device_artifact=True,
+                        fallback_ptx_path=variant_fallback_ptx,
+                        fallback_cu_path=variant_fallback_cu,
+                        metadata_sources_out=metadata_sources_out,
                     ):
                         _add(out_code, f"variant {vlabel!r} {msg}")
 
@@ -1717,12 +1760,23 @@ def run_diff_test(
 
     # P0 Safety Gate: inspect host ISA, chip/arch bindings, and local ELF/CUDA executables
     # BEFORE calling subprocess.run (or exec_fn) on either baseline or candidate.
+    pre_exec_meta_sources: list[str] = []
     pre_exec_errors, pre_exec_bug = _pre_exec_validate_diff_test(
         variants,
         manifest,
         exec_fn=exec_fn,
         expected_host_isa=expected_host_isa,
         expected_chip=expected_chip,
+        metadata_sources_out=pre_exec_meta_sources,
+    )
+    resolved_metadata_source = (
+        "ptx_fallback"
+        if "ptx_fallback" in pre_exec_meta_sources
+        else (
+            "ptx_direct"
+            if "ptx_direct" in pre_exec_meta_sources
+            else ("cuobjdump" if "cuobjdump" in pre_exec_meta_sources else None)
+        )
     )
     if pre_exec_errors:
         dev = manifest["device"]
@@ -2215,6 +2269,8 @@ def run_diff_test(
     receipt["observed_host_isa"] = host
     if chip is not None:
         receipt["observed_chip"] = chip
+    if resolved_metadata_source is not None:
+        receipt["metadata_source"] = resolved_metadata_source
     if binding_issues:
         receipt["errors"] = binding_issues
         receipt["error"] = "; ".join(binding_issues)

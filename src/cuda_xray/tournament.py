@@ -29,6 +29,7 @@ from .bench_kernel import (
     _compile_standalone_cu,
     _invoke_bench_arm,
     compute_numeric_parity,
+    parse_shapes_spec,
 )
 from .chip_profiles import normalize_arch
 
@@ -492,7 +493,7 @@ def run_bench_tournament(
     variants: Sequence[str] | str | None = None,
     variants_dir: str | Path | None = None,
     runner: str | None = None,
-    shapes: Sequence[str] = (),
+    shapes: Sequence[str] | str = (),
     entry: str | None = None,
     arch: str | None = None,
     include_dirs: Sequence[str] = (),
@@ -518,7 +519,7 @@ def run_bench_tournament(
     """Run CPU pre-gating + unified single-binary tournament harness generation/race."""
     t0 = time.perf_counter()
     norm_arch = normalize_arch(arch or "sm_120a")
-    eff_shapes = [s.strip() for s in shapes if str(s).strip()] or ["default"]
+    eff_shapes = parse_shapes_spec(shapes)
 
     base_p = Path(baseline) if baseline is not None else None
     if base_p is not None and not base_p.is_file():

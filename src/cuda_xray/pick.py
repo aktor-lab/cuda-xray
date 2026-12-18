@@ -61,6 +61,95 @@ DEFAULT_CACHE = "~/.cuda-xray/pick.json"
 # Documented wall-clock rounding/serialization tolerance between controller `time.time()` and runner `%.6f` timestamps.
 CLOCK_PRECISION_TOLERANCE_S = 0.005
 
+DISCRETE_PICK_TELEMETRY_DEFAULTS: dict[str, float] = {
+    "max_clock_drift_pct": 2.0,
+    "max_power_drift_pct": 10.0,
+    "max_temp_drift_c": 5.0,
+}
+GB10_PICK_TELEMETRY_DEFAULTS: dict[str, float] = {
+    "max_clock_drift_pct": 5.0,
+    "max_power_drift_pct": 50.0,
+    "max_temp_drift_c": 10.0,
+}
+GB10_NCU_MEMORY_COUNTER_NOTE = (
+    "GB10 (gb20b / sm_121a) unified-memory SoC lacks dram__* NCU counters; "
+    "compute off-L2 sysmem read bytes via lts__d_sectors_fill_sysmem.sum * 32."
+)
+
+
+def is_gb10_pick_target(
+    *,
+    chip: str | None = None,
+    expected_chip: str | None = None,
+    device: dict[str, Any] | None = None,
+    receipt: dict[str, Any] | None = None,
+    sm_arch: str | None = None,
+) -> bool:
+    """Return True when the pick target is GB10 / DGX Spark (`chip == 'gb10'` or `sm_121`/`sm_121a`)."""
+    for cand_chip in (
+        chip,
+        expected_chip,
+        (device or {}).get("chip") if isinstance(device, dict) else None,
+        (receipt or {}).get("observed_chip") if isinstance(receipt, dict) else None,
+    ):
+        if not cand_chip:
+            continue
+        s = str(cand_chip).strip().lower()
+        if s in ("gb10", "gb20b", "dgx_spark", "dgx spark", "nvidia dgx spark"):
+            return True
+        try:
+            prof = resolve_chip_profile(str(cand_chip))
+            if prof.chip_id == "gb10" or base_arch(prof.arch) == "sm_121":
+                return True
+        except ValueError:
+            pass
+    if sm_arch:
+        try:
+            if base_arch(normalize_arch(str(sm_arch))) == "sm_121":
+                return True
+        except ValueError:
+            pass
+    dname = str((device or {}).get("name") or "").strip().lower() if isinstance(device, dict) else ""
+    if "gb10" in dname or "gb20b" in dname or "dgx spark" in dname:
+        return True
+    return False
+
+
+def resolve_pick_telemetry_thresholds(
+    *,
+    chip: str | None = None,
+    expected_chip: str | None = None,
+    device: dict[str, Any] | None = None,
+    receipt: dict[str, Any] | None = None,
+    sm_arch: str | None = None,
+    max_clock_drift_pct: float | None = None,
+    max_power_drift_pct: float | None = None,
+    max_temp_drift_c: float | None = None,
+    max_timing_drift_pct: float = 2.0,
+) -> dict[str, Any]:
+    """Resolve chip-aware ABBA telemetry drift thresholds (GB10 SoC vs discrete GPU) without weakening timing drift."""
+    is_gb10 = is_gb10_pick_target(
+        chip=chip,
+        expected_chip=expected_chip,
+        device=device,
+        receipt=receipt,
+        sm_arch=sm_arch,
+    )
+    base_defaults = GB10_PICK_TELEMETRY_DEFAULTS if is_gb10 else DISCRETE_PICK_TELEMETRY_DEFAULTS
+    eff_clock = float(base_defaults["max_clock_drift_pct"] if max_clock_drift_pct is None else max_clock_drift_pct)
+    eff_power = float(base_defaults["max_power_drift_pct"] if max_power_drift_pct is None else max_power_drift_pct)
+    eff_temp = float(base_defaults["max_temp_drift_c"] if max_temp_drift_c is None else max_temp_drift_c)
+    eff_timing = float(max_timing_drift_pct)
+    return {
+        "is_gb10": is_gb10,
+        "profile": "gb10_soc" if is_gb10 else "discrete_gpu",
+        "max_clock_drift_pct": eff_clock,
+        "max_power_drift_pct": eff_power,
+        "max_temp_drift_c": eff_temp,
+        "max_timing_drift_pct": eff_timing,
+        "ncu_memory_counter_note": GB10_NCU_MEMORY_COUNTER_NOTE if is_gb10 else None,
+    }
+
 BenchExecFn = Callable[[dict[str, Any], str, bool, int], "dict[str, Any]"]
 TelemetryFn = Callable[[str], "dict[str, Any]"]
 
@@ -1110,6 +1199,7 @@ def run_pick(
     spec: dict[str, Any],
     *,
     diff_receipt: dict[str, Any] | Path | str | None,
+    chip: str | None = None,
     expected_host_isa: str | None = None,
     expected_chip: str | None = None,
     expected_arch: str | None = None,
@@ -1118,9 +1208,9 @@ def run_pick(
     rounds: int = 3,
     warmup: int = 2,
     l2_flush_mib: int | None = None,
-    max_clock_drift_pct: float = 2.0,
-    max_power_drift_pct: float = 10.0,
-    max_temp_drift_c: float = 5.0,
+    max_clock_drift_pct: float | None = None,
+    max_power_drift_pct: float | None = None,
+    max_temp_drift_c: float | None = None,
     max_temp_c: float = 85.0,
     max_timing_drift_pct: float = 2.0,
     min_speedup_pct: float = 0.0,
@@ -2000,18 +2090,39 @@ def run_pick(
         if len(base_all_slots) >= 2 else 0.0
     )
 
-    # 6. Fresh hardware telemetry & within/across-round drift rejection
-    drift = evaluate_telemetry_drift(
-        raw_samples,
+    # 6. Fresh hardware telemetry & within/across-round drift rejection (chip-aware defaults for GB10 SoC)
+    telem_cfg = resolve_pick_telemetry_thresholds(
+        chip=chip,
+        expected_chip=expected_chip,
+        device=manifest["device"],
+        receipt=receipt_obj,
+        sm_arch=norm_sm,
         max_clock_drift_pct=max_clock_drift_pct,
         max_power_drift_pct=max_power_drift_pct,
         max_temp_drift_c=max_temp_drift_c,
+        max_timing_drift_pct=max_timing_drift_pct,
+    )
+    drift = evaluate_telemetry_drift(
+        raw_samples,
+        max_clock_drift_pct=telem_cfg["max_clock_drift_pct"],
+        max_power_drift_pct=telem_cfg["max_power_drift_pct"],
+        max_temp_drift_c=telem_cfg["max_temp_drift_c"],
         max_temp_c=max_temp_c,
         within_round_timing_drift_pct=within_drift,
         across_round_timing_drift_pct=across_drift,
-        max_timing_drift_pct=max_timing_drift_pct,
+        max_timing_drift_pct=telem_cfg["max_timing_drift_pct"],
         require_hardware_telemetry=True,
     )
+    drift["telemetry_defaults_profile"] = telem_cfg["profile"]
+    drift["thresholds"] = {
+        "max_clock_drift_pct": telem_cfg["max_clock_drift_pct"],
+        "max_power_drift_pct": telem_cfg["max_power_drift_pct"],
+        "max_temp_drift_c": telem_cfg["max_temp_drift_c"],
+        "max_temp_c": float(max_temp_c),
+        "max_timing_drift_pct": telem_cfg["max_timing_drift_pct"],
+    }
+    if telem_cfg.get("ncu_memory_counter_note"):
+        drift["ncu_memory_counter_note"] = telem_cfg["ncu_memory_counter_note"]
     if not drift["ok"]:
         status = "REFUSED_MISSING_TELEMETRY" if not drift["telemetry_complete"] else "REJECTED_DRIFT"
         return _finalize({
@@ -2032,9 +2143,11 @@ def run_pick(
             "rounds": len(schedule),
             "execution_order": execution_order,
             "raw_samples": raw_samples,
+            "telemetry_defaults_profile": telem_cfg["profile"],
             "drift": drift,
             "cache_path": None,
             "errors": list(drift["violations"]),
+            **({"ncu_memory_counter_note": telem_cfg["ncu_memory_counter_note"]} if telem_cfg.get("ncu_memory_counter_note") else {}),
         })
 
     # 7. Exact log-space paired Student-t CIs + Holm-Bonferroni step-down multiplicity correction across candidates.
@@ -2133,6 +2246,7 @@ def run_pick(
             "rounds": len(schedule),
             "execution_order": execution_order,
             "raw_samples": raw_samples,
+            "telemetry_defaults_profile": telem_cfg["profile"],
             "drift": drift,
             "per_round_variant_us": {k: [round(x, 4) for x in v] for k, v in per_round_variant_us.items()},
             "comparisons": comparisons,
@@ -2140,6 +2254,7 @@ def run_pick(
             "winner_binary_sha256": None,
             "winner_stats": None,
             "cache_path": None,
+            **({"ncu_memory_counter_note": telem_cfg["ncu_memory_counter_note"]} if telem_cfg.get("ncu_memory_counter_note") else {}),
         })
 
     winner_sha = manifest_by_label[winner_label]["binary_sha256"]
@@ -2224,6 +2339,7 @@ def run_pick(
         "rotate_schedule": bool(rotate_schedule),
         "execution_order": execution_order,
         "raw_samples": raw_samples,
+        "telemetry_defaults_profile": telem_cfg["profile"],
         "drift": drift,
         "per_round_variant_us": {k: [round(x, 4) for x in v] for k, v in per_round_variant_us.items()},
         "comparisons": comparisons,
@@ -2233,4 +2349,5 @@ def run_pick(
         "winner_binary_sha256": winner_sha,
         "winner_stats": winner_stats,
         "cache_path": saved_path,
+        **({"ncu_memory_counter_note": telem_cfg["ncu_memory_counter_note"]} if telem_cfg.get("ncu_memory_counter_note") else {}),
     })
