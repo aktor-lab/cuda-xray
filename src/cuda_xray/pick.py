@@ -23,12 +23,13 @@ import math
 import os
 from pathlib import Path
 import platform
+import re
 import secrets
 import shlex
 import statistics
 import subprocess
 import time
-from typing import Any, Callable, Iterator, Sequence
+from typing import Any, Callable, Iterator, Mapping, Sequence
 
 try:
     import fcntl  # type: ignore[import-not-found]
@@ -556,6 +557,120 @@ def _finite_pos(val: Any) -> float | None:
     return f if (math.isfinite(f) and f > 0.0) else None
 
 
+PAIRED_METRIC_KEYS: tuple[str, ...] = ("ms_per_round", "tau", "tok_s", "wall_agg")
+_RE_PTX_ATOMIC_GLOBAL_ADD = re.compile(r"\b(?:atom|red)(?:\.[A-Za-z0-9_]+)*\.global(?:\.[A-Za-z0-9_]+)*\.add\b")
+
+
+def summarize_paired_metrics(
+    samples: Sequence[Mapping[str, Any]],
+    *,
+    base_label: str | None = None,
+    ptx_text: str | None = None,
+    tau_cv_warn_pct: float = 2.5,
+) -> dict[str, Any]:
+    """Summarize paired speculative-decoding / latency metrics (`ms_per_round`, `tau`, `tok_s`, `wall_agg`).
+
+    Analyzes hardware `ms_per_round` independently from acceptance length `tau` and `tok_s`, and
+    emits `NON_DETERMINISTIC_TAU_WARNING` when `CV(tau) > 2.5%` across repeated slots of the same
+    arm or when `atom.global.add` / `red.global.add` appears in modified PTX.
+    """
+    by_variant: dict[str, dict[str, list[float]]] = {}
+    variant_order: list[str] = []
+    any_present = False
+    for s in samples:
+        v = str(s.get("variant") or s.get("label") or "default")
+        if v not in by_variant:
+            variant_order.append(v)
+            by_variant[v] = {k: [] for k in PAIRED_METRIC_KEYS}
+        pm = s.get("paired_metrics") if isinstance(s.get("paired_metrics"), Mapping) else {}
+        for k in PAIRED_METRIC_KEYS:
+            raw_v = pm.get(k) if k in pm else s.get(k)
+            fv = _finite_pos(raw_v)
+            if fv is not None:
+                by_variant[v][k].append(fv)
+                any_present = True
+
+    warnings: list[dict[str, Any]] = []
+    per_variant: dict[str, dict[str, Any]] = {}
+    high_cv_variants: list[dict[str, Any]] = []
+    for v in variant_order:
+        v_summary: dict[str, Any] = {}
+        for k in PAIRED_METRIC_KEYS:
+            vals = by_variant[v][k]
+            if not vals:
+                continue
+            mean_v = float(statistics.mean(vals))
+            med_v = float(statistics.median(vals))
+            std_v = float(statistics.stdev(vals)) if len(vals) >= 2 else 0.0
+            cv_pct = (std_v / mean_v * 100.0) if (mean_v > 0.0 and len(vals) >= 2) else 0.0
+            v_summary[k] = {
+                "samples": [round(x, 6) for x in vals],
+                "mean": round(mean_v, 6),
+                "median": round(med_v, 6),
+                "std": round(std_v, 6),
+                "cv_pct": round(cv_pct, 3),
+            }
+            if k == "tau" and len(vals) >= 2 and cv_pct > float(tau_cv_warn_pct):
+                high_cv_variants.append({"variant": v, "tau_cv_pct": round(cv_pct, 3), "tau_samples": vals})
+        if v_summary:
+            per_variant[v] = v_summary
+
+    atomic_add_in_ptx = bool(ptx_text and _RE_PTX_ATOMIC_GLOBAL_ADD.search(ptx_text))
+    if high_cv_variants:
+        desc = ", ".join(f"{x['variant']} CV(tau)={x['tau_cv_pct']:.2f}%" for x in high_cv_variants)
+        warnings.append({
+            "code": "NON_DETERMINISTIC_TAU_WARNING",
+            "severity": "WARNING",
+            "message": (
+                f"Non-deterministic speculative acceptance length `tau` detected across identical slots "
+                f"({desc} > {tau_cv_warn_pct:.1f}% threshold). Judge hardware speedup from `ms_per_round` "
+                "rather than noisy `tok_s` greedy-flip swings."
+            ),
+            "variants": high_cv_variants,
+        })
+    if atomic_add_in_ptx:
+        warnings.append({
+            "code": "NON_DETERMINISTIC_TAU_WARNING",
+            "severity": "WARNING",
+            "message": (
+                "Detected `atom.global.add` / `red.global.add` in PTX: non-deterministic floating-point "
+                "reduction order can cause 1-ULP greedy token flips (`tau` variance). Evaluate hardware "
+                "speedup via `ms_per_round` alongside `tau` and `tok_s`."
+            ),
+            "ptx_atomic_global_add": True,
+        })
+
+    deltas_vs_base: dict[str, dict[str, Any]] = {}
+    eff_base = base_label if (base_label and base_label in per_variant) else (variant_order[0] if variant_order else None)
+    if eff_base and eff_base in per_variant:
+        b_sum = per_variant[eff_base]
+        for v in variant_order:
+            if v == eff_base or v not in per_variant:
+                continue
+            c_sum = per_variant[v]
+            d_rec: dict[str, Any] = {}
+            for k in PAIRED_METRIC_KEYS:
+                if k in b_sum and k in c_sum and b_sum[k]["median"] > 0.0:
+                    bm = b_sum[k]["median"]
+                    cm = c_sum[k]["median"]
+                    pct = (cm - bm) / bm * 100.0
+                    d_rec[f"{k}_delta_pct"] = round(pct, 3)
+                    if k == "ms_per_round":
+                        d_rec["hw_speedup_pct"] = round((bm - cm) / bm * 100.0, 3)
+            if d_rec:
+                deltas_vs_base[v] = d_rec
+
+    return {
+        "present": any_present or atomic_add_in_ptx,
+        "baseline_label": eff_base,
+        "per_variant": per_variant,
+        "deltas_vs_baseline": deltas_vs_base,
+        "atomic_global_add_detected": atomic_add_in_ptx,
+        "non_deterministic_tau": bool(warnings),
+        "warnings": warnings,
+    }
+
+
 def evaluate_telemetry_drift(
     samples: Sequence[dict[str, Any]],
     *,
@@ -570,14 +685,30 @@ def evaluate_telemetry_drift(
 ) -> dict[str, Any]:
     """Validate fresh finite telemetry on every slot and reject clock, power, thermal, or timing drift."""
     clocks: list[float] = []
-    powers: list[float] = []
     temps: list[float] = []
     missing_slots: list[str] = []
+    variant_order: list[str] = []
+    variant_slot_mean_powers: dict[str, list[float]] = {}
+    variant_slot_min_powers: dict[str, list[float]] = {}
+    variant_slot_max_powers: dict[str, list[float]] = {}
+    variant_slot_us: dict[str, list[float]] = {}
 
     for idx, s in enumerate(samples):
+        v_key = str(s.get("variant") or s.get("label") or "default")
+        if v_key not in variant_slot_mean_powers:
+            variant_order.append(v_key)
+            variant_slot_mean_powers[v_key] = []
+            variant_slot_min_powers[v_key] = []
+            variant_slot_max_powers[v_key] = []
+            variant_slot_us[v_key] = []
+        s_us = _finite_pos(s.get("median_us"))
+        if s_us is not None:
+            variant_slot_us[v_key].append(s_us)
+
         raw_readings = s.get("telemetry_samples")
         if isinstance(raw_readings, list) and len(raw_readings) > 0:
             slot_ok = True
+            slot_powers: list[float] = []
             for r_obj in raw_readings:
                 if not isinstance(r_obj, dict):
                     slot_ok = False
@@ -589,8 +720,12 @@ def evaluate_telemetry_drift(
                     slot_ok = False
                     break
                 clocks.append(rc)
-                powers.append(rp)
+                slot_powers.append(rp)
                 temps.append(rt)
+            if slot_powers:
+                variant_slot_mean_powers[v_key].append(float(statistics.mean(slot_powers)))
+                variant_slot_min_powers[v_key].append(float(min(slot_powers)))
+                variant_slot_max_powers[v_key].append(float(max(slot_powers)))
             if not slot_ok:
                 missing_slots.append(str(s.get("slot") or f"slot_{idx}"))
         else:
@@ -600,7 +735,9 @@ def evaluate_telemetry_drift(
             if c is not None:
                 clocks.append(c)
             if p is not None:
-                powers.append(p)
+                variant_slot_mean_powers[v_key].append(p)
+                variant_slot_min_powers[v_key].append(p)
+                variant_slot_max_powers[v_key].append(p)
             if t is not None:
                 temps.append(t)
             if c is None or p is None or t is None:
@@ -622,14 +759,63 @@ def evaluate_telemetry_drift(
                 f"SM clock drift {clock_drift_pct:.4f}% ({min(clocks):.0f}-{max(clocks):.0f} MHz) > {max_clock_drift_pct:.4f}%"
             )
 
+    # Per-variant across-round power drift on slot means (avoids false REJECTED_DRIFT from
+    # intra-slot prefill+decode phase swings or cross-arm Tensor Core vs scalar power differences).
+    per_variant_power_drift: dict[str, float] = {}
+    per_variant_mean_power_w: dict[str, float] = {}
+    worst_var: str | None = None
+    worst_var_range: tuple[float, float] | None = None
+    for v_key in variant_order:
+        p_means = variant_slot_mean_powers.get(v_key) or []
+        p_mins = variant_slot_min_powers.get(v_key) or []
+        p_maxs = variant_slot_max_powers.get(v_key) or []
+        if p_means:
+            per_variant_mean_power_w[v_key] = round(float(statistics.mean(p_means)), 3)
+        if len(p_means) >= 2:
+            med_v = float(statistics.median(p_means))
+            if med_v > 0.0:
+                mean_drift = (max(p_means) - min(p_means)) / med_v * 100.0
+                min_env_drift = (max(p_mins) - min(p_mins)) / med_v * 100.0 if len(p_mins) >= 2 else 0.0
+                max_env_drift = (max(p_maxs) - min(p_maxs)) / med_v * 100.0 if len(p_maxs) >= 2 else 0.0
+                v_drift = max(mean_drift, min_env_drift, max_env_drift)
+                per_variant_power_drift[v_key] = round(v_drift, 4)
+                if worst_var is None or v_drift > per_variant_power_drift.get(worst_var, -1.0):
+                    worst_var = v_key
+                    worst_var_range = (min(p_mins or p_means), max(p_maxs or p_means))
+
     power_drift_pct: float | None = None
-    if len(powers) >= 2:
-        med_p = statistics.median(powers)
-        power_drift_pct = (max(powers) - min(powers)) / med_p * 100.0
+    if per_variant_power_drift:
+        power_drift_pct = max(per_variant_power_drift.values())
         if power_drift_pct > max_power_drift_pct:
+            lo_w, hi_w = worst_var_range if worst_var_range is not None else (0.0, 0.0)
             violations.append(
-                f"Power drift {power_drift_pct:.4f}% ({min(powers):.1f}-{max(powers):.1f} W) > {max_power_drift_pct:.4f}%"
+                f"Power drift {power_drift_pct:.4f}% in variant `{worst_var}` "
+                f"({lo_w:.1f}-{hi_w:.1f} W across slots) > {max_power_drift_pct:.4f}%"
             )
+    elif any(variant_slot_mean_powers.values()):
+        power_drift_pct = 0.0
+
+    # Informative cross-variant power & perf/watt telemetry (NEVER a drift violation!)
+    cross_variant_power_delta_w: dict[str, float] = {}
+    cross_variant_power_delta_pct: dict[str, float] = {}
+    perf_per_watt_delta_pct: dict[str, float] = {}
+    if len(variant_order) >= 2:
+        base_v = variant_order[0]
+        base_w = per_variant_mean_power_w.get(base_v)
+        base_us_list = variant_slot_us.get(base_v) or []
+        base_med_us = float(statistics.median(base_us_list)) if base_us_list else None
+        if base_w is not None and base_w > 0.0:
+            for cand_v in variant_order[1:]:
+                cand_w = per_variant_mean_power_w.get(cand_v)
+                if cand_w is not None and cand_w > 0.0:
+                    cross_variant_power_delta_w[cand_v] = round(cand_w - base_w, 3)
+                    cross_variant_power_delta_pct[cand_v] = round((cand_w - base_w) / base_w * 100.0, 2)
+                    cand_us_list = variant_slot_us.get(cand_v) or []
+                    cand_med_us = float(statistics.median(cand_us_list)) if cand_us_list else None
+                    if base_med_us is not None and cand_med_us is not None and cand_med_us > 0.0:
+                        # Perf/watt = (1 / latency) / power => ratio = (base_us * base_w) / (cand_us * cand_w)
+                        ppw_ratio = (base_med_us * base_w) / (cand_med_us * cand_w)
+                        perf_per_watt_delta_pct[cand_v] = round((ppw_ratio - 1.0) * 100.0, 2)
 
     temp_drift_c: float | None = None
     max_temp_obs: float | None = None
@@ -663,6 +849,12 @@ def evaluate_telemetry_drift(
         "telemetry_complete": telemetry_complete,
         "clock_drift_pct": clock_drift_pct,
         "power_drift_pct": power_drift_pct,
+        "power_drift_scope": "per_variant_across_rounds",
+        "per_variant_power_drift_pct": per_variant_power_drift,
+        "per_variant_mean_power_w": per_variant_mean_power_w,
+        "cross_variant_power_delta_w": cross_variant_power_delta_w,
+        "cross_variant_power_delta_pct": cross_variant_power_delta_pct,
+        "perf_per_watt_delta_pct": perf_per_watt_delta_pct,
         "temp_drift_c": temp_drift_c,
         "max_temp_c_observed": max_temp_obs,
         "within_round_timing_drift_pct": within_round_timing_drift_pct,
@@ -2075,6 +2267,13 @@ def run_pick(
             for tk in TENSOR_HASH_KEYS:
                 if res.get(tk) is not None:
                     sample_rec[tk] = str(res[tk]).strip().lower()
+            paired_slot: dict[str, float] = {}
+            for pk in PAIRED_METRIC_KEYS:
+                pv = _finite_pos(res.get(pk))
+                if pv is not None:
+                    paired_slot[pk] = pv
+            if paired_slot:
+                sample_rec["paired_metrics"] = paired_slot
             raw_samples.append(sample_rec)
 
         for lbl in labels:
@@ -2214,6 +2413,9 @@ def run_pick(
             "errors": ["Pre-save re-verification failed: " + "; ".join(re_errs)],
         })
 
+    paired_summary = summarize_paired_metrics(raw_samples, base_label=base_label)
+    pick_warnings: list[dict[str, Any]] = list(paired_summary.get("warnings") or [])
+
     # Explicit NO_WINNER on tied, near-tied, or inconclusive evidence: NEVER default to baseline and NEVER write/overwrite cache!
     if winner_label is None or winner_stats is None:
         return _finalize({
@@ -2254,6 +2456,8 @@ def run_pick(
             "winner_binary_sha256": None,
             "winner_stats": None,
             "cache_path": None,
+            **({"paired_metrics": paired_summary} if paired_summary.get("present") else {}),
+            **({"warnings": pick_warnings} if pick_warnings else {}),
             **({"ncu_memory_counter_note": telem_cfg["ncu_memory_counter_note"]} if telem_cfg.get("ncu_memory_counter_note") else {}),
         })
 
@@ -2349,5 +2553,7 @@ def run_pick(
         "winner_binary_sha256": winner_sha,
         "winner_stats": winner_stats,
         "cache_path": saved_path,
+        **({"paired_metrics": paired_summary} if paired_summary.get("present") else {}),
+        **({"warnings": pick_warnings} if pick_warnings else {}),
         **({"ncu_memory_counter_note": telem_cfg["ncu_memory_counter_note"]} if telem_cfg.get("ncu_memory_counter_note") else {}),
     })

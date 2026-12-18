@@ -4,6 +4,7 @@ from __future__ import annotations
 import argparse
 import json
 from pathlib import Path
+import platform
 import shlex
 import sys
 from typing import Any, Sequence
@@ -18,13 +19,19 @@ from .ablate import (
     run_ablation,
 )
 from .agent_workflow import (
+    run_check,
     run_dev_check,
     run_graduate,
     run_next,
 )
 from .analyzer import analyze_file
 from .arch_check import check_arch_portability
-from .bench_kernel import generate_bench_scaffold, parse_shapes_spec, run_bench_kernel
+from .bench_kernel import (
+    generate_bench_scaffold,
+    parse_shapes_spec,
+    run_bench_kernel,
+    run_bench_kernel_graduate,
+)
 from .build_fast import run_build_fast
 from .capture import (
     capture_from_command,
@@ -580,6 +587,8 @@ def _cmd_next(args: argparse.Namespace) -> int:
             min_ts_ms=args.min_ts_ms,
             max_ts_ms=args.max_ts_ms,
             decode_only=bool(args.decode_only),
+            state_file=getattr(args, "state_file", None),
+            active_bytes_gb=getattr(args, "active_bytes_gb", None),
             out_path=args.out,
         )
     except (FileNotFoundError, ValueError) as exc:
@@ -590,6 +599,42 @@ def _cmd_next(args: argparse.Namespace) -> int:
     else:
         print(res.get("action_card") or json.dumps(res, indent=2))
     return int(res.get("exit_code", 0 if res.get("ok") else 1))
+
+
+def _cmd_inspect(args: argparse.Namespace) -> int:
+    """Unified `cuda-xray inspect` front door for `next` + `attribute-nsys`."""
+    try:
+        if getattr(args, "merged", None):
+            base_p = getattr(args, "baseline", None) or getattr(args, "target", None)
+            if not base_p:
+                _emit_error("inspect with --merged requires --baseline <base.sqlite> (or positional target).")
+                return 1
+            res = attribute_nsys(
+                baseline_sqlite=base_p,
+                merged_sqlite=args.merged,
+                edited_kernels=getattr(args, "edited_kernels", None) or [],
+                spillover_threshold_pct=float(getattr(args, "spillover_threshold_pct", 2.0)),
+                rounds_baseline=int(getattr(args, "rounds_baseline", 1)),
+                rounds_merged=int(getattr(args, "rounds_merged", 1)),
+                nvtx_range=args.nvtx_range,
+                after_kernel=args.after_kernel,
+                min_ts_ms=args.min_ts_ms,
+                max_ts_ms=args.max_ts_ms,
+                decode_only=bool(args.decode_only),
+                out_path=args.out,
+            )
+            if args.as_json:
+                _emit_json(res)
+            else:
+                print(res.get("summary_text") or json.dumps(res, indent=2))
+            return int(res.get("exit_code", 0 if res.get("ok") else 1))
+        if not args.target:
+            _emit_error("inspect requires a trace path (<trace.sqlite|csv|json>) or --baseline + --merged.")
+            return 1
+        return _cmd_next(args)
+    except (FileNotFoundError, ValueError) as exc:
+        _emit_error(str(exc))
+        return 1
 
 
 def _cmd_dev_check(args: argparse.Namespace) -> int:
@@ -608,9 +653,48 @@ def _cmd_dev_check(args: argparse.Namespace) -> int:
             allow_blackwell_shims=args.allow_blackwell_shims,
             strict_bra_uni=args.strict_bra_uni,
             allow_spills=args.allow_spills,
+            include_sass=bool(getattr(args, "sass", False)),
             evtchk_bin=args.evtchk_bin,
             cache_dir=args.cache_dir,
             use_cache=not args.no_cache,
+            timeout_s=args.timeout,
+            check_s=args.check_s,
+            out_path=args.out,
+        )
+    except (FileNotFoundError, ValueError) as exc:
+        _emit_error(str(exc))
+        return 1
+    if args.as_json:
+        _emit_json(res)
+    else:
+        print(res.get("summary_text") or json.dumps(res, indent=2))
+    return int(res.get("exit_code", 0 if res.get("ok") else 2))
+
+
+def _cmd_check(args: argparse.Namespace) -> int:
+    """Unified `cuda-xray check` front door: fast <0.5s `dev-check` + `verify-sync` + optional `arch-check`."""
+    try:
+        res = run_check(
+            args.target,
+            arch=args.arch,
+            chip=args.chip,
+            target_arch=getattr(args, "target_arch", None),
+            target_chip=getattr(args, "target_chip", None),
+            entry=args.entry,
+            baseline_path=args.baseline,
+            block_threads=args.block_threads,
+            dynamic_smem_bytes=args.dynamic_smem_bytes,
+            include_dirs=args.include_dir or [],
+            defines=args.define or [],
+            nvcc_flags=args.nvcc_flag or [],
+            allow_blackwell_shims=args.allow_blackwell_shims,
+            strict_bra_uni=args.strict_bra_uni,
+            allow_spills=args.allow_spills,
+            include_sass=bool(getattr(args, "sass", False)),
+            evtchk_bin=args.evtchk_bin,
+            cache_dir=args.cache_dir,
+            use_cache=not args.no_cache,
+            state_file=getattr(args, "state_file", None),
             timeout_s=args.timeout,
             check_s=args.check_s,
             out_path=args.out,
@@ -697,6 +781,37 @@ def _cmd_bench_kernel(args: argparse.Namespace) -> int:
             return int(res.get("exit_code", 0 if res.get("ok") else 1))
 
         shapes = parse_shapes_spec(args.shapes) if args.shapes else []
+
+        if bool(getattr(args, "graduate", False)):
+            if not args.baseline or not args.candidate:
+                _emit_error("--graduate requires both --baseline <base.cu> and --candidate <cand.cu>.")
+                return 1
+            res = run_bench_kernel_graduate(
+                baseline=args.baseline,
+                candidate=args.candidate,
+                entry=args.entry,
+                arch=args.arch,
+                chip=getattr(args, "chip", None),
+                shapes=shapes,
+                rounds=int(getattr(args, "rounds", 3)),
+                warmup=args.warmup,
+                iters=args.iters,
+                l2_flush_mib=args.l2_flush_mib,
+                atol=args.atol,
+                rtol=args.rtol,
+                min_gain_pct=float(args.min_gain_pct if args.min_gain_pct > 0.0 else 3.0),
+                include_dirs=args.include_dir or [],
+                defines=args.define or [],
+                nvcc_flags=args.nvcc_flag or [],
+                cache_dir=args.cache_dir,
+                out_path=args.out,
+                dry_run_plan=bool(getattr(args, "dry_run_plan", False) or args.no_gpu or getattr(args, "dry_run", False)),
+            )
+            if args.as_json:
+                _emit_json(res)
+            else:
+                print(res.get("summary_text") or json.dumps(res, indent=2))
+            return int(res.get("exit_code", 0 if res.get("ok") else 2))
 
         if use_tournament:
             res = run_bench_tournament(
@@ -824,6 +939,11 @@ def _cmd_ablate(args: argparse.Namespace) -> int:
             res = run_ablation(
                 plan=args.plan,
                 cmd_template=args.cmd_template,
+                probe_cmd=getattr(args, "probe_cmd", None),
+                server_cmd=getattr(args, "server_cmd", None),
+                server_ready_url=getattr(args, "server_ready_url", None),
+                server_ready_regex=getattr(args, "server_ready_regex", None),
+                server_startup_timeout_s=float(getattr(args, "server_startup_timeout", 120.0)),
                 replicates=args.replicates,
                 metric_key=args.metric_key,
                 timeout_s=float(args.timeout_s),
@@ -835,6 +955,8 @@ def _cmd_ablate(args: argparse.Namespace) -> int:
                 design=args.design,
                 direction=args.direction,
                 gap_threshold_pct=float(args.gap_threshold_pct),
+                ptx_path=getattr(args, "ptx", None),
+                tau_cv_warn_pct=float(getattr(args, "tau_cv_warn_pct", 2.5)),
                 out_path=args.out,
             )
         elif subcmd == "emit-toggle-header":
@@ -1904,6 +2026,29 @@ def _parse_verify_sync_params(args: argparse.Namespace) -> tuple[dict[str, Any] 
 
 
 def _cmd_verify_sync(args: argparse.Namespace) -> int:
+    if getattr(args, "install_hint", False):
+        arch_m = platform.machine() or "aarch64"
+        hint = {
+            "schema": VERIFY_SYNC_SCHEMA,
+            "ok": True,
+            "mode": "install_hint",
+            "host_arch": arch_m,
+            "script": "scripts/install_lachesis_arm64.sh",
+            "patch_script": "patches/build-lachesis-evtchk.sh",
+            "steps": [
+                "curl -fsSL https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh | sh -s -- -y --no-modify-path",
+                'export PATH="$HOME/.elan/bin:$PATH"',
+                'CUDA_VISIBLE_DEVICES="" ./scripts/install_lachesis_arm64.sh',
+                'export CUDA_XRAY_EVTCHK="$HOME/.local/bin/evtchk"',
+            ],
+            "note": (
+                f"Portable CPU-only Lean 4 Lachesis evtchk build instructions for {arch_m} "
+                "(works identically on ARM64/aarch64 and x86_64 Linux CUDA hosts)."
+            ),
+            "exit_code": 0,
+        }
+        return _emit_verify_sync(hint, args.out)
+
     if args.list_templates:
         return _emit_verify_sync(list_litmus_templates(), args.out)
 
@@ -2838,6 +2983,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_vs.add_argument("--audit", action="store_true", help="Run evtchk --audit against the Lean model definitions (Mode B)")
     p_vs.add_argument("--match-expect", action="store_true", help="For --litmus files: exit 0 when evtchk mark is PASS (including negative expect-bad tests)")
     p_vs.add_argument("--list-templates", action="store_true", help="List available sync-litmus templates and parameters as JSON")
+    p_vs.add_argument("--install-hint", action="store_true", help="Print reproducible CPU-only ARM64/x86_64 Lean 4 evtchk build instructions")
     p_vs.add_argument("--evtchk-bin", default=None, help="Explicit path to Lachesis evtchk binary (else CUDA_XRAY_EVTCHK, PATH, or default search)")
     p_vs.add_argument("--timeout", type=float, default=DEFAULT_TIMEOUT_S, help="Timeout in seconds for evtchk (default: 30)")
     p_vs.add_argument("--check-s", type=int, default=DEFAULT_CHECK_S, help="Per-run witness certification limit in seconds for evtchk --check-s (default: 5)")
@@ -2910,32 +3056,34 @@ def build_parser() -> argparse.ArgumentParser:
     # Flagship Native Agent Workflow: next, dev-check, graduate
     p_nxt = sub.add_parser(
         "next",
-        help="Hierarchical Amdahl priority engine: rank #1 bottleneck, classify 4-tier ladder, emit STOP_SWEEPING_KNOBS & Agent Action Card",
+        help="Hierarchical Amdahl priority engine: rank #1 bottleneck, classify 4-tier ladder, soft ROI rotation & stateful coach",
     )
     p_nxt.add_argument("target", help="Path to nsys .sqlite, NCU/nsys .csv[.gz], or cuda-xray profile .json")
-    p_nxt.add_argument("--compare", default=None, help="Optional baseline trace/profile to diff against (e.g. DFlash2 vs DFly2)")
+    p_nxt.add_argument("--compare", default=None, help="Optional baseline trace/profile to diff against (e.g. candidate vs baseline)")
     p_nxt.add_argument("--chip", default=None, help="Optional GPU SKU for L2/SM sizing (e.g. rtx_pro_6000_blackwell, rtx_5090, gb10)")
     p_nxt.add_argument("--src-dir", default=None, help="Optional source root to map #1 hotspot directly to a .cu/.ptx file")
     p_nxt.add_argument("--top-n", type=int, default=5, help="Number of top kernels to include in report (default: 5)")
-    p_nxt.add_argument("--decode-only", action="store_true", help="Auto-trim initial prefill burst (NVTX decode / CUDA Graph steady state / large-M prefill prefix) and report trimmed [start_ms, end_ms] window")
+    p_nxt.add_argument("--decode-only", action="store_true", help="Auto-trim initial and interleaved eager prefill bursts (NVTX decode / multi-phase CUDA Graph steady state) and report trimmed window")
     p_nxt.add_argument("--nvtx-range", default=None, help="Scope strictly to kernels inside NVTX ranges matching this regex")
     p_nxt.add_argument("--after-kernel", default=None, help="Scope strictly to kernels starting after the last occurrence of a kernel matching this regex")
     p_nxt.add_argument("--min-ts-ms", type=float, default=None, help="Lower timestamp bound in trace milliseconds")
     p_nxt.add_argument("--max-ts-ms", type=float, default=None, help="Upper timestamp bound in trace milliseconds")
+    p_nxt.add_argument("--state-file", default=None, help="Optional stateful coach session JSON (e.g. .cuda-xray/session_state.json)")
+    p_nxt.add_argument("--active-bytes-gb", type=float, default=None, help="Optional active step memory footprint in GB for analytical BW roofline estimation")
     p_nxt.add_argument("--out", "--json-out", dest="out", default=None, help="Write full JSON report to file")
     p_nxt.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON to stdout instead of the plain-text Agent Action Card")
     p_nxt.set_defaults(func=_cmd_next)
 
     p_dc = sub.add_parser(
         "dev-check",
-        help="Fast (<5s warm) zero-ceremony CPU inner-loop check: PTX cache, spills/baseline diff, Blackwell linter, gated verify-sync -> GO_TO_GPU or FIX_BEFORE_GPU",
+        help="Fast (<0.5s cached) zero-ceremony CPU inner-loop check: PTX/cubin-meta cache, spills/baseline diff, Blackwell linter, gated verify-sync -> GO_TO_GPU or FIX_BEFORE_GPU",
     )
     p_dc.add_argument("target", help="Path to edited .cu or .ptx file")
     p_dc.add_argument("--mode", default="dev", choices=("dev",), help="Execution mode (default: dev)")
     p_dc.add_argument("--arch", default=None, choices=TARGET_ARCHS, help="Target SM architecture (default: sm_120a or derived from --chip)")
     p_dc.add_argument("--chip", default=None, help="Optional curated GPU SKU")
     p_dc.add_argument("--entry", "--kernel", dest="entry", default=None, help="Kernel entry symbol or filter")
-    p_dc.add_argument("--baseline", default=None, help="Optional previous .ptx/.cu/analyze.json to flag spill or register regressions")
+    p_dc.add_argument("--baseline", default=None, help="Optional previous dev-check .json, .cu, or .ptx to flag spill or register regressions")
     p_dc.add_argument("--block-threads", type=int, default=256, help="Block size for occupancy model (default: 256)")
     p_dc.add_argument("--dynamic-smem-bytes", type=int, default=0, help="Dynamic shared memory bytes per block (default: 0)")
     p_dc.add_argument("-I", "--include-dir", action="append", default=[], help="Include directory for .cu compilation")
@@ -2944,6 +3092,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_dc.add_argument("--allow-blackwell-shims", action="store_true", help="Allow dependency-preserving Blackwell shims for unpatched evtchk")
     p_dc.add_argument("--strict-bra-uni", action="store_true", help="Fail closed on guarded bra.uni warnings")
     p_dc.add_argument("--allow-spills", action="store_true", help="Downgrade non-zero spills to warning (baseline spill regression still blocks)")
+    p_dc.add_argument("--sass", action="store_true", help="Explicitly run entry-scoped cuobjdump --dump-sass (skipped by default for <0.5s dev-check)")
     p_dc.add_argument("--evtchk-bin", default=None, help="Explicit path to Lachesis evtchk binary")
     p_dc.add_argument("--cache-dir", default=None, help="Override PTX cache directory (default: ~/.cache/cuda-xray/ptx-cache)")
     p_dc.add_argument("--no-cache", action="store_true", help="Bypass PTX/cubin cache for this run")
@@ -3012,6 +3161,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_bk.add_argument("--allow-spills", action="store_true", help="Downgrade non-zero spills to warning in dev-check pre-gate")
     p_bk.add_argument("--skip-dev-check", action="store_true", help="Skip CPU dev-check pre-gate (for precompiled binaries)")
     p_bk.add_argument("--scaffold", default=None, help="Emit a ready-to-fill standalone .cu benchmark harness (or unified tournament harness with --tournament)")
+    p_bk.add_argument("--graduate", action="store_true", help="One-command graduation: auto-resolve mangled entry -> diff-test -> cold-L2 rotated ABBA pick -> verify-sync -> signed GRADUATED receipt")
+    p_bk.add_argument("--dry-run-plan", action="store_true", help="With --graduate: resolve entry and emit ephemeral diff_spec + execution plan on CPU without touching GPU")
+    p_bk.add_argument("--chip", default=None, help="Optional GPU SKU for --graduate telemetry thresholds (e.g. gb10, rtx_5090)")
+    p_bk.add_argument("--rounds", type=int, default=3, help="ABBA pick rounds for --graduate (default: 3)")
     p_bk.add_argument("--cache-dir", default=None, help="Override PTX/binary cache directory")
     p_bk.add_argument("--out", default=None, help="Write scaffold .cu (with --scaffold) or full JSON report to file")
     p_bk.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON to stdout instead of compact 5-line verdict")
@@ -3178,20 +3331,27 @@ def build_parser() -> argparse.ArgumentParser:
     p_ab_plan.add_argument("--out", default=None, help="Write plan JSON to file")
     p_ab_plan.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON to stdout")
 
-    p_ab_run = ab_sub.add_parser("run", help="Execute an ablation plan via `--cmd-template` supporting `{exp_flags}` and `{run_id}`")
+    p_ab_run = ab_sub.add_parser("run", help="Execute an ablation plan on a warm server via `--cmd-template` or managed `--server-cmd` + `--probe-cmd`")
     p_ab_run.add_argument("--plan", required=True, help="Path to `ablate plan` JSON file")
-    p_ab_run.add_argument("--cmd-template", required=True, help="Command template supporting {exp_flags}, {exp_csv}, {run_id}, {replicate}")
+    p_ab_run.add_argument("--cmd-template", default=None, help="Command template supporting {exp_flags}, {exp_csv}, {run_id}, {replicate}")
+    p_ab_run.add_argument("--probe-cmd", default=None, help="Probe command template supporting {exp_flags}, {exp_csv}, {run_id}, {replicate} (alias for --cmd-template)")
+    p_ab_run.add_argument("--server-cmd", default=None, help="Optional persistent warm-server command to start ONCE and reliably tear down in finally:")
+    p_ab_run.add_argument("--server-ready-url", default=None, help="HTTP healthcheck URL polled until 2xx before running probes")
+    p_ab_run.add_argument("--server-ready-regex", default=None, help="Regex matched against warm-server stdout/stderr to detect readiness")
+    p_ab_run.add_argument("--server-startup-timeout", type=float, default=120.0, help="Warm-server startup timeout in seconds (default: 120)")
     p_ab_run.add_argument("--replicates", type=int, default=None, help="Override replicate count per row")
     p_ab_run.add_argument("--metric-key", default=None, help="Optional JSON key to extract from command stdout")
     p_ab_run.add_argument("--timeout-s", type=float, default=120.0, help="Per-invocation timeout in seconds (default: 120)")
     p_ab_run.add_argument("--out", default=None, help="Write results JSON to file")
     p_ab_run.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON to stdout")
 
-    p_ab_an = ab_sub.add_parser("analyze", help="Compute main effects, additivity gap, pairwise beta_ij, winning mask, and Stage-2 escalation plan")
+    p_ab_an = ab_sub.add_parser("analyze", help="Compute main effects, additivity gap, pairwise beta_ij, paired {ms_per_round, tau, tok_s} metrics, and Stage-2 escalation plan")
     p_ab_an.add_argument("--results", required=True, help="Path to ablation results JSON or CSV file")
     p_ab_an.add_argument("--design", default=None, choices=ABLATE_VALID_DESIGNS, help="Optional design override (auto-detected from results)")
     p_ab_an.add_argument("--direction", default=None, choices=ABLATE_VALID_DIRECTIONS, help="Optional direction override: lower or higher")
     p_ab_an.add_argument("--gap-threshold-pct", type=float, default=1.5, help="Relative additivity gap percent threshold for INTERACTION_DETECTED (default: 1.5)")
+    p_ab_an.add_argument("--ptx", default=None, help="Optional modified PTX file to check for atom.global.add / red.global.add non-deterministic tau risk")
+    p_ab_an.add_argument("--tau-cv-warn-pct", type=float, default=2.5, help="CV(tau) percent threshold for NON_DETERMINISTIC_TAU_WARNING (default: 2.5)")
     p_ab_an.add_argument("--out", default=None, help="Write analysis JSON to file")
     p_ab_an.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON to stdout")
 
@@ -3221,6 +3381,103 @@ def build_parser() -> argparse.ArgumentParser:
     p_bf.add_argument("--out", default=None, help="Write full JSON build-fast report to file")
     p_bf.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON to stdout")
     p_bf.set_defaults(func=_cmd_build_fast)
+
+    # -----------------------------------------------------------------------
+    # v0.6.0 4-Verb Agent Front Door: `inspect`, `check`, `race` (+ `ablate`)
+    # -----------------------------------------------------------------------
+    p_insp = sub.add_parser(
+        "inspect",
+        help="[v0.6.0 Verb 1/4] Unified trace profiler & 1-pass attribution front door (`next` + `attribute-nsys`, stateful coach, soft ROI rotation)",
+    )
+    p_insp.add_argument("target", nargs="?", default=None, help="Path to nsys .sqlite, NCU/nsys .csv[.gz], or cuda-xray profile .json")
+    p_insp.add_argument("--compare", default=None, help="Optional baseline trace/profile to diff against")
+    p_insp.add_argument("--baseline", default=None, help="Baseline nsys .sqlite for 1-pass attribution (paired with --merged)")
+    p_insp.add_argument("--merged", default=None, help="Merged nsys .sqlite for 1-pass attribution (routes to attribute-nsys)")
+    p_insp.add_argument("--edited-kernels", action="append", default=[], help="Comma-separated or repeatable edited kernel names (with --merged)")
+    p_insp.add_argument("--spillover-threshold-pct", type=float, default=2.0, help="Untouched-kernel spillover threshold percent (with --merged, default: 2.0)")
+    p_insp.add_argument("--rounds-baseline", type=int, default=1, help="Decode rounds in baseline trace (with --merged, default: 1)")
+    p_insp.add_argument("--rounds-merged", type=int, default=1, help="Decode rounds in merged trace (with --merged, default: 1)")
+    p_insp.add_argument("--chip", default=None, help="Optional GPU SKU for L2/SM/BW sizing")
+    p_insp.add_argument("--src-dir", default=None, help="Optional source root to map target kernel directly to .cu/.ptx")
+    p_insp.add_argument("--top-n", type=int, default=5, help="Number of top kernels to include (default: 5)")
+    p_insp.add_argument("--decode-only", action="store_true", help="Exclude initial and interleaved eager prefill bursts to isolate steady-state decode")
+    p_insp.add_argument("--nvtx-range", default=None, help="Scope strictly to NVTX ranges matching this regex")
+    p_insp.add_argument("--after-kernel", default=None, help="Scope strictly after last kernel matching this regex")
+    p_insp.add_argument("--min-ts-ms", type=float, default=None, help="Lower timestamp bound in trace milliseconds")
+    p_insp.add_argument("--max-ts-ms", type=float, default=None, help="Upper timestamp bound in trace milliseconds")
+    p_insp.add_argument("--state-file", default=None, help="Optional stateful coach session JSON (e.g. .cuda-xray/session_state.json)")
+    p_insp.add_argument("--active-bytes-gb", type=float, default=None, help="Optional active step memory footprint in GB for analytical BW roofline")
+    p_insp.add_argument("--out", "--json-out", dest="out", default=None, help="Write full JSON report to file")
+    p_insp.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON to stdout instead of Action Card")
+    p_insp.set_defaults(func=_cmd_inspect)
+
+    p_chk = sub.add_parser(
+        "check",
+        help="[v0.6.0 Verb 2/4] Unified <0.5s CPU pre-gate (`dev-check` + Lachesis `verify-sync` + optional `--target-arch` `arch-check`)",
+    )
+    p_chk.add_argument("target", help="Path to edited .cu or .ptx file")
+    p_chk.add_argument("--arch", default=None, choices=TARGET_ARCHS, help="Target SM architecture (default: sm_120a or derived from --chip)")
+    p_chk.add_argument("--chip", default=None, help="Optional source GPU SKU")
+    p_chk.add_argument("--target-arch", default=None, choices=TARGET_ARCHS, help="Optional cross-arch portability target SM (runs arch-check)")
+    p_chk.add_argument("--target-chip", default=None, help="Optional cross-arch portability target GPU SKU (runs arch-check)")
+    p_chk.add_argument("--entry", "--kernel", dest="entry", default=None, help="Kernel entry symbol or filter")
+    p_chk.add_argument("--baseline", default=None, help="Optional previous check/dev-check .json, .cu, or .ptx for spill/register diff")
+    p_chk.add_argument("--block-threads", type=int, default=256, help="Block size for occupancy model (default: 256)")
+    p_chk.add_argument("--dynamic-smem-bytes", type=int, default=0, help="Dynamic shared memory bytes per block (default: 0)")
+    p_chk.add_argument("-I", "--include-dir", action="append", default=[], help="Include directory for .cu compilation")
+    p_chk.add_argument("-D", "--define", action="append", default=[], help="Preprocessor macro for .cu compilation")
+    p_chk.add_argument("--nvcc-flag", action="append", default=[], help="Extra nvcc flag for .cu compilation")
+    p_chk.add_argument("--allow-blackwell-shims", action="store_true", help="Allow dependency-preserving Blackwell shims for unpatched evtchk")
+    p_chk.add_argument("--strict-bra-uni", action="store_true", help="Fail closed on guarded bra.uni warnings")
+    p_chk.add_argument("--allow-spills", action="store_true", help="Downgrade non-zero spills to warning (baseline spill regression still blocks)")
+    p_chk.add_argument("--sass", action="store_true", help="Explicitly run entry-scoped cuobjdump --dump-sass (skipped by default for <0.5s speed)")
+    p_chk.add_argument("--evtchk-bin", default=None, help="Explicit path to Lachesis evtchk binary")
+    p_chk.add_argument("--cache-dir", default=None, help="Override PTX/cubin cache directory")
+    p_chk.add_argument("--no-cache", action="store_true", help="Bypass PTX/cubin cache for this run")
+    p_chk.add_argument("--state-file", default=None, help="Optional stateful coach session JSON to record check verdict")
+    p_chk.add_argument("--timeout", type=float, default=DEFAULT_TIMEOUT_S, help="Timeout in seconds for evtchk (default: 30)")
+    p_chk.add_argument("--check-s", type=int, default=DEFAULT_CHECK_S, help="Per-run witness limit for evtchk (default: 5)")
+    p_chk.add_argument("--out", default=None, help="Write full JSON report to file")
+    p_chk.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON to stdout instead of compact summary")
+    p_chk.set_defaults(func=_cmd_check)
+
+    p_rc = sub.add_parser(
+        "race",
+        help="[v0.6.0 Verb 3/4] Unified standalone kernel benchmarker: 1v1, --tournament, --scaffold, --shapes, and one-command --graduate",
+    )
+    p_rc.add_argument("--baseline", default=None, help="Baseline standalone .cu source or compiled executable")
+    p_rc.add_argument("--candidate", default=None, help="Candidate standalone .cu source or compiled executable")
+    p_rc.add_argument("--runner", default=None, help="Optional runner command template")
+    p_rc.add_argument("--shapes", "--shape", dest="shapes", action="append", default=[], help="Workload shape spec(s): repeatable or semicolon-separated")
+    p_rc.add_argument("--entry", "--kernel", dest="entry", default=None, help="Kernel entry symbol (base or mangled)")
+    p_rc.add_argument("--arch", default="sm_120a", choices=TARGET_ARCHS, help="Target SM architecture (default: sm_120a)")
+    p_rc.add_argument("--chip", default=None, help="Optional GPU SKU for --graduate telemetry thresholds")
+    p_rc.add_argument("-I", "--include-dir", action="append", default=[], help="Include directory for .cu compilation")
+    p_rc.add_argument("-D", "--define", action="append", default=[], help="Preprocessor macro for .cu compilation")
+    p_rc.add_argument("--nvcc-flag", action="append", default=[], help="Extra nvcc flag for .cu compilation")
+    p_rc.add_argument("--atol", type=float, default=1e-4, help="Absolute parity tolerance (default: 1e-4)")
+    p_rc.add_argument("--rtol", type=float, default=1e-4, help="Relative parity tolerance (default: 1e-4)")
+    p_rc.add_argument("--min-gain-pct", type=float, default=0.0, help="Minimum speedup percent to KEEP (or GRADUATE with --graduate)")
+    p_rc.add_argument("--warmup", type=int, default=5, help="Warmup iterations (default: 5)")
+    p_rc.add_argument("--iters", type=int, default=30, help="Measured timing iterations (default: 30)")
+    p_rc.add_argument("--rounds", type=int, default=3, help="ABBA pick rounds for --graduate (default: 3)")
+    p_rc.add_argument("--l2-flush-mib", type=int, default=256, help="Cold-L2 flush size in MiB (default: 256)")
+    p_rc.add_argument("--no-gpu", action="store_true", help="CPU-only dry-run mode")
+    p_rc.add_argument("--dry-run", action="store_true", help="CPU-only dry-run mode")
+    p_rc.add_argument("--dry-run-plan", action="store_true", help="With --graduate: emit resolved graduation plan + ephemeral diff_spec on CPU")
+    p_rc.add_argument("--tournament", action="store_true", help="Multi-variant tournament mode against shared FP64 oracle")
+    p_rc.add_argument("--variants", action="append", default=[], help="Comma-separated or repeatable candidate variant paths for --tournament")
+    p_rc.add_argument("--variants-dir", default=None, help="Directory of candidate variant files for --tournament")
+    p_rc.add_argument("--seed", type=int, default=42, help="Deterministic PRNG seed for tournament schedule (default: 42)")
+    p_rc.add_argument("--harness-out", default=None, help="Optional output path for generated unified tournament .cu harness")
+    p_rc.add_argument("--allow-spills", action="store_true", help="Downgrade non-zero spills to warning in CPU pre-gate")
+    p_rc.add_argument("--skip-dev-check", action="store_true", help="Skip CPU pre-gate (for precompiled binaries)")
+    p_rc.add_argument("--scaffold", default=None, help="Emit a standalone .cu benchmark harness supporting --grad-mode")
+    p_rc.add_argument("--graduate", action="store_true", help="One-command graduation: diff-test + rotated cold-L2 ABBA pick + verify-sync + signed GRADUATED receipt")
+    p_rc.add_argument("--cache-dir", default=None, help="Override PTX/binary cache directory")
+    p_rc.add_argument("--out", default=None, help="Write scaffold .cu or full JSON report/receipt to file")
+    p_rc.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON to stdout")
+    p_rc.set_defaults(func=_cmd_bench_kernel)
 
     return ap
 

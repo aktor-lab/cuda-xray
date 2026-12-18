@@ -127,12 +127,17 @@ _ARCH_TYPICAL_BW_GBS: dict[str, float] = {
 }
 
 
+_RE_PTX_REG_USE = re.compile(r"%(r|rd|f|fd|rs|h|b|u|s)(\d+)\b")
+
+
 def _parse_ptx_entry_extras(ptx_text: str) -> dict[str, dict[str, Any]]:
-    """Extract per-entry static register declarations, static SMEM bytes, launch hints, and compute ops."""
+    """Extract per-entry static register declarations, SSA liveness, static SMEM bytes, launch hints, and compute ops."""
     extras: dict[str, dict[str, Any]] = {}
     cur_fn: str | None = None
     in_body = False
     brace_depth = 0
+    reg_spans: dict[str, dict[str, list[int]]] = {}
+    inst_idx: dict[str, int] = {}
 
     for raw_line in _strip_ptx_comments(ptx_text or "").splitlines():
         line = raw_line.strip()
@@ -148,7 +153,10 @@ def _parse_ptx_entry_extras(ptx_text: str) -> dict[str, dict[str, Any]]:
                 "maxntid": None,
                 "maxnreg": None,
                 "compute_ops": 0,
+                "max_live_reg_slots": 0,
             }
+            reg_spans[cur_fn] = {}
+            inst_idx[cur_fn] = 0
             in_body = "{" in line
             brace_depth = line.count("{") - line.count("}")
             continue
@@ -210,11 +218,41 @@ def _parse_ptx_entry_extras(ptx_text: str) -> dict[str, dict[str, Any]]:
         if line.startswith((".", "{", "}", "$")):
             continue
 
+        inst_idx[cur_fn] += 1
+        cur_i = inst_idx[cur_fn]
+        spans = reg_spans[cur_fn]
+        for rm in _RE_PTX_REG_USE.finditer(line):
+            pfx, num = rm.group(1), rm.group(2)
+            rname = f"{pfx}{num}"
+            w = 2 if pfx in ("rd", "fd") else 1
+            sp = spans.get(rname)
+            if sp is None:
+                spans[rname] = [cur_i, cur_i, w]
+            else:
+                sp[1] = cur_i
+
         m_op = _RE_PTX_OP.match(line.rstrip(";").strip())
         if m_op:
             op = m_op.group(1).lower()
             if op.startswith(_COMPUTE_OP_PREFIXES):
                 rec["compute_ops"] += 1
+
+    # Sweep live intervals per entry to estimate peak simultaneously-live 32-bit register slots
+    for fn_name, spans in reg_spans.items():
+        if not spans:
+            continue
+        evts: list[tuple[int, int]] = []
+        for lo, hi, w in spans.values():
+            evts.append((lo, w))
+            evts.append((hi + 1, -w))
+        evts.sort()
+        cur_live = 0
+        max_live = 0
+        for _, d in evts:
+            cur_live += d
+            if cur_live > max_live:
+                max_live = cur_live
+        extras[fn_name]["max_live_reg_slots"] = max_live
 
     return extras
 
@@ -252,6 +290,7 @@ def extract_ptx_features(
     entry: str | None = None,
     block_threads: int = 256,
     dynamic_smem_bytes: int = 0,
+    ptxas_registers: int | None = None,
 ) -> dict[str, Any]:
     """Parse a PTX file on CPU and compute static hardware/roofline surrogate features."""
     p = Path(ptx_path)
@@ -273,18 +312,33 @@ def extract_ptx_features(
         "maxntid": None,
         "maxnreg": None,
         "compute_ops": 0,
+        "max_live_reg_slots": 0,
     }
 
     total_inst = max(0, int(inst.get("total_instructions", 0)))
     virt_slots = float(ex.get("virtual_reg_slots", 0.0))
-    if ex.get("maxnreg") is not None:
+    max_live = int(ex.get("max_live_reg_slots", 0))
+    if ptxas_registers is not None and int(ptxas_registers) > 0:
+        est_regs = max(1, min(int(ptxas_registers), spec.max_regs_per_thread))
+        reg_method = "ptxas_exact"
+    elif ex.get("maxnreg") is not None:
         est_regs = max(1, min(int(ex["maxnreg"]), spec.max_regs_per_thread))
         reg_method = "ptx_maxnreg_directive"
-    elif virt_slots > 0.0:
-        # PTX SSA virtual registers compress during ptxas allocation (~0.75 heuristic)
-        est_regs = int(round(virt_slots * 0.75))
+    elif total_inst >= 40 and max_live >= 2:
+        # Calibrated SSA liveness pressure (avoids linear 0.75 * virtual_regs clamping to 255 on real PTX)
+        est_regs = int(round(max_live * 1.2 + 8.0))
+        if virt_slots > 0.0:
+            est_regs = min(est_regs, int(round(virt_slots)))
         est_regs = max(16, min(est_regs, spec.max_regs_per_thread))
-        reg_method = "ptx_ssa_virtual_reg_proxy"
+        reg_method = "ptx_liveness_proxy"
+    elif virt_slots > 0.0:
+        # Sublinear SSA compression for compact PTX snippets (stays monotonic without saturating at 255)
+        if virt_slots <= 64.0:
+            est_regs = int(round(virt_slots * 0.65))
+        else:
+            est_regs = int(round(42.0 + 38.0 * math.log2(virt_slots / 64.0)))
+        est_regs = max(16, min(est_regs, spec.max_regs_per_thread))
+        reg_method = "ptx_ssa_calibrated_proxy"
     else:
         est_regs = 32 if total_inst > 0 else 0
         reg_method = "default_fallback_no_reg_decls"

@@ -678,7 +678,7 @@ class TestGap4Gb10ChipAwarePickTelemetryDefaults(unittest.TestCase):
             # Simulate real GB10 SoC MMA (~28.5 W) vs scalar (~19.0 W) -> ~33% power delta, +6.0 C ramp, 0.38% timing drift!
             slot_idx = {"n": 0}
 
-            def make_bench_fn(*, timing_drift_pct: float = 0.38):
+            def make_bench_fn(*, timing_drift_pct: float = 0.38, power_drift_ramp_pct: float = 0.0):
                 slot_idx["n"] = 0
 
                 def _bench(variant, slot, is_warmup, flush_mib, run_nonce=None):
@@ -702,7 +702,8 @@ class TestGap4Gb10ChipAwarePickTelemetryDefaults(unittest.TestCase):
                     drift_mult = 1.0 + (timing_drift_pct / 100.0) * (k / 11.0)
                     med = (35.0 if is_mma else 100.0) * drift_mult
                     samples = [med] * 10
-                    pwr = 28.5 if is_mma else 19.0
+                    pwr_base = 28.5 if is_mma else 19.0
+                    pwr = pwr_base * (1.0 + (power_drift_ramp_pct / 100.0) * (k / 11.0))
                     clk = 2400.0 if is_mma else 2480.0  # ~3.3% clock diff (<5% GB10 default, >2% discrete default)
                     temp = 58.0 + 0.6 * k  # +6.6 C passive ramp (<10 C GB10 default, >5 C discrete default)
                     t1 = time.time()
@@ -774,7 +775,7 @@ class TestGap4Gb10ChipAwarePickTelemetryDefaults(unittest.TestCase):
                 l2_flush_mib=192,
                 max_power_drift_pct=15.0,
                 write_cache=False,
-                bench_fn=make_bench_fn(timing_drift_pct=0.38),
+                bench_fn=make_bench_fn(timing_drift_pct=0.38, power_drift_ramp_pct=25.0),
             )
             self.assertFalse(r_override["ok"])
             self.assertEqual(r_override["status"], "REJECTED_DRIFT")
@@ -903,7 +904,7 @@ class TestGap6And7ExperienceSeedsAndVersion(unittest.TestCase):
         self.assertEqual(q3["results"][0]["id"], "bw-cuda-graph-conditional-if")
 
         # Version check
-        self.assertEqual(cuda_xray.__version__, "0.5.2")
+        self.assertEqual(cuda_xray.__version__, "0.6.0")
 
 
 if __name__ == "__main__":

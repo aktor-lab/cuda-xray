@@ -1,11 +1,11 @@
 """Fast incremental single-TU rebuild & relink helper (`cuda-xray build-fast`).
 
-Inspects a build directory (`build.ninja`, `compile_commands.json`, `CMakeCache.txt`,
-or `build.zig`), detects `ccache` availability, plans or wraps a single-TU object
-rebuild plus incremental relink, and logs compile vs relink seconds to JSONL so
-rebuild waste stays visible.
+Auto-detects build systems (`cmake`/`ninja`, `zig` (`build.zig`), `make` (`Makefile`),
+and `meson` (`meson-info`/`meson.build`)), checks `ccache` availability, plans or executes
+a single-TU object rebuild/pre-check plus incremental relink, and logs compile vs relink
+seconds to JSONL so rebuild waste stays visible.
 
-100% CPU-only (`CUDA_VISIBLE_DEVICES=""`). Pure Python stdlib. Python 3.9+ compatible.
+100% engine-agnostic and CPU-only (`CUDA_VISIBLE_DEVICES=""`). Pure Python stdlib. Python 3.9+ compatible.
 """
 from __future__ import annotations
 
@@ -22,6 +22,90 @@ from typing import Any, Callable, Mapping, Sequence
 BUILD_FAST_SCHEMA = "cuda-xray-build-fast/1"
 
 _RE_NINJA_BUILD = re.compile(r"^build\s+([^:]+):\s+(\S+)(.*)$")
+_RE_ZIG_STEP = re.compile(r'\.step\(\s*"([^"]+)"')
+_RE_ZIG_OPTION = re.compile(r'\.option\([^,]+,\s*"([^"]+)"')
+_RE_MAKE_TARGET = re.compile(r"^([A-Za-z0-9_./-]+)\s*:(?!=)")
+
+
+def _inspect_zig_build(zig_path: Path, tu_filter: str | None) -> dict[str, Any]:
+    """Inspect a generic `build.zig` for declared steps, options, and CUDA `.cu` sources."""
+    if not zig_path.is_file():
+        return {"present": False}
+    text = zig_path.read_text(encoding="utf-8", errors="replace")
+    steps = list(dict.fromkeys(_RE_ZIG_STEP.findall(text)))
+    options = list(dict.fromkeys(_RE_ZIG_OPTION.findall(text)))
+    matched_cu: str | None = None
+    if tu_filter:
+        root = zig_path.parent
+        cand = Path(tu_filter)
+        if cand.is_file():
+            matched_cu = str(cand)
+        elif (root / tu_filter).is_file():
+            matched_cu = str(root / tu_filter)
+        else:
+            for p in root.rglob("*.cu"):
+                if _tu_matches(str(p), tu_filter) > 0:
+                    matched_cu = str(p)
+                    break
+    return {
+        "present": True,
+        "path": str(zig_path),
+        "project_dir": str(zig_path.parent),
+        "steps": steps[:20],
+        "options": options[:20],
+        "matched_cu": matched_cu,
+    }
+
+
+def _inspect_makefile(build_dir: Path, tu_filter: str | None) -> dict[str, Any]:
+    """Inspect `Makefile` or `GNUmakefile` in `build_dir` (or parent) for targets."""
+    make_path: Path | None = None
+    for base in (build_dir, build_dir.parent):
+        for name in ("GNUmakefile", "Makefile", "makefile"):
+            cand = base / name
+            if cand.is_file():
+                make_path = cand
+                break
+        if make_path is not None:
+            break
+    if make_path is None:
+        return {"present": False}
+    targets: list[str] = []
+    for ln in make_path.read_text(encoding="utf-8", errors="replace").splitlines():
+        m = _RE_MAKE_TARGET.match(ln)
+        if m:
+            t = m.group(1).strip()
+            if t and not t.startswith(".") and t not in targets:
+                targets.append(t)
+    matched_obj: str | None = None
+    if tu_filter:
+        stem = Path(tu_filter).stem
+        for t in targets:
+            if t.endswith(".o") and (Path(t).stem == stem or stem in t):
+                matched_obj = t
+                break
+        if matched_obj is None and tu_filter.endswith((".cu", ".cpp", ".cc", ".c")):
+            matched_obj = str(Path(tu_filter).with_suffix(".o"))
+    return {
+        "present": True,
+        "path": str(make_path),
+        "project_dir": str(make_path.parent),
+        "targets": targets[:30],
+        "matched_object": matched_obj,
+    }
+
+
+def _inspect_meson(build_dir: Path) -> dict[str, Any]:
+    """Inspect a Meson build or source directory (`meson-info`, `meson-private`, `meson.build`)."""
+    has_info = (build_dir / "meson-info").is_dir() or (build_dir / "meson-private").is_dir()
+    src_meson = (build_dir / "meson.build").is_file() or (build_dir.parent / "meson.build").is_file()
+    if not (has_info or src_meson):
+        return {"present": False}
+    return {
+        "present": True,
+        "configured": has_info,
+        "build_dir": str(build_dir),
+    }
 
 
 def _shell_join(argv: Sequence[str]) -> str:
@@ -325,7 +409,11 @@ def run_build_fast(
     zig_path = bdir / "build.zig"
     if not zig_path.is_file() and (bdir.parent / "build.zig").is_file():
         zig_path = bdir.parent / "build.zig"
-    zig_present = zig_path.is_file()
+    zig_info = _inspect_zig_build(zig_path, tu)
+    zig_present = bool(zig_info.get("present"))
+
+    meson_info = _inspect_meson(bdir)
+    make_info = _inspect_makefile(bdir, tu)
 
     detected: list[str] = []
     if ninja_info.get("present"):
@@ -334,8 +422,12 @@ def run_build_fast(
         detected.append("compile_commands")
     if cmake_info.get("present"):
         detected.append("cmake")
+    if meson_info.get("present"):
+        detected.append("meson")
     if zig_present:
         detected.append("zig")
+    if make_info.get("present"):
+        detected.append("make")
 
     if not detected:
         return {
@@ -344,7 +436,7 @@ def run_build_fast(
             "mode": "unsupported_build_dir",
             "build_dir": str(bdir),
             "error": (
-                f"No build.ninja, compile_commands.json, CMakeCache.txt, or build.zig found in {bdir}."
+                f"No build.ninja, compile_commands.json, CMakeCache.txt, meson.build, build.zig, or Makefile found in {bdir}."
             ),
             "exit_code": 1,
         }
@@ -367,9 +459,12 @@ def run_build_fast(
     ninja_bin = finder("ninja") or "ninja"
     cmake_bin = finder("cmake") or "cmake"
     zig_bin = finder("zig") or "zig"
+    make_bin = finder("make") or "make"
+    meson_bin = finder("meson") or "meson"
+    nvcc_bin = finder("nvcc") or "nvcc"
 
     # Prefer compile_commands.json direct TU compile when we want ccache wrapping or exact single-TU rebuild,
-    # paired with ninja/cmake incremental relink; else use ninja object target directly.
+    # paired with ninja/cmake/meson incremental relink; else use ninja, zig, meson, or make.
     matched_cc = cc_db.get("matched_tu") if cc_db.get("present") else None
     if matched_cc is not None:
         raw_argv = list(matched_cc["argv"])
@@ -409,20 +504,69 @@ def run_build_fast(
             "resolution": "build.ninja",
         }
     elif zig_present:
-        zig_argv = [zig_bin, "build"]
-        if target:
-            zig_argv.append(str(target))
+        zig_tu_cu = zig_info.get("matched_cu") or (tu if (tu and str(tu).endswith(".cu")) else None)
+        if zig_tu_cu:
+            # Fast single-CU nvcc pre-check before triggering Zig incremental link
+            cu_obj = str(Path(bdir) / ".cuda_xray_precheck.o")
+            pre_argv = [nvcc_bin, "-O3", "-c", str(zig_tu_cu), "-o", cu_obj]
+            if use_ccache_wrap and ccache_info["binary"]:
+                pre_argv = [str(ccache_info["tool"] or ccache_info["binary"])] + pre_argv
+            compile_step = {
+                "kind": "zig_cuda_tu_precheck",
+                "cwd": str(zig_path.parent),
+                "argv": pre_argv,
+                "cmd": _shell_join(pre_argv),
+                "output_object": cu_obj,
+                "wrapped_with_ccache": bool(use_ccache_wrap and ccache_info["binary"]),
+            }
+            tu_match_summary = {
+                "source": str(zig_tu_cu),
+                "object": cu_obj,
+                "resolution": "build.zig",
+            }
+        else:
+            zig_argv = [zig_bin, "build"]
+            if target:
+                zig_argv.append(str(target))
+            compile_step = {
+                "kind": "zig_incremental",
+                "cwd": str(zig_path.parent),
+                "argv": zig_argv,
+                "cmd": _shell_join(zig_argv),
+                "output_object": None,
+                "wrapped_with_ccache": False,
+            }
+    elif make_info.get("present") and make_info.get("matched_object"):
+        m_obj = str(make_info["matched_object"])
+        m_dir = str(make_info["project_dir"])
+        make_argv = [make_bin, "-C", m_dir, m_obj]
         compile_step = {
-            "kind": "zig_incremental",
-            "cwd": str(zig_path.parent),
-            "argv": zig_argv,
-            "cmd": _shell_join(zig_argv),
-            "output_object": None,
+            "kind": "make_tu",
+            "cwd": m_dir,
+            "argv": make_argv,
+            "cmd": _shell_join(make_argv),
+            "output_object": m_obj,
             "wrapped_with_ccache": False,
+        }
+        tu_match_summary = {
+            "source": tu,
+            "object": m_obj,
+            "resolution": "Makefile",
         }
 
     # Incremental relink step
-    if ninja_info.get("present"):
+    if meson_info.get("present") and meson_info.get("configured"):
+        relink_argv = [meson_bin, "compile", "-C", str(bdir)]
+        if target:
+            relink_argv.append(str(target))
+        relink_step = {
+            "kind": "meson_relink",
+            "cwd": str(bdir),
+            "target": target,
+            "argv": relink_argv,
+            "cmd": _shell_join(relink_argv),
+        }
+    elif ninja_info.get("present"):
         relink_target = target or ninja_info.get("chosen_relink_target")
         relink_argv = [ninja_bin, "-C", str(bdir)] + ([str(relink_target)] if relink_target else [])
         relink_step = {
@@ -443,8 +587,30 @@ def run_build_fast(
             "argv": relink_argv,
             "cmd": _shell_join(relink_argv),
         }
-    elif zig_present and compile_step is not None:
-        relink_step = None  # `zig build` handles incremental TU + relink in one cached step
+    elif zig_present:
+        if compile_step is not None and compile_step.get("kind") == "zig_cuda_tu_precheck":
+            zig_argv = [zig_bin, "build"]
+            if target:
+                zig_argv.append(str(target))
+            relink_step = {
+                "kind": "zig_relink",
+                "cwd": str(zig_path.parent),
+                "target": target,
+                "argv": zig_argv,
+                "cmd": _shell_join(zig_argv),
+            }
+        else:
+            relink_step = None  # `zig build` handles incremental TU + relink in one cached step
+    elif make_info.get("present"):
+        m_dir = str(make_info["project_dir"])
+        make_relink_argv = [make_bin, "-C", m_dir] + ([str(target)] if target else [])
+        relink_step = {
+            "kind": "make_relink",
+            "cwd": m_dir,
+            "target": target,
+            "argv": make_relink_argv,
+            "cmd": _shell_join(make_relink_argv),
+        }
 
     if cc_mode == "on" and not ccache_info["available"]:
         cc_rec = "ccache requested (--ccache on) but not found on PATH. " + ccache_info["cmake_hint"]
@@ -541,7 +707,10 @@ def run_build_fast(
         "cmake": cmake_info,
         "compile_commands": {k: v for k, v in cc_db.items() if k != "matched_tu"},
         "ninja": ninja_info,
+        "zig": zig_info,
         "zig_present": zig_present,
+        "make": make_info,
+        "meson": meson_info,
         "tu_match": tu_match_summary,
         "compile_step": compile_step,
         "relink_step": relink_step,

@@ -182,6 +182,8 @@ def _compute_sqlite_pdl_and_critical_path(
     *,
     window_start_ns: int | None = None,
     window_end_ns: int | None = None,
+    kept_intervals: Sequence[Sequence[int]] | None = None,
+    str_map: Mapping[int, str] | None = None,
 ) -> dict[str, dict[str, Any]]:
     """Compute per-kernel Blackwell PDL same-stream overlap and non-overlapping critical-path time.
 
@@ -196,49 +198,69 @@ def _compute_sqlite_pdl_and_critical_path(
     has_m = "mangledName" in cols and "StringIds" in tables
     has_d = "demangledName" in cols and "StringIds" in tables
     has_s = "shortName" in cols and "StringIds" in tables
-    sel_m = "s_m.value" if has_m else "NULL"
-    sel_d = "s_d.value" if has_d else "NULL"
-    sel_s = "s_s.value" if has_s else "NULL"
+    sel_m = "k.mangledName" if has_m else "NULL"
+    sel_d = "k.demangledName" if has_d else "NULL"
+    sel_s = "k.shortName" if has_s else "NULL"
     sel_dev = "k.deviceId" if "deviceId" in cols else "0"
     sel_str = "k.streamId" if "streamId" in cols else "0"
-    join_m = "LEFT JOIN StringIds s_m ON k.mangledName = s_m.id" if has_m else ""
-    join_d = "LEFT JOIN StringIds s_d ON k.demangledName = s_d.id" if has_d else ""
-    join_s = "LEFT JOIN StringIds s_s ON k.shortName = s_s.id" if has_s else ""
 
+    local_str_map: Mapping[int, str] = str_map if str_map is not None else (
+        {
+            int(sid): str(val or "").strip()
+            for sid, val in con.execute("SELECT id, value FROM StringIds").fetchall()
+            if sid is not None
+        }
+        if "StringIds" in tables
+        else {}
+    )
+    str_get = local_str_map.get
+
+    iv_list = [(int(iv[0]), int(iv[1])) for iv in (kept_intervals or []) if len(iv) >= 2]
     where_clauses: list[str] = []
     params: list[int] = []
-    if window_start_ns is not None:
-        where_clauses.append("k.start >= ?")
-        params.append(int(window_start_ns))
-    if window_end_ns is not None:
-        where_clauses.append('k."end" <= ?')
-        params.append(int(window_end_ns))
+    if iv_list and len(iv_list) <= 32:
+        or_parts: list[str] = []
+        for iv0, iv1 in iv_list:
+            or_parts.append('(k.start >= ? AND k."end" <= ?)')
+            params.extend([iv0, iv1])
+        where_clauses.append("(" + " OR ".join(or_parts) + ")")
+    else:
+        if window_start_ns is not None:
+            where_clauses.append("k.start >= ?")
+            params.append(int(window_start_ns))
+        if window_end_ns is not None:
+            where_clauses.append('k."end" <= ?')
+            params.append(int(window_end_ns))
     where_sql = ("WHERE " + " AND ".join(where_clauses)) if where_clauses else ""
 
     rows = con.execute(
         f"""
-        SELECT k.start, k.end, {sel_dev}, {sel_str}, {sel_m}, {sel_d}, {sel_s}
+        SELECT k.start, k."end", {sel_dev}, {sel_str}, {sel_m}, {sel_d}, {sel_s}
         FROM CUPTI_ACTIVITY_KIND_KERNEL k
-        {join_m}
-        {join_d}
-        {join_s}
         {where_sql}
-        ORDER BY k.start ASC, k.end ASC
+        ORDER BY k.start ASC, k."end" ASC
         """,
         params,
     ).fetchall()
+
+    filter_iv_py = bool(iv_list and len(iv_list) > 32)
 
     # Pass 1: Track same-stream frontier per (deviceId, streamId) to isolate PDL predecessor wait
     stream_frontier: dict[tuple[str, str], int] = {}
     stats: dict[str, dict[str, Any]] = {}
     trimmed_by_dev: dict[str, list[tuple[int, int, str]]] = {}
 
-    for st_ns, en_ns, dev_id, stream_id, mangled, demangled, short_n in rows:
+    for st_ns, en_ns, dev_id, stream_id, m_id, d_id, s_id in rows:
         st = int(st_ns or 0)
         en = int(en_ns or 0)
         if en <= st:
             continue
-        kkey = str(mangled or demangled or short_n or "<unknown>").strip()
+        if filter_iv_py and not any(st >= iv0 and en <= iv1 for iv0, iv1 in iv_list):
+            continue
+        mangled = str_get(m_id, "") if m_id is not None else ""
+        demangled = str_get(d_id, "") if d_id is not None else ""
+        short_n = str_get(s_id, "") if s_id is not None else ""
+        kkey = (mangled or demangled or short_n or "<unknown>")
         dev_s = str(dev_id if dev_id is not None else 0)
         str_s = str(stream_id if stream_id is not None else 0)
         rec = stats.setdefault(
@@ -277,23 +299,31 @@ def _compute_sqlite_pdl_and_critical_path(
             pts.append((e_ns, -1, kkey))
         pts.sort(key=lambda x: (x[0], x[1]))
         active: dict[str, int] = {}
+        total_act = 0
         prev_t: int | None = None
         i = 0
         n = len(pts)
         while i < n:
             cur_t = pts[i][0]
-            if prev_t is not None and cur_t > prev_t and active:
+            if prev_t is not None and cur_t > prev_t and total_act > 0:
                 dt_us = (cur_t - prev_t) / 1000.0
-                total_act = sum(active.values())
-                if total_act > 0:
+                if total_act == 1:
+                    sole_k = next(iter(active))
+                    stats[sole_k]["critical_path_us"] += dt_us
+                else:
+                    inv_tot = dt_us / total_act
                     for kkey, cnt in active.items():
-                        stats[kkey]["critical_path_us"] += dt_us * (cnt / total_act)
+                        stats[kkey]["critical_path_us"] += inv_tot * cnt
             while i < n and pts[i][0] == cur_t:
                 _, delta, kkey = pts[i]
-                nxt = active.get(kkey, 0) + delta
+                prev_c = active.get(kkey, 0)
+                nxt = prev_c + delta
                 if nxt <= 0:
+                    if prev_c > 0:
+                        total_act -= prev_c
                     active.pop(kkey, None)
                 else:
+                    total_act += nxt - prev_c
                     active[kkey] = nxt
                 i += 1
             prev_t = cur_t
@@ -315,6 +345,7 @@ def _inspect_nsys_sqlite_extras(
     *,
     window_start_ns: int | None = None,
     window_end_ns: int | None = None,
+    kept_intervals: Sequence[Sequence[int]] | None = None,
 ) -> dict[str, Any]:
     """Read-only SQLite side-queries for spills, host syncs, stream counts, PDL overlaps, and runtime APIs."""
     out: dict[str, Any] = {
@@ -330,17 +361,25 @@ def _inspect_nsys_sqlite_extras(
         "top_runtime_apis": [],
     }
     con: sqlite3.Connection | None = None
+    iv_list = [(int(iv[0]), int(iv[1])) for iv in (kept_intervals or []) if len(iv) >= 2]
 
     def _win_where(alias: str = "") -> tuple[str, list[int]]:
         pfx = f"{alias}." if alias else ""
         clauses: list[str] = []
         p_args: list[int] = []
-        if window_start_ns is not None:
-            clauses.append(f"{pfx}start >= ?")
-            p_args.append(int(window_start_ns))
-        if window_end_ns is not None:
-            clauses.append(f'{pfx}"end" <= ?')
-            p_args.append(int(window_end_ns))
+        if iv_list and len(iv_list) <= 32:
+            or_parts: list[str] = []
+            for iv0, iv1 in iv_list:
+                or_parts.append(f'({pfx}start >= ? AND {pfx}"end" <= ?)')
+                p_args.extend([iv0, iv1])
+            clauses.append("(" + " OR ".join(or_parts) + ")")
+        else:
+            if window_start_ns is not None:
+                clauses.append(f"{pfx}start >= ?")
+                p_args.append(int(window_start_ns))
+            if window_end_ns is not None:
+                clauses.append(f'{pfx}"end" <= ?')
+                p_args.append(int(window_end_ns))
         return (("WHERE " + " AND ".join(clauses)) if clauses else ""), p_args
 
     try:
@@ -349,6 +388,15 @@ def _inspect_nsys_sqlite_extras(
             r[0]
             for r in con.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
         }
+        str_map: dict[int, str] = (
+            {
+                int(sid): str(val or "").strip()
+                for sid, val in con.execute("SELECT id, value FROM StringIds").fetchall()
+                if sid is not None
+            }
+            if "StringIds" in tables
+            else {}
+        )
         if "CUPTI_ACTIVITY_KIND_KERNEL" in tables:
             cols = {
                 r[1]
@@ -369,6 +417,8 @@ def _inspect_nsys_sqlite_extras(
                 tables,
                 window_start_ns=window_start_ns,
                 window_end_ns=window_end_ns,
+                kept_intervals=iv_list or None,
+                str_map=str_map,
             )
             if "localMemoryPerThread" in cols and "shortName" in cols and "StringIds" in tables:
                 rows = con.execute(
@@ -476,6 +526,7 @@ def _load_trace_summary(
             target_path,
             window_start_ns=win_meta.get("start_ns") if win_trimmed else None,
             window_end_ns=win_meta.get("end_ns") if win_trimmed else None,
+            kept_intervals=win_meta.get("kept_intervals") if win_trimmed else None,
         )
         lmem_map = extras.get("lmem_by_short_name") or {}
         pdl_map = extras.get("pdl_by_kernel") or {}
@@ -1097,6 +1148,303 @@ def _group_kernels_by_base_symbol(kernels: Sequence[Mapping[str, Any]]) -> list[
     return merged
 
 
+_RE_PHASE_DRAFT = re.compile(r"(?:draft|spec_draft|eagle|mtp|proposal|speculate)", re.IGNORECASE)
+_RE_PHASE_VERIFY = re.compile(r"(?:verify|spec_ver|tree_ver|accept_tok|rejection_sample)", re.IGNORECASE)
+_RE_PHASE_ROLLBACK = re.compile(r"(?:rollback|rewind|reject|commit_pos|kv_rewind|kv_rollback|revert)", re.IGNORECASE)
+_RE_PHASE_ATTN = re.compile(r"(?:attn|attention|flash|gqa|mha|mqa|sdpa|kv_cache|rope|rotary|paged_attn|softmax)", re.IGNORECASE)
+_RE_PHASE_MOE_LIN = re.compile(
+    r"(?:moe|expert|router|topk|gemm|gemv|mmq|mmvq|linear|mlp|ffn|matmul|cublas|cutlass|w1|w2|gate_proj|up_proj|down_proj|lm_head|vocab|quant|dequant)",
+    re.IGNORECASE,
+)
+
+SESSION_STATE_SCHEMA = "cuda-xray-session-state/1"
+
+
+def _classify_kernel_phase(k: Mapping[str, Any]) -> str:
+    """Classify a kernel into a generic, engine-agnostic execution phase bucket."""
+    nvtx_tag = str(k.get("nvtx_phase") or k.get("nvtx_range") or "")
+    text = f"{nvtx_tag} {k.get('short_name') or ''} {k.get('base_name') or ''} {k.get('kernel') or ''}"
+    if _RE_PHASE_ROLLBACK.search(text):
+        return "Rollback"
+    if _RE_PHASE_DRAFT.search(text):
+        return "Draft"
+    if _RE_PHASE_VERIFY.search(text):
+        return "Verify"
+    if _RE_PHASE_ATTN.search(text):
+        return "Attention"
+    if _RE_PHASE_MOE_LIN.search(text):
+        return "MoE-Linear"
+    return "Other"
+
+
+def _build_phase_breakdown(
+    kernels: Sequence[Mapping[str, Any]],
+    trace: Mapping[str, Any],
+) -> dict[str, Any]:
+    """Compute generic engine / speculative-decoding phase breakdown across critical-path + host gap."""
+    bucket_order = ("Draft", "Verify", "Rollback", "Attention", "MoE-Linear", "Other", "Host-Gap")
+    buckets: dict[str, dict[str, Any]] = {
+        b: {"phase": b, "time_ms": 0.0, "share_pct": 0.0, "kernels": 0, "calls": 0}
+        for b in bucket_order
+    }
+    total_k_us = 0.0
+    for k in kernels:
+        crit_us = float(k.get("critical_path_us") if k.get("critical_path_us") is not None else (k.get("exclusive_us") or 0.0))
+        if crit_us <= 0.0:
+            continue
+        ph = _classify_kernel_phase(k)
+        b = buckets[ph]
+        b["time_ms"] += crit_us / 1000.0
+        b["kernels"] += 1
+        b["calls"] += int(k.get("calls") or 0)
+        total_k_us += crit_us
+
+    host_gap_us = max(0.0, float(trace.get("gpu_idle_us") or 0.0))
+    if host_gap_us > 0.0:
+        buckets["Host-Gap"]["time_ms"] = host_gap_us / 1000.0
+        buckets["Host-Gap"]["calls"] = int(trace.get("host_sync_calls") or 0)
+
+    denom_ms = (total_k_us + host_gap_us) / 1000.0
+    phases_out: list[dict[str, Any]] = []
+    for name in bucket_order:
+        b = buckets[name]
+        b["time_ms"] = round(b["time_ms"], 2)
+        b["share_pct"] = round((b["time_ms"] / denom_ms * 100.0) if denom_ms > 0.0 else 0.0, 1)
+        if b["time_ms"] > 0.0:
+            phases_out.append(b)
+    phases_out.sort(key=lambda x: x["time_ms"], reverse=True)
+    return {
+        "total_ms": round(denom_ms, 2),
+        "phases": phases_out,
+        "by_phase": {name: buckets[name] for name in bucket_order if buckets[name]["time_ms"] > 0.0},
+    }
+
+
+def _load_session_state(state_file: str | Path | None) -> dict[str, Any]:
+    """Load optional stateful coach session JSON (`.cuda-xray/session_state.json`)."""
+    default_state: dict[str, Any] = {
+        "schema": SESSION_STATE_SCHEMA,
+        "attempted_kernels": {},
+        "attempted_toggles": [],
+        "graduated_kernels": [],
+        "checked_kernels": {},
+    }
+    if state_file is None:
+        return default_state
+    sp = Path(state_file)
+    if not sp.is_file():
+        return default_state
+    try:
+        raw = json.loads(sp.read_text(encoding="utf-8"))
+        if isinstance(raw, dict):
+            out = dict(default_state)
+            out.update(raw)
+            if not isinstance(out.get("attempted_kernels"), dict):
+                out["attempted_kernels"] = {}
+            if not isinstance(out.get("attempted_toggles"), list):
+                out["attempted_toggles"] = []
+            if not isinstance(out.get("graduated_kernels"), list):
+                out["graduated_kernels"] = []
+            if not isinstance(out.get("checked_kernels"), dict):
+                out["checked_kernels"] = {}
+            return out
+    except (OSError, ValueError):
+        pass
+    return default_state
+
+
+def _save_session_state(state_file: str | Path | None, state: Mapping[str, Any]) -> None:
+    if state_file is None:
+        return
+    try:
+        sp = Path(state_file)
+        sp.parent.mkdir(parents=True, exist_ok=True)
+        payload = dict(state)
+        payload["schema"] = SESSION_STATE_SCHEMA
+        sp.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+    except OSError:
+        pass
+
+
+def _apply_soft_roi_rotation(
+    ranked: Sequence[dict[str, Any]],
+    *,
+    chip_prof: ChipProfile | None,
+    session_state: Mapping[str, Any],
+    active_bytes_gb: float | None = None,
+    denom_kernel_us: float = 0.0,
+) -> list[dict[str, Any]]:
+    """Apply soft diminishing-returns ROI priority rotation (NO hard 85% BW stop veto!).
+
+    Ranks kernels by `expected_roi = share_pct * headroom_weight`:
+      - `<2.5%` share -> `PRIORITY: LOW_SHARE_ROTATE` (with explicit Amdahl 2x E2E bound)
+      - `>=85%` estimated chip memory BW -> `PRIORITY: ROOF_PRESSURE_ROTATE` (demoted below
+        higher-headroom kernels, NEVER hard-blocked; advises algorithmic/fusion/L2/repack angles)
+      - Already attempted >=2 times or graduated in session state -> `PRIORITY: ATTEMPTED_ROTATE`
+      - Otherwise -> `PRIORITY: HIGH`
+    """
+    attempted_map = session_state.get("attempted_kernels") or {}
+    graduated_set = {str(x) for x in (session_state.get("graduated_kernels") or [])}
+    raw_bw = getattr(chip_prof, "peak_dram_bw_gbs", None) if chip_prof is not None else None
+    chip_bw_gbs = float(raw_bw) if (raw_bw is not None and float(raw_bw) > 0.0) else None
+
+    # Optional analytical whole-step BW estimate when `--active-bytes-gb` is supplied
+    step_bw_pct: float | None = None
+    if active_bytes_gb is not None and float(active_bytes_gb) > 0.0 and chip_bw_gbs and denom_kernel_us > 0.0:
+        eff_gbs = float(active_bytes_gb) / (denom_kernel_us / 1e6)
+        step_bw_pct = min(100.0, eff_gbs / chip_bw_gbs * 100.0)
+
+    roi_items: list[dict[str, Any]] = []
+    for k in ranked:
+        share_pct = float(k.get("kernel_share_pct") or 0.0)
+        ncu = k.get("ncu") if isinstance(k.get("ncu"), Mapping) else {}
+        est_bw_pct: float | None = None
+        if ncu.get("sol_bw_pct") is not None:
+            est_bw_pct = float(ncu["sol_bw_pct"])
+        elif ncu.get("sol_memory_pct") is not None:
+            est_bw_pct = float(ncu["sol_memory_pct"])
+        elif k.get("est_bw_pct") is not None:
+            est_bw_pct = float(k["est_bw_pct"])
+        elif step_bw_pct is not None and _RE_MEM_KERNEL_NAME.search(str(k.get("short_name") or "")):
+            est_bw_pct = round(step_bw_pct, 1)
+
+        k_id_candidates = (str(k.get("base_name") or ""), str(k.get("short_name") or ""), str(k.get("kernel") or ""))
+        att_info = None
+        for cid in k_id_candidates:
+            if cid and cid in attempted_map:
+                att_info = attempted_map[cid]
+                break
+        att_count = int(att_info.get("attempts", 0)) if isinstance(att_info, Mapping) else (int(att_info) if isinstance(att_info, int) else 0)
+        att_status = str(att_info.get("status") or "") if isinstance(att_info, Mapping) else ""
+        is_graduated = any(cid in graduated_set for cid in k_id_candidates if cid)
+
+        amdahl_2x_e2e_pct = round(share_pct * 0.5, 2)
+        if share_pct < 2.5:
+            priority_tag = "PRIORITY: LOW_SHARE_ROTATE"
+            headroom_w = 0.25
+            roi_note = f"{share_pct:.1f}% share -> 2x speedup yields <= +{amdahl_2x_e2e_pct:.1f}% E2E"
+            angle_hint = "Rotate to higher-share kernels first unless fusing into an adjacent heavy op."
+        elif est_bw_pct is not None and est_bw_pct >= 85.0:
+            priority_tag = "PRIORITY: ROOF_PRESSURE_ROTATE"
+            headroom_w = 0.35
+            roi_note = (
+                f"Estimated {est_bw_pct:.1f}% of chip memory BW (>=85% roof pressure; soft-rotated, NOT hard-blocked)."
+            )
+            angle_hint = (
+                "If targeting directly, pursue algorithmic/fusion/L2-retention/weight-repack angles "
+                "(reduce bytes moved) rather than micro-tuning load width."
+            )
+        elif is_graduated or att_count >= 2 or att_status in ("saturated", "graduated"):
+            priority_tag = "PRIORITY: ATTEMPTED_ROTATE"
+            headroom_w = 0.30
+            roi_note = f"Already attempted ({att_count}x, status={att_status or ('graduated' if is_graduated else 'tried')}); softly rotated below fresh targets."
+            angle_hint = "Revisit only with a fundamentally new structural or fusion angle."
+        else:
+            priority_tag = "PRIORITY: HIGH"
+            if est_bw_pct is not None and est_bw_pct > 50.0:
+                # Smooth diminishing-returns weight between 50% and 85% BW
+                headroom_w = round(max(0.65, 1.0 - 0.35 * ((est_bw_pct - 50.0) / 35.0)), 3)
+            else:
+                headroom_w = 1.0
+            roi_note = f"{share_pct:.1f}% share (2x speedup yields <= +{amdahl_2x_e2e_pct:.1f}% E2E)"
+            angle_hint = None
+
+        roi_score = round(share_pct * headroom_w, 3)
+        k["priority"] = priority_tag
+        k["headroom_weight"] = headroom_w
+        k["roi_score"] = roi_score
+        k["amdahl_2x_e2e_pct"] = amdahl_2x_e2e_pct
+        k["est_bw_pct"] = round(est_bw_pct, 1) if est_bw_pct is not None else None
+        k["roi_note"] = roi_note
+        if angle_hint:
+            k["rotation_advice"] = angle_hint
+        k["phase"] = _classify_kernel_phase(k)
+        roi_items.append(k)
+
+    roi_sorted = sorted(
+        roi_items,
+        key=lambda x: (float(x.get("roi_score") or 0.0), float(x.get("kernel_share_pct") or 0.0)),
+        reverse=True,
+    )
+    for r_idx, item in enumerate(roi_sorted, start=1):
+        item["roi_rank"] = r_idx
+    return roi_sorted
+
+
+def _build_coach_recommendation(
+    *,
+    target_kernel: Mapping[str, Any],
+    top1_raw: Mapping[str, Any],
+    tier: str,
+    norm_arch: str,
+    dev_target: str,
+    session_state: Mapping[str, Any],
+    compare_info: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Emit a crisp stateful next-step command using the 4-verb agent surface (`check|race|ablate`)."""
+    entry_arg = str(target_kernel.get("base_name") or target_kernel.get("short_name") or "my_kernel")
+    checked_map = session_state.get("checked_kernels") or {}
+    already_checked = bool(
+        checked_map.get(entry_arg) == "GO_TO_GPU"
+        or checked_map.get(str(target_kernel.get("short_name") or "")) == "GO_TO_GPU"
+    )
+    rotated = str(target_kernel.get("short_name")) != str(top1_raw.get("short_name"))
+
+    if tier == TIER_3:
+        verb = "ablate"
+        cmd = (
+            'CUDA_VISIBLE_DEVICES="" cuda-xray ablate plan '
+            "--toggles opt_a,opt_b,opt_c --design auto --out ablate_plan.json --json"
+        )
+        rationale = (
+            "No single kernel dominates (Tier 3); use warm-server `cuda-xray ablate` instead of manual E2E knob sweeps."
+        )
+    elif already_checked:
+        verb = "race"
+        cmd = (
+            f"cuda-xray race --baseline base_{entry_arg}.cu --candidate cand_{entry_arg}.cu "
+            f"--arch {norm_arch} --entry {entry_arg}"
+        )
+        rationale = (
+            f"Session state shows `{entry_arg}` passed `check`; race variants directly in standalone `cuda-xray race`."
+        )
+    else:
+        verb = "check"
+        cmd = f'CUDA_VISIBLE_DEVICES="" cuda-xray check {dev_target} --arch {norm_arch} --entry {entry_arg}'
+        if rotated:
+            rationale = (
+                f"Soft-rotated from `#1 {top1_raw['short_name']}` ({top1_raw.get('priority')}) "
+                f"to higher-headroom target `{entry_arg}` ({target_kernel.get('kernel_share_pct', 0.0):.1f}% share)."
+            )
+        elif target_kernel.get("priority") == "PRIORITY: ROOF_PRESSURE_ROTATE":
+            rationale = (
+                f"`{entry_arg}` is at high BW roof pressure; pursue algorithmic/fusion/L2-retention/weight-repack angles "
+                "and verify spills/sync with `cuda-xray check`."
+            )
+        else:
+            rationale = (
+                f"Validate `{entry_arg}` spills/regs/sync on CPU in <0.5s with `cuda-xray check`, "
+                "then race structural variants with `cuda-xray race`."
+            )
+
+    regression_note: str | None = None
+    if isinstance(compare_info, Mapping):
+        regs = compare_info.get("top_regressions") or []
+        if regs:
+            r0 = regs[0]
+            regression_note = f"Compare detected regression in `{r0['short_name']}` (+{r0['delta_us'] / 1000.0:.2f} ms)."
+
+    return {
+        "recommended_verb": verb,
+        "recommended_next_command": cmd,
+        "target_kernel": entry_arg,
+        "target_priority": target_kernel.get("priority"),
+        "rotated_from_raw_top1": rotated,
+        "rationale": rationale,
+        "regression_note": regression_note,
+    }
+
+
 def run_next(
     target_path: str | Path,
     *,
@@ -1109,6 +1457,8 @@ def run_next(
     min_ts_ms: float | None = None,
     max_ts_ms: float | None = None,
     decode_only: bool = False,
+    state_file: str | Path | None = None,
+    active_bytes_gb: float | None = None,
     out_path: str | Path | None = None,
 ) -> dict[str, Any]:
     """Run the hierarchical Amdahl priority engine (`cuda-xray next`)."""
@@ -1192,16 +1542,28 @@ def run_next(
     top3_amdahl = round(1.0 / (1.0 - min(0.99, top3_share_pct / 100.0)), 2) if top3_share_pct > 0 else 1.0
     top1 = ranked[0]
 
+    session_state = _load_session_state(state_file)
+    roi_ranked = _apply_soft_roi_rotation(
+        ranked,
+        chip_prof=chip_prof,
+        session_state=session_state,
+        active_bytes_gb=active_bytes_gb,
+        denom_kernel_us=denom_kernel_us,
+    )
+    roi_top1 = roi_ranked[0] if roi_ranked else top1
+    phase_breakdown = _build_phase_breakdown(kernels, trace)
+
     tier_info = _classify_bottleneck_tier(trace, top1, top3_share_pct, chip_prof)
 
-    # Optional source mapping for exact `cuda-xray dev-check` command
+    # Optional source mapping for exact `cuda-xray check` / `dev-check` command
     mapped_source: str | None = None
+    coach_target = roi_top1
     if src_dir is not None:
         indexed = _index_source_root(Path(src_dir))
         sm = _find_source_matches(
-            kernel_name=str(top1.get("demangled_name") or top1["kernel"]),
-            mangled_name=top1.get("mangled_name"),
-            base_name=str(top1.get("base_name") or top1["short_name"]),
+            kernel_name=str(coach_target.get("demangled_name") or coach_target["kernel"]),
+            mangled_name=coach_target.get("mangled_name"),
+            base_name=str(coach_target.get("base_name") or coach_target["short_name"]),
             indexed=indexed,
             cu_text_cache={},
             ptx_entries_cache={},
@@ -1229,6 +1591,25 @@ def run_next(
         compare_info = _build_compare_summary(trace, base_trace)
         if base_trace.get("window") is not None:
             compare_info["baseline_window"] = base_trace["window"]
+
+    coach = _build_coach_recommendation(
+        target_kernel=coach_target,
+        top1_raw=top1,
+        tier=tier_info["tier"],
+        norm_arch=norm_arch,
+        dev_target=dev_target,
+        session_state=session_state,
+        compare_info=compare_info,
+    )
+    if state_file is not None:
+        session_state["last_inspect"] = {
+            "trace": str(tpath),
+            "top1_kernel": top1["short_name"],
+            "roi_target_kernel": coach["target_kernel"],
+            "tier": tier_info["tier"],
+            "recommended_next_command": coach["recommended_next_command"],
+        }
+        _save_session_state(state_file, session_state)
 
     result: dict[str, Any] = {
         "schema": NEXT_SCHEMA,
@@ -1288,6 +1669,10 @@ def run_next(
         "stop_sweeping_knobs": tier_info["stop_sweeping_knobs"],
         "stop_sweeping_reason": tier_info["stop_sweeping_reason"],
         "next_command": next_cmd,
+        "recommended_next_command": coach["recommended_next_command"],
+        "coach": coach,
+        "phase_breakdown": phase_breakdown,
+        "roi_ranked_kernels": roi_ranked[:top_n],
         "top_kernels": ranked[:top_n],
         "compare": compare_info,
         "exit_code": 0,
@@ -1359,13 +1744,22 @@ def format_next_action_card(res: Mapping[str, Any]) -> str:
             f"Compare vs {bname}: {reg_str} | sync {cmp_info['delta_host_sync_ms']:+.1f} ms, eager {cmp_info['delta_eager_launches']:+d}"
         )
     top_preview = ", ".join(
-        f"#{k['rank']} {k['short_name']} ({k['kernel_share_pct']:.1f}%)"
+        f"#{k['rank']} {k['short_name']} ({k['kernel_share_pct']:.1f}%, {k.get('priority', 'PRIORITY: HIGH')})"
         for k in (res.get("top_kernels") or [])[:3]
     )
     if top_preview:
         lines.append(f"Top-3 Kernels: {top_preview}")
+    pb = res.get("phase_breakdown")
+    if isinstance(pb, Mapping) and pb.get("phases"):
+        ph_str = " | ".join(f"{p['phase']} {p['share_pct']:.1f}%" for p in pb["phases"][:5])
+        lines.append(f"Phases: {ph_str}")
+    coach = res.get("coach")
+    if isinstance(coach, Mapping) and coach.get("rotated_from_raw_top1"):
+        lines.append(f"ROI Rotation: {coach.get('rationale')}")
     lines.append(f"Kernel Rewrite Hint: {res['rewrite_hint']}")
     lines.append(f"Next Command: {res['next_command']}")
+    if res.get("recommended_next_command"):
+        lines.append(f"RECOMMENDED_NEXT_COMMAND: {res['recommended_next_command']}")
     return "\n".join(lines)
 
 
@@ -1486,6 +1880,7 @@ def run_dev_check(
     allow_blackwell_shims: bool = False,
     strict_bra_uni: bool = False,
     allow_spills: bool = False,
+    include_sass: bool = False,
     evtchk_bin: str | Path | None = None,
     cache_dir: str | Path | None = None,
     use_cache: bool = True,
@@ -1530,6 +1925,8 @@ def run_dev_check(
         extra_nvcc_flags=nvcc_flags,
         cache_dir=cache_dir,
         use_cache=use_cache,
+        include_sass=include_sass,
+        dev_mode=True,
     )
     if not an.get("ok"):
         return {
@@ -1654,7 +2051,26 @@ def run_dev_check(
             }
         if bp.suffix.lower() == ".json":
             b_obj = json.loads(bp.read_text(encoding="utf-8"))
-            b_k = (b_obj.get("kernels") or [b_obj.get("kernel_metrics") or b_obj])[0]
+            b_k: dict[str, Any] = {}
+            if isinstance(b_obj.get("matched_entries"), list) and b_obj["matched_entries"]:
+                matched_b = b_obj["matched_entries"]
+                if entry:
+                    for me in matched_b:
+                        if isinstance(me, Mapping) and (
+                            me.get("kernel") == entry or me.get("short_name") == entry or entry in str(me.get("kernel") or "")
+                        ):
+                            b_k = dict(me)
+                            break
+                if not b_k and isinstance(matched_b[0], Mapping):
+                    b_k = dict(matched_b[0])
+            elif isinstance(b_obj.get("resources"), Mapping):
+                b_k = dict(b_obj["resources"])
+            elif isinstance(b_obj.get("kernels"), list) and b_obj["kernels"]:
+                b_k = dict(b_obj["kernels"][0])
+            elif isinstance(b_obj.get("kernel_metrics"), Mapping):
+                b_k = dict(b_obj["kernel_metrics"])
+            elif isinstance(b_obj, Mapping):
+                b_k = dict(b_obj)
         else:
             b_an = analyze_file(
                 bp,
@@ -1668,10 +2084,21 @@ def run_dev_check(
                 extra_nvcc_flags=nvcc_flags,
                 cache_dir=cache_dir,
                 use_cache=use_cache,
+                include_sass=False,
+                dev_mode=True,
             )
             b_k = (b_an.get("kernels") or [{}])[0] if b_an.get("ok") else {}
 
         b_regs = b_k.get("registers")
+        if bp.suffix.lower() == ".ptx" and b_regs is None:
+            warnings.append({
+                "code": "BASELINE_PTX_NO_REGCOUNTS",
+                "severity": "WARNING",
+                "message": (
+                    f"Baseline `{bp.name}` is raw .ptx without physical ptxas register counts "
+                    "(baseline_registers=null). Pass a previous `dev-check` .json or .cu file for exact register diffs."
+                ),
+            })
         b_lmem = int(b_k.get("local_mem_bytes") or 0)
         b_sp_st = int(b_k.get("spill_stores") or 0)
         b_sp_ld = int(b_k.get("spill_loads") or 0)
@@ -1872,6 +2299,122 @@ def format_dev_check_summary(res: Mapping[str, Any]) -> str:
     else:
         lines.append("Next: Fix blocker(s) above on CPU and re-run `cuda-xray dev-check` before touching a GPU.")
     return "\n".join(lines)
+
+
+def run_check(
+    target_path: str | Path,
+    *,
+    arch: str | None = None,
+    chip: str | None = None,
+    target_arch: str | None = None,
+    target_chip: str | None = None,
+    entry: str | None = None,
+    baseline_path: str | Path | None = None,
+    block_threads: int = 256,
+    dynamic_smem_bytes: int = 0,
+    include_dirs: Sequence[str] = (),
+    defines: Sequence[str] = (),
+    nvcc_flags: Sequence[str] = (),
+    allow_blackwell_shims: bool = False,
+    strict_bra_uni: bool = False,
+    allow_spills: bool = False,
+    include_sass: bool = False,
+    evtchk_bin: str | Path | None = None,
+    cache_dir: str | Path | None = None,
+    use_cache: bool = True,
+    state_file: str | Path | None = None,
+    timeout_s: float = DEFAULT_TIMEOUT_S,
+    check_s: int = DEFAULT_CHECK_S,
+    out_path: str | Path | None = None,
+    env: Mapping[str, str] | None = None,
+    run_fn: Callable[..., Any] | None = None,
+) -> dict[str, Any]:
+    """Unified CPU pre-gate (`cuda-xray check`): fast `<0.5s` `dev-check` + `verify-sync` + optional `arch-check`."""
+    res = run_dev_check(
+        target_path,
+        arch=arch,
+        chip=chip,
+        entry=entry,
+        baseline_path=baseline_path,
+        block_threads=block_threads,
+        dynamic_smem_bytes=dynamic_smem_bytes,
+        include_dirs=include_dirs,
+        defines=defines,
+        nvcc_flags=nvcc_flags,
+        allow_blackwell_shims=allow_blackwell_shims,
+        strict_bra_uni=strict_bra_uni,
+        allow_spills=allow_spills,
+        include_sass=include_sass,
+        evtchk_bin=evtchk_bin,
+        cache_dir=cache_dir,
+        use_cache=use_cache,
+        timeout_s=timeout_s,
+        check_s=check_s,
+        out_path=None,
+        env=env,
+        run_fn=run_fn,
+    )
+
+    arch_check_res: dict[str, Any] | None = None
+    if res.get("verdict") != "INVALID_INPUT" and (target_arch is not None or target_chip is not None):
+        from .arch_check import check_arch_portability
+
+        src_arch_arg = res.get("arch") or arch or "sm_120a"
+        ac = check_arch_portability(
+            input_path=Path(target_path),
+            source_arch=src_arch_arg if not chip else None,
+            source_chip=chip,
+            target_arch=target_arch,
+            target_chip=target_chip,
+        )
+        arch_check_res = ac
+        res["arch_check"] = ac
+        if not ac.get("ok"):
+            res.setdefault("blockers", []).append({
+                "code": "ARCH_CHECK_FAILED",
+                "severity": "ERROR",
+                "message": (
+                    f"Cross-arch portability check failed for target {target_chip or target_arch}: "
+                    f"{'; '.join(str(e) for e in (ac.get('errors') or ['incompatible architecture']))}"
+                ),
+            })
+            res["verdict"] = "FIX_BEFORE_GPU"
+            res["ok"] = False
+            res["exit_code"] = 2
+
+    if state_file is not None and res.get("verdict") in ("GO_TO_GPU", "FIX_BEFORE_GPU"):
+        st = _load_session_state(state_file)
+        k_key = str(entry or res.get("short_name") or res.get("kernel") or "")
+        if k_key:
+            st["checked_kernels"][k_key] = res["verdict"]
+            _save_session_state(state_file, st)
+
+    if res.get("verdict") == "GO_TO_GPU":
+        k_entry = entry or res.get("short_name") or "my_kernel"
+        res["recommended_next_command"] = (
+            f"cuda-xray race --baseline base_{k_entry}.cu --candidate {target_path} "
+            f"--arch {res.get('arch', arch or 'sm_120a')} --entry {k_entry}"
+        )
+    elif res.get("verdict") == "FIX_BEFORE_GPU":
+        res["recommended_next_command"] = (
+            f'CUDA_VISIBLE_DEVICES="" cuda-xray check {target_path} --arch {res.get("arch", arch or "sm_120a")}'
+            + (f" --entry {entry}" if entry else "")
+        )
+
+    res["summary_text"] = format_dev_check_summary(res)
+    if arch_check_res is not None:
+        res["summary_text"] += (
+            f"\nArch-Check ({target_chip or target_arch}): "
+            f"{'PASS' if arch_check_res.get('ok') else 'FAIL'} (verdict={arch_check_res.get('verdict')})"
+        )
+    if res.get("recommended_next_command"):
+        res["summary_text"] += f"\nRECOMMENDED_NEXT_COMMAND: {res['recommended_next_command']}"
+
+    if out_path is not None:
+        op = Path(out_path)
+        op.parent.mkdir(parents=True, exist_ok=True)
+        op.write_text(json.dumps(res, indent=2) + "\n", encoding="utf-8")
+    return res
 
 
 # ---------------------------------------------------------------------------

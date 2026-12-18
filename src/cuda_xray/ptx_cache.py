@@ -19,6 +19,7 @@ from typing import Any, Mapping, Sequence
 
 CACHE_SCHEMA = "cuda-xray-ptx-cache/1"
 INDEX_SCHEMA = "cuda-xray-ptx-index/1"
+CUBIN_META_SCHEMA = "cuda-xray-cubin-meta/1"
 CACHE_DIR_ENV = "CUDA_XRAY_CACHE_DIR"
 
 _RE_LOCAL_INCLUDE = re.compile(r'^\s*#\s*include\s*"([^"]+)"', re.MULTILINE)
@@ -253,6 +254,46 @@ def store_cached_cubin(
     if _atomic_write_bytes(cubin_file, cubin_bytes):
         _atomic_write_text(cdir / "compile" / f"{key}.ptxas.log", ptxas_log)
         return cubin_file
+    return None
+
+
+def lookup_cached_cubin_meta(
+    key: str,
+    *,
+    cache_dir: str | Path | None = None,
+) -> dict[str, Any] | None:
+    """Return cached parsed cuobjdump ELF + resource-usage metadata for `key`, or None."""
+    cdir = get_cache_dir(cache_dir)
+    if cdir is None:
+        return None
+    meta_file = cdir / "compile" / f"{key}.meta.json"
+    if not meta_file.is_file():
+        return None
+    try:
+        data = json.loads(meta_file.read_text(encoding="utf-8"))
+        if isinstance(data, dict) and data.get("schema") == CUBIN_META_SCHEMA and data.get("key") == key:
+            return data
+    except (OSError, ValueError):
+        return None
+    return None
+
+
+def store_cached_cubin_meta(
+    key: str,
+    meta: Mapping[str, Any],
+    *,
+    cache_dir: str | Path | None = None,
+) -> Path | None:
+    """Atomically store parsed cuobjdump ELF + resource-usage metadata alongside `key`."""
+    cdir = get_cache_dir(cache_dir)
+    if cdir is None:
+        return None
+    meta_file = cdir / "compile" / f"{key}.meta.json"
+    payload = dict(meta)
+    payload["schema"] = CUBIN_META_SCHEMA
+    payload["key"] = key
+    if _atomic_write_text(meta_file, json.dumps(payload, separators=(",", ":"))):
+        return meta_file
     return None
 
 

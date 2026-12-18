@@ -199,3 +199,26 @@ CUDA_VISIBLE_DEVICES="" ./scripts/cuda-xray lean-proof check \
 
 - `scaffold` inspects the discovered Lachesis `.olean` cache (read-only) to emit compiling imports (`Lachesis`, `Model.Syntax`, `Front.Prog`, plus kind-specific `Front.Kernel`, `Model.Model`/`Tools.Check`, `Tools.Exact`, or `Model.Approx`/`Model.Numerics`) and writes `<out>.state.json` (`attempts: 0`, `max_attempts: 3`, `max_wall_seconds: 300`).
 - `check` enforces the hard 3-attempt / 5-minute circuit breaker **before** invoking Lean (`LEAN_BUDGET_EXCEEDED`, exit `2`, recommending `verify-sync + diff-test`), statically rejects `sorry` (`SORRY_REMAINING`) and forbidden escape hatches (`admit`, `axiom`, `unsafe`, `implemented_by`, `sorryAx` -> `FORBIDDEN_ESCAPE_HATCH`, exit `2`), and runs fast single-file `lake env lean <proof.lean>` inside `--lachesis-root` (never `lake build`), emitting `cuda-xray-lean-proof-receipt/1` (`PROVED` exit `0`, failures/budget exit `2`, usage/missing toolchain exit `1`).
+
+---
+
+## Portable ARM64 (`aarch64`, e.g. GB10) & `x86_64` `evtchk` Installation
+
+If `verify-sync` or `check` reports `EVTCHK_NOT_FOUND` on an ARM64 or `x86_64` CUDA host, print reproducible CPU-only build steps or run the portable installer directly:
+
+```bash
+# Print reproducible build steps for the current host architecture
+CUDA_VISIBLE_DEVICES="" cuda-xray verify-sync --install-hint
+
+# Automated CPU-only ARM64 / x86_64 installer (installs elan + builds patched evtchk -> ~/.local/bin/evtchk)
+CUDA_VISIBLE_DEVICES="" ./scripts/install_lachesis_arm64.sh
+```
+
+Manual equivalent:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh | sh -s -- -y --no-modify-path
+export PATH="$HOME/.elan/bin:$PATH"
+CUDA_VISIBLE_DEVICES="" ./patches/build-lachesis-evtchk.sh "$HOME/.local/share/cuda-xray/lachesis-sm120"
+export CUDA_XRAY_EVTCHK="$HOME/.local/share/cuda-xray/lachesis-sm120/Lachesis/.lake/build/bin/evtchk"
+```

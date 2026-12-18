@@ -21,13 +21,18 @@ import csv
 import itertools
 import json
 import math
+import os
 from pathlib import Path
+import queue
 import re
 import shlex
 import statistics
 import subprocess
+import threading
 import time
 from typing import Any, Callable, Mapping, Sequence
+import urllib.error
+import urllib.request
 
 ABLATE_PLAN_SCHEMA = "cuda-xray-ablate-plan/1"
 ABLATE_RESULTS_SCHEMA = "cuda-xray-ablate-results/1"
@@ -36,6 +41,14 @@ ABLATE_HEADER_SCHEMA = "cuda-xray-ablate-header/1"
 
 VALID_DESIGNS = ("auto", "loo", "pb", "pb-foldover", "factorial")
 VALID_DIRECTIONS = ("lower", "higher")
+PAIRED_METRIC_KEYS: tuple[str, ...] = ("ms_per_round", "tau", "tok_s", "wall_agg")
+PAIRED_METRIC_DIRECTIONS: dict[str, str] = {
+    "ms_per_round": "lower",
+    "tau": "higher",
+    "tok_s": "higher",
+    "wall_agg": "higher",
+}
+_RE_PTX_ATOMIC_GLOBAL_ADD = re.compile(r"\b(?:atom|red)(?:\.[A-Za-z0-9_]+)*\.global(?:\.[A-Za-z0-9_]+)*\.add\b")
 
 # Exact Plackett-Burman cyclic generator rows (Plackett & Burman 1946)
 # N=8 (7 columns): cyclic shifts of length 7 + all-minus 8th row
@@ -239,13 +252,18 @@ def format_ablate_plan_summary(plan: Mapping[str, Any]) -> str:
 # 2. `cuda-xray ablate run`: Execute schedule via command template
 # ---------------------------------------------------------------------------
 
-def _extract_metric_from_stdout(stdout: str, metric_key: str | None = None) -> float:
-    """Parse a scalar metric from command stdout (JSON object line or trailing numeric token)."""
+def _extract_metric_and_paired_from_stdout(
+    stdout: str,
+    metric_key: str | None = None,
+) -> tuple[float, dict[str, float]]:
+    """Parse primary scalar metric AND optional paired metrics (`ms_per_round`, `tau`, `tok_s`, `wall_agg`)."""
     lines = [ln.strip() for ln in (stdout or "").splitlines() if ln.strip()]
     if not lines:
         raise ValueError("Command produced empty stdout; expected JSON object or numeric metric.")
     candidate_keys = [metric_key] if metric_key else []
-    candidate_keys.extend(["metric", "median_us", "latency_us", "us_per_round", "ms", "tok_s", "value", "y"])
+    candidate_keys.extend(
+        ["metric", "ms_per_round", "median_us", "latency_us", "us_per_round", "ms", "tok_s", "wall_agg", "value", "y"]
+    )
 
     for ln in reversed(lines):
         if ln.startswith("{") and ln.endswith("}"):
@@ -256,40 +274,175 @@ def _extract_metric_from_stdout(stdout: str, metric_key: str | None = None) -> f
             if isinstance(obj, dict):
                 if obj.get("ok") is False:
                     raise RuntimeError(f"Command reported ok=false: {obj.get('error') or obj}")
+                paired: dict[str, float] = {}
+                for pk in PAIRED_METRIC_KEYS:
+                    if pk in obj and obj[pk] is not None and not isinstance(obj[pk], bool):
+                        try:
+                            pv = float(obj[pk])
+                            if math.isfinite(pv):
+                                paired[pk] = pv
+                        except (TypeError, ValueError):
+                            pass
                 for key in candidate_keys:
-                    if key and key in obj and obj[key] is not None:
+                    if key and key in obj and obj[key] is not None and not isinstance(obj[key], bool):
                         val = float(obj[key])
                         if math.isfinite(val):
-                            return val
-                raise ValueError(f"JSON output missing metric key {metric_key or '(metric/median_us/value)'}: {obj}")
+                            return val, paired
+                raise ValueError(f"JSON output missing metric key {metric_key or '(metric/median_us/ms_per_round/tok_s/value)'}: {obj}")
 
     # Fallback: parse bare float on last line
     last = lines[-1]
     try:
         val = float(last)
         if math.isfinite(val):
-            return val
+            return val, {}
     except ValueError:
         pass
     m = re.search(r"[-+]?\d+(?:\.\d+)?(?:[eE][-+]?\d+)?", last)
     if m:
         val = float(m.group(0))
         if math.isfinite(val):
-            return val
+            return val, {}
     raise ValueError(f"Could not parse numeric metric from stdout: {last!r}")
+
+
+def _extract_metric_from_stdout(stdout: str, metric_key: str | None = None) -> float:
+    """Parse a scalar metric from command stdout (JSON object line or trailing numeric token)."""
+    val, _ = _extract_metric_and_paired_from_stdout(stdout, metric_key=metric_key)
+    return val
+
+
+def _default_url_ready(url: str, timeout_s: float = 2.0) -> bool:
+    try:
+        with urllib.request.urlopen(url, timeout=timeout_s) as resp:
+            code = getattr(resp, "status", 200)
+            return 200 <= int(code) < 300
+    except (OSError, urllib.error.URLError, ValueError):
+        return False
+
+
+def _wait_for_warm_server(
+    proc: Any,
+    *,
+    ready_url: str | None,
+    ready_regex: str | None,
+    timeout_s: float,
+    url_check_fn: Callable[[str], bool] | None = None,
+) -> dict[str, Any]:
+    """Wait until persistent warm server passes URL healthcheck or emits ready regex."""
+    t0 = time.perf_counter()
+    deadline = t0 + max(0.1, float(timeout_s))
+    url_checker = url_check_fn or _default_url_ready
+
+    if ready_regex:
+        rx = re.compile(str(ready_regex))
+        line_q: queue.Queue[str | None] = queue.Queue()
+
+        def _reader() -> None:
+            stream = getattr(proc, "stdout", None)
+            if stream is None:
+                line_q.put(None)
+                return
+            try:
+                for ln in stream:
+                    line_q.put(str(ln))
+            except Exception:
+                pass
+            finally:
+                line_q.put(None)
+
+        th = threading.Thread(target=_reader, daemon=True)
+        th.start()
+        tail_lines: list[str] = []
+        while time.perf_counter() < deadline:
+            rem = max(0.02, min(0.2, deadline - time.perf_counter()))
+            try:
+                ln = line_q.get(timeout=rem)
+            except queue.Empty:
+                if proc.poll() is not None:
+                    raise RuntimeError(
+                        f"Warm server exited prematurely (rc={proc.poll()}) before matching --server-ready-regex "
+                        f"{ready_regex!r}. Tail: {' | '.join(tail_lines[-5:])}"
+                    )
+                continue
+            if ln is None:
+                rc = proc.poll()
+                raise RuntimeError(
+                    f"Warm server stdout closed (rc={rc}) before matching --server-ready-regex {ready_regex!r}. "
+                    f"Tail: {' | '.join(tail_lines[-5:])}"
+                )
+            tail_lines.append(ln.strip())
+            if rx.search(ln):
+                return {"ready": True, "method": "regex", "matched_line": ln.strip(), "startup_s": round(time.perf_counter() - t0, 3)}
+        raise TimeoutError(
+            f"Warm server did not match --server-ready-regex {ready_regex!r} within {timeout_s:.1f}s. "
+            f"Tail: {' | '.join(tail_lines[-5:])}"
+        )
+
+    if ready_url:
+        while time.perf_counter() < deadline:
+            if proc.poll() is not None:
+                raise RuntimeError(f"Warm server exited prematurely (rc={proc.poll()}) before {ready_url} became ready.")
+            if url_checker(ready_url):
+                return {"ready": True, "method": "url", "url": ready_url, "startup_s": round(time.perf_counter() - t0, 3)}
+            time.sleep(min(0.1, max(0.01, deadline - time.perf_counter())))
+        raise TimeoutError(f"Warm server URL {ready_url!r} did not become ready within {timeout_s:.1f}s.")
+
+    # No explicit readiness hook: verify process stays alive briefly
+    if proc.poll() is not None:
+        raise RuntimeError(f"Warm server exited immediately (rc={proc.poll()}).")
+    return {"ready": True, "method": "immediate", "startup_s": round(time.perf_counter() - t0, 3)}
+
+
+def _teardown_warm_server(proc: Any) -> dict[str, Any]:
+    """Reliably terminate the warm server process (called in `finally:` even on error)."""
+    info: dict[str, Any] = {"terminated": False, "killed": False, "returncode": None}
+    if proc is None:
+        return info
+    try:
+        rc = proc.poll()
+        if rc is None:
+            proc.terminate()
+            info["terminated"] = True
+            try:
+                rc = proc.wait(timeout=5.0)
+            except Exception:
+                proc.kill()
+                info["killed"] = True
+                try:
+                    rc = proc.wait(timeout=3.0)
+                except Exception:
+                    rc = proc.poll()
+        info["returncode"] = rc
+    finally:
+        for st_name in ("stdout", "stderr", "stdin"):
+            st = getattr(proc, st_name, None)
+            if st is not None:
+                try:
+                    st.close()
+                except Exception:
+                    pass
+    return info
 
 
 def run_ablation(
     *,
     plan: Mapping[str, Any] | str | Path,
-    cmd_template: str,
+    cmd_template: str | None = None,
+    probe_cmd: str | None = None,
+    server_cmd: str | None = None,
+    server_ready_url: str | None = None,
+    server_ready_regex: str | None = None,
+    server_startup_timeout_s: float = 120.0,
     replicates: int | None = None,
     metric_key: str | None = None,
     timeout_s: float = 120.0,
     out_path: str | Path | None = None,
     run_fn: Callable[..., Any] | None = None,
+    popen_fn: Callable[..., Any] | None = None,
+    url_check_fn: Callable[[str], bool] | None = None,
 ) -> dict[str, Any]:
-    """Execute an ablation schedule on a warm server via `--cmd-template` and record timings."""
+    """Execute an ablation schedule on a warm server via `--cmd-template` / `--probe-cmd` (with optional managed `--server-cmd`)."""
     if isinstance(plan, (str, Path)):
         p = Path(plan)
         if not p.is_file():
@@ -300,58 +453,101 @@ def run_ablation(
 
     if not isinstance(plan_obj, dict) or not isinstance(plan_obj.get("runs"), list):
         raise ValueError("Invalid ablation plan JSON: missing 'runs' list.")
-    if not str(cmd_template or "").strip():
-        raise ValueError("--cmd-template must be a non-empty command template.")
+    eff_cmd_template = str(probe_cmd if (probe_cmd is not None and str(probe_cmd).strip()) else (cmd_template or "")).strip()
+    if not eff_cmd_template:
+        raise ValueError("Provide --cmd-template or --probe-cmd with a non-empty command template.")
 
     reps = int(replicates if replicates is not None else (plan_obj.get("replicates") or 1))
     if reps <= 0:
         raise ValueError(f"replicates must be positive, got {reps}")
 
     runner = run_fn or subprocess.run
+    spawner = popen_fn or subprocess.Popen
     t0 = time.perf_counter()
     recorded_runs: list[dict[str, Any]] = []
     errors: list[str] = []
+    server_proc: Any = None
+    server_meta: dict[str, Any] | None = None
 
-    for r in plan_obj["runs"]:
-        run_id = str(r["run_id"])
-        exp_flags = str(r.get("exp_flags") or "")
-        exp_csv = str(r.get("exp_csv") or "")
-        samples: list[float] = []
-        run_errs: list[str] = []
-
-        for rep_idx in range(1, reps + 1):
-            rendered = cmd_template.format(
-                exp_flags=exp_flags,
-                exp_csv=exp_csv,
-                toggles=exp_csv,
-                run_id=run_id,
-                replicate=rep_idx,
+    try:
+        if server_cmd and str(server_cmd).strip():
+            srv_argv = shlex.split(str(server_cmd).strip())
+            popen_kwargs: dict[str, Any] = {
+                "stdout": subprocess.PIPE,
+                "stderr": subprocess.STDOUT,
+                "text": True,
+            }
+            if os.name == "posix" and popen_fn is None:
+                popen_kwargs["start_new_session"] = True
+            server_proc = spawner(srv_argv, **popen_kwargs)
+            ready_info = _wait_for_warm_server(
+                server_proc,
+                ready_url=server_ready_url,
+                ready_regex=server_ready_regex,
+                timeout_s=float(server_startup_timeout_s),
+                url_check_fn=url_check_fn,
             )
-            argv = shlex.split(rendered)
-            proc = runner(argv, capture_output=True, text=True, timeout=float(timeout_s), check=False)
-            rc = proc.returncode if hasattr(proc, "returncode") else int(proc[0])
-            stdout = proc.stdout if hasattr(proc, "stdout") else str(proc[1])
-            stderr = proc.stderr if hasattr(proc, "stderr") else str(proc[2])
-            if rc != 0:
-                msg = f"{run_id} (rep {rep_idx}) exited with rc={rc}: {stderr.strip()[:240]}"
-                run_errs.append(msg)
-                errors.append(msg)
-                continue
-            try:
-                val = _extract_metric_from_stdout(stdout, metric_key=metric_key)
-                samples.append(val)
-            except (ValueError, RuntimeError) as exc:
-                msg = f"{run_id} (rep {rep_idx}) parse error: {exc}"
-                run_errs.append(msg)
-                errors.append(msg)
+            server_meta = {
+                "managed": True,
+                "server_cmd": str(server_cmd).strip(),
+                "ready": ready_info,
+            }
 
-        rec = dict(r)
-        rec["samples"] = samples
-        rec["metric"] = round(statistics.mean(samples), 9) if samples else None
-        rec["median"] = round(statistics.median(samples), 9) if samples else None
-        rec["std"] = round(statistics.stdev(samples), 9) if len(samples) >= 2 else 0.0
-        rec["errors"] = run_errs
-        recorded_runs.append(rec)
+        for r in plan_obj["runs"]:
+            run_id = str(r["run_id"])
+            exp_flags = str(r.get("exp_flags") or "")
+            exp_csv = str(r.get("exp_csv") or "")
+            samples: list[float] = []
+            paired_samples: dict[str, list[float]] = {pk: [] for pk in PAIRED_METRIC_KEYS}
+            run_errs: list[str] = []
+
+            for rep_idx in range(1, reps + 1):
+                rendered = eff_cmd_template.format(
+                    exp_flags=exp_flags,
+                    exp_csv=exp_csv,
+                    toggles=exp_csv,
+                    run_id=run_id,
+                    replicate=rep_idx,
+                )
+                argv = shlex.split(rendered)
+                proc = runner(argv, capture_output=True, text=True, timeout=float(timeout_s), check=False)
+                rc = proc.returncode if hasattr(proc, "returncode") else int(proc[0])
+                stdout = proc.stdout if hasattr(proc, "stdout") else str(proc[1])
+                stderr = proc.stderr if hasattr(proc, "stderr") else str(proc[2])
+                if rc != 0:
+                    msg = f"{run_id} (rep {rep_idx}) exited with rc={rc}: {stderr.strip()[:240]}"
+                    run_errs.append(msg)
+                    errors.append(msg)
+                    continue
+                try:
+                    val, paired = _extract_metric_and_paired_from_stdout(stdout, metric_key=metric_key)
+                    samples.append(val)
+                    for pk, pv in paired.items():
+                        paired_samples[pk].append(pv)
+                except (ValueError, RuntimeError) as exc:
+                    msg = f"{run_id} (rep {rep_idx}) parse error: {exc}"
+                    run_errs.append(msg)
+                    errors.append(msg)
+
+            rec = dict(r)
+            rec["samples"] = samples
+            rec["metric"] = round(statistics.mean(samples), 9) if samples else None
+            rec["median"] = round(statistics.median(samples), 9) if samples else None
+            rec["std"] = round(statistics.stdev(samples), 9) if len(samples) >= 2 else 0.0
+            non_empty_paired = {pk: vals for pk, vals in paired_samples.items() if vals}
+            if non_empty_paired:
+                rec["paired_samples"] = non_empty_paired
+                rec["paired_metrics"] = {
+                    pk: round(statistics.mean(vals), 9)
+                    for pk, vals in non_empty_paired.items()
+                }
+            rec["errors"] = run_errs
+            recorded_runs.append(rec)
+    finally:
+        if server_proc is not None:
+            td_info = _teardown_warm_server(server_proc)
+            if server_meta is not None:
+                server_meta["teardown"] = td_info
 
     ok = len(errors) == 0 and all(r["metric"] is not None for r in recorded_runs)
     result: dict[str, Any] = {
@@ -363,8 +559,9 @@ def run_ablation(
         "pb_n": plan_obj.get("pb_n"),
         "direction": str(plan_obj.get("direction") or "lower"),
         "replicates": reps,
-        "cmd_template": cmd_template,
+        "cmd_template": eff_cmd_template,
         "metric_key": metric_key,
+        **({"warm_server": server_meta} if server_meta is not None else {}),
         "elapsed_s": round(time.perf_counter() - t0, 3),
         "runs": recorded_runs,
         "errors": errors,
@@ -662,9 +859,159 @@ def format_ablate_analysis_summary(res: Mapping[str, Any]) -> str:
                 f"(binary_delta={pw['binary_beta_ij']:+.6g}) [{pw['kind']}]"
             )
     lines.append(f"Recommended Winning Mask: {rec['exp_flags'] or '<All-OFF>'} (predicted={rec['predicted_metric']})")
+    pm = res.get("paired_metrics")
+    if isinstance(pm, Mapping) and pm.get("analyses"):
+        pm_parts: list[str] = []
+        for mk, mrec in pm["analyses"].items():
+            if isinstance(mrec, Mapping) and mrec.get("additivity"):
+                add = mrec["additivity"]
+                pm_parts.append(f"{mk}: {add['y_0']:.4g}->{add['y_all']:.4g} ({add['observed_delta']:+.4g})")
+        if pm_parts:
+            lines.append("Paired Metrics: " + " | ".join(pm_parts))
+    for w in res.get("warnings") or []:
+        if isinstance(w, Mapping):
+            lines.append(f"[WARN] {w.get('code')}: {w.get('message')}")
     if res.get("stage2_needed") and res.get("stage2_recommended_command"):
         lines.append(f"[!] Stage-2 Escalation Required: {res['stage2_recommended_command']}")
     return "\n".join(lines)
+
+
+def _analyze_paired_metrics(
+    *,
+    raw_runs: Sequence[Mapping[str, Any]],
+    toggles: Sequence[str],
+    design: str,
+    gap_threshold_pct: float,
+    ptx_path: str | Path | None = None,
+    ptx_text: str | None = None,
+    tau_cv_warn_pct: float = 2.5,
+) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    """Analyze paired `{ms_per_round, tau, tok_s, wall_agg}` metrics independently and detect tau non-determinism."""
+    # Group tau samples by arm bitmask to detect CV(tau) > 2.5% across repeated slots of the same arm
+    tau_by_arm: dict[str, list[float]] = {}
+    available_keys: list[str] = []
+
+    for pk in PAIRED_METRIC_KEYS:
+        present_all = True
+        for r in raw_runs:
+            pm = r.get("paired_metrics") if isinstance(r.get("paired_metrics"), Mapping) else {}
+            ps = r.get("paired_samples") if isinstance(r.get("paired_samples"), Mapping) else {}
+            val = pm.get(pk) if pk in pm else r.get(pk)
+            if val is None and isinstance(ps.get(pk), list) and ps[pk]:
+                val = statistics.mean([float(x) for x in ps[pk]])
+            if val is None:
+                present_all = False
+                break
+        if present_all:
+            available_keys.append(pk)
+
+    for idx, r in enumerate(raw_runs):
+        arm_key = str(r.get("exp_csv") or ",".join(r.get("toggles_on") or []) or r.get("run_id") or f"arm_{idx}")
+        ps = r.get("paired_samples") if isinstance(r.get("paired_samples"), Mapping) else {}
+        pm = r.get("paired_metrics") if isinstance(r.get("paired_metrics"), Mapping) else {}
+        if isinstance(ps.get("tau"), list) and ps["tau"]:
+            tau_by_arm.setdefault(arm_key, []).extend(float(x) for x in ps["tau"] if math.isfinite(float(x)))
+        elif "tau" in pm and pm["tau"] is not None:
+            tau_by_arm.setdefault(arm_key, []).append(float(pm["tau"]))
+        elif r.get("tau") is not None:
+            tau_by_arm.setdefault(arm_key, []).append(float(r["tau"]))
+
+    warnings: list[dict[str, Any]] = []
+    noisy_arms: list[dict[str, Any]] = []
+    for arm_key, tvals in tau_by_arm.items():
+        if len(tvals) >= 2:
+            mu = float(statistics.mean(tvals))
+            sd = float(statistics.stdev(tvals))
+            cv_pct = (sd / mu * 100.0) if mu > 0.0 else 0.0
+            if cv_pct > float(tau_cv_warn_pct):
+                noisy_arms.append({"arm": arm_key, "tau_cv_pct": round(cv_pct, 3), "tau_samples": [round(x, 6) for x in tvals]})
+
+    eff_ptx = ptx_text
+    if eff_ptx is None and ptx_path is not None:
+        pp = Path(ptx_path)
+        if pp.is_file():
+            eff_ptx = pp.read_text(encoding="utf-8", errors="replace")
+    atomic_add_detected = bool(eff_ptx and _RE_PTX_ATOMIC_GLOBAL_ADD.search(eff_ptx))
+
+    if noisy_arms:
+        desc = ", ".join(f"{a['arm'] or '<All-OFF>'} CV(tau)={a['tau_cv_pct']:.2f}%" for a in noisy_arms[:4])
+        warnings.append({
+            "code": "NON_DETERMINISTIC_TAU_WARNING",
+            "severity": "WARNING",
+            "message": (
+                f"Non-deterministic `tau` variance detected across repeated slots of the same arm "
+                f"({desc} > {tau_cv_warn_pct:.1f}%). Use independent hardware `ms_per_round` effects "
+                "so greedy-flip `tau` noise is not mistaken for a hardware win or regression."
+            ),
+            "arms": noisy_arms,
+        })
+    if atomic_add_detected:
+        warnings.append({
+            "code": "NON_DETERMINISTIC_TAU_WARNING",
+            "severity": "WARNING",
+            "message": (
+                "Detected `atom.global.add` / `red.global.add` in modified PTX: floating-point atomic "
+                "reductions can cause 1-ULP greedy token flips (`tau` variance). Track hardware "
+                "`ms_per_round` independently from `tau` and `tok_s`."
+            ),
+            "ptx_atomic_global_add": True,
+        })
+
+    analyses: dict[str, dict[str, Any]] = {}
+    for pk in available_keys:
+        sub_runs: list[dict[str, Any]] = []
+        for r in raw_runs:
+            pm = r.get("paired_metrics") if isinstance(r.get("paired_metrics"), Mapping) else {}
+            ps = r.get("paired_samples") if isinstance(r.get("paired_samples"), Mapping) else {}
+            samps = [float(x) for x in ps[pk]] if (isinstance(ps.get(pk), list) and ps[pk]) else None
+            val = float(pm[pk]) if pk in pm else (float(r[pk]) if r.get(pk) is not None else float(statistics.mean(samps or [0.0])))
+            sr = dict(r)
+            sr["metric"] = val
+            sr["samples"] = samps if samps else [val]
+            # Strip nested paired fields so recursive call stays 1 level deep
+            sr.pop("paired_metrics", None)
+            sr.pop("paired_samples", None)
+            for k_rm in PAIRED_METRIC_KEYS:
+                sr.pop(k_rm, None)
+            sub_runs.append(sr)
+        try:
+            sub_res = analyze_ablation(
+                {
+                    "toggles": list(toggles),
+                    "design": design,
+                    "direction": PAIRED_METRIC_DIRECTIONS.get(pk, "lower"),
+                    "runs": sub_runs,
+                },
+                design=design,
+                direction=PAIRED_METRIC_DIRECTIONS.get(pk, "lower"),
+                gap_threshold_pct=gap_threshold_pct,
+                _skip_paired=True,
+            )
+            analyses[pk] = {
+                "direction": PAIRED_METRIC_DIRECTIONS.get(pk, "lower"),
+                "classification": sub_res["classification"],
+                "main_effects": sub_res["main_effects"],
+                "additivity": sub_res["additivity"],
+                "recommendation": sub_res["recommendation"],
+            }
+        except ValueError:
+            continue
+
+    paired_block = {
+        "present": bool(available_keys or noisy_arms or atomic_add_detected),
+        "metrics_detected": available_keys,
+        "analyses": analyses,
+        "tau_cv_by_arm": {
+            arm: round((statistics.stdev(vals) / statistics.mean(vals) * 100.0), 3)
+            if (len(vals) >= 2 and statistics.mean(vals) > 0.0)
+            else 0.0
+            for arm, vals in tau_by_arm.items()
+            if vals
+        },
+        "atomic_global_add_detected": atomic_add_detected,
+        "non_deterministic_tau": bool(warnings),
+    }
+    return paired_block, warnings
 
 
 def analyze_ablation(
@@ -673,7 +1020,11 @@ def analyze_ablation(
     design: str | None = None,
     direction: str | None = None,
     gap_threshold_pct: float = 1.5,
+    ptx_path: str | Path | None = None,
+    ptx_text: str | None = None,
+    tau_cv_warn_pct: float = 2.5,
     out_path: str | Path | None = None,
+    _skip_paired: bool = False,
 ) -> dict[str, Any]:
     """Analyze warm-server ablation measurements, test additivity, recover beta_ij, and emit Stage-2 plan."""
     data = _load_results_input(results)
@@ -989,6 +1340,22 @@ def analyze_ablation(
                 f"cuda-xray ablate plan --toggles {','.join(top_factors)} --design factorial --direction {dir_norm} --json"
             )
 
+    paired_block: dict[str, Any] | None = None
+    paired_warnings: list[dict[str, Any]] = []
+    if not _skip_paired:
+        pb, pw = _analyze_paired_metrics(
+            raw_runs=raw_runs,
+            toggles=toggles,
+            design=des,
+            gap_threshold_pct=gap_threshold_pct,
+            ptx_path=ptx_path,
+            ptx_text=ptx_text,
+            tau_cv_warn_pct=tau_cv_warn_pct,
+        )
+        if pb.get("present"):
+            paired_block = pb
+        paired_warnings = pw
+
     result: dict[str, Any] = {
         "schema": ABLATE_ANALYSIS_SCHEMA,
         "ok": True,
@@ -1030,6 +1397,8 @@ def analyze_ablation(
             "best_observed_metric": round(best_obs_run["metric"], 9),
             "safe_to_ship_without_stage2": not stage2_needed,
         },
+        **({"paired_metrics": paired_block} if paired_block is not None else {}),
+        **({"warnings": paired_warnings} if paired_warnings else {}),
         "stage2_needed": stage2_needed,
         "stage2_recommended_command": stage2_recommended_command,
         "stage2_plan": stage2_plan,

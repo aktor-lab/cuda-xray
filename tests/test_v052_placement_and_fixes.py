@@ -245,7 +245,7 @@ class TestV052FabricInfoDefaultReaderAndSurrogatePositional(unittest.TestCase):
             self.assertEqual(rc_conf, 1)
 
     def test_version_and_skill_md_policy_notes(self) -> None:
-        self.assertEqual(cuda_xray.__version__, "0.5.2")
+        self.assertEqual(cuda_xray.__version__, "0.6.0")
         skill_path = REPO_ROOT / "skills" / "cuda-xray" / "SKILL.md"
         raw = skill_path.read_bytes()
         self.assertLess(len(raw), 12000)

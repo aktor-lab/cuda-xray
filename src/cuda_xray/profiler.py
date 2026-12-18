@@ -1065,6 +1065,7 @@ def _sweep_exclusive_durations(events: Sequence[dict[str, Any]]) -> tuple[dict[s
     pts.sort(key=lambda x: (x[0], x[1]))
 
     active_counts: dict[str, int] = {}
+    active_total = 0
     exclusive_by_k: dict[str, float] = {}
     overlap_us = 0.0
     prev_t = pts[0][0]
@@ -1074,18 +1075,21 @@ def _sweep_exclusive_durations(events: Sequence[dict[str, Any]]) -> tuple[dict[s
         cur_t = pts[i][0]
         dt = cur_t - prev_t
         if dt > 0.0:
-            active_total = sum(active_counts.values())
             if active_total == 1:
-                sole_k = next(k for k, c in active_counts.items() if c > 0)
+                sole_k = next(iter(active_counts))
                 exclusive_by_k[sole_k] = exclusive_by_k.get(sole_k, 0.0) + dt
             elif active_total > 1:
                 overlap_us += dt
         while i < n and pts[i][0] == cur_t:
             _, delta, k = pts[i]
-            nxt = active_counts.get(k, 0) + delta
+            prev_c = active_counts.get(k, 0)
+            nxt = prev_c + delta
             if nxt <= 0:
+                if prev_c > 0:
+                    active_total -= prev_c
                 active_counts.pop(k, None)
             else:
+                active_total += nxt - prev_c
                 active_counts[k] = nxt
             i += 1
         prev_t = cur_t
@@ -1522,7 +1526,8 @@ def _analyze_launch_events(
     for ev in events:
         kname = str(ev.get("name") or "<unknown>")
         dur_us = max(0.0, float(ev.get("duration_us", float(ev["end_us"]) - float(ev["start_us"]))))
-        is_mem = bool(ev.get("is_memory_op")) or _is_memory_op(kname)
+        is_mem_flag = ev.get("is_memory_op")
+        is_mem = bool(is_mem_flag) if is_mem_flag is not None else _is_memory_op(kname)
         is_g = ev.get("is_graph")
         if is_g is not None:
             graph_known = True
@@ -1838,7 +1843,13 @@ def _apply_nsys_sqlite_window(
         hi_s = f"{max_ts_ms:.3f}" if max_ts_ms is not None else "+inf"
         reasons.append(f"Bounded timestamps to [{lo_s}, {hi_s}] ms (kept {len(kept)}/{before_n}).")
 
-    # 4. --decode-only automatic prefill-burst trimmer
+    # 4. --decode-only automatic multi-phase prefill-burst trimmer
+    excluded_prefill_bursts = 0
+    kept_decode_bursts = 1 if kept else 0
+    excluded_prefill_kernels = 0
+    excluded_prefill_ns = 0
+    kept_intervals: list[list[int]] = []
+
     if decode_only and kept:
         before_n = len(kept)
         dec_applied = False
@@ -1857,58 +1868,210 @@ def _apply_nsys_sqlite_window(
                 ]
                 if nv_kept:
                     kept = nv_kept
+                    kept_decode_bursts = len(dec_nvtx)
+                    kept_intervals = [[int(s), int(e)] for s, e in dec_nvtx]
                     methods.append("decode_only:nvtx_decode")
                     reasons.append(
                         f"Auto-scoped to {len(dec_nvtx)} decode NVTX range(s) (kept {len(kept)}/{before_n})."
                     )
                     dec_applied = True
 
-        # 4b. Eager prefill -> CUDA Graph steady-state decode transition
+        # 4b. Multi-phase CUDA Graph decode vs eager prefill burst segmentation
+        # Segments the trace into contiguous `graph_decode` vs `eager_prefill_burst` runs so
+        # interleaved timed prefill bursts AFTER warmup round 0 are excluded cleanly!
         if not dec_applied and (has_graph or has_gnode):
             graph_flags = [_row_is_graph(r) for r in kept]
             graph_count = sum(1 for g in graph_flags if g)
-            if graph_count >= 4 and not graph_flags[0]:
-                first_graph_idx = graph_flags.index(True)
-                if first_graph_idx > 0:
-                    kept = kept[first_graph_idx:]
-                    methods.append("decode_only:cuda_graph_steady_state")
-                    reasons.append(
-                        f"Skipped {first_graph_idx} eager pre-graph kernel(s) before first CUDA Graph replay at "
-                        f"{int(kept[0][0]) / 1e6:.3f} ms."
-                    )
-                    dec_applied = True
+            if graph_count >= 4:
+                # Build contiguous runs: (is_graph, start_idx, end_idx_excl, total_dur_ns)
+                segments: list[tuple[bool, int, int, int]] = []
+                seg_start = 0
+                cur_flag = graph_flags[0]
+                cur_dur = int(kept[0][1]) - int(kept[0][0])
+                for idx_r in range(1, len(kept)):
+                    fl = graph_flags[idx_r]
+                    d_ns = int(kept[idx_r][1]) - int(kept[idx_r][0])
+                    if fl == cur_flag:
+                        cur_dur += d_ns
+                    else:
+                        segments.append((cur_flag, seg_start, idx_r, cur_dur))
+                        seg_start = idx_r
+                        cur_flag = fl
+                        cur_dur = d_ns
+                segments.append((cur_flag, seg_start, len(kept), cur_dur))
 
-        # 4c. Prefix prefill marker or large-M outlier burst followed by steady-state tail
+                graph_seg_durs = [sd for is_g, _, _, sd in segments if is_g and sd > 0]
+                med_graph_seg_ns = float(statistics.median(graph_seg_durs)) if graph_seg_durs else 0.0
+                # Sample up to 2000 graph kernels for fast median graph kernel duration
+                graph_k_durs: list[int] = []
+                step_g = max(1, graph_count // 2000)
+                seen_g = 0
+                for idx_r, fl in enumerate(graph_flags):
+                    if fl:
+                        if seen_g % step_g == 0:
+                            graph_k_durs.append(int(kept[idx_r][1]) - int(kept[idx_r][0]))
+                        seen_g += 1
+                med_graph_k_ns = float(statistics.median(graph_k_durs)) if graph_k_durs else 0.0
+                outlier_k_thresh = max(10.0 * med_graph_k_ns, 1_000_000.0)
+
+                seg_keep: list[bool] = []
+                for s_idx, (is_g, lo, hi, s_dur) in enumerate(segments):
+                    if is_g:
+                        seg_keep.append(True)
+                        continue
+                    seg_len = hi - lo
+                    if s_idx == 0:
+                        # Leading eager pre-graph burst (initial warmup/prefill)
+                        seg_keep.append(False)
+                        excluded_prefill_bursts += 1
+                        excluded_prefill_kernels += seg_len
+                        excluded_prefill_ns += s_dur
+                        continue
+                    # Interleaved/trailing eager segment after at least one graph replay:
+                    # distinguish heavy eager prefill bursts from tiny inter-graph decode glue (e.g. argmax/sampling).
+                    is_heavy_eager = (seg_len >= 20 and s_dur >= 10_000_000) or (
+                        seg_len >= 64 and s_dur >= max(5_000_000.0, 2.0 * med_graph_seg_ns)
+                    )
+                    has_prefill_outlier = False
+                    if not is_heavy_eager and (s_dur >= max(5_000_000.0, 1.5 * med_graph_seg_ns) or seg_len >= 10):
+                        for r_i in range(lo, hi):
+                            row_i = kept[r_i]
+                            d_i = int(row_i[1]) - int(row_i[0])
+                            if d_i >= outlier_k_thresh or any(
+                                nm and _RE_PREFILL_KERNEL_HINT.search(nm) for nm in _row_names(row_i)
+                            ):
+                                has_prefill_outlier = True
+                                break
+                    if is_heavy_eager or has_prefill_outlier:
+                        seg_keep.append(False)
+                        excluded_prefill_bursts += 1
+                        excluded_prefill_kernels += seg_len
+                        excluded_prefill_ns += s_dur
+                    else:
+                        seg_keep.append(True)
+
+                if excluded_prefill_bursts > 0:
+                    new_kept: list[tuple[Any, ...]] = []
+                    burst_intervals: list[list[int]] = []
+                    cur_b_start: int | None = None
+                    cur_b_end: int | None = None
+                    for keep_flag, (_, lo, hi, _) in zip(seg_keep, segments):
+                        if keep_flag:
+                            chunk = kept[lo:hi]
+                            new_kept.extend(chunk)
+                            c_min = int(chunk[0][0])
+                            c_max = max(int(r[1]) for r in chunk)
+                            if cur_b_start is None:
+                                cur_b_start, cur_b_end = c_min, c_max
+                            else:
+                                cur_b_end = max(int(cur_b_end or c_max), c_max)
+                        else:
+                            if cur_b_start is not None and cur_b_end is not None:
+                                burst_intervals.append([cur_b_start, cur_b_end])
+                                cur_b_start, cur_b_end = None, None
+                    if cur_b_start is not None and cur_b_end is not None:
+                        burst_intervals.append([cur_b_start, cur_b_end])
+
+                    if new_kept:
+                        kept = new_kept
+                        kept_decode_bursts = len(burst_intervals)
+                        kept_intervals = burst_intervals
+                        methods.append("decode_only:cuda_graph_steady_state")
+                        reasons.append(
+                            f"Excluded {excluded_prefill_bursts} eager prefill burst(s) "
+                            f"({excluded_prefill_kernels:,} kernels, {excluded_prefill_ns / 1e6:.2f} ms) across "
+                            f"{kept_decode_bursts} steady-state decode burst(s) (kept {len(kept):,}/{before_n:,} kernels)."
+                        )
+                        dec_applied = True
+
+        # 4c. Eager-only multi-phase prefill marker or large-M outlier burst exclusion
         if not dec_applied and len(kept) >= 6:
             n_k = len(kept)
-            prefix_limit = max(1, int(n_k * 0.6))
-            tail_start = max(prefix_limit, int(n_k * 0.7))
+            tail_start = max(1, int(n_k * 0.7))
             tail_rows = kept[tail_start:]
             tail_durs = [int(r[1]) - int(r[0]) for r in tail_rows]
             tail_med_ns = float(statistics.median(tail_durs)) if tail_durs else 0.0
             tail_names = {_row_short(r) for r in tail_rows}
+            dur_thresh = max(5.0 * tail_med_ns, 500_000.0)
 
-            marker_indices: list[int] = []
-            for idx_r in range(prefix_limit):
-                r = kept[idx_r]
+            is_marker: list[bool] = []
+            for r in kept:
                 sname = _row_short(r)
                 if sname in tail_names:
+                    is_marker.append(False)
                     continue
                 dur_ns = int(r[1]) - int(r[0])
                 is_named_prefill = any(nm and _RE_PREFILL_KERNEL_HINT.search(nm) for nm in _row_names(r))
-                is_dur_outlier = dur_ns >= max(5.0 * tail_med_ns, 500_000.0)
-                if is_named_prefill or is_dur_outlier:
-                    marker_indices.append(idx_r)
+                is_dur_outlier = dur_ns >= dur_thresh
+                is_marker.append(bool(is_named_prefill or is_dur_outlier))
 
-            if marker_indices:
-                cut_idx = max(marker_indices) + 1
-                if cut_idx < n_k:
-                    last_marker = _row_short(kept[cut_idx - 1])
-                    kept = kept[cut_idx:]
+            # Group marker positions into contiguous prefill bursts (bridging tiny <=4-kernel gaps)
+            prefill_spans: list[tuple[int, int]] = []
+            idx_m = 0
+            while idx_m < n_k:
+                if not is_marker[idx_m]:
+                    idx_m += 1
+                    continue
+                b_lo = idx_m
+                b_hi = idx_m + 1
+                gap = 0
+                j = idx_m + 1
+                while j < n_k:
+                    if is_marker[j]:
+                        b_hi = j + 1
+                        gap = 0
+                    else:
+                        gap += 1
+                        if gap > 4:
+                            break
+                    j += 1
+                # If burst starts near beginning (prefix prefill), include leading kernels up to b_lo
+                if not prefill_spans and b_lo <= max(4, int(n_k * 0.05)):
+                    b_lo = 0
+                prefill_spans.append((b_lo, b_hi))
+                idx_m = b_hi
+
+            if prefill_spans:
+                # Keep everything outside prefill_spans (requires non-empty steady-state decode remainder)
+                drop_mask = [False] * n_k
+                for b_lo, b_hi in prefill_spans:
+                    for k_i in range(b_lo, b_hi):
+                        drop_mask[k_i] = True
+                new_kept_c: list[tuple[Any, ...]] = []
+                burst_intervals_c: list[list[int]] = []
+                cur_s: int | None = None
+                cur_e: int | None = None
+                for k_i, r in enumerate(kept):
+                    if not drop_mask[k_i]:
+                        new_kept_c.append(r)
+                        rs, re_ = int(r[0]), int(r[1])
+                        if cur_s is None:
+                            cur_s, cur_e = rs, re_
+                        else:
+                            cur_e = max(int(cur_e or re_), re_)
+                    else:
+                        if cur_s is not None and cur_e is not None:
+                            burst_intervals_c.append([cur_s, cur_e])
+                            cur_s, cur_e = None, None
+                if cur_s is not None and cur_e is not None:
+                    burst_intervals_c.append([cur_s, cur_e])
+
+                if new_kept_c:
+                    excluded_prefill_bursts = len(prefill_spans)
+                    excluded_prefill_kernels = sum(b_hi - b_lo for b_lo, b_hi in prefill_spans)
+                    excluded_prefill_ns = sum(
+                        int(kept[k_i][1]) - int(kept[k_i][0])
+                        for b_lo, b_hi in prefill_spans
+                        for k_i in range(b_lo, b_hi)
+                    )
+                    last_marker = _row_short(kept[prefill_spans[-1][1] - 1])
+                    kept = new_kept_c
+                    kept_decode_bursts = len(burst_intervals_c)
+                    kept_intervals = burst_intervals_c
                     methods.append("decode_only:after_prefill_burst")
                     reasons.append(
-                        f"Skipped {cut_idx} initial prefill kernel(s) ending at `{last_marker}` "
-                        f"(decode window starts at {int(kept[0][0]) / 1e6:.3f} ms)."
+                        f"Excluded {excluded_prefill_bursts} prefill burst(s) ({excluded_prefill_kernels:,} kernels, "
+                        f"ending at `{last_marker}`; decode window starts at {int(kept[0][0]) / 1e6:.3f} ms)."
                     )
                     dec_applied = True
 
@@ -1918,6 +2081,8 @@ def _apply_nsys_sqlite_window(
 
     win_start_ns = min((int(r[0]) for r in kept), default=None)
     win_end_ns = max((int(r[1]) for r in kept), default=None)
+    if not kept_intervals and win_start_ns is not None and win_end_ns is not None:
+        kept_intervals = [[win_start_ns, win_end_ns]]
     window_meta = {
         "scoped": True,
         "method": "+".join(methods) if methods else "none",
@@ -1930,6 +2095,12 @@ def _apply_nsys_sqlite_window(
         "kept_kernels": len(kept),
         "dropped_kernels": total_raw - len(kept),
         "trimmed": len(kept) < total_raw,
+        "excluded_prefill_bursts": excluded_prefill_bursts,
+        "kept_decode_bursts": kept_decode_bursts,
+        "excluded_prefill_kernels": excluded_prefill_kernels,
+        "excluded_prefill_ms": round(excluded_prefill_ns / 1e6, 3),
+        "kept_intervals": kept_intervals,
+        "kept_intervals_ms": [[round(a / 1e6, 3), round(b / 1e6, 3)] for a, b in kept_intervals],
         "reasons": reasons,
     }
     return kept, window_meta
@@ -2108,9 +2279,9 @@ def parse_nsys_sqlite(
         has_k_pid = "pid" in k_cols
         has_corr = "correlationId" in k_cols
 
-        sel_m = "s_m.value" if has_mangled else "NULL"
-        sel_d = "s_d.value" if has_demangled else "NULL"
-        sel_s = "s_s.value" if has_short else "NULL"
+        sel_m = "k.mangledName" if has_mangled else "NULL"
+        sel_d = "k.demangledName" if has_demangled else "NULL"
+        sel_s = "k.shortName" if has_short else "NULL"
         sel_ctx = "k.contextId" if has_ctx else "NULL"
         sel_gid = "k.graphId" if has_graph else "NULL"
         sel_gnode = "k.graphNodeId" if has_gnode else "NULL"
@@ -2118,24 +2289,52 @@ def parse_nsys_sqlite(
         sel_kpid = "k.globalPid" if has_k_gpid else ("k.pid" if has_k_pid else "NULL")
         sel_corr = "k.correlationId" if has_corr else "NULL"
 
-        join_m = "LEFT JOIN StringIds s_m ON k.mangledName = s_m.id" if has_mangled else ""
-        join_d = "LEFT JOIN StringIds s_d ON k.demangledName = s_d.id" if has_demangled else ""
-        join_s = "LEFT JOIN StringIds s_s ON k.shortName = s_s.id" if has_short else ""
+        str_map: dict[int, str] = {
+            int(sid): str(val or "").strip()
+            for sid, val in cur.execute("SELECT id, value FROM StringIds").fetchall()
+            if sid is not None
+        }
 
-        rows = cur.execute(
+        # Single-pass SQL timestamp pushdown when only explicit ts bounds are active (or safe pre-filter)
+        sql_where: list[str] = []
+        sql_params: list[int] = []
+        if nvtx_range is None and after_kernel is None and not decode_only:
+            if min_ts_ms is not None and max_ts_ms is not None and float(min_ts_ms) > float(max_ts_ms):
+                raise ValueError(f"--min-ts-ms ({min_ts_ms}) cannot exceed --max-ts-ms ({max_ts_ms}).")
+            if min_ts_ms is not None:
+                sql_where.append("k.start >= ?")
+                sql_params.append(int(round(float(min_ts_ms) * 1e6)))
+            if max_ts_ms is not None:
+                sql_where.append('k."end" <= ?')
+                sql_params.append(int(round(float(max_ts_ms) * 1e6)))
+        where_clause = ("WHERE " + " AND ".join(sql_where)) if sql_where else ""
+
+        raw_id_rows = cur.execute(
             f"""
-            SELECT k.start, k.end, k.deviceId, {sel_ctx},
+            SELECT k.start, k."end", k.deviceId, {sel_ctx},
                    {sel_m}, {sel_d}, {sel_s},
                    k.gridX, k.gridY, k.gridZ, k.blockX, k.blockY, k.blockZ,
                    k.staticSharedMemory, k.dynamicSharedMemory,
                    {sel_gid}, {sel_gnode}, {sel_regs}, {sel_kpid}, {sel_corr}
             FROM CUPTI_ACTIVITY_KIND_KERNEL k
-            {join_m}
-            {join_d}
-            {join_s}
+            {where_clause}
             ORDER BY k.start ASC
-            """
+            """,
+            sql_params,
         ).fetchall()
+
+        str_get = str_map.get
+        rows = [
+            (
+                r[0], r[1], r[2], r[3],
+                str_get(r[4], "") if r[4] is not None else "",
+                str_get(r[5], "") if r[5] is not None else "",
+                str_get(r[6], "") if r[6] is not None else "",
+                r[7], r[8], r[9], r[10], r[11], r[12],
+                r[13], r[14], r[15], r[16], r[17], r[18], r[19],
+            )
+            for r in raw_id_rows
+        ]
 
         rows, window_meta = _apply_nsys_sqlite_window(
             cur,
@@ -2154,11 +2353,13 @@ def parse_nsys_sqlite(
         win_start_ns = window_meta.get("start_ns")
         win_end_ns = window_meta.get("end_ns")
         win_trimmed = bool(window_meta.get("trimmed"))
+        kept_intervals = window_meta.get("kept_intervals") or []
 
         events: list[dict[str, Any]] = []
         meta_by_key: dict[str, dict[str, Any]] = {}
         geom_by_key: dict[str, dict[tuple[Any, ...], dict[str, Any]]] = {}
         has_kernel_pid_values = False
+        gpu_res_cache: dict[tuple[int | None, str], tuple[str, str | None]] = {}
 
         for r in rows:
             st_ns, en_ns = int(r[0]), int(r[1])
@@ -2166,9 +2367,9 @@ def parse_nsys_sqlite(
                 continue
             dev_id = str(r[2]) if r[2] is not None else "0"
             ctx_id = int(r[3]) if r[3] is not None else None
-            mangled = str(r[4] or "").strip()
-            demangled = str(r[5] or "").strip()
-            short_n = str(r[6] or "").strip()
+            mangled = r[4]
+            demangled = r[5]
+            short_n = r[6]
             grid = [int(r[7] or 1), int(r[8] or 1), int(r[9] or 1)]
             block = [int(r[10] or 1), int(r[11] or 1), int(r[12] or 1)]
             stat_smem = int(r[13] or 0)
@@ -2180,7 +2381,12 @@ def parse_nsys_sqlite(
             if ev_pid is not None:
                 has_kernel_pid_values = True
                 observed_pids.add(ev_pid)
-            phys_gpu_key, ev_uuid = _resolve_event_gpu_and_uuid(ev_pid, dev_id)
+            rc_key = (ev_pid, dev_id)
+            cached_gpu = gpu_res_cache.get(rc_key)
+            if cached_gpu is None:
+                cached_gpu = _resolve_event_gpu_and_uuid(ev_pid, dev_id)
+                gpu_res_cache[rc_key] = cached_gpu
+            phys_gpu_key, ev_uuid = cached_gpu
             is_graph = bool((gid is not None and int(gid) > 0) or (gnode is not None and int(gnode) > 0)) if (has_graph or has_gnode) else None
 
             key = mangled or demangled or short_n or "<unknown>"
@@ -2246,24 +2452,45 @@ def parse_nsys_sqlite(
                 grec["last_end_ns"] = en_ns
 
         # Include CUDA memcpy / memset activity tables so GPU span matches cuda_gpu_trace CSV!
+        def _in_kept_intervals(st_v: int, en_v: int) -> bool:
+            if not win_trimmed:
+                return True
+            if kept_intervals:
+                return any(st_v >= iv0 and en_v <= iv1 for iv0, iv1 in kept_intervals)
+            if win_start_ns is not None and st_v < int(win_start_ns):
+                return False
+            if win_end_ns is not None and en_v > int(win_end_ns):
+                return False
+            return True
+
         for mem_tbl, label in (("CUPTI_ACTIVITY_KIND_MEMCPY", "[CUDA memcpy]"), ("CUPTI_ACTIVITY_KIND_MEMSET", "[CUDA memset]")):
             if mem_tbl in tables:
                 m_cols = {r[1] for r in cur.execute(f"PRAGMA table_info({mem_tbl})").fetchall()}
                 if {"start", "end"}.issubset(m_cols):
                     sel_dev = "deviceId" if "deviceId" in m_cols else "'0'"
                     sel_mpid = "globalPid" if "globalPid" in m_cols else ("pid" if "pid" in m_cols else "NULL")
-                    for st_ns, en_ns, d_id, m_gpid in cur.execute(f"SELECT start, end, {sel_dev}, {sel_mpid} FROM {mem_tbl}").fetchall():
+                    mem_where = ""
+                    mem_params: list[int] = []
+                    if win_trimmed and win_start_ns is not None and win_end_ns is not None:
+                        mem_where = 'WHERE start >= ? AND "end" <= ?'
+                        mem_params = [int(win_start_ns), int(win_end_ns)]
+                    for st_ns, en_ns, d_id, m_gpid in cur.execute(
+                        f'SELECT start, "end", {sel_dev}, {sel_mpid} FROM {mem_tbl} {mem_where}',
+                        mem_params,
+                    ).fetchall():
                         if en_ns > st_ns:
-                            if win_trimmed and (
-                                (win_start_ns is not None and int(st_ns) < int(win_start_ns))
-                                or (win_end_ns is not None and int(en_ns) > int(win_end_ns))
-                            ):
+                            if not _in_kept_intervals(int(st_ns), int(en_ns)):
                                 continue
                             mpid = _decode_nsys_pid(m_gpid)
                             if mpid is not None:
                                 observed_pids.add(mpid)
                             dev_s = str(d_id) if d_id is not None else "0"
-                            pg_key, m_uuid = _resolve_event_gpu_and_uuid(mpid, dev_s)
+                            rc_key = (mpid, dev_s)
+                            cached_gpu = gpu_res_cache.get(rc_key)
+                            if cached_gpu is None:
+                                cached_gpu = _resolve_event_gpu_and_uuid(mpid, dev_s)
+                                gpu_res_cache[rc_key] = cached_gpu
+                            pg_key, m_uuid = cached_gpu
                             events.append({
                                 "name": label,
                                 "start_ns": int(st_ns),

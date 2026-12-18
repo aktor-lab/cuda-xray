@@ -11,6 +11,7 @@ are reported explicitly as `None` and listed in `unavailable_fields`, never fabr
 """
 from __future__ import annotations
 
+import functools
 import re
 import subprocess
 import tempfile
@@ -36,8 +37,10 @@ from .lean_proof import assess_lean_proof_analyze_hint
 from .ptx_cache import (
     compute_cu_cache_key,
     lookup_cached_cubin,
+    lookup_cached_cubin_meta,
     lookup_cached_ptx,
     store_cached_cubin,
+    store_cached_cubin_meta,
     store_cached_ptx,
 )
 from .toolchain import discover_cuda_tool
@@ -80,6 +83,7 @@ def _strip_balanced_angle_suffix(text: str) -> str:
     return s
 
 
+@functools.lru_cache(maxsize=4096)
 def demangle_short_name(symbol: str) -> str:
     """Extract readable kernel identifier from an Itanium-mangled or C++ signature."""
     s = str(symbol or "").strip()
@@ -1161,6 +1165,25 @@ def _unavailable_occupancy(
     }
 
 
+_RE_PTX_TARGET_QUICK = re.compile(r"(?:^|\s)\.target\s+([A-Za-z0-9_]+)", re.MULTILINE)
+_RE_PTX_BLOCK_COMMENT = re.compile(r"/\*.*?\*/", re.DOTALL)
+_RE_PTX_LINE_COMMENT = re.compile(r"//[^\n]*")
+
+
+def _quick_ptx_target(ptx_text: str) -> str | None:
+    """Extract `.target sm_*` from the PTX header in O(1), stripping /* ... */ and // comments."""
+    if not ptx_text:
+        return None
+    head = ptx_text[:8192]
+    head_clean = _RE_PTX_LINE_COMMENT.sub("", _RE_PTX_BLOCK_COMMENT.sub(" ", head))
+    m = _RE_PTX_TARGET_QUICK.search(head_clean)
+    if m:
+        return m.group(1).strip()
+    full_clean = _RE_PTX_LINE_COMMENT.sub("", _RE_PTX_BLOCK_COMMENT.sub(" ", ptx_text))
+    m = _RE_PTX_TARGET_QUICK.search(full_clean)
+    return m.group(1).strip() if m else None
+
+
 def analyze_file(
     input_path: Path | str,
     *,
@@ -1182,6 +1205,8 @@ def analyze_file(
     cache_dir: Path | str | None = None,
     use_cache: bool = True,
     compile_timeout_s: int = DEFAULT_COMPILE_TIMEOUT_S,
+    include_sass: bool = True,
+    dev_mode: bool = False,
 ) -> dict[str, Any]:
     """Analyze a `.cu`, `.ptx`, or `.cubin` artifact offline (100% CPU-only)."""
     path = Path(input_path)
@@ -1205,7 +1230,8 @@ def analyze_file(
 
     run_fn = runner or (lambda cmd: _default_run(cmd, timeout=int(compile_timeout_s)))
     cache_enabled = bool(use_cache and runner is None)
-    cache_hits: dict[str, bool] = {"cubin": False, "ptx": False, "ptx_index": False}
+    cache_hits: dict[str, bool] = {"cubin": False, "cubin_meta": False, "ptx": False, "ptx_index": False}
+    want_sass = bool(include_sass)
     nvcc = discover_cuda_tool("nvcc", explicit=nvcc_path)
     ptxas = discover_cuda_tool("ptxas", explicit=ptxas_path)
     cuobjdump = discover_cuda_tool("cuobjdump", explicit=cuobjdump_path)
@@ -1255,6 +1281,7 @@ def analyze_file(
     with tempfile.TemporaryDirectory(prefix="cuda_xray_analyze_") as tmpdir:
         tmp = Path(tmpdir)
         cubin_path: Path | None = None
+        cubin_key: str | None = None
 
         if ext == ".cu":
             source_text = path.read_text(encoding="utf-8", errors="replace")
@@ -1344,8 +1371,8 @@ def analyze_file(
 
         elif ext == ".ptx":
             primary_ptx_text = path.read_text(encoding="utf-8", errors="replace")
-            # Always validate primary .ptx .target even when a sidecar ptx_file is also supplied!
-            primary_arch_pre, _ = parse_ptx(primary_ptx_text) if primary_ptx_text.strip() else (None, {})
+            # Always validate primary .ptx .target in O(1) even when a sidecar ptx_file is also supplied!
+            primary_arch_pre = _quick_ptx_target(primary_ptx_text) if primary_ptx_text.strip() else None
             if primary_arch_pre is not None:
                 try:
                     norm_primary_ptx = normalize_arch(primary_arch_pre)
@@ -1360,7 +1387,7 @@ def analyze_file(
             ptx_text = ptx_text or primary_ptx_text
             ptx_available = bool(ptx_text.strip())
             # Fail closed on unsupported .target sm_* in sidecar PTX too BEFORE invoking ptxas!
-            ptx_arch_pre, _ = parse_ptx(ptx_text) if ptx_available else (None, {})
+            ptx_arch_pre = _quick_ptx_target(ptx_text) if ptx_available else None
             if ptx_arch_pre is not None:
                 try:
                     normalize_arch(ptx_arch_pre)
@@ -1392,7 +1419,18 @@ def analyze_file(
             cubin_path = path
 
         if cubin_path is not None and cubin_path.is_file():
-            if cuobjdump:
+            cached_meta = (
+                lookup_cached_cubin_meta(cubin_key, cache_dir=cache_dir)
+                if (cubin_key and cache_enabled and ext == ".cu")
+                else None
+            )
+            if cached_meta is not None:
+                c_elf = cached_meta.get("elf_info")
+                if isinstance(c_elf, dict):
+                    elf_info = c_elf
+                resource_usage_text = str(cached_meta.get("resource_usage_text") or "")
+                cache_hits["cubin_meta"] = True
+            elif cuobjdump:
                 cmd_elf = [cuobjdump, "--dump-elf", str(cubin_path)]
                 commands_run.append(cmd_elf)
                 rc_elf, out_elf, err_elf = run_fn(cmd_elf)
@@ -1411,10 +1449,46 @@ def analyze_file(
                 else:
                     limitations.append(f"cuobjdump --dump-resource-usage unavailable (rc={rc_ru}): {err_ru.strip()}")
 
-                if not sass_available:
-                    cmd_sass = [cuobjdump, "--dump-sass", str(cubin_path)]
+                if cubin_key and cache_enabled and ext == ".cu":
+                    store_cached_cubin_meta(
+                        cubin_key,
+                        {"elf_info": elf_info, "resource_usage_text": resource_usage_text},
+                        cache_dir=cache_dir,
+                    )
+
+            if cuobjdump:
+                if want_sass and not sass_available:
+                    sass_fun_sym: str | None = None
+                    if kernel_filter:
+                        try:
+                            _rx_pre = re.compile(kernel_filter, re.IGNORECASE)
+                        except re.error:
+                            _rx_pre = None
+                        if _rx_pre is not None:
+                            _pre_syms: list[str] = []
+                            for _pe in parse_ptxas_verbose(ptxas_text):
+                                _kn = _pe["kernel"]
+                                if _kn not in _pre_syms and (_rx_pre.search(_kn) or _rx_pre.search(demangle_short_name(_kn))):
+                                    _pre_syms.append(_kn)
+                            if not _pre_syms and resource_usage_text:
+                                for _kn in parse_cuobjdump_resource_usage(resource_usage_text):
+                                    if _kn not in _pre_syms and (_rx_pre.search(_kn) or _rx_pre.search(demangle_short_name(_kn))):
+                                        _pre_syms.append(_kn)
+                            if len(_pre_syms) == 1:
+                                sass_fun_sym = _pre_syms[0]
+
+                    cmd_sass = (
+                        [cuobjdump, "--dump-sass", "-fun", sass_fun_sym, str(cubin_path)]
+                        if sass_fun_sym
+                        else [cuobjdump, "--dump-sass", str(cubin_path)]
+                    )
                     commands_run.append(cmd_sass)
                     rc_s, out_s, err_s = run_fn(cmd_sass)
+                    if sass_fun_sym and not (rc_s == 0 and "Function :" in out_s):
+                        # Fallback to full --dump-sass if -fun failed or returned no disassembly
+                        cmd_sass_full = [cuobjdump, "--dump-sass", str(cubin_path)]
+                        commands_run.append(cmd_sass_full)
+                        rc_s, out_s, err_s = run_fn(cmd_sass_full)
                     if rc_s == 0 and "Function :" in out_s:
                         sass_text = out_s
                         sass_available = True
@@ -1435,14 +1509,54 @@ def analyze_file(
                     if rc_dp == 0 and ".entry" in out_dp:
                         ptx_text = out_dp
                         ptx_available = True
-            else:
+            elif cached_meta is None:
                 _note_missing_tool("cuobjdump")
                 limitations.append("cuobjdump not found; cubin SASS/ELF/resource-usage extraction skipped.")
 
     ptxas_entries = parse_ptxas_verbose(ptxas_text)
     ru_map = parse_cuobjdump_resource_usage(resource_usage_text)
     sass_arch, sass_map = parse_sass(sass_text) if sass_available else (None, {})
-    ptx_arch, ptx_map = parse_ptx(ptx_text) if ptx_available else (None, {})
+
+    rx = re.compile(kernel_filter, re.IGNORECASE) if kernel_filter else None
+    parsed_ptx_mod = (
+        parse_ptx_module(ptx_text, cache_dir=cache_dir if use_cache else "off")
+        if ptx_available and ptx_text.strip()
+        else None
+    )
+    if parsed_ptx_mod is not None:
+        cache_hits["ptx_index"] = bool(parsed_ptx_mod.get("index_cache_hit", False))
+
+    # Single-pass entry-scoped PTX parsing: slice matching entries via the cached PTX index BEFORE parse_ptx()
+    ptx_arch: str | None = None
+    ptx_map: dict[str, dict[str, Any]] = {}
+    if ptx_available and ptx_text.strip():
+        ptx_arch = _quick_ptx_target(ptx_text)
+        mod_entries_raw = (parsed_ptx_mod.get("entries") or []) if parsed_ptx_mod is not None else []
+        if isinstance(mod_entries_raw, dict):
+            mod_entry_names = [str(k) for k in mod_entries_raw.keys()]
+        else:
+            mod_entry_names = [
+                str(item.get("name") or "")
+                for item in mod_entries_raw
+                if isinstance(item, dict) and item.get("name")
+            ]
+        if rx is not None and ext != ".cubin" and mod_entry_names:
+            matched_ptx_entries = [
+                ename for ename in mod_entry_names
+                if rx.search(ename) or rx.search(demangle_short_name(ename))
+            ]
+            if matched_ptx_entries:
+                for ename in matched_ptx_entries:
+                    sl = slice_ptx_entry_from_parsed(parsed_ptx_mod, ename)
+                    if sl.get("ok") and sl.get("ptx"):
+                        s_arch, s_map = parse_ptx(sl["ptx"])
+                        if ptx_arch is None and s_arch is not None:
+                            ptx_arch = s_arch
+                        ptx_map.update(s_map)
+            else:
+                ptx_arch, ptx_map = parse_ptx(ptx_text)
+        else:
+            ptx_arch, ptx_map = parse_ptx(ptx_text)
 
     # NEVER assign elf_arch from text SASS sidecar heuristics! Only verified cuobjdump --dump-elf counts.
     verified_elf_arch: str | None = elf_info.get("elf_arch")
@@ -1569,16 +1683,7 @@ def analyze_file(
         return _fail("No CUDA kernels found in input (empty or invalid cubin/ptx/cu artifact).")
 
     ptxas_by_name = {e["kernel"]: e for e in ptxas_entries}
-    rx = re.compile(kernel_filter, re.IGNORECASE) if kernel_filter else None
     missing_tools_desc = ", ".join(missing_tools) if missing_tools else "ptxas/cuobjdump"
-
-    parsed_ptx_mod = (
-        parse_ptx_module(ptx_text, cache_dir=cache_dir if use_cache else "off")
-        if ptx_available and ptx_text.strip()
-        else None
-    )
-    if parsed_ptx_mod is not None:
-        cache_hits["ptx_index"] = bool(parsed_ptx_mod.get("index_cache_hit", False))
 
     kernels_out: list[dict[str, Any]] = []
     for kname in ordered_names:
