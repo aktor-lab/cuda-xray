@@ -44,7 +44,7 @@ _RE_ANON_NS_TU = re.compile(
 
 
 def _infer_tu_from_mangled(mangled: str | None) -> str | None:
-    """Extract NVCC/GCC anonymous-namespace source TU hint (e.g. `dfly2_qsa.cu`) if present."""
+    """Extract NVCC/GCC anonymous-namespace source TU hint (e.g. `attn_core.cu`) if present."""
     if not mangled:
         return None
     m = _RE_ANON_NS_TU.search(str(mangled))

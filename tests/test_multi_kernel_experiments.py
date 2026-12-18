@@ -171,28 +171,28 @@ class TestMultiKernelSplitPlanAndAttributeNsys(unittest.TestCase):
                 "top_kernels": [
                     {
                         "rank": 1,
-                        "kernel": "_ZN6basalt45_GLOBAL__N__1234abcd_12_dfly2_qsa_cu_9999aaaa10qsa_stage1Ev",
-                        "mangled_name": "_ZN6basalt45_GLOBAL__N__1234abcd_12_dfly2_qsa_cu_9999aaaa10qsa_stage1Ev",
-                        "short_name": "qsa_stage1",
-                        "base_name": "qsa_stage1",
+                        "kernel": "_ZN6engine45_GLOBAL__N__1234abcd_12_attn_core_cu_9999aaaa11attn_stage1Ev",
+                        "mangled_name": "_ZN6engine45_GLOBAL__N__1234abcd_12_attn_core_cu_9999aaaa11attn_stage1Ev",
+                        "short_name": "attn_stage1",
+                        "base_name": "attn_stage1",
                         "critical_path_us": 600.0,
                         "kernel_share_pct": 60.0,
                         "calls": 10,
                     },
                     {
                         "rank": 2,
-                        "kernel": "_ZN6basalt45_GLOBAL__N__1234abcd_12_dfly2_qsa_cu_9999aaaa10qsa_stage2Ev",
-                        "mangled_name": "_ZN6basalt45_GLOBAL__N__1234abcd_12_dfly2_qsa_cu_9999aaaa10qsa_stage2Ev",
-                        "short_name": "qsa_stage2",
-                        "base_name": "qsa_stage2",
+                        "kernel": "_ZN6engine45_GLOBAL__N__1234abcd_12_attn_core_cu_9999aaaa11attn_stage2Ev",
+                        "mangled_name": "_ZN6engine45_GLOBAL__N__1234abcd_12_attn_core_cu_9999aaaa11attn_stage2Ev",
+                        "short_name": "attn_stage2",
+                        "base_name": "attn_stage2",
                         "critical_path_us": 300.0,
                         "kernel_share_pct": 30.0,
                         "calls": 10,
                     },
                     {
                         "rank": 3,
-                        "kernel": "_ZN6basalt45_GLOBAL__N__5678ef01_10_rope_ops_cu_1111bbbb11rope_kernelEv",
-                        "mangled_name": "_ZN6basalt45_GLOBAL__N__5678ef01_10_rope_ops_cu_1111bbbb11rope_kernelEv",
+                        "kernel": "_ZN6engine45_GLOBAL__N__5678ef01_10_rope_ops_cu_1111bbbb11rope_kernelEv",
+                        "mangled_name": "_ZN6engine45_GLOBAL__N__5678ef01_10_rope_ops_cu_1111bbbb11rope_kernelEv",
                         "short_name": "rope_kernel",
                         "base_name": "rope_kernel",
                         "critical_path_us": 100.0,
@@ -204,9 +204,9 @@ class TestMultiKernelSplitPlanAndAttributeNsys(unittest.TestCase):
             next_json.write_text(json.dumps(payload), encoding="utf-8")
             res = multi_kernel.build_split_plan(next_json_path=next_json, max_slices=5)
             self.assertTrue(res["ok"])
-            self.assertEqual([s["short_name"] for s in res["slices"]], ["qsa_stage1", "rope_kernel"])
+            self.assertEqual([s["short_name"] for s in res["slices"]], ["attn_stage1", "rope_kernel"])
             self.assertEqual(res["collision_count"], 1)
-            self.assertEqual(res["shared_tu_collisions"][0]["shared_tu"], "dfly2_qsa.cu")
+            self.assertEqual(res["shared_tu_collisions"][0]["shared_tu"], "attn_core.cu")
 
     def test_attribute_nsys_clean_vs_spillover_and_pdl_shift(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -775,23 +775,23 @@ class TestBuildFastIncrementalHelper(unittest.TestCase):
                 json.dumps([
                     {
                         "directory": str(bdir),
-                        "file": "src/kernels/qsa.cu",
+                        "file": "src/kernels/attn.cu",
                         "arguments": [
                             "/usr/local/cuda/bin/nvcc",
                             "-O3",
                             "-arch=sm_120a",
                             "-c",
-                            "src/kernels/qsa.cu",
+                            "src/kernels/attn.cu",
                             "-o",
-                            "CMakeFiles/engine.dir/src/kernels/qsa.cu.o",
+                            "CMakeFiles/engine.dir/src/kernels/attn.cu.o",
                         ],
                     }
                 ]),
                 encoding="utf-8",
             )
             (bdir / "build.ninja").write_text(
-                "build CMakeFiles/engine.dir/src/kernels/qsa.cu.o: CUDA_COMPILER__engine src/kernels/qsa.cu\n"
-                "build engine_bin: CUDA_EXECUTABLE_LINKER__engine CMakeFiles/engine.dir/src/kernels/qsa.cu.o\n",
+                "build CMakeFiles/engine.dir/src/kernels/attn.cu.o: CUDA_COMPILER__engine src/kernels/attn.cu\n"
+                "build engine_bin: CUDA_EXECUTABLE_LINKER__engine CMakeFiles/engine.dir/src/kernels/attn.cu.o\n",
                 encoding="utf-8",
             )
 
@@ -801,7 +801,7 @@ class TestBuildFastIncrementalHelper(unittest.TestCase):
 
             plan = build_fast.run_build_fast(
                 build_dir=bdir,
-                tu="qsa.cu",
+                tu="attn.cu",
                 dry_run=True,
                 which_fn=_fake_which,
             )
@@ -822,7 +822,7 @@ class TestBuildFastIncrementalHelper(unittest.TestCase):
 
             exec_res = build_fast.run_build_fast(
                 build_dir=bdir,
-                tu="qsa.cu",
+                tu="attn.cu",
                 dry_run=False,
                 execute=True,
                 which_fn=_fake_which,
@@ -839,7 +839,7 @@ class TestBuildFastIncrementalHelper(unittest.TestCase):
             rc, out, err = _run_cli([
                 "build-fast",
                 "--build-dir", str(bdir),
-                "--tu", "qsa.cu",
+                "--tu", "attn.cu",
                 "--plan",
                 "--json",
             ])

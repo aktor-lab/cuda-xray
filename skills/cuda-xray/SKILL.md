@@ -4,9 +4,9 @@ description: >-
   Make local AI, inference engines, distributed RoCEv2/NCCL workloads, and CUDA
   kernels run faster on NVIDIA GPUs (sm_86, sm_89, sm_120/120a, sm_121/121a).
   Leads with the fast 4-step inner/outer loop (next -> bench-kernel + dev-check
-  -> relink only on >=10-15% wins -> graduate) plus offline PTX/SASS forensics,
-  CPU-only Lachesis sync verification, Nsight profiling, multi-GPU topology/fleet
-  orchestration, and ABBA picking.
+  -> relink only on >=10-15% wins -> graduate) plus v0.5.0 multi-kernel
+  tournaments/ablation, MAP-Elites evolve, experience DB, static PTX surrogate,
+  fuzz-spec, Lachesis sync verification, Nsight profiling, and fleet/ABBA tools.
 ---
 
 # CUDA X-Ray: Native Agent Kernel Optimizer
@@ -17,59 +17,73 @@ Use `cuda-xray` (on `$PATH`, or [`./scripts/cuda-xray`](./scripts/cuda-xray)). S
 
 ## The Fast 4-Step Inner/Outer Loop (Start Here)
 
-Stop rebuilding 4-minute full engines and reloading 60 GB models for every kernel tweak, and stop tweaking CLI flags when time sits in 1-3 kernels.
+Stop rebuilding full engines and reloading 60 GB models for every kernel tweak, and stop tweaking CLI flags when time sits in 1-3 kernels.
 
-### Step 1: Identify the `#1` Real Kernel (`cuda-xray next`)
+### Step 1: Identify `#1` Kernel & Fusion / Parallel Plan (`next`, `split-plan`, `surrogate fusion-hints`)
 
 ```bash
 CUDA_VISIBLE_DEVICES="" cuda-xray next trace.sqlite --chip rtx_pro_6000_blackwell_workstation
 CUDA_VISIBLE_DEVICES="" cuda-xray next cand.sqlite --compare baseline.sqlite --src-dir ./src
+CUDA_VISIBLE_DEVICES="" cuda-xray split-plan --sqlite trace.sqlite --src-dir ./src --max-slices 5 --json
+CUDA_VISIBLE_DEVICES="" cuda-xray surrogate fusion-hints --sqlite trace.sqlite --arch sm_120a --json
 ```
 
-- Ingests `nsys` `.sqlite`, `ncu`/`nsys` `.csv`, or `cuda-xray` profile `.json`.
-- Groups C++ template instantiations cleanly by base symbol and computes **Blackwell PDL-corrected non-overlapping critical-path time** alongside raw duration (so `pdl_wait()` never inflates rank).
-- Prints an **Agent Action Card** with Amdahl speedup ceiling, exact **4-Tier Ladder** diagnosis, and your next `dev-check` command:
-  - **TIER 0 (LAUNCH / SYNC / BATCHING):** GPU idle bubbles, `cudaStreamSynchronize`, ungraphed loops, sequential `M=1` calls -> capture CUDA Graph or batch/fuse launches.
-  - **TIER 1 (MEMORY / L2 ROOFLINE):** Bandwidth/L2-bound GEMV/screen/attention, weights `<= L2` streamed repeatedly, software FP16/BF16 bit-loops, full-vocab streaming -> vectorize 128b/256b loads, use `L2::evict_first`/`evict_last` (keep L2-beneficial KV cache retained), shortlist, native `cvt`/MMA.
-  - **TIER 2 (COMPUTE / SPILLS / OCCUPANCY):** `lmem > 0` spills, register/SMEM occupancy cliffs, grid `< SMs` -> eliminate spills, tune `__launch_bounds__`, add split-K.
-  - **TIER 3 (KNOBS / FLAGS):** Allowed ONLY when no Tier 0/1/2 bottleneck dominates. Never sweep knobs on TIER 0/1/2 (**`STOP_SWEEPING_KNOBS`**).
+- `next` ingests `nsys` `.sqlite`, `ncu`/`nsys` `.csv`, or profile `.json`, groups C++ templates, computes **Blackwell PDL-corrected critical-path time**, and prints an **Agent Action Card** on the **4-Tier Ladder**:
+  - **TIER 0 (LAUNCH/SYNC/BATCHING):** Idle bubbles, `cudaStreamSynchronize`, ungraphed loops -> CUDA Graph or fuse (`surrogate fusion-hints`).
+  - **TIER 1 (MEMORY/L2 ROOFLINE):** BW/L2-bound GEMV/attention, repeated weight streaming, software FP16/BF16 loops -> 128b/256b loads, `L2::evict_first`/`evict_last` (retain KV cache), native `cvt`/MMA.
+  - **TIER 2 (COMPUTE/SPILLS/OCCUPANCY):** `lmem > 0` spills, reg/SMEM cliffs, grid `< SMs` -> eliminate spills, tune `__launch_bounds__`, split-K.
+  - **TIER 3 (KNOBS/FLAGS):** Allowed ONLY when no Tier 0/1/2 bottleneck dominates (`STOP_SWEEPING_KNOBS`).
+- Use `split-plan` before fanning out parallel workers: emits disjoint single-kernel slices (`<=50K` context, `15 min` target) and flags shared-TU `.cu` collisions.
 
-### Step 2: 10-Second Inner Loop (`cuda-xray bench-kernel` + `dev-check`)
+### Step 2: 10-Second Inner Loop (`bench-kernel`, `dev-check`, `surrogate`, `experience`, `evolve`, `fuzz-spec`)
 
-Iterate **5-10x in 2 minutes** on isolated shapes — **DO NOT** rebuild/reload the 60 GB engine per tweak!
+Iterate **5-10x in 2 minutes** on isolated shapes — **DO NOT** rebuild/reload the full engine per tweak!
 
 ```bash
-# 1. Scaffold a ready-to-fill standalone .cu harness (CUDA events, L2 flush, FP64 dump):
-cuda-xray bench-kernel --scaffold my_kernel --out bench_base.cu
-
-# 2. Fast CPU pre-check (<5s warm PTX cache; reports ALL matched template entries worst-first):
+# Pre-screen before GPU (<1s CPU): query arch lessons + static PTX roofline + dev-check
+CUDA_VISIBLE_DEVICES="" cuda-xray experience query --arch sm_120a --bottleneck memory_bw --family gemv --json
+CUDA_VISIBLE_DEVICES="" cuda-xray surrogate score --ptx cand.ptx --baseline-ptx base.ptx --arch sm_120a --json
 CUDA_VISIBLE_DEVICES="" cuda-xray dev-check kernel.cu --arch sm_120a --entry my_kernel --baseline prev.cu --nvcc-flag "-O3"
 
-# 3. 10-second inner loop: CPU dev-check pre-gate (aborts in ~3s on spills/sync bugs) -> compile -> warm median + parity -> KEEP/REVERT:
-cuda-xray bench-kernel --baseline bench_base.cu --candidate bench_cand.cu --arch sm_120a --entry my_kernel --shapes N=32768 --warmup 5 --iters 30
-CUDA_VISIBLE_DEVICES="" cuda-xray bench-kernel --baseline bench_base.cu --candidate bench_cand.cu --arch sm_120a --no-gpu
+# Scaffold, race 1v1 or N-way tournament (shared FP64 oracle + cold-L2 flush), and fuzz edge shapes
+cuda-xray bench-kernel --scaffold my_kernel --out bench_base.cu
+cuda-xray bench-kernel --baseline bench_base.cu --candidate bench_cand.cu --arch sm_120a --entry my_kernel --shapes N=32768
+cuda-xray bench-kernel --tournament --baseline base.cu --variants v1.cu,v2.cu --arch sm_120a --entry my_kernel --json
+CUDA_VISIBLE_DEVICES="" cuda-xray fuzz-spec --op gemv --shapes M=1,N=4096,K=4096 --emit-header fuzz_gemv.cuh --json
+
+# Record diverse winners/losers into MAP-Elites archive & synthesize crossover/contrastive next ideas
+CUDA_VISIBLE_DEVICES="" cuda-xray evolve record --archive .cuda-xray/archive/k.jsonl --variant-id v1 --source v1.cu --us 18.4 --regs 40 --smem-bytes 4096 --parity-pass --json
+CUDA_VISIBLE_DEVICES="" cuda-xray evolve prompt --archive .cuda-xray/archive/k.jsonl --mode crossover --arch sm_120a --json
 ```
 
-- `dev-check` checks registers, `lmem`/stack/spill bytes (reporting **all** matching template instantiations sorted worst-first), Blackwell anti-patterns, and auto-gated Lachesis `verify-sync` -> **`GO_TO_GPU`** (`0`) or **`FIX_BEFORE_GPU`** (`2`).
-- `bench-kernel` prints a 5-line verdict: **`KEEP (+XX.X% standalone, max_abs=...)`** or **`REVERT (-X.X% / PARITY_FAIL)`**. Discard losers immediately!
+- `surrogate score` rejects dominated PTX in `<1s` (`PROMISING`/`NEUTRAL`/`DOMINATED_REJECT`); `dev-check` gates spills, Blackwell anti-patterns, and auto-gated Lachesis `verify-sync` (`GO_TO_GPU` `0` / `FIX_BEFORE_GPU` `2`).
+- `bench-kernel` (1v1 or `--tournament` for multi-variant races) prints **`KEEP`** / **`REVERT`** (or ranked tournament leaderboard); use `fuzz-spec --emit-header` to test prime/odd tails, non-pow2 shapes, non-contiguous strides, and adversarial distributions against reward hacking.
+- Use `evolve` (`record`/`grid`/`prompt`) when iterating across multiple structural islands, and `experience add` to persist proven hardware lessons.
 
-### Step 3: Relink & Test Full Engine ONLY on `>= 10-15%` Standalone Wins
+### Step 3: Fast Relink, 1-Pass Attribution & Warm-Server Ablation (`build-fast`, `attribute-nsys`, `ablate`)
 
-- Relink the full engine **ONLY** after `bench-kernel` confirms a `>= 10-15%` standalone kernel win with clean numeric parity (`max_abs`, `rel_l2`, `cos`).
-- Run a fast 1-warmup + 1-turn engine check in `dev` mode (zero ceremony) to confirm real end-to-end gain and `KL = 0.0` before investing in full multi-context sweeps.
+- Relink the full engine **ONLY** after `bench-kernel` confirms a `>= 10-15%` standalone win with clean numeric parity (`max_abs`, `rel_l2`, `cos`).
+- Use `build-fast` for single-TU `ccache` compile + incremental relink; when merging multiple kernel wins, verify 1-pass per-kernel deltas with `attribute-nsys` and resolve L2/`pdl_wait()` interactions on a single warm server with `ablate` (`loo`/`pb`/`pb-foldover`/`factorial`):
+
+```bash
+CUDA_VISIBLE_DEVICES="" cuda-xray build-fast --build-dir build --tu src/kernels/foo.cu --plan --json
+CUDA_VISIBLE_DEVICES="" cuda-xray attribute-nsys --baseline base.sqlite --merged merged.sqlite --edited-kernels k1,k2 --json
+CUDA_VISIBLE_DEVICES="" cuda-xray ablate plan --toggles a,b,c,d,e --design auto --out plan.json --json
+cuda-xray ablate run --plan plan.json --cmd-template './bench_server {exp_flags}' --out results.json
+CUDA_VISIBLE_DEVICES="" cuda-xray ablate analyze --results results.json --json
+CUDA_VISIBLE_DEVICES="" cuda-xray ablate emit-toggle-header --lang cpp --toggles a,b,c --out xray_exp.hpp
+```
 
 ### Step 4: Ship Gate ONCE at Sprint End (`cuda-xray graduate`)
 
-Run `graduate` **ONCE** at the end of a sprint for winning commits (`>= +3%` E2E/ABBA gain, `KL = 0.0` parity):
+Run `graduate` **ONCE** at sprint end for winning commits (`>= +3%` E2E/ABBA gain, `KL = 0.0` parity):
 
 ```bash
 CUDA_VISIBLE_DEVICES="" cuda-xray graduate --cu kernel.cu --arch sm_120a --entry my_kernel \
   --pick-json pick_result.json --diff-receipt diff_receipt.json --binary build/my_bin --out grad_receipt.json
 ```
 
-- Pins git commit SHA, sliced PTX SHA-256, and binary SHA-256.
-- Verifies strict `verify-sync`, ABBA timing (`winner_stats.speedup_pct`, `>= 2` rounds, clean drift), `KL=0.0` parity receipt, and auto-gated `lean-proof gate` (always reporting `proof_linkage: "abstract_model_only"` vs `"ptx_linked"`).
-- Exits `0` (`GRADUATED`) or `2` (`BLOCKED_FROM_GRADUATION`).
+- Pins git commit SHA, sliced PTX SHA-256, and binary SHA-256; verifies strict `verify-sync`, ABBA timing (`winner_stats.speedup_pct`, `>= 2` rounds, clean drift), `KL=0.0` parity receipt, and auto-gated `lean-proof gate` (`proof_linkage: "abstract_model_only"` vs `"ptx_linked"`). Exits `0` (`GRADUATED`) or `2` (`BLOCKED_FROM_GRADUATION`).
 
 ---
 
@@ -87,25 +101,15 @@ CUDA_VISIBLE_DEVICES="" cuda-xray graduate --cu kernel.cu --arch sm_120a --entry
 
 ## Power-User Commands (When Needed)
 
-### Preflight, Profiling & Offline Forensics
-
-`chip-info --live` prints a concise summary by default; pass `--full` only when you need the 362 KB SKU catalog.
+### Preflight, Profiling, Dossier, Correctness & ABBA Pick
 
 ```bash
 cuda-xray worker-status --strict-inventory                    # Headless contention & reservation check
-cuda-xray chip-info --live                                    # Concise live GPU SKU & clocks (add --full for catalog)
+cuda-xray chip-info --live                                    # Concise live GPU SKU & clocks (--full for catalog)
 CUDA_VISIBLE_DEVICES="" cuda-xray toolchain --arch sm_120a    # Offline compiler & toolkit audit
 cuda-xray profile --chip rtx_5090 --keep-sqlite trace.sqlite --out profile.json -- ./my_bench
 CUDA_VISIBLE_DEVICES="" cuda-xray analyze kernel.cu --arch sm_120a --nvcc-flag "-O3" --kernel my_kernel --out analyze.json
 CUDA_VISIBLE_DEVICES="" cuda-xray verify-sync --from-ptx kernel.ptx --entry my_kernel --out sync.json
-```
-
-- `analyze` emits `verify_sync_gate` (`applicable: false` skips pure ALU) and `lean_proof_eligible` (`graduation_only: true`).
-- `verify-sync --from-ptx` emits explicit `verification_status`: `VERIFIED_LITMUS_CLEAN`, `DECODED_NO_LITMUS_MATCH` (`mode_b.all_clean: null`, never falsely `true`), `BLOCKED_UNSUPPORTED_OP`, or `LITMUS_FAILURE`.
-
-### Pre-Gate Dossier, Correctness, ABBA Pick & E2E Proof
-
-```bash
 cuda-xray dossier --kernel my_kernel --chip rtx_5090 --source kernel.cu \
   --analysis-json analyze.json --next-json next.json --world-model world_model.json \
   --hypothesis "vectorize weight loads to 128b" --hypothesis-class structural --json-out dossier.json --out dossier.md
@@ -115,25 +119,8 @@ cuda-xray pick --spec diff_spec.json --diff-receipt diff_receipt.json --allow-to
 cuda-xray llmprobe --baseline-cmd "<base>" --candidate-cmd "<cand>" --rounds 3 --out llmprobe.json
 ```
 
-- `dossier` accepts `--next-json` as fallback when `ncu` (`--profile-json`) is blocked by `RmProfilingAdminOnly=1`.
-- `pick --allow-tolerance-parity` authorizes `diff-test` receipts passed in `parity_mode: "tolerance"` with explicit `atol`/`rtol` bounds and zero non-finites.
-- **88% SOL veto** blocks `structural` edits; **2-attempt cap** blocks after 2 failed structural edits in `world_model.json`.
-
-### Multi-Kernel Parallel Experiments, Warm-Server Ablation & Fast Rebuilds
-
-```bash
-CUDA_VISIBLE_DEVICES="" cuda-xray split-plan --sqlite trace.sqlite --src-dir ./src --max-slices 5 --json
-CUDA_VISIBLE_DEVICES="" cuda-xray attribute-nsys --baseline base.sqlite --merged merged.sqlite --edited-kernels k1,k2 --json
-CUDA_VISIBLE_DEVICES="" cuda-xray ablate plan --toggles a,b,c,d,e --design auto --out plan.json --json
-CUDA_VISIBLE_DEVICES="" cuda-xray ablate analyze --results results.json --json
-CUDA_VISIBLE_DEVICES="" cuda-xray ablate emit-toggle-header --lang cpp --toggles a,b,c --out xray_exp.hpp
-CUDA_VISIBLE_DEVICES="" cuda-xray bench-kernel --tournament --baseline base.cu --variants v1.cu,v2.cu --arch sm_120a --dry-run --json
-CUDA_VISIBLE_DEVICES="" cuda-xray build-fast --build-dir build --tu src/foo.cu --plan --json
-```
-
-- `split-plan` selects disjoint single-kernel slices (`<=50K` context, `15 min` target) and flags shared-TU `.cu` collisions.
-- `attribute-nsys` attributes per-kernel deltas in 1 pass and flags untouched-neighbor spillover (`L2` / `pdl_wait()` shifts) -> escalates to `ablate`.
-- `ablate` runs `loo` / `pb` / `pb-foldover` (Res IV) / `factorial` (`2^k`) on one warm server; flags `INTERACTION_DETECTED` when `Delta_int` > 1.5% and auto-emits Stage-2 plans.
+- `analyze` emits `verify_sync_gate` (`applicable: false` skips pure ALU) and `lean_proof_eligible` (`graduation_only: true`).
+- `dossier` accepts `--next-json` when `ncu` is blocked; **88% SOL veto** blocks `structural` edits; **2-attempt cap** blocks after 2 failed structural edits in `world_model.json`.
 
 ### Multi-GPU, Distributed Fleet & Portability
 
@@ -158,5 +145,5 @@ CUDA_VISIBLE_DEVICES="" cuda-xray arch-check --input kernel.ptx --source-chip rt
 | `2` | `REVERT` / `FIX_BEFORE_GPU` / `BLOCKED_FROM_GRADUATION` / sync or Lean fail / diff fail / drift / fabric / cross-arch mismatch |
 | `3` | Policy or physics pre-gate block (`dossier` veto or `CROSS_SITE_COLLECTIVE_BLOCKED`) |
 
-1. **No false greens:** `DECODED_NO_LITMUS_MATCH` means PTX decoded with 0 litmus templates (not sync-proved). `proof_linkage: "abstract_model_only"` means Lean checked model statements only. Never skip `diff-test`.
-2. **Role split:** Optimizing agent iterates fast with `next` -> `bench-kernel` + `dev-check` -> relink on `>=10-15%` wins; independent verifier audits `graduate` receipts (`pick`, `diff-test`, `verify-sync`, `llmprobe`) before shipping.
+1. **No false greens:** `DECODED_NO_LITMUS_MATCH` means PTX decoded with 0 litmus templates (not sync-proved). `proof_linkage: "abstract_model_only"` means Lean checked model statements only. Never skip `diff-test` or `fuzz-spec`.
+2. **Role split:** Optimizing agent iterates fast with `next` -> `surrogate`/`dev-check` -> `bench-kernel` (`--tournament`) -> `build-fast`/`attribute-nsys`/`ablate`; independent verifier audits `graduate` receipts (`pick`, `diff-test`, `verify-sync`, `llmprobe`) before shipping.

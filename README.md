@@ -8,7 +8,7 @@ Point `cuda-xray` (or your coding agent via the bundled [`skills/cuda-xray`](ski
 
 Built by Lasse ([`@lasse_ai`](https://x.com/lasse_ai) / [`Maxrio9`](https://github.com/Maxrio9)) and Niklas Lenz ([`@niklaslenz_ai`](https://x.com/niklaslenz_ai) / [`Nipale-ai`](https://github.com/Nipale-ai)). Concept, workflow architecture, and MIT license adapted from and crediting [Metal X-Ray (`jasontitus/metal-xray`)](https://github.com/jasontitus/metal-xray) by Jason Titus (`Copyright (c) 2026 Jason Titus`).
 
-> **Supported GPUs & Scope (v0.4.0):** Supports **111 primary-source NVIDIA consumer, workstation, PCIe server, laptop, and DGX Spark GPUs** across `sm_86`, `sm_89`, `sm_120`/`sm_120a`, and `sm_121`/`sm_121a` ([full catalog](docs/SKU_CATALOG.md)). Datacenter SXM/PCIe Hopper/B200/A100 (`sm_80`, `sm_90`, `sm_100`, `sm_103`) and Turing (`sm_75`) fail closed, `capture`/`replay` is shape-only, and `arch-check` / `parallel-plan` are strictly offline (`runtime_verified: false`).
+> **Supported GPUs & Scope (v0.5.0):** Supports **111 primary-source NVIDIA consumer, workstation, PCIe server, laptop, and DGX Spark GPUs** across `sm_86`, `sm_89`, `sm_120`/`sm_120a`, and `sm_121`/`sm_121a` ([full catalog](docs/SKU_CATALOG.md)). Datacenter SXM/PCIe Hopper/B200/A100 (`sm_80`, `sm_90`, `sm_100`, `sm_103`) and Turing (`sm_75`) fail closed, `capture`/`replay` is shape-only, and `arch-check` / `parallel-plan` are strictly offline (`runtime_verified: false`).
 
 ---
 
@@ -280,7 +280,7 @@ CUDA_VISIBLE_DEVICES="" cuda-xray verify-sync --template tma-mbarrier-ring --par
 - **Fail-closed distributed & fleet guardrails:** Supports per-node `devices`, `node:gpu_index` intra-node `pcie`/`nvlink` clusters, opt-in workstation `allow_gui_procs`/`max_gui_mib`, safe `-J proxy_jump`/`-i identity_file`, N-rank placement metadata, and read-only `fleet discover` / `fleet topo`, while preserving cross-site/WAN/high-RTT blocking (`CROSS_SITE_COLLECTIVE_BLOCKED`, exit `3`) and verified PGID cleanup (`QUARANTINED`, exit `2`).
 - **Cross-arch & receipt binding:** `arch-check` models `rtx_5090` <-> `gb10` roofline ridge-point flips, L2 cliffs, wave quantization, and GB10 unified-memory pressure (`runtime_verified: false`), while `diff-test`, `pick`, `read-pick`, and `dossier` support optional `--expected-host-isa` / `--expected-chip` binding.
 
-### Multi-Kernel Experimentation, Interaction Attribution & Fast Iteration
+### Multi-Kernel Experimentation, Interaction Attribution & Fast Iteration (`v0.5.0`)
 
 ```bash
 # 1. Plan orthogonal parallel single-kernel slices (flags shared-TU collisions before dispatch)
@@ -301,6 +301,29 @@ CUDA_VISIBLE_DEVICES="" cuda-xray bench-kernel --tournament --baseline base.cu -
 
 # 5. Fast incremental single-TU compile + relink planner (ccache detection + compile vs link timing log)
 CUDA_VISIBLE_DEVICES="" cuda-xray build-fast --build-dir build --tu src/kernels/foo.cu --plan --json
+```
+
+### Evolutionary Archive, Experience Library, PTX Surrogate & Fuzz-Spec (`v0.5.0`)
+
+```bash
+# 1. MAP-Elites 3D behavioral archive (record, grid, crossover/mutate/contrastive prompt)
+CUDA_VISIBLE_DEVICES="" cuda-xray evolve record --archive .cuda-xray/archive/gemv.jsonl \
+  --variant-id v1_vec4 --source v1.cu --us 18.4 --regs 40 --smem-bytes 4096 --spills 0 --parity-pass --json
+CUDA_VISIBLE_DEVICES="" cuda-xray evolve grid --archive .cuda-xray/archive/gemv.jsonl --json
+CUDA_VISIBLE_DEVICES="" cuda-xray evolve prompt --archive .cuda-xray/archive/gemv.jsonl --mode crossover --arch sm_120a --json
+
+# 2. Local hardware experience library (curated Blackwell/Ada/Ampere seeds + user JSONL, BM25/tag ranked)
+CUDA_VISIBLE_DEVICES="" cuda-xray experience query --arch sm_120a --bottleneck memory_bw --family gemv --top-k 5 --json
+CUDA_VISIBLE_DEVICES="" cuda-xray experience add --arch sm_120a --bottleneck memory_bw --family gemv \
+  --title "Vectorized 128b LDG + L2 streaming" --do "Use float4 loads with evict_first on streaming weights" \
+  --avoid "Scalar fp16 loads causing L1 sector amplification" --gain-pct 18.5 --json
+
+# 3. <1s CPU-only static PTX roofline pre-screener & nsys uGraph CTA fusion detector
+CUDA_VISIBLE_DEVICES="" cuda-xray surrogate score --ptx cand.ptx --baseline-ptx base.ptx --arch sm_120a --json
+CUDA_VISIBLE_DEVICES="" cuda-xray surrogate fusion-hints --sqlite trace.sqlite --arch sm_120a --top-k 8 --json
+
+# 4. KernelBench-style anti-reward-hacking fuzz suite & standalone C++/CUDA verification header
+CUDA_VISIBLE_DEVICES="" cuda-xray fuzz-spec --op gemv --shapes M=1,N=4096,K=4096 --seed 42 --emit-header fuzz_gemv.cuh --json
 ```
 
 ### Exit Codes
