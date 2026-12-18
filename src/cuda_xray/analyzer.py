@@ -59,17 +59,51 @@ def _default_run(cmd: list[str], timeout: int = DEFAULT_COMPILE_TIMEOUT_S) -> tu
 
 # --------------------------------------------------------------------------- Symbol demangling
 
+def _strip_balanced_angle_suffix(text: str) -> str:
+    """Strip a balanced trailing `<...>` template argument list (supports nested templates)."""
+    s = text.rstrip()
+    while s.endswith(">"):
+        depth = 0
+        cut: int | None = None
+        for idx in range(len(s) - 1, -1, -1):
+            ch = s[idx]
+            if ch == ">":
+                depth += 1
+            elif ch == "<":
+                depth -= 1
+                if depth == 0:
+                    cut = idx
+                    break
+        if cut is None:
+            break
+        s = s[:cut].rstrip()
+    return s
+
+
 def demangle_short_name(symbol: str) -> str:
     """Extract readable kernel identifier from an Itanium-mangled or C++ signature."""
     s = str(symbol or "").strip()
     if s.startswith("_ZN"):
         idx = 3
         n = len(s)
+        # Skip optional CV/ref qualifiers on nested name
+        while idx < n and s[idx] in "rVKO":
+            idx += 1
         nest = 0
         top_idents: list[str] = []
         while idx < n:
             ch = s[idx]
             if ch == "I":
+                nest += 1
+                idx += 1
+                continue
+            if ch == "L" and nest > 0:
+                # Itanium literal template argument (e.g. Lb0E, Li8E) opens a balanced E-terminated group.
+                nest += 1
+                idx += 1
+                continue
+            if ch == "N" and nest > 0:
+                # Nested type name inside template arguments opens a balanced E-terminated group.
                 nest += 1
                 idx += 1
                 continue
@@ -79,19 +113,33 @@ def demangle_short_name(symbol: str) -> str:
                     idx += 1
                     continue
                 break
-            if ch == "L":
+            if ch == "S" and nest == 0:
+                # Skip Itanium substitution (S_, S0_, St, Sa, ...) without parsing digits as length prefixes.
                 idx += 1
+                if idx < n and s[idx] in "tabdsio":
+                    idx += 1
+                else:
+                    while idx < n and s[idx] != "_":
+                        idx += 1
+                    if idx < n and s[idx] == "_":
+                        idx += 1
                 continue
             if ch.isdigit():
+                if nest > 0:
+                    idx += 1
+                    continue
                 end = idx
                 while end < n and s[end].isdigit():
                     end += 1
                 length = int(s[idx:end])
                 ident = s[end : end + length]
-                if nest == 0 and ident and not ident.startswith("_GLOBAL_"):
+                if ident and not ident.startswith("_GLOBAL_"):
                     top_idents.append(ident)
                 idx = end + length
                 continue
+            if nest == 0 and top_idents:
+                # Non-nested-name token (e.g. return type `v` / param type) ends the function name.
+                break
             idx += 1
         if top_idents:
             return top_idents[-1]
@@ -101,8 +149,11 @@ def demangle_short_name(symbol: str) -> str:
             length = int(m.group(1))
             return s[2 + len(m.group(1)) : 2 + len(m.group(1)) + length]
     head = s.split("(", 1)[0].strip()
-    head = re.sub(r"<[^>]*>$", "", head).strip()
-    return head.split("::")[-1].split()[-1] if head else s
+    head = _strip_balanced_angle_suffix(head).strip()
+    if "::" in head:
+        head = head.rsplit("::", 1)[-1].strip()
+        head = _strip_balanced_angle_suffix(head).strip()
+    return head.split()[-1] if head else s
 
 
 # --------------------------------------------------------------------------- ptxas, ELF, & resource-usage parsing

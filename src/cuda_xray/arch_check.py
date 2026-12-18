@@ -479,6 +479,11 @@ def _incompatible(image, target):
     if arch == target:
         return None
     if arch.endswith("a"):
+        # Architecture-accelerated artifacts (sm_120a, sm_121a) execute natively on the
+        # matching base hardware compute capability (sm_120, sm_121), but never cross
+        # minor architectures (sm_120a -> sm_121/sm_121a) or family targets (sm_120f).
+        if target == arch[:-1]:
+            return None
         return "ARCH_ACCEL_INCOMPATIBLE"
     if arch == "sm_120f":
         if image["kind"] == "ptx" and target.startswith(("sm_120", "sm_121")):

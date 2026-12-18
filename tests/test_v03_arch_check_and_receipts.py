@@ -54,7 +54,12 @@ class Images(Workspace):
         self.assertIn("ARCH_DOWNGRADE_INCOMPATIBLE", codes(self.check("sm_121", "sm_120f")))
 
     def test_accelerated_to_base(self):
-        self.assertIn("ARCH_ACCEL_INCOMPATIBLE", codes(self.check("sm_121a", "sm_121")))
+        # sm_121a runs natively on sm_121 (gb10) and sm_120a on sm_120 (RTX PRO 6000 / 5090 / 4500)
+        self.assertTrue(self.check("sm_121a", "sm_121")["ok"])
+        self.assertTrue(self.check("sm_120a", "sm_120")["ok"])
+        # Cross-minor accelerated still fails closed with ARCH_ACCEL_INCOMPATIBLE
+        self.assertIn("ARCH_ACCEL_INCOMPATIBLE", codes(self.check("sm_121a", "sm_120")))
+        self.assertIn("ARCH_ACCEL_INCOMPATIBLE", codes(self.check("sm_120a", "sm_121")))
 
     def test_accelerated_cross(self):
         self.assertEqual(self.check("sm_120a", "sm_121a")["exit_code"], 2)
@@ -142,14 +147,16 @@ class Images(Workspace):
             self.skipTest("matrix pinned to CUDA 13.1")
         (self.root / "probe.cu").write_text('extern "C" __global__ void A() {}')
         targets = ["sm_120", "sm_120a", "sm_120f", "sm_121", "sm_121a"]
-        for src, row in zip(targets, ("11111", "01000", "11111", "00011", "00001")):
+        ptxas_rows = ("11111", "01000", "11111", "00011", "00001")
+        hw_run_rows = ("11111", "11000", "11111", "00011", "00011")
+        for src, ptxas_row, hw_row in zip(targets, ptxas_rows, hw_run_rows):
             run("nvcc", "-arch=" + src, "-ptx", "probe.cu", "-o", "probe.ptx")
-            for dst, cell in zip(targets, row):
+            for dst, ptxas_cell, hw_cell in zip(targets, ptxas_row, hw_row):
                 with self.subTest(src=src, dst=dst):
                     built = run("ptxas", "-arch=" + dst, "probe.ptx", "-o", "probe.cubin", check=False)
-                    self.assertEqual(built.returncode == 0, cell == "1", built.stderr)
+                    self.assertEqual(built.returncode == 0, ptxas_cell == "1", built.stderr)
                     result = check_arch_portability(input_path=self.root / "probe.ptx", entry="A", target_arch=dst)
-                    self.assertEqual(result["ok"], cell == "1", result)
+                    self.assertEqual(result["ok"], hw_cell == "1", result)
                     self.assertFalse(result["runtime_verified"])
             if src.startswith("sm_120"):
                 run("nvcc", "-arch=" + src, "-cubin", "probe.cu", "-o", "probe.cubin")

@@ -1134,6 +1134,7 @@ def run_pick(
     check_gpu_preflight: bool = False,
     gpu_preflight_fn: Callable[[], dict[str, Any]] | None = None,
     gpu_lock_path: Path | str | None = None,
+    allow_tolerance_parity: bool = False,
     bench_fn: BenchExecFn | None = None,
     telemetry_fn: TelemetryFn | None = None,
 ) -> dict[str, Any]:
@@ -1265,8 +1266,14 @@ def run_pick(
         if receipt_obj.get("shapes_digest"):
             prov_shapes_digest = str(receipt_obj["shapes_digest"])
 
-    diff_ok, diff_errors = verify_diff_receipt(receipt_obj, spec=spec, device=device,
-        expected_host_isa=expected_host_isa, expected_chip=expected_chip)
+    diff_ok, diff_errors = verify_diff_receipt(
+        receipt_obj,
+        spec=spec,
+        device=device,
+        allow_tolerance_parity=allow_tolerance_parity,
+        expected_host_isa=expected_host_isa,
+        expected_chip=expected_chip,
+    )
     if not _matches_arch(expected_arch, norm_sm):
         diff_errors.append("CROSS_ARCH_RECEIPT_REJECTED: architecture mismatch")
     if diff_ok and expected_device_uuid is not None and receipt_obj.get("observed_device_uuid") != expected_device_uuid:
@@ -2077,7 +2084,13 @@ def run_pick(
             tied_candidates.append(lbl)
 
     # 8. Re-verify receipt & on-disk artifacts RIGHT BEFORE finalizing decision or saving cache (TOCTOU guard!)
-    re_ok, re_errs = verify_diff_receipt(receipt_obj, spec=spec, device=device, require_pick_eligible=True)
+    re_ok, re_errs = verify_diff_receipt(
+        receipt_obj,
+        spec=spec,
+        device=device,
+        require_pick_eligible=True,
+        allow_tolerance_parity=allow_tolerance_parity,
+    )
     if not re_ok:
         return _finalize({
             "schema": PICK_SCHEMA,
@@ -2199,6 +2212,9 @@ def run_pick(
         "manifest_sha256": manifest_sha256,
         "diff_receipt_sha256": receipt_obj["receipt_sha256"],
         "diff_receipt_digest": receipt_obj["receipt_sha256"],
+        "parity_mode": receipt_obj.get("parity_mode"),
+        "allow_tolerance_parity": bool(allow_tolerance_parity),
+        "tolerance": receipt_obj.get("tolerance"),
         "l2_flush_mib": eff_flush_mib,
         "actual_l2_bytes_observed": max_observed_l2_bytes,
         "cold_l2_verified": True,

@@ -2418,6 +2418,86 @@ def _validate_comm_fabric_and_identity(
 
 # --------------------------------------------------------------------------- Dossier Assembly
 
+def _profile_from_next_report(next_report: dict[str, Any]) -> dict[str, Any]:
+    """Convert a `cuda-xray-next/1` JSON report into a timeline-only profile dict fallback.
+
+    Used when Nsight Compute (`ncu`) is unavailable (e.g. `RmProfilingAdminOnly=1`),
+    preserving kernel wall/GPU share evidence for dossier pre-gate evaluation.
+    """
+    summary = next_report.get("summary") if isinstance(next_report.get("summary"), dict) else {}
+    wall_ms = float(summary.get("wall_span_ms") or summary.get("gpu_busy_ms") or summary.get("total_kernel_ms") or 0.0)
+    wall_us = wall_ms * 1000.0
+    gpu_busy_us = float(summary.get("gpu_busy_ms") or wall_ms) * 1000.0
+    top_rows_in = list(next_report.get("top_kernels") or [])
+    bn = next_report.get("bottleneck")
+    if isinstance(bn, dict) and bn.get("kernel"):
+        seen = {str(r.get("kernel") or "") for r in top_rows_in if isinstance(r, dict)}
+        if str(bn.get("kernel")) not in seen:
+            top_rows_in.insert(0, bn)
+
+    tl_rows: list[dict[str, Any]] = []
+    for row in top_rows_in:
+        if not isinstance(row, dict):
+            continue
+        raw_k = str(row.get("kernel") or "").strip()
+        short_k = str(row.get("short_name") or row.get("base_name") or "").strip()
+        kname = short_k or raw_k
+        if not kname:
+            continue
+        excl_us = row.get("critical_path_us")
+        if excl_us is None:
+            excl_us = row.get("exclusive_us")
+        if excl_us is None and row.get("exclusive_ms") is not None:
+            excl_us = float(row["exclusive_ms"]) * 1000.0
+        excl_us_f = float(excl_us or 0.0)
+        tot_us_f = float(row.get("total_us") or excl_us_f)
+        app_share = (100.0 * excl_us_f / wall_us) if wall_us > 0.0 else None
+        gpu_share = float(row.get("gpu_busy_share_pct") or row.get("kernel_share_pct") or (100.0 * excl_us_f / max(gpu_busy_us, 1e-9)))
+        mangled = row.get("mangled_name") or (raw_k if raw_k.startswith("_Z") else None)
+        demangled = row.get("demangled_name")
+        bindings: list[dict[str, Any]] = []
+        if mangled:
+            bindings.append({
+                "mangled_name": mangled,
+                "demangled_name": demangled or kname,
+                "source": "next_json_fallback",
+            })
+        tl_rows.append({
+            "kernel": kname,
+            "short_name": short_k or demangle_short_name(kname),
+            "mangled_name": mangled,
+            "demangled_name": demangled,
+            "verified_symbol_bindings": bindings,
+            "calls": int(row.get("calls") or 1),
+            "total_us": round(tot_us_f, 3),
+            "exclusive_us": round(excl_us_f, 3),
+            "exclusive_share_pct": round(gpu_share, 4),
+            "gpu_span_share_pct": round(gpu_share, 4),
+            "app_e2e_share_pct": round(app_share, 4) if app_share is not None else None,
+        })
+
+    return {
+        "schema": "cuda-xray-profile/1",
+        "ok": True,
+        "source": "next_json_fallback",
+        "missing_metrics": ["ncu_unavailable_next_fallback"],
+        "timeline": {
+            "ok": True,
+            "mode": "next_json_fallback",
+            "wall_span_us": wall_us,
+            "app_wall_us": wall_us if wall_us > 0.0 else None,
+            "gpu_busy_us": gpu_busy_us,
+            "gpu_trace_span_established": wall_us > 0.0,
+            "whole_application_e2e_established": wall_us > 0.0,
+            "app_wall_receipt_verified": False,
+            "provenance_bound": False,
+            "multi_device": False,
+            "e2e_scope_note": "Derived from cuda-xray next JSON fallback (NCU counters unavailable, e.g. RmProfilingAdminOnly=1).",
+            "top_kernels": tl_rows,
+        },
+    }
+
+
 def build_dossier(
     *,
     kernel_name: str,
@@ -2425,6 +2505,7 @@ def build_dossier(
     chip: str | None = None,
     analysis: dict[str, Any] | None = None,
     profile: dict[str, Any] | None = None,
+    next_report: dict[str, Any] | None = None,
     source_path: Path | str | None = None,
     sol_bw_pct: float | None = None,
     sol_memory_pct: float | None = None,
@@ -2501,6 +2582,8 @@ def build_dossier(
 
     # 2. Collect all current source rows read-only WITHOUT selecting any row by raw name first,
     #    BEFORE acquiring the single world-model lock so concurrent appends can NEVER be lost!
+    if profile is None and isinstance(next_report, dict) and next_report.get("ok") is True:
+        profile = _profile_from_next_report(next_report)
     source_groups, src_meta = _collect_source_groups(analysis=analysis, profile=profile)
     profile_failed = src_meta["profile_failed"]
     tl = (profile or {}).get("timeline") if (isinstance(profile, dict) and not profile_failed) else None

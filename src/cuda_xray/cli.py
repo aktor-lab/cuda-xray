@@ -16,6 +16,7 @@ from .agent_workflow import (
 )
 from .analyzer import analyze_file
 from .arch_check import check_arch_portability
+from .bench_kernel import generate_bench_scaffold, run_bench_kernel
 from .capture import (
     capture_from_command,
     capture_from_jsonl_file,
@@ -616,6 +617,57 @@ def _cmd_graduate(args: argparse.Namespace) -> int:
     return int(res.get("exit_code", 0 if res.get("ok") else 2))
 
 
+def _cmd_bench_kernel(args: argparse.Namespace) -> int:
+    try:
+        if args.scaffold:
+            res = generate_bench_scaffold(
+                args.scaffold,
+                out_path=args.out,
+                l2_flush_mib=args.l2_flush_mib,
+            )
+            if args.as_json:
+                _emit_json(res)
+            else:
+                print(res.get("summary_text") or json.dumps(res, indent=2))
+            return int(res.get("exit_code", 0 if res.get("ok") else 1))
+
+        shapes: list[str] = []
+        for s in (args.shapes or []):
+            for part in str(s).split(";"):
+                tok = part.strip()
+                if tok:
+                    shapes.append(tok)
+        res = run_bench_kernel(
+            baseline=args.baseline,
+            candidate=args.candidate,
+            runner=args.runner,
+            shapes=shapes,
+            entry=args.entry,
+            arch=args.arch,
+            include_dirs=args.include_dir or [],
+            defines=args.define or [],
+            nvcc_flags=args.nvcc_flag or [],
+            atol=args.atol,
+            rtol=args.rtol,
+            min_gain_pct=args.min_gain_pct,
+            warmup=args.warmup,
+            iters=args.iters,
+            no_gpu=args.no_gpu,
+            allow_spills=args.allow_spills,
+            skip_dev_check=args.skip_dev_check,
+            cache_dir=args.cache_dir,
+            out_path=args.out,
+        )
+    except (FileNotFoundError, ValueError) as exc:
+        _emit_error(str(exc))
+        return 1
+    if args.as_json:
+        _emit_json(res)
+    else:
+        print(res.get("summary_text") or json.dumps(res, indent=2))
+    return int(res.get("exit_code", 0 if res.get("ok") else 2))
+
+
 def _cmd_chip_info(args: argparse.Namespace) -> int:
     if args.brief and args.full:
         _emit_error("Cannot pass both --brief and --full to chip-info.")
@@ -630,7 +682,9 @@ def _cmd_chip_info(args: argparse.Namespace) -> int:
         return 1
 
     cuda_query_cmd = [args.cuda_query_bin, "--device-info"] if args.cuda_query_bin else None
-    use_brief = bool(args.brief and not args.full)
+    # `chip-info --live` defaults to concise summary unless `--full` is explicitly requested.
+    live_default_brief = bool(args.live and args.chip is None and args.arch is None and not args.list_all)
+    use_brief = bool((args.brief or live_default_brief) and not args.full)
     res = build_chip_info(
         chip=args.chip,
         arch=args.arch,
@@ -850,6 +904,7 @@ def _parse_required_geometry(raw: str) -> dict[str, Any]:
 def _cmd_dossier(args: argparse.Namespace) -> int:
     analysis = json.loads(Path(args.analysis_json).read_text(encoding="utf-8")) if args.analysis_json else None
     profile = json.loads(Path(args.profile_json).read_text(encoding="utf-8")) if args.profile_json else None
+    next_report = json.loads(Path(args.next_json).read_text(encoding="utf-8")) if args.next_json else None
     comm_analysis = json.loads(Path(args.comm_json).read_text(encoding="utf-8")) if args.comm_json else None
     fabric_info = json.loads(Path(args.fabric_json).read_text(encoding="utf-8")) if args.fabric_json else None
     topo_info = json.loads(Path(args.topo_json).read_text(encoding="utf-8")) if args.topo_json else None
@@ -861,6 +916,7 @@ def _cmd_dossier(args: argparse.Namespace) -> int:
         chip=args.chip,
         analysis=analysis,
         profile=profile,
+        next_report=next_report,
         source_path=args.source,
         sol_bw_pct=args.sol_bw_pct,
         sol_memory_pct=args.sol_memory_pct,
@@ -994,6 +1050,7 @@ def _cmd_pick(args: argparse.Namespace) -> int:
         rotate_schedule=args.rotate_schedule,
         check_gpu_preflight=args.preflight_gpu,
         gpu_lock_path=args.gpu_lock_path,
+        allow_tolerance_parity=args.allow_tolerance_parity,
     )
     if args.out:
         Path(args.out).parent.mkdir(parents=True, exist_ok=True)
@@ -1900,8 +1957,37 @@ def _add_fleet_common_args(p: argparse.ArgumentParser) -> None:
     p.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON output (default)")
 
 
+_DASHED_VALUE_FLAGS = ("--nvcc-flag",)
+
+
+def _normalize_dashed_flag_values(argv_list: Sequence[str]) -> list[str]:
+    """Rewrite `['--nvcc-flag', '-O3']` -> `['--nvcc-flag=-O3']` so argparse accepts leading dashes."""
+    out: list[str] = []
+    items = list(argv_list)
+    i = 0
+    n = len(items)
+    while i < n:
+        tok = items[i]
+        if tok == "--":
+            out.extend(items[i:])
+            break
+        if tok in _DASHED_VALUE_FLAGS and i + 1 < n and items[i + 1].startswith("-"):
+            out.append(f"{tok}={items[i + 1]}")
+            i += 2
+            continue
+        out.append(tok)
+        i += 1
+    return out
+
+
+class _CudaXrayArgumentParser(argparse.ArgumentParser):
+    def parse_args(self, args: Sequence[str] | None = None, namespace: argparse.Namespace | None = None) -> argparse.Namespace:  # type: ignore[override]
+        norm_args = None if args is None else _normalize_dashed_flag_values(args)
+        return super().parse_args(norm_args, namespace)
+
+
 def build_parser() -> argparse.ArgumentParser:
-    ap = argparse.ArgumentParser(
+    ap = _CudaXrayArgumentParser(
         prog="cuda-xray",
         description="CUDA X-Ray: offline compiler forensics, Nsight profiling, RoCEv2/RDMA/NCCL fabric & comm analysis, fleet orchestration, cross-arch portability, diff-testing, ABBA picking, and E2E engine benchmarking.",
     )
@@ -2042,6 +2128,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_dos.add_argument("--source", default=None)
     p_dos.add_argument("--analysis-json", default=None)
     p_dos.add_argument("--profile-json", default=None)
+    p_dos.add_argument("--next-json", default=None, help="Optional cuda-xray-next/1 JSON fallback when NCU profile is unavailable (e.g. RmProfilingAdminOnly=1)")
     p_dos.add_argument("--comm-json", default=None, help="Optional cuda-xray-comm-analysis/1 JSON report")
     p_dos.add_argument("--fabric-json", default=None, help="Optional cuda-xray-fabric/1 JSON report")
     p_dos.add_argument("--expected-host-isa", default=None, help="Expected host ISA (x86_64 or aarch64) for identity binding")
@@ -2137,6 +2224,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_pk.add_argument("--rotate-schedule", action="store_true", help="Rotate palindromic ABBA schedule ordering across rounds")
     p_pk.add_argument("--preflight-gpu", action="store_true", help="Run GPU contention and lockfile preflight before timing")
     p_pk.add_argument("--gpu-lock-path", default=None, help="Optional GPU lockfile path for benchmark coordination")
+    p_pk.add_argument("--allow-tolerance-parity", action="store_true", help="Authorize diff-test receipts passed in tolerance mode with explicit atol/rtol bounds and zero non-finites")
     p_pk.add_argument("--out", default=None, help="Write full JSON result to file and print concise summary to stdout")
     p_pk.set_defaults(func=_cmd_pick)
 
@@ -2521,6 +2609,35 @@ def build_parser() -> argparse.ArgumentParser:
     p_gr.add_argument("--out", default=None, help="Write full JSON graduation receipt to file")
     p_gr.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON to stdout instead of compact summary")
     p_gr.set_defaults(func=_cmd_graduate)
+
+    # Fast (<10s) standalone kernel inner-loop benchmarker & scaffold generator
+    p_bk = sub.add_parser(
+        "bench-kernel",
+        help="Fast (<10s) standalone kernel inner-loop benchmarker: CPU dev-check pre-gate -> compile/run -> warm median timing + numeric parity -> KEEP/REVERT",
+    )
+    p_bk.add_argument("--baseline", default=None, help="Baseline standalone .cu source or compiled executable")
+    p_bk.add_argument("--candidate", default=None, help="Candidate standalone .cu source or compiled executable")
+    p_bk.add_argument("--runner", default=None, help="Optional runner command template (supports {variant}, {binary}, {shape}, {warmup}, {iters}, {out_bin})")
+    p_bk.add_argument("--shapes", action="append", default=[], help="Workload shape spec(s) (repeatable or semicolon-separated, e.g. N=32768)")
+    p_bk.add_argument("--entry", "--kernel", dest="entry", default=None, help="Kernel entry symbol for CPU dev-check pre-gate")
+    p_bk.add_argument("--arch", default="sm_120a", choices=TARGET_ARCHS, help="Target SM architecture (default: sm_120a)")
+    p_bk.add_argument("-I", "--include-dir", action="append", default=[], help="Include directory for .cu compilation")
+    p_bk.add_argument("-D", "--define", action="append", default=[], help="Preprocessor macro for .cu compilation")
+    p_bk.add_argument("--nvcc-flag", action="append", default=[], help="Extra nvcc flag for .cu compilation")
+    p_bk.add_argument("--atol", type=float, default=1e-4, help="Absolute parity tolerance (default: 1e-4)")
+    p_bk.add_argument("--rtol", type=float, default=1e-4, help="Relative parity tolerance (default: 1e-4)")
+    p_bk.add_argument("--min-gain-pct", type=float, default=0.0, help="Minimum standalone speedup percent to KEEP (default: 0.0)")
+    p_bk.add_argument("--warmup", type=int, default=5, help="Warmup iterations (default: 5)")
+    p_bk.add_argument("--iters", type=int, default=30, help="Measured timing iterations (default: 30)")
+    p_bk.add_argument("--l2-flush-mib", type=int, default=256, help="Default L2 flush size in MiB for --scaffold (default: 256)")
+    p_bk.add_argument("--no-gpu", action="store_true", help="Dry-run / CPU-only mode: run dev-check pre-gate without executing on GPU")
+    p_bk.add_argument("--allow-spills", action="store_true", help="Downgrade non-zero spills to warning in dev-check pre-gate")
+    p_bk.add_argument("--skip-dev-check", action="store_true", help="Skip CPU dev-check pre-gate (for precompiled binaries)")
+    p_bk.add_argument("--scaffold", default=None, help="Emit a ready-to-fill standalone .cu benchmark harness for <kernel_name>")
+    p_bk.add_argument("--cache-dir", default=None, help="Override PTX/binary cache directory")
+    p_bk.add_argument("--out", default=None, help="Write scaffold .cu (with --scaffold) or full JSON report to file")
+    p_bk.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON to stdout instead of compact 5-line verdict")
+    p_bk.set_defaults(func=_cmd_bench_kernel)
 
     return ap
 

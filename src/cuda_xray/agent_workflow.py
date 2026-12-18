@@ -77,8 +77,14 @@ _RE_SW_F16_SOURCE = re.compile(
 _RE_PTX_FP16_BITLOOP = re.compile(r"\band\.b32\s+%r\d+\s*,\s*%r\d+\s*,\s*(?:31744|1023|32767|0x7c00|0x3ff|0x7fff)\b")
 _RE_PTX_CVT_F16 = re.compile(r"\bcvt(?:\.[a-z0-9_]+)*\.(?:f16|bf16|f16x2|bf16x2)\b")
 _RE_PTX_LD_GLOBAL = re.compile(r"\bld(?:\.[a-z0-9_:]+)*\.global\b")
+_RE_PTX_LD_GLOBAL_LINE = re.compile(r"^\s*(?:@!?%p\d+\s+)?(ld(?:\.[a-z0-9_:]+)*\.global(?:\.[a-z0-9_:]+)*)\b")
+_RE_PTX_LD_V4_32 = re.compile(r"\.v4\.(?:u32|s32|b32|f32)\b")
 _RE_PTX_EVICT_FIRST = re.compile(r"\b(?:L2::evict_first|evict_first)\b")
 _RE_PTX_COMPUTE_HEAVY = re.compile(r"\b(?:mma\.sync|wgmma|tcgen05\.mma|dp4a\.|fma\.rn\.)\b")
+_RE_KV_CACHE_KERNEL = re.compile(
+    r"(?:gqa|attn|attention|kv_?cache|kv8|kv4|flash_?attn|mla|paged_?attn|splitk|dfly2_qsa|df2q_gqa)",
+    re.IGNORECASE,
+)
 
 
 def _sha256_file(path: Path) -> str:
@@ -126,10 +132,174 @@ def _git_provenance(start_dir: Path) -> dict[str, Any]:
 # 1. `cuda-xray next`: Hierarchical Amdahl Priority Engine
 # ---------------------------------------------------------------------------
 
+def _clean_kernel_display_name(
+    *,
+    mangled: str | None,
+    demangled: str | None,
+    short_name: str | None,
+    kernel: str,
+) -> tuple[str, str]:
+    """Return clean `(short_name, base_name)` without mangled template/arg suffix leaks."""
+    base = ""
+    for candidate in (demangled, mangled, kernel, short_name):
+        if not candidate:
+            continue
+        b = extract_unqualified_kernel_base(str(candidate))
+        if b and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", b) and b not in ("E", "v", "void"):
+            base = b
+            break
+    if not base:
+        base = demangle_short_name(str(demangled or mangled or kernel or short_name or ""))
+
+    clean_short = ""
+    if short_name:
+        s_raw = str(short_name).strip()
+        # Reject mangled suffix/arg leaks from old parsers or truncated nsys shortName (e.g. 'E', 'ELi8', arg structs)
+        if (
+            re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", s_raw)
+            and s_raw not in ("E", "v")
+            and not re.match(r"^E(?:L[a-z]\d+)+E?$", s_raw)
+            and (not base or s_raw == base or s_raw.startswith(base))
+        ):
+            clean_short = s_raw
+    if not clean_short:
+        for candidate in (demangled, mangled, kernel):
+            if not candidate:
+                continue
+            ds = demangle_short_name(str(candidate))
+            if ds and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", ds) and ds not in ("E", "v"):
+                clean_short = ds
+                break
+    if not clean_short or (base and clean_short != base and not clean_short.startswith(base)):
+        clean_short = base
+    return clean_short or str(kernel), base or clean_short or str(kernel)
+
+
+def _compute_sqlite_pdl_and_critical_path(
+    con: sqlite3.Connection,
+    cols: set[str],
+    tables: set[str],
+) -> dict[str, dict[str, Any]]:
+    """Compute per-kernel Blackwell PDL same-stream overlap and non-overlapping critical-path time.
+
+    On Blackwell (sm_120/sm_121), Programmatic Dependent Launch (PDL / `pdl_wait()`) launches a
+    dependent kernel on the SAME stream before its predecessor finishes. Nsight Systems records
+    the entire `pdl_wait()` stall inside the successor's `(end - start)` duration, inflating raw
+    duration and misranking the successor. Stripping same-stream predecessor overlap before
+    running a per-device critical-path sweep recovers true non-overlapping critical-path time.
+    """
+    if not {"start", "end"}.issubset(cols):
+        return {}
+    has_m = "mangledName" in cols and "StringIds" in tables
+    has_d = "demangledName" in cols and "StringIds" in tables
+    has_s = "shortName" in cols and "StringIds" in tables
+    sel_m = "s_m.value" if has_m else "NULL"
+    sel_d = "s_d.value" if has_d else "NULL"
+    sel_s = "s_s.value" if has_s else "NULL"
+    sel_dev = "k.deviceId" if "deviceId" in cols else "0"
+    sel_str = "k.streamId" if "streamId" in cols else "0"
+    join_m = "LEFT JOIN StringIds s_m ON k.mangledName = s_m.id" if has_m else ""
+    join_d = "LEFT JOIN StringIds s_d ON k.demangledName = s_d.id" if has_d else ""
+    join_s = "LEFT JOIN StringIds s_s ON k.shortName = s_s.id" if has_s else ""
+
+    rows = con.execute(
+        f"""
+        SELECT k.start, k.end, {sel_dev}, {sel_str}, {sel_m}, {sel_d}, {sel_s}
+        FROM CUPTI_ACTIVITY_KIND_KERNEL k
+        {join_m}
+        {join_d}
+        {join_s}
+        ORDER BY k.start ASC, k.end ASC
+        """
+    ).fetchall()
+
+    # Pass 1: Track same-stream frontier per (deviceId, streamId) to isolate PDL predecessor wait
+    stream_frontier: dict[tuple[str, str], int] = {}
+    stats: dict[str, dict[str, Any]] = {}
+    trimmed_by_dev: dict[str, list[tuple[int, int, str]]] = {}
+
+    for st_ns, en_ns, dev_id, stream_id, mangled, demangled, short_n in rows:
+        st = int(st_ns or 0)
+        en = int(en_ns or 0)
+        if en <= st:
+            continue
+        kkey = str(mangled or demangled or short_n or "<unknown>").strip()
+        dev_s = str(dev_id if dev_id is not None else 0)
+        str_s = str(stream_id if stream_id is not None else 0)
+        rec = stats.setdefault(
+            kkey,
+            {
+                "raw_us": 0.0,
+                "pdl_wait_us": 0.0,
+                "pdl_overlap_calls": 0,
+                "calls": 0,
+                "critical_path_us": 0.0,
+            },
+        )
+        dur_ns = en - st
+        rec["raw_us"] += dur_ns / 1000.0
+        rec["calls"] += 1
+
+        sf_key = (dev_s, str_s)
+        prev_end = stream_frontier.get(sf_key)
+        if prev_end is not None and st < prev_end:
+            wait_ns = min(en, prev_end) - st
+            rec["pdl_wait_us"] += wait_ns / 1000.0
+            rec["pdl_overlap_calls"] += 1
+            eff_st = max(st, prev_end)
+        else:
+            eff_st = st
+        if prev_end is None or en > prev_end:
+            stream_frontier[sf_key] = en
+        if en > eff_st:
+            trimmed_by_dev.setdefault(dev_s, []).append((eff_st, en, kkey))
+
+    # Pass 2: Per-device interval sweep over PDL-trimmed intervals -> exact critical_path_us
+    for dev_intervals in trimmed_by_dev.values():
+        pts: list[tuple[int, int, str]] = []
+        for s_ns, e_ns, kkey in dev_intervals:
+            pts.append((s_ns, 1, kkey))
+            pts.append((e_ns, -1, kkey))
+        pts.sort(key=lambda x: (x[0], x[1]))
+        active: dict[str, int] = {}
+        prev_t: int | None = None
+        i = 0
+        n = len(pts)
+        while i < n:
+            cur_t = pts[i][0]
+            if prev_t is not None and cur_t > prev_t and active:
+                dt_us = (cur_t - prev_t) / 1000.0
+                total_act = sum(active.values())
+                if total_act > 0:
+                    for kkey, cnt in active.items():
+                        stats[kkey]["critical_path_us"] += dt_us * (cnt / total_act)
+            while i < n and pts[i][0] == cur_t:
+                _, delta, kkey = pts[i]
+                nxt = active.get(kkey, 0) + delta
+                if nxt <= 0:
+                    active.pop(kkey, None)
+                else:
+                    active[kkey] = nxt
+                i += 1
+            prev_t = cur_t
+
+    for rec in stats.values():
+        raw_u = float(rec["raw_us"])
+        wait_u = float(rec["pdl_wait_us"])
+        pct = (wait_u / raw_u * 100.0) if raw_u > 0.0 else 0.0
+        rec["raw_us"] = round(raw_u, 3)
+        rec["pdl_wait_us"] = round(wait_u, 3)
+        rec["pdl_overlap_pct"] = round(pct, 1)
+        rec["pdl_overlap_detected"] = bool(rec["pdl_overlap_calls"] > 0 and pct >= 5.0)
+        rec["critical_path_us"] = round(float(rec["critical_path_us"]), 3)
+    return stats
+
+
 def _inspect_nsys_sqlite_extras(sqlite_path: Path) -> dict[str, Any]:
-    """Read-only SQLite side-queries for spills, host syncs, stream counts, and runtime APIs."""
+    """Read-only SQLite side-queries for spills, host syncs, stream counts, PDL overlaps, and runtime APIs."""
     out: dict[str, Any] = {
         "lmem_by_short_name": {},
+        "pdl_by_kernel": {},
         "sync_events_count": 0,
         "sync_events_us": 0.0,
         "host_sync_calls": 0,
@@ -155,6 +325,7 @@ def _inspect_nsys_sqlite_extras(sqlite_path: Path) -> dict[str, Any]:
                 row = con.execute("SELECT COUNT(DISTINCT streamId) FROM CUPTI_ACTIVITY_KIND_KERNEL").fetchone()
                 if row and row[0] is not None:
                     out["distinct_streams"] = int(row[0])
+            out["pdl_by_kernel"] = _compute_sqlite_pdl_and_critical_path(con, cols, tables)
             if "localMemoryPerThread" in cols and "shortName" in cols and "StringIds" in tables:
                 rows = con.execute(
                     """
@@ -234,11 +405,20 @@ def _load_trace_summary(target_path: Path) -> dict[str, Any]:
             raise ValueError(str(tl.get("error") or f"Failed to parse nsys sqlite: {target_path}"))
         extras = _inspect_nsys_sqlite_extras(target_path)
         lmem_map = extras.get("lmem_by_short_name") or {}
+        pdl_map = extras.get("pdl_by_kernel") or {}
 
         kernels: list[dict[str, Any]] = []
         for row in tl.get("top_kernels") or []:
-            sname = str(row.get("short_name") or demangle_short_name(str(row.get("kernel") or "")))
-            lm = lmem_map.get(sname) or {}
+            k_raw = str(row.get("kernel") or "")
+            raw_sname = str(row.get("short_name") or "")
+            sname, bname = _clean_kernel_display_name(
+                mangled=row.get("mangled_name"),
+                demangled=row.get("demangled_name"),
+                short_name=raw_sname or None,
+                kernel=k_raw,
+            )
+            lm = lmem_map.get(raw_sname) or lmem_map.get(sname) or {}
+            pdl = pdl_map.get(k_raw) or pdl_map.get(str(row.get("mangled_name") or "")) or {}
             geoms = row.get("geometries") or []
             primary_g = geoms[0] if geoms and isinstance(geoms[0], dict) else {}
             grid_dims = primary_g.get("grid")
@@ -253,18 +433,29 @@ def _load_trace_summary(target_path: Path) -> dict[str, Any]:
                 grid_ctas = int(round(float(lm["avg_grid_ctas"])))
             calls = int(row.get("calls") or 0)
             graph_calls = int(row.get("graph_calls") or 0)
+            tot_us = float(row.get("total_us") or 0.0)
+            excl_us = float(row.get("exclusive_us") or tot_us)
+            crit_us = float(pdl["critical_path_us"]) if "critical_path_us" in pdl else excl_us
+            pdl_wait_us = float(pdl.get("pdl_wait_us") or 0.0)
+            pdl_detected = bool(pdl.get("pdl_overlap_detected", False))
+            pdl_pct = float(pdl.get("pdl_overlap_pct") or 0.0)
             kernels.append({
-                "kernel": str(row.get("kernel") or sname),
+                "kernel": k_raw or sname,
                 "short_name": sname,
                 "mangled_name": row.get("mangled_name"),
                 "demangled_name": row.get("demangled_name"),
-                "base_name": extract_unqualified_kernel_base(str(row.get("demangled_name") or row.get("kernel") or sname)),
+                "base_name": bname,
                 "calls": calls,
                 "graph_calls": graph_calls,
                 "eager_calls": max(0, calls - graph_calls),
-                "total_us": float(row.get("total_us") or 0.0),
-                "exclusive_us": float(row.get("exclusive_us") or row.get("total_us") or 0.0),
+                "total_us": tot_us,
+                "exclusive_us": excl_us,
+                "critical_path_us": crit_us,
+                "pdl_wait_us": pdl_wait_us,
+                "pdl_overlap_pct": pdl_pct,
+                "pdl_overlap_detected": pdl_detected,
                 "avg_us": float(row.get("avg_us") or 0.0),
+                "critical_avg_us": (crit_us / max(1, calls)),
                 "registers_per_thread": row.get("registers_per_thread"),
                 "shared_mem_bytes": primary_g.get("shared_mem_bytes"),
                 "local_mem_per_thread": lm.get("local_mem_per_thread", 0),
@@ -338,10 +529,16 @@ def _load_trace_summary(target_path: Path) -> dict[str, Any]:
             kname = str(r.get("kernel") or r.get("name") or r.get("short_name") or "").strip()
             if not kname:
                 continue
-            sname = str(r.get("short_name") or demangle_short_name(kname))
+            sname, bname = _clean_kernel_display_name(
+                mangled=r.get("mangled_name"),
+                demangled=r.get("demangled_name"),
+                short_name=r.get("short_name"),
+                kernel=kname,
+            )
             calls = int(r.get("calls") or 1)
             tot_us = float(r.get("total_us") or r.get("duration_us") or (float(r.get("avg_us") or 0.0) * calls))
             excl_us = float(r.get("exclusive_us") or tot_us)
+            crit_us = float(r.get("critical_path_us") if r.get("critical_path_us") is not None else excl_us)
             avg_us = float(r.get("avg_us") or (tot_us / max(1, calls)))
             ncu_rec = ncu_by_name.get(kname) or ncu_by_name.get(sname) or (r if ("sol_bw_pct" in r or "sol_compute_pct" in r) else None)
             graph_calls = int(r.get("graph_calls") or 0)
@@ -350,13 +547,18 @@ def _load_trace_summary(target_path: Path) -> dict[str, Any]:
                 "short_name": sname,
                 "mangled_name": r.get("mangled_name"),
                 "demangled_name": r.get("demangled_name"),
-                "base_name": extract_unqualified_kernel_base(str(r.get("demangled_name") or kname)),
+                "base_name": bname,
                 "calls": calls,
                 "graph_calls": graph_calls,
                 "eager_calls": max(0, calls - graph_calls),
                 "total_us": tot_us,
                 "exclusive_us": excl_us,
+                "critical_path_us": crit_us,
+                "pdl_wait_us": float(r.get("pdl_wait_us") or 0.0),
+                "pdl_overlap_pct": float(r.get("pdl_overlap_pct") or 0.0),
+                "pdl_overlap_detected": bool(r.get("pdl_overlap_detected", False)),
                 "avg_us": avg_us,
+                "critical_avg_us": (crit_us / max(1, calls)),
                 "registers_per_thread": r.get("registers_per_thread") or r.get("registers"),
                 "shared_mem_bytes": r.get("shared_mem_bytes") or r.get("smem_bytes"),
                 "local_mem_per_thread": int(r.get("local_mem_per_thread") or r.get("local_mem_bytes") or 0),
@@ -741,6 +943,86 @@ def _build_compare_summary(
     }
 
 
+def _group_kernels_by_base_symbol(kernels: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
+    """Merge C++ template instantiations sharing a base kernel symbol for accurate Amdahl ranking."""
+    groups: dict[str, dict[str, Any]] = {}
+    for k in kernels:
+        bname = str(k.get("base_name") or k.get("short_name") or k.get("kernel") or "").strip()
+        gkey = bname or str(k.get("kernel") or "")
+        crit_u = float(k.get("critical_path_us") if k.get("critical_path_us") is not None else (k.get("exclusive_us") or 0.0))
+        excl_u = float(k.get("exclusive_us") or 0.0)
+        tot_u = float(k.get("total_us") or 0.0)
+        wait_u = float(k.get("pdl_wait_us") or 0.0)
+        calls = int(k.get("calls") or 0)
+        g_calls = int(k.get("graph_calls") or 0)
+        e_calls = int(k.get("eager_calls") or max(0, calls - g_calls))
+
+        if gkey not in groups:
+            entry = dict(k)
+            entry["short_name"] = bname or str(k.get("short_name") or k.get("kernel") or "")
+            entry["base_name"] = bname or entry["short_name"]
+            entry["critical_path_us"] = crit_u
+            entry["exclusive_us"] = excl_u
+            entry["total_us"] = tot_u
+            entry["pdl_wait_us"] = wait_u
+            entry["calls"] = calls
+            entry["graph_calls"] = g_calls
+            entry["eager_calls"] = e_calls
+            entry["instantiation_count"] = 1
+            entry["instantiations"] = [str(k.get("kernel") or bname)]
+            entry["_dom_crit_us"] = crit_u
+            groups[gkey] = entry
+        else:
+            g = groups[gkey]
+            g["critical_path_us"] = float(g["critical_path_us"]) + crit_u
+            g["exclusive_us"] = float(g["exclusive_us"]) + excl_u
+            g["total_us"] = float(g["total_us"]) + tot_u
+            g["pdl_wait_us"] = float(g["pdl_wait_us"]) + wait_u
+            g["calls"] = int(g["calls"]) + calls
+            g["graph_calls"] = int(g["graph_calls"]) + g_calls
+            g["eager_calls"] = int(g["eager_calls"]) + e_calls
+            g["instantiation_count"] = int(g["instantiation_count"]) + 1
+            ksym = str(k.get("kernel") or bname)
+            if ksym not in g["instantiations"]:
+                g["instantiations"].append(ksym)
+            # Keep worst resource metrics across template instantiations
+            if k.get("registers_per_thread") is not None:
+                prev_r = g.get("registers_per_thread")
+                g["registers_per_thread"] = max(int(prev_r), int(k["registers_per_thread"])) if prev_r is not None else int(k["registers_per_thread"])
+            if k.get("shared_mem_bytes") is not None:
+                prev_s = g.get("shared_mem_bytes")
+                g["shared_mem_bytes"] = max(int(prev_s), int(k["shared_mem_bytes"])) if prev_s is not None else int(k["shared_mem_bytes"])
+            g["local_mem_per_thread"] = max(int(g.get("local_mem_per_thread") or 0), int(k.get("local_mem_per_thread") or 0))
+            g["local_mem_total"] = max(int(g.get("local_mem_total") or 0), int(k.get("local_mem_total") or 0))
+            if crit_u > float(g["_dom_crit_us"]):
+                g["_dom_crit_us"] = crit_u
+                g["kernel"] = k.get("kernel") or g["kernel"]
+                g["mangled_name"] = k.get("mangled_name") or g.get("mangled_name")
+                g["demangled_name"] = k.get("demangled_name") or g.get("demangled_name")
+                if k.get("grid") is not None:
+                    g["grid"] = k["grid"]
+                    g["block"] = k.get("block")
+                    g["grid_ctas"] = k.get("grid_ctas")
+                if k.get("ncu") is not None:
+                    g["ncu"] = k["ncu"]
+
+    merged: list[dict[str, Any]] = []
+    for g in groups.values():
+        g.pop("_dom_crit_us", None)
+        calls = max(1, int(g.get("calls") or 0))
+        tot_u = float(g["total_us"])
+        crit_u = float(g["critical_path_us"])
+        wait_u = float(g["pdl_wait_us"])
+        pdl_pct = (wait_u / tot_u * 100.0) if tot_u > 0.0 else 0.0
+        g["avg_us"] = round(tot_u / calls, 3)
+        g["critical_avg_us"] = round(crit_u / calls, 3)
+        g["pdl_overlap_pct"] = round(pdl_pct, 1)
+        g["pdl_overlap_detected"] = bool(wait_u > 0.0 and pdl_pct >= 5.0)
+        g["instantiations"] = g["instantiations"][:8]
+        merged.append(g)
+    return merged
+
+
 def run_next(
     target_path: str | Path,
     *,
@@ -758,9 +1040,15 @@ def run_next(
     chip_prof = resolve_chip_profile(eff_chip) if eff_chip else None
     norm_arch = normalize_arch(chip_prof.arch) if chip_prof is not None else "sm_120a"
 
+    grouped_kernels = _group_kernels_by_base_symbol(trace.get("kernels") or [])
     kernels = sorted(
-        trace.get("kernels") or [],
-        key=lambda k: (float(k.get("exclusive_us") or 0.0), float(k.get("total_us") or 0.0), int(k.get("calls") or 0)),
+        grouped_kernels,
+        key=lambda k: (
+            float(k.get("critical_path_us") if k.get("critical_path_us") is not None else (k.get("exclusive_us") or 0.0)),
+            float(k.get("exclusive_us") or 0.0),
+            float(k.get("total_us") or 0.0),
+            int(k.get("calls") or 0),
+        ),
         reverse=True,
     )
     if not kernels:
@@ -773,22 +1061,40 @@ def run_next(
             "exit_code": 1,
         }
 
-    # Aggregate denominator for GPU kernel hierarchy
+    # Aggregate denominator for GPU kernel hierarchy (non-overlapping critical-path time)
+    total_crit_us = sum(
+        float(k.get("critical_path_us") if k.get("critical_path_us") is not None else (k.get("exclusive_us") or 0.0))
+        for k in kernels
+    )
     total_excl_us = sum(float(k.get("exclusive_us") or 0.0) for k in kernels)
-    gpu_busy_us = float(trace.get("gpu_busy_us") or total_excl_us)
+    denom_kernel_us = total_crit_us if total_crit_us > 0 else total_excl_us
+    gpu_busy_us = float(trace.get("gpu_busy_us") or denom_kernel_us)
     wall_span_us = float(trace.get("wall_span_us") or gpu_busy_us)
+    pdl_flagged_kernels = [
+        {
+            "short_name": k["short_name"],
+            "raw_ms": round(float(k.get("total_us") or 0.0) / 1000.0, 2),
+            "critical_path_ms": round(float(k.get("critical_path_us") or 0.0) / 1000.0, 2),
+            "pdl_wait_ms": round(float(k.get("pdl_wait_us") or 0.0) / 1000.0, 2),
+            "pdl_overlap_pct": float(k.get("pdl_overlap_pct") or 0.0),
+        }
+        for k in kernels
+        if k.get("pdl_overlap_detected")
+    ]
 
-    # Collapse duplicate short_name variants only for top-3 share check while keeping per-symbol rows
     ranked: list[dict[str, Any]] = []
     for idx, k in enumerate(kernels[: max(top_n, 10)], start=1):
-        excl = float(k.get("exclusive_us") or 0.0)
-        k_share = (excl / total_excl_us * 100.0) if total_excl_us > 0 else 0.0
-        b_share = (excl / gpu_busy_us * 100.0) if gpu_busy_us > 0 else 0.0
-        w_share = (excl / wall_span_us * 100.0) if wall_span_us > 0 else 0.0
+        crit = float(k.get("critical_path_us") if k.get("critical_path_us") is not None else (k.get("exclusive_us") or 0.0))
+        k_share = (crit / denom_kernel_us * 100.0) if denom_kernel_us > 0 else 0.0
+        b_share = (crit / gpu_busy_us * 100.0) if gpu_busy_us > 0 else 0.0
+        w_share = (crit / wall_span_us * 100.0) if wall_span_us > 0 else 0.0
         amdahl_max = (1.0 / (1.0 - min(0.99, k_share / 100.0))) if k_share > 0 else 1.0
         entry = dict(k)
         entry.update({
             "rank": idx,
+            "raw_ms": round(float(k.get("total_us") or 0.0) / 1000.0, 2),
+            "critical_path_ms": round(crit / 1000.0, 2),
+            "pdl_wait_ms": round(float(k.get("pdl_wait_us") or 0.0) / 1000.0, 2),
             "kernel_share_pct": round(k_share, 2),
             "gpu_busy_share_pct": round(b_share, 2),
             "wall_share_pct": round(w_share, 2),
@@ -839,7 +1145,8 @@ def run_next(
         "summary": {
             "wall_span_ms": round(wall_span_us / 1000.0, 2),
             "gpu_busy_ms": round(gpu_busy_us / 1000.0, 2),
-            "total_kernel_ms": round(total_excl_us / 1000.0, 2),
+            "total_kernel_ms": round(denom_kernel_us / 1000.0, 2),
+            "total_critical_path_ms": round(total_crit_us / 1000.0, 2),
             "gpu_busy_pct": trace.get("gpu_busy_pct"),
             "gpu_idle_pct": trace.get("gpu_idle_pct"),
             "total_launches": trace["total_launches"],
@@ -849,16 +1156,24 @@ def run_next(
             "host_sync_calls": trace["host_sync_calls"],
             "host_sync_ms": round(float(trace["host_sync_us"]) / 1000.0, 2),
             "distinct_streams": trace["distinct_streams"],
+            "pdl_overlap_kernels_detected": len(pdl_flagged_kernels),
             "top3_kernel_share_pct": top3_share_pct,
             "top3_max_theoretical_speedup": top3_amdahl,
         },
+        "pdl_overlaps": pdl_flagged_kernels[:5],
         "bottleneck": {
             "kernel": top1["kernel"],
             "short_name": top1["short_name"],
             "base_name": top1["base_name"],
+            "instantiation_count": int(top1.get("instantiation_count") or 1),
             "exclusive_ms": round(top1["exclusive_us"] / 1000.0, 2),
+            "critical_path_ms": top1["critical_path_ms"],
+            "raw_ms": top1["raw_ms"],
+            "pdl_overlap_detected": bool(top1.get("pdl_overlap_detected", False)),
+            "pdl_wait_ms": top1["pdl_wait_ms"],
             "calls": top1["calls"],
             "avg_us": round(top1["avg_us"], 2),
+            "critical_avg_us": round(float(top1.get("critical_avg_us") or top1["avg_us"]), 2),
             "kernel_share_pct": top1["kernel_share_pct"],
             "wall_share_pct": top1["wall_share_pct"],
             "max_theoretical_speedup": top1["max_theoretical_speedup"],
@@ -907,14 +1222,24 @@ def format_next_action_card(res: Mapping[str, Any]) -> str:
     if res.get("secondary_tier"):
         tier_line += f" | Secondary: {res['secondary_tier']}"
 
+    bn_ms = float(b.get("critical_path_ms") if b.get("critical_path_ms") is not None else b["exclusive_ms"])
+    inst_cnt = int(b.get("instantiation_count") or 1)
+    inst_note = f", {inst_cnt} templates" if inst_cnt > 1 else ""
     lines = [
         "=== CUDA X-Ray NEXT Action Card ===",
         f"Trace: {name} (GPU busy {busy_s}, idle/gap {idle_s}, {s['total_launches']:,} launches, {s['host_sync_calls']:,} host syncs)",
-        f"#1 Bottleneck: {b['short_name']} ({b['exclusive_ms']:.2f} ms | {b['kernel_share_pct']:.1f}% GPU kernel time | {b['calls']:,} calls @ {b['avg_us']:.1f} us | {launch_mode})",
+        f"#1 Bottleneck: {b['short_name']} ({bn_ms:.2f} ms crit-path | {b['kernel_share_pct']:.1f}% GPU kernel time | {b['calls']:,} calls @ {b['avg_us']:.1f} us | {launch_mode}{inst_note})",
         f"Amdahl Ceiling: Top-3 = {s['top3_kernel_share_pct']:.1f}% GPU kernel time (max {s['top3_max_theoretical_speedup']:.2f}x) | #1 max = {b['max_theoretical_speedup']:.2f}x",
         f"Tier: {tier_line}",
         f"Diagnosis: {res['diagnosis']}",
     ]
+    pdl_list = res.get("pdl_overlaps") or []
+    if pdl_list:
+        pdl_desc = ", ".join(
+            f"{p['short_name']} (raw {p['raw_ms']:.1f}ms -> crit {p['critical_path_ms']:.1f}ms, {p['pdl_overlap_pct']:.0f}% PDL wait)"
+            for p in pdl_list[:2]
+        )
+        lines.append(f"[PDL Overlap Corrected] {pdl_desc}")
     if res.get("stop_sweeping_knobs"):
         lines.append(f"[!] STOP_SWEEPING_KNOBS: {res['stop_sweeping_reason']}")
     cmp_info = res.get("compare")
@@ -998,17 +1323,29 @@ def _lint_blackwell_antipatterns(
             })
 
     if ptx_text:
-        # Missing L2::evict_first on large Blackwell weight-streaming kernels
-        if arch.startswith(("sm_120", "sm_121")):
-            ld_gl = len(_RE_PTX_LD_GLOBAL.findall(ptx_text))
+        # Missing L2::evict_first on large Blackwell weight-streaming kernels.
+        # Skip L2-beneficial KV-cache/attention kernels and exclude 128-bit .v4.{u32,b32,f32,s32} loads
+        # because sm_120a/sm_121a ptxas forbids .L2::evict_first on 128-bit .v4.u32 vector loads.
+        k_ident = f"{kernel_rec.get('short_name') or ''} {kernel_rec.get('kernel') or ''}"
+        is_kv_cache_kernel = bool(_RE_KV_CACHE_KERNEL.search(k_ident))
+        if arch.startswith(("sm_120", "sm_121")) and not is_kv_cache_kernel:
+            eligible_ld_gl = 0
+            for ln in ptx_text.splitlines():
+                m_ld = _RE_PTX_LD_GLOBAL_LINE.match(ln)
+                if not m_ld:
+                    continue
+                opcode = m_ld.group(1)
+                if _RE_PTX_LD_V4_32.search(opcode):
+                    continue
+                eligible_ld_gl += 1
             evict_first = len(_RE_PTX_EVICT_FIRST.findall(ptx_text))
             has_heavy_math = bool(_RE_PTX_COMPUTE_HEAVY.search(ptx_text))
-            if ld_gl >= 12 and has_heavy_math and evict_first == 0:
+            if eligible_ld_gl >= 12 and has_heavy_math and evict_first == 0:
                 warnings.append({
                     "code": "MISSING_L2_EVICT_FIRST",
                     "severity": "WARNING",
                     "message": (
-                        f"Streaming compute kernel has {ld_gl} global loads on {arch} with 0 L2::evict_first hints; "
+                        f"Streaming compute kernel has {eligible_ld_gl} non-v4.32 global loads on {arch} with 0 L2::evict_first hints; "
                         "tag cold weight streams with L2::evict_first to avoid thrashing hot activations/KV in L2."
                     ),
                 })
@@ -1103,10 +1440,37 @@ def run_dev_check(
         }
 
     kernels = an.get("kernels") or []
-    selected_k = kernels[0]
-    if entry and len(kernels) > 1:
-        for k in kernels:
-            if k["kernel"] == entry or k["short_name"] == entry:
+
+    def _kernel_pressure_key(k: Mapping[str, Any]) -> tuple[int, int, int, int, int]:
+        sp = int(k.get("spill_stores") or 0) + int(k.get("spill_loads") or 0)
+        lm = int(k.get("local_mem_bytes") or 0)
+        st = int(k.get("stack_bytes") or 0)
+        rg = int(k.get("registers") or 0)
+        sm = int(k.get("smem_bytes") or 0)
+        return (sp, lm, st, rg, sm)
+
+    sorted_kernels = sorted(kernels, key=_kernel_pressure_key, reverse=True)
+    matched_entries: list[dict[str, Any]] = []
+    for k in sorted_kernels:
+        k_occ = k.get("occupancy") or {}
+        k_lim = k_occ.get("limiter") or k_occ.get("limiting_factors")
+        matched_entries.append({
+            "kernel": k["kernel"],
+            "short_name": k["short_name"],
+            "registers": k.get("registers"),
+            "smem_bytes": k.get("smem_bytes"),
+            "local_mem_bytes": int(k.get("local_mem_bytes") or 0),
+            "stack_bytes": int(k.get("stack_bytes") or 0),
+            "spill_stores": int(k.get("spill_stores") or 0),
+            "spill_loads": int(k.get("spill_loads") or 0),
+            "theoretical_occupancy_pct": k_occ.get("theoretical_occupancy_pct"),
+            "occupancy_limiter": ",".join(str(x) for x in k_lim) if isinstance(k_lim, list) else k_lim,
+        })
+
+    selected_k = sorted_kernels[0]
+    if entry and len(sorted_kernels) > 1:
+        for k in sorted_kernels:
+            if k["kernel"] == entry:
                 selected_k = k
                 break
 
@@ -1148,6 +1512,27 @@ def run_dev_check(
         kernel_rec=selected_k,
         allow_spills=allow_spills,
     )
+    # When --entry matches multiple template instantiations, surface spills on other instantiations too.
+    if len(sorted_kernels) > 1:
+        for other_k in sorted_kernels:
+            if other_k["kernel"] == selected_k["kernel"]:
+                continue
+            o_lmem = int(other_k.get("local_mem_bytes") or 0)
+            o_st = int(other_k.get("spill_stores") or 0)
+            o_ld = int(other_k.get("spill_loads") or 0)
+            if o_st > 0 or o_ld > 0 or o_lmem > 0:
+                item = {
+                    "code": "LOCAL_MEM_SPILLS",
+                    "severity": "WARNING" if allow_spills else "ERROR",
+                    "message": (
+                        f"Matched instantiation `{other_k['kernel']}` has spills "
+                        f"(lmem={o_lmem} B, spill_stores={o_st} B, spill_loads={o_ld} B, regs={other_k.get('registers')})."
+                    ),
+                }
+                if allow_spills:
+                    warnings.append(item)
+                else:
+                    blockers.append(item)
 
     # Optional baseline comparison (registers & spill regression detection)
     baseline_diff: dict[str, Any] | None = None
@@ -1306,6 +1691,8 @@ def run_dev_check(
         "arch": norm_arch,
         "kernel": selected_k["kernel"],
         "short_name": selected_k["short_name"],
+        "matched_entry_count": len(matched_entries),
+        "matched_entries": matched_entries,
         "resources": {
             "registers": selected_k.get("registers"),
             "smem_bytes": selected_k.get("smem_bytes"),
@@ -1352,6 +1739,15 @@ def format_dev_check_summary(res: Mapping[str, Any]) -> str:
         ),
         f"Sync Pre-Gate: {vs.get('status')} (templates={vs.get('matched_templates', [])})",
     ]
+    matched_entries = res.get("matched_entries") or []
+    if len(matched_entries) > 1:
+        lines.append(f"Matched Entries ({len(matched_entries)}, sorted worst spills/regs first):")
+        for me in matched_entries[:8]:
+            lines.append(
+                f"  - {me.get('kernel')} | regs={me.get('registers')}, smem={me.get('smem_bytes')} B, "
+                f"lmem={me.get('local_mem_bytes')} B, spills={me.get('spill_stores')}/{me.get('spill_loads')} B, "
+                f"occ={me.get('theoretical_occupancy_pct')}%"
+            )
     bd = res.get("baseline_diff")
     if isinstance(bd, Mapping):
         lines.append(
@@ -1374,22 +1770,38 @@ def format_dev_check_summary(res: Mapping[str, Any]) -> str:
 # ---------------------------------------------------------------------------
 
 def _extract_speedup_pct(pick_obj: Mapping[str, Any]) -> float | None:
-    """Extract numeric speedup percentage from a `pick` JSON receipt."""
-    for key in ("speedup_pct", "gain_pct", "delta_pct", "improvement_pct"):
+    """Extract numeric speedup percentage from a `pick` JSON receipt (including pick/3 `winner_stats`)."""
+    pct_keys = (
+        "speedup_pct",
+        "geom_speedup_pct",
+        "geom_speedup_pct_exact",
+        "median_speedup_pct",
+        "gain_pct",
+        "delta_pct",
+        "improvement_pct",
+    )
+    for key in pct_keys:
         val = pick_obj.get(key)
         if isinstance(val, (int, float)) and not isinstance(val, bool):
             return float(val)
-    # Check nested winner / comparison dicts
-    for sub_key in ("winner", "summary", "comparison"):
+    # Check nested winner_stats (pick/3 schema), winner, summary, comparison, and comparisons[winner_label]
+    candidates: list[Mapping[str, Any]] = []
+    for sub_key in ("winner_stats", "winner", "summary", "comparison"):
         sub = pick_obj.get(sub_key)
         if isinstance(sub, Mapping):
-            for key in ("speedup_pct", "gain_pct", "delta_pct"):
-                val = sub.get(key)
-                if isinstance(val, (int, float)) and not isinstance(val, bool):
-                    return float(val)
-            sp = sub.get("speedup")
-            if isinstance(sp, (int, float)) and not isinstance(sp, bool):
-                return (float(sp) - 1.0) * 100.0
+            candidates.append(sub)
+    w_lbl = pick_obj.get("winner_label")
+    comps = pick_obj.get("comparisons")
+    if isinstance(w_lbl, str) and isinstance(comps, Mapping) and isinstance(comps.get(w_lbl), Mapping):
+        candidates.append(comps[w_lbl])
+    for sub in candidates:
+        for key in pct_keys:
+            val = sub.get(key)
+            if isinstance(val, (int, float)) and not isinstance(val, bool):
+                return float(val)
+        sp = sub.get("speedup")
+        if isinstance(sp, (int, float)) and not isinstance(sp, bool):
+            return (float(sp) - 1.0) * 100.0
     sp_top = pick_obj.get("speedup")
     if isinstance(sp_top, (int, float)) and not isinstance(sp_top, bool):
         return (float(sp_top) - 1.0) * 100.0

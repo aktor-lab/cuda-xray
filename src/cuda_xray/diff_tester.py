@@ -1468,6 +1468,32 @@ def _pre_exec_validate_diff_test(
 
         # Canonical resolved artifact path covers binary / binary_path / cubin / source aliases uniformly
         bin_path = Path(str(mv["binary_path"])).resolve() if mv.get("binary_path") else None
+        # Track declared separate device artifacts so external cubin/PTX runners don't require linking fn_name into diff_cmd[0]
+        separate_device_paths: set[str] = set()
+        for kind_key in ("binary", "cubin", "source"):
+            raw_art = v.get(kind_key)
+            if not raw_art:
+                continue
+            ap_cand = Path(str(raw_art)).resolve()
+            if ap_cand.is_file():
+                ap_suf = ap_cand.suffix.lower()
+                ap_elf = inspect_host_elf(ap_cand)
+                if (
+                    kind_key == "cubin"
+                    or ap_suf in (".ptx", ".cubin", ".fatbin")
+                    or is_fatbin_magic(ap_cand)
+                    or (ap_elf["is_elf"] and ap_elf["ok"] and (ap_elf["e_machine"] == 190 or elf_has_cuda_device_sections(ap_cand)))
+                ):
+                    separate_device_paths.add(str(ap_cand))
+        if bin_path is not None and bin_path.is_file():
+            bp_suf = bin_path.suffix.lower()
+            bp_elf = inspect_host_elf(bin_path)
+            if (
+                bp_suf in (".ptx", ".cubin", ".fatbin")
+                or is_fatbin_magic(bin_path)
+                or (bp_elf["is_elf"] and bp_elf["ok"] and (bp_elf["e_machine"] == 190 or elf_has_cuda_device_sections(bin_path)))
+            ):
+                separate_device_paths.add(str(bin_path))
         cmd_raw = v.get("diff_cmd") if v.get("diff_cmd") is not None else v.get("cmd")
 
         if exec_fn is None:
@@ -1518,11 +1544,13 @@ def _pre_exec_validate_diff_test(
                                     exe_ok = False
                                 if exe_ok and not _is_generic_interpreter(exe_resolved):
                                     exe_has_cuda = elf_has_cuda_device_sections(exe_resolved)
+                                    has_other_device_art = any(p != str(exe_resolved) for p in separate_device_paths)
+                                    exe_fn_name = "" if has_other_device_art else fn_name
                                     for out_code, msg in _check_artifact_portability_errors(
                                         exe_resolved,
                                         sm_arch=sm_arch,
                                         target_host_isa=target_host_isa,
-                                        function_name=fn_name,
+                                        function_name=exe_fn_name,
                                         is_device_artifact=exe_has_cuda,
                                     ):
                                         _add(out_code, f"variant {vlabel!r} {msg}")
@@ -1552,11 +1580,13 @@ def _pre_exec_validate_diff_test(
                     if target_host_isa and rp_isa != target_host_isa:
                         _add("HOST_ISA_MISMATCH", f"variant {vlabel!r} runner ELF ISA {rp_isa} does not match target {target_host_isa}: {rp}")
                         continue
+                has_other_device_art = any(p != str(rp) for p in separate_device_paths)
+                rp_fn_name = "" if (not is_raw_cubin and has_other_device_art) else fn_name
                 for out_code, msg in _check_artifact_portability_errors(
                     rp,
                     sm_arch=sm_arch,
                     target_host_isa=(None if is_raw_cubin else target_host_isa),
-                    function_name=fn_name,
+                    function_name=rp_fn_name,
                     is_device_artifact=is_dev_art,
                 ):
                     _add(out_code, f"variant {vlabel!r} {msg}")
@@ -2217,6 +2247,7 @@ def verify_diff_receipt(
     spec: dict[str, Any],
     device: dict[str, Any] | None = None,
     require_pick_eligible: bool = True,
+    allow_tolerance_parity: bool = False,
     expected_host_isa: str | None = None,
     expected_chip: str | None = None,
 ) -> tuple[bool, list[str]]:
@@ -2234,8 +2265,30 @@ def verify_diff_receipt(
 
     if not (receipt.get("ok") is True and receipt.get("parity_passed") is True):
         errors.append(f"diff-test did not pass (bug_category={receipt.get('bug_category')!r})")
-    if require_pick_eligible and (receipt.get("eligible_for_pick") is not True or receipt.get("all_bitwise_equal") is not True):
-        errors.append("diff receipt is not eligible_for_pick (requires bitwise equality and zero non-finite outputs)")
+    rec_tol = receipt.get("tolerance") if isinstance(receipt.get("tolerance"), dict) else {}
+    rec_atol = rec_tol.get("atol")
+    rec_rtol = rec_tol.get("rtol")
+    has_explicit_tol_bounds = (
+        isinstance(rec_atol, (int, float))
+        and not isinstance(rec_atol, bool)
+        and math.isfinite(float(rec_atol))
+        and float(rec_atol) >= 0.0
+        and isinstance(rec_rtol, (int, float))
+        and not isinstance(rec_rtol, bool)
+        and math.isfinite(float(rec_rtol))
+        and float(rec_rtol) >= 0.0
+        and (float(rec_atol) > 0.0 or float(rec_rtol) > 0.0)
+    )
+    tol_authorized = bool(
+        allow_tolerance_parity
+        and receipt.get("parity_mode") == "tolerance"
+        and receipt.get("ok") is True
+        and receipt.get("parity_passed") is True
+        and has_explicit_tol_bounds
+        and not bool(rec_tol.get("allow_nonfinite", False))
+    )
+    if require_pick_eligible and not tol_authorized and (receipt.get("eligible_for_pick") is not True or receipt.get("all_bitwise_equal") is not True):
+        errors.append("diff receipt is not eligible_for_pick (requires bitwise equality and zero non-finite outputs; pass --allow-tolerance-parity for explicit tolerance-mode receipts)")
     if not receipt.get("has_aligned_case") or not receipt.get("has_odd_tail_case"):
         errors.append("diff receipt missing required aligned and/or odd-tail cases")
 
@@ -2595,14 +2648,23 @@ def verify_diff_receipt(
             f"diff receipt ok/parity_passed conflicts with validated variant/case evidence (derived_ok={derived_overall_ok})"
         )
     if require_pick_eligible:
-        derived_eligible = bool(
+        derived_bit_exact_eligible = bool(
             derived_overall_ok
             and (not manifest_allow_nonfinite)
             and (not derived_any_nonfinite)
             and derived_all_bitwise
             and has_complete_device_id
         )
-        if not derived_eligible or receipt.get("eligible_for_pick") is not True:
+        derived_tol_eligible = bool(
+            tol_authorized
+            and derived_overall_ok
+            and (not manifest_allow_nonfinite)
+            and (not derived_any_nonfinite)
+            and has_complete_device_id
+        )
+        if derived_tol_eligible:
+            pass
+        elif not derived_bit_exact_eligible or receipt.get("eligible_for_pick") is not True:
             errors.append(
                 f"diff receipt derived pick eligibility is False (derived_ok={derived_overall_ok}, "
                 f"derived_all_bitwise={derived_all_bitwise}, any_nonfinite={derived_any_nonfinite}, "
