@@ -909,7 +909,11 @@ def _load_trace_summary(
     for row in tl.get("top_kernels") or []:
         kname = str(row.get("kernel") or "")
         sname = str(row.get("short_name") or demangle_short_name(kname))
-        calls = int(row.get("calls") or 1)
+        raw_calls = row.get("calls")
+        if raw_calls is None or raw_calls == "":
+            calls = 0
+        else:
+            calls = int(raw_calls)
         tot_us = float(row.get("total_us") or 0.0)
         excl_us = float(row.get("exclusive_us") or tot_us)
         kernels.append({
@@ -2051,10 +2055,17 @@ def _lint_divergent_syncthreads_source(source_text: str) -> list[dict[str, Any]]
     blockers: list[dict[str, Any]] = []
 
     # Track brace nesting stack of tuples: (kind, is_divergent, start_line)
-    # kind in {"func", "div_if", "if", "loop", "other"}
+    # kind in {"container", "func", "div_if", "if", "loop", "other"}
     stack: list[tuple[str, bool, int]] = []
     early_return_lines: list[tuple[int, str]] = []
     pending_header: tuple[str, bool, int] | None = None
+    header_buf = ""
+
+    _re_container_hdr = re.compile(
+        r"^\s*(?:inline\s+)?namespace\b"
+        r"|^\s*extern\s+(?:\"[^\"]*\"|'[^']*')\s*$"
+        r"|^\s*(?:template\s*<[^>]*>\s*)?(?:class|struct|union|enum(?:\s+class|\s+struct)?)\b"
+    )
 
     for lineno, line in enumerate(lines, start=1):
         stripped = line.strip()
@@ -2137,9 +2148,12 @@ def _lint_divergent_syncthreads_source(source_text: str) -> list[dict[str, Any]]
         elif stripped.endswith(";") and pending_header is not None:
             pending_header = None
 
-        # Process braces on this line
+        # Process braces on this line while tracking statement header text
+        in_func = any(entry[0] == "func" for entry in stack)
         for ch in line:
             if ch == "{":
+                hdr = header_buf.strip()
+                header_buf = ""
                 if pending_header is not None:
                     stack.append(pending_header)
                     pending_header = None
@@ -2154,16 +2168,28 @@ def _lint_divergent_syncthreads_source(source_text: str) -> list[dict[str, Any]]
                 elif m_loop:
                     stack.append(("loop", False, lineno))
                     m_loop = None
-                else:
-                    # Top-level brace starts a new function scope -> reset early return tracking
-                    if not stack:
+                elif not in_func:
+                    # Distinguish container scopes (`namespace`, `extern "C"`, `struct`/`class`)
+                    # from function body scopes so early_return_lines never leaks across siblings.
+                    if _re_container_hdr.search(hdr) and "(" not in hdr:
+                        stack.append(("container", False, lineno))
+                    else:
                         early_return_lines = []
-                    stack.append(("func" if not stack else "other", False, lineno))
+                        stack.append(("func", False, lineno))
+                        in_func = True
+                else:
+                    stack.append(("other", False, lineno))
             elif ch == "}":
+                header_buf = ""
                 if stack:
                     popped = stack.pop()
                     if popped[0] == "func" or not stack:
                         early_return_lines = []
+                    in_func = any(entry[0] == "func" for entry in stack)
+            elif ch == ";":
+                header_buf = ""
+            else:
+                header_buf += ch
 
     return blockers
 

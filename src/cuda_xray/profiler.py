@@ -1387,7 +1387,11 @@ def parse_nsys_timeline(
             continue
         k_us = t_val / 1000.0 if t_col and "(ns)" in t_col.lower() else t_val
         inst_col = low_map.get("instances") or low_map.get("calls") or low_map.get("count")
-        calls = int(_to_float(row.get(inst_col)) or 1) if inst_col else 1
+        if inst_col:
+            raw_inst = _to_float(row.get(inst_col))
+            calls = int(raw_inst) if raw_inst is not None else 0
+        else:
+            calls = 1
         pct_col = low_map.get("time (%)") or low_map.get("share_pct")
         pct = _to_float(row.get(pct_col)) if pct_col else None
         tot_us += k_us

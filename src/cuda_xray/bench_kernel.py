@@ -1513,6 +1513,21 @@ def _build_ephemeral_toolchain(arch: str, nvcc_flags: Sequence[str] = ()) -> dic
     return tc
 
 
+def _build_fuzz_cases(shapes_list: Sequence[str]) -> list[dict[str, Any]]:
+    """Convert shape spec strings into RUNNER_CONTRACT `cases` entries for `diff-test`."""
+    cases: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for s in shapes_list:
+        s_dict, _ = _parse_shape_dict(s)
+        key = ",".join(f"{k}={v}" for k, v in sorted(s_dict.items()))
+        if key in seen:
+            continue
+        seen.add(key)
+        lbl = "fuzz_" + "_".join(f"{k}{v}" for k, v in s_dict.items())
+        cases.append({"label": lbl, "kind": "odd_tail", "shape": s_dict})
+    return cases
+
+
 def _build_ephemeral_diff_spec(
     *,
     baseline_bin: Path,
@@ -1532,6 +1547,7 @@ def _build_ephemeral_diff_spec(
     nvcc_flags: Sequence[str] = (),
     canary_bytes: int = 256,
     seed: int = 42,
+    extra_cases: Sequence[Mapping[str, Any]] = (),
 ) -> dict[str, Any]:
     """Generate an ephemeral `diff_spec.json` 100% aligned with `diff_tester` & `pick` RUNNER_CONTRACT."""
     norm_arch = normalize_arch(arch)
@@ -1636,6 +1652,7 @@ def _build_ephemeral_diff_spec(
             _variant_rec("baseline", baseline_bin, base_sha),
             _variant_rec("candidate", candidate_bin, cand_sha),
         ],
+        **({"cases": [dict(c) for c in extra_cases]} if extra_cases else {}),
     }
 
 
@@ -1767,6 +1784,8 @@ def run_bench_kernel_graduate(
         ),
     }
 
+    fuzz_cases = _build_fuzz_cases(fuzz_shapes) if fuzz_shapes else []
+
     if dry_run_plan:
         ephemeral_spec = _build_ephemeral_diff_spec(
             baseline_bin=base_p,
@@ -1784,6 +1803,7 @@ def run_bench_kernel_graduate(
             dtype=eff_dtype,
             chip=chip,
             nvcc_flags=nvcc_flags,
+            extra_cases=fuzz_cases,
         )
         res_plan: dict[str, Any] = {
             "schema": BENCH_GRADUATE_SCHEMA,
@@ -1796,7 +1816,7 @@ def run_bench_kernel_graduate(
             "baseline_kind": norm_baseline_kind,
             "breaks_fusion": bool(breaks_fusion),
             "graduation_guard": graduation_guard,
-            "odd_tail_fuzz_enabled": bool(fuzz_odd_tails),
+            "odd_tail_fuzz_enabled": bool(fuzz_odd_tails and fuzz_cases),
             **({"odd_tail_fuzz_shapes": fuzz_shapes} if fuzz_shapes else {}),
             "requested_entry": entry,
             "resolved_entry": resolved_entry,
@@ -1929,6 +1949,7 @@ def run_bench_kernel_graduate(
             dtype=eff_dtype,
             chip=chip,
             nvcc_flags=nvcc_flags,
+            extra_cases=fuzz_cases,
         )
         spec_path = td / "ephemeral_diff_spec.json"
         diff_receipt_path = td / "diff_receipt.json"
@@ -1966,6 +1987,59 @@ def run_bench_kernel_graduate(
                 op.parent.mkdir(parents=True, exist_ok=True)
                 op.write_text(json.dumps(res_fail, indent=2) + "\n", encoding="utf-8")
             return res_fail
+
+        # When --fuzz-odd-tails is requested, ensure diff-test actually executed fuzz cases
+        fuzz_verified = False
+        if fuzz_cases:
+            raw_cases_exec = diff_res.get("cases_executed")
+            raw_cases_tested = diff_res.get("cases_tested")
+            if raw_cases_exec is not None and int(raw_cases_exec) <= 0:
+                res_ffail: dict[str, Any] = {
+                    "schema": BENCH_GRADUATE_SCHEMA,
+                    "ok": False,
+                    "verdict": "BLOCKED_FROM_GRADUATION",
+                    "failed_stage": "diff_test_odd_tail_fuzz",
+                    "error": "odd-tail fuzz enabled but diff-test executed 0 cases",
+                    "resolved_entry": resolved_entry,
+                    "odd_tail_fuzz_enabled": False,
+                    "odd_tail_fuzz_shapes": fuzz_shapes,
+                    "diff_receipt": dict(diff_res),
+                    "elapsed_s": round(time.perf_counter() - t0, 3),
+                    "exit_code": 2,
+                }
+                res_ffail["summary_text"] = f"bench-kernel --graduate BLOCKED: odd-tail fuzz cases did not run for `{resolved_entry}`."
+                if out_path is not None:
+                    op = Path(out_path)
+                    op.parent.mkdir(parents=True, exist_ok=True)
+                    op.write_text(json.dumps(res_ffail, indent=2) + "\n", encoding="utf-8")
+                return res_ffail
+            if isinstance(raw_cases_tested, list):
+                tested_labels = {str(ct.get("label") or "") for ct in raw_cases_tested if isinstance(ct, Mapping)}
+                missing_fuzz = [fc["label"] for fc in fuzz_cases if fc["label"] not in tested_labels]
+                if missing_fuzz:
+                    res_mfail: dict[str, Any] = {
+                        "schema": BENCH_GRADUATE_SCHEMA,
+                        "ok": False,
+                        "verdict": "BLOCKED_FROM_GRADUATION",
+                        "failed_stage": "diff_test_odd_tail_fuzz",
+                        "error": f"odd-tail fuzz enabled but missing executed case(s): {', '.join(missing_fuzz)}",
+                        "resolved_entry": resolved_entry,
+                        "odd_tail_fuzz_enabled": False,
+                        "odd_tail_fuzz_shapes": fuzz_shapes,
+                        "missing_fuzz_cases": missing_fuzz,
+                        "diff_receipt": dict(diff_res),
+                        "elapsed_s": round(time.perf_counter() - t0, 3),
+                        "exit_code": 2,
+                    }
+                    res_mfail["summary_text"] = (
+                        f"bench-kernel --graduate BLOCKED: missing {len(missing_fuzz)} odd-tail fuzz case(s) for `{resolved_entry}`."
+                    )
+                    if out_path is not None:
+                        op = Path(out_path)
+                        op.parent.mkdir(parents=True, exist_ok=True)
+                        op.write_text(json.dumps(res_mfail, indent=2) + "\n", encoding="utf-8")
+                    return res_mfail
+            fuzz_verified = True
 
         # Stage 4: Run rotated cold-L2 ABBA `pick --auto-telemetry`
         if pick_fn is not None:
@@ -2061,8 +2135,8 @@ def run_bench_kernel_graduate(
             "baseline_kind": norm_baseline_kind,
             "breaks_fusion": bool(breaks_fusion),
             "graduation_guard": graduation_guard,
-            "odd_tail_fuzz_enabled": bool(fuzz_odd_tails),
-            **({"odd_tail_fuzz_shapes": fuzz_shapes} if fuzz_shapes else {}),
+            "odd_tail_fuzz_enabled": bool(fuzz_verified),
+            **({"odd_tail_fuzz_shapes": fuzz_shapes} if fuzz_verified else {}),
             "requested_entry": entry,
             "resolved_entry": resolved_entry,
             "entry_resolution": entry_info,

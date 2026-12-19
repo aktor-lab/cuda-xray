@@ -364,6 +364,147 @@ __global__ void exl3_trellis_gemv_k6_lmhead_clean(const float* x, float* out, in
             self.assertIn("M=17,N=202112", res["shapes"])
             self.assertIn("M=3,N=384", res["shapes"])
 
+    def test_p0_1_graduate_fuzz_odd_tails_populates_ephemeral_diff_spec_cases(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            base_cu = Path(td) / "base.cu"
+            cand_cu = Path(td) / "cand.cu"
+            base_cu.write_text("__global__ void my_k() {}\n", encoding="utf-8")
+            cand_cu.write_text("__global__ void my_k() {}\n", encoding="utf-8")
+
+            captured_specs: list[dict] = []
+
+            def _fake_analyze(*args, **kwargs):
+                return {"ok": True, "kernels": [{"kernel": "my_k"}]}
+
+            def _fake_compile(p, **kwargs):
+                return p, None, {}
+
+            def _fake_diff_pass(spec, out_path=None):
+                captured_specs.append(spec)
+                cases = spec.get("cases") or []
+                return {
+                    "ok": True,
+                    "parity_passed": True,
+                    "cases_executed": len(cases),
+                    "cases_tested": [{"label": c["label"], "shape": c["shape"]} for c in cases],
+                }
+
+            def _fake_diff_missing(spec, out_path=None):
+                return {
+                    "ok": True,
+                    "parity_passed": True,
+                    "cases_executed": 1,
+                    "cases_tested": [{"label": "deployment", "shape": spec["base_shape"]}],
+                }
+
+            def _fake_pick(spec, diff_receipt=None, out_path=None):
+                return {"ok": True, "winner_selected": True, "status": "WINNER", "winner_label": "candidate"}
+
+            def _fake_grad(**kwargs):
+                return {"ok": True, "verdict": "GRADUATED"}
+
+            # 1. dry_run_plan populates ephemeral_diff_spec['cases'] with all 12 odd-tail shapes
+            plan_res = run_bench_kernel_graduate(
+                baseline=base_cu,
+                candidate=cand_cu,
+                entry="my_k",
+                arch="sm_120a",
+                shapes=["M=1,N=4096"],
+                fuzz_odd_tails=True,
+                dry_run_plan=True,
+                analyze_fn=_fake_analyze,
+            )
+            self.assertTrue(plan_res["odd_tail_fuzz_enabled"])
+            plan_cases = plan_res["ephemeral_diff_spec"].get("cases") or []
+            self.assertEqual(len(plan_cases), 12)
+            plan_shapes = [c["shape"] for c in plan_cases]
+            self.assertIn({"M": 17, "N": 202112}, plan_shapes)
+            self.assertIn({"M": 3, "N": 384}, plan_shapes)
+
+            # 2. Live run passes all 12 cases to diff-test and succeeds when all executed
+            ok_res = run_bench_kernel_graduate(
+                baseline=base_cu,
+                candidate=cand_cu,
+                entry="my_k",
+                arch="sm_120a",
+                shapes=["M=1,N=4096"],
+                fuzz_odd_tails=True,
+                analyze_fn=_fake_analyze,
+                compile_fn=_fake_compile,
+                diff_fn=_fake_diff_pass,
+                pick_fn=_fake_pick,
+                graduate_fn=_fake_grad,
+            )
+            self.assertTrue(ok_res["ok"])
+            self.assertTrue(ok_res["odd_tail_fuzz_enabled"])
+            self.assertEqual(len(captured_specs[0].get("cases") or []), 12)
+
+            # 3. Fails closed when diff-test did not execute all fuzz cases
+            fail_res = run_bench_kernel_graduate(
+                baseline=base_cu,
+                candidate=cand_cu,
+                entry="my_k",
+                arch="sm_120a",
+                shapes=["M=1,N=4096"],
+                fuzz_odd_tails=True,
+                analyze_fn=_fake_analyze,
+                compile_fn=_fake_compile,
+                diff_fn=_fake_diff_missing,
+                pick_fn=_fake_pick,
+                graduate_fn=_fake_grad,
+            )
+            self.assertFalse(fail_res["ok"])
+            self.assertEqual(fail_res["exit_code"], 2)
+            self.assertEqual(fail_res["failed_stage"], "diff_test_odd_tail_fuzz")
+            self.assertFalse(fail_res["odd_tail_fuzz_enabled"])
+
+    def test_p0_2_divergent_syncthreads_no_leak_across_namespace_and_extern_c(self) -> None:
+        src = """
+namespace muse {
+extern "C" {
+__device__ float helper_clamp(const float* x, int idx, int n) {
+    if (idx >= n) return 0.0f;
+    return x[idx];
+}
+
+__global__ void clean_sibling_kernel(const float* x, float* out, int n) {
+    float v = helper_clamp(x, threadIdx.x, n);
+    __syncthreads();
+    out[threadIdx.x] = v;
+}
+
+__global__ void bad_sibling_kernel(const float* x, float* out, int n) {
+    if (threadIdx.x >= n) return;
+    __syncthreads();
+    out[threadIdx.x] = x[threadIdx.x];
+}
+}
+}
+"""
+        blockers = _lint_divergent_syncthreads_source(src)
+        # Only bad_sibling_kernel should be flagged; clean_sibling_kernel must NOT fail
+        self.assertEqual(len(blockers), 1)
+        self.assertEqual(blockers[0]["code"], "DIVERGENT_SYNCTHREADS")
+        self.assertEqual(blockers[0]["line"], 17)
+
+    def test_p0_3_nsys_csv_instances_zero_fails_not_active(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            csv_p = Path(td) / "nsys_zero.csv"
+            csv_p.write_text(
+                "Time (%),Total Time (ns),Instances,Avg (ns),Name\n"
+                "0.0,0,0,0,exl3_kv_pair_k4_1launch_had128\n"
+                "100.0,500000,10,50000,other_active_kernel\n",
+                encoding="utf-8",
+            )
+            ok, rep = check_assert_active_kernels(
+                ["exl3_kv_pair_k4_1launch_had128"],
+                nsys_csv=csv_p,
+            )
+            self.assertFalse(ok)
+            self.assertEqual(rep["verdict"], "NOT_ACTIVE")
+            self.assertEqual(rep["counts"]["exl3_kv_pair_k4_1launch_had128"], 0)
+            self.assertEqual(rep["missing"], ["exl3_kv_pair_k4_1launch_had128"])
+
 
 class TestV062GraduateBaselineAndFusionGuard(unittest.TestCase):
     def _make_fake_graduate_inputs(self, td: Path) -> tuple[Path, Path, Path, Path]:
