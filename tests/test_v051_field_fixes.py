@@ -904,7 +904,7 @@ class TestGap6And7ExperienceSeedsAndVersion(unittest.TestCase):
         self.assertEqual(q3["results"][0]["id"], "bw-cuda-graph-conditional-if")
 
         # Version check
-        self.assertEqual(cuda_xray.__version__, "0.6.1")
+        self.assertEqual(cuda_xray.__version__, "0.6.2")
 
 
 if __name__ == "__main__":

@@ -459,6 +459,230 @@ def _render_ablation_argv(
     return argv
 
 
+def _normalize_assert_active(raw: Sequence[str] | str | None) -> list[str]:
+    if not raw:
+        return []
+    items = [raw] if isinstance(raw, str) else list(raw)
+    out: list[str] = []
+    seen: set[str] = set()
+    for item in items:
+        tok = str(item or "").strip()
+        if not tok or tok in seen:
+            continue
+        seen.add(tok)
+        out.append(tok)
+    return out
+
+
+def _extract_kernel_counts_from_trace_obj(obj: Mapping[str, Any]) -> dict[str, int]:
+    """Extract {kernel_name: call_count} from a profile/next/summary JSON dict."""
+    counts: dict[str, int] = {}
+    raw_kc = obj.get("kernel_counts")
+    if isinstance(raw_kc, Mapping):
+        for k, v in raw_kc.items():
+            try:
+                counts[str(k)] = counts.get(str(k), 0) + int(v)
+            except (TypeError, ValueError):
+                continue
+    for list_key in ("kernels", "top_kernels", "roi_ranked_kernels"):
+        arr = obj.get(list_key)
+        if not isinstance(arr, list):
+            continue
+        for item in arr:
+            if not isinstance(item, Mapping):
+                continue
+            calls = item.get("calls")
+            if calls is None:
+                calls = item.get("instances")
+            if calls is None:
+                calls = item.get("count")
+            try:
+                n_calls = int(calls or 0)
+            except (TypeError, ValueError):
+                n_calls = 0
+            # Build combined searchable key preserving all name forms
+            names = [
+                str(item.get(nk) or "").strip()
+                for nk in ("kernel", "mangled_name", "demangled_name", "short_name", "base_name", "display_label")
+                if item.get(nk)
+            ]
+            if names:
+                joined = " | ".join(dict.fromkeys(names))
+                counts[joined] = max(counts.get(joined, 0), n_calls)
+    return counts
+
+
+def _extract_kernel_counts_from_summary_text(text: str, needles: Sequence[str]) -> dict[str, int]:
+    """Parse plain-text nsys stats / summary output for call counts matching each needle."""
+    counts: dict[str, int] = {n: 0 for n in needles}
+    for line in text.splitlines():
+        low = line.lower()
+        for needle in needles:
+            if needle.lower() not in low:
+                continue
+            # Common nsys stats row format: "<time%>  <total_ns>  <instances>  <avg> ... <name>"
+            # or JSON-ish / key=val formats like "calls=123" or "instances: 123"
+            m_kv = re.search(r"\b(?:calls|instances|count)\s*[:=]\s*(\d+)\b", line, re.IGNORECASE)
+            if m_kv:
+                counts[needle] += int(m_kv.group(1))
+                continue
+            toks = line.strip().split()
+            parsed_int: int | None = None
+            if len(toks) >= 4:
+                # Try 3rd numeric token (instances column in nsys cuda_gpu_kern_sum)
+                cand_tok = toks[2].replace(",", "")
+                if cand_tok.isdigit():
+                    parsed_int = int(cand_tok)
+            if parsed_int is None and toks and toks[0].replace(",", "").isdigit():
+                parsed_int = int(toks[0].replace(",", ""))
+            counts[needle] += parsed_int if parsed_int is not None else 1
+    return counts
+
+
+def check_assert_active_kernels(
+    assert_active: Sequence[str] | str | None,
+    *,
+    nsys_sqlite: str | Path | None = None,
+    nsys_csv: str | Path | None = None,
+    nsys_summary: str | Path | None = None,
+    kernel_counts: Mapping[str, int] | None = None,
+    decode_only: bool = False,
+) -> tuple[bool, dict[str, Any]]:
+    """Verify every asserted kernel substring had >0 captured calls in the ablation window.
+
+    Supports nsys `.sqlite`, `.csv`, summary `.json` or plain-text `nsys stats` output,
+    or a pre-extracted `kernel_counts` mapping. Returns `(ok, report_dict)`.
+    """
+    needles = _normalize_assert_active(assert_active)
+    if not needles:
+        return True, {"checked": False, "asserted": [], "counts": {}, "missing": [], "sources": []}
+
+    sources: list[str] = []
+    combined_counts: dict[str, int] = {}
+    text_counts: dict[str, int] | None = None
+    errors: list[str] = []
+
+    if kernel_counts:
+        sources.append("kernel_counts")
+        for k, v in kernel_counts.items():
+            try:
+                combined_counts[str(k)] = combined_counts.get(str(k), 0) + int(v)
+            except (TypeError, ValueError):
+                continue
+
+    for label, raw_path in (("nsys_sqlite", nsys_sqlite), ("nsys_csv", nsys_csv)):
+        if not raw_path:
+            continue
+        p = Path(raw_path)
+        if not p.is_file():
+            errors.append(f"{label} file not found: {p}")
+            continue
+        sources.append(str(p))
+        try:
+            from .agent_workflow import _load_trace_summary
+
+            tr = _load_trace_summary(p, decode_only=decode_only)
+            for item in tr.get("kernels") or []:
+                calls = int(item.get("calls") or 0)
+                names = [
+                    str(item.get(nk) or "").strip()
+                    for nk in ("kernel", "mangled_name", "demangled_name", "short_name", "base_name", "display_label")
+                    if item.get(nk)
+                ]
+                if names:
+                    key = " | ".join(dict.fromkeys(names))
+                    combined_counts[key] = combined_counts.get(key, 0) + calls
+        except Exception as exc:
+            # Fallback for simplified CSV files containing Name/Kernel and Instances/Calls columns
+            if label == "nsys_csv":
+                try:
+                    with p.open("r", encoding="utf-8", errors="replace", newline="") as fh:
+                        reader = csv.DictReader(fh)
+                        for row in reader:
+                            low_row = {str(k).strip().lower(): str(v).strip() for k, v in row.items() if k is not None}
+                            kname = (
+                                low_row.get("name")
+                                or low_row.get("kernel name")
+                                or low_row.get("kernel")
+                                or ""
+                            )
+                            c_raw = (
+                                low_row.get("instances")
+                                or low_row.get("calls")
+                                or low_row.get("count")
+                                or "0"
+                            ).replace(",", "")
+                            if kname:
+                                try:
+                                    n_c = int(float(c_raw))
+                                except ValueError:
+                                    n_c = 0
+                                combined_counts[kname] = combined_counts.get(kname, 0) + n_c
+                except Exception as csv_exc:
+                    errors.append(f"Failed to parse {label} {p}: {csv_exc}")
+            else:
+                errors.append(f"Failed to parse {label} {p}: {exc}")
+
+    if nsys_summary:
+        sp = Path(nsys_summary)
+        if not sp.is_file():
+            errors.append(f"nsys_summary file not found: {sp}")
+        else:
+            sources.append(str(sp))
+            raw_txt = sp.read_text(encoding="utf-8", errors="replace")
+            if sp.suffix.lower() == ".json":
+                try:
+                    sobj = json.loads(raw_txt)
+                    if isinstance(sobj, Mapping):
+                        extracted = _extract_kernel_counts_from_trace_obj(sobj)
+                        for k, v in extracted.items():
+                            combined_counts[k] = combined_counts.get(k, 0) + int(v)
+                    else:
+                        errors.append(f"nsys_summary JSON must be an object: {sp}")
+                except ValueError as exc:
+                    errors.append(f"Invalid JSON in nsys_summary {sp}: {exc}")
+            else:
+                text_counts = _extract_kernel_counts_from_summary_text(raw_txt, needles)
+
+    if not sources:
+        return False, {
+            "checked": True,
+            "ok": False,
+            "verdict": "NOT_ACTIVE",
+            "reason": "NO_TRACE_SOURCE",
+            "asserted": needles,
+            "counts": {n: 0 for n in needles},
+            "missing": list(needles),
+            "sources": [],
+            "errors": errors or ["Provide --nsys-sqlite, --nsys-csv, or --nsys-summary when using --assert-active."],
+        }
+
+    counts_out: dict[str, int] = {}
+    for needle in needles:
+        nl = needle.lower()
+        total = 0
+        for kname, n_calls in combined_counts.items():
+            if nl in kname.lower():
+                total += int(n_calls)
+        if text_counts is not None:
+            total += int(text_counts.get(needle, 0))
+        counts_out[needle] = total
+
+    missing = [n for n in needles if counts_out.get(n, 0) <= 0]
+    ok = (len(missing) == 0) and (len(errors) == 0)
+    return ok, {
+        "checked": True,
+        "ok": ok,
+        "verdict": "ACTIVE" if ok else "NOT_ACTIVE",
+        "asserted": needles,
+        "counts": counts_out,
+        "missing": missing,
+        "sources": sources,
+        "errors": errors,
+        "decode_only": bool(decode_only),
+    }
+
+
 def run_ablation(
     *,
     plan: Mapping[str, Any] | str | Path,
@@ -472,6 +696,11 @@ def run_ablation(
     metric_key: str | None = None,
     timeout_s: float = 120.0,
     out_path: str | Path | None = None,
+    assert_active: Sequence[str] | str | None = None,
+    nsys_sqlite: str | Path | None = None,
+    nsys_csv: str | Path | None = None,
+    nsys_summary: str | Path | None = None,
+    decode_only: bool = False,
     run_fn: Callable[..., Any] | None = None,
     popen_fn: Callable[..., Any] | None = None,
     url_check_fn: Callable[[str], bool] | None = None,
@@ -533,6 +762,7 @@ def run_ablation(
             exp_csv = str(r.get("exp_csv") or "")
             samples: list[float] = []
             paired_samples: dict[str, list[float]] = {pk: [] for pk in PAIRED_METRIC_KEYS}
+            run_kernel_counts: dict[str, int] = {}
             run_errs: list[str] = []
 
             for rep_idx in range(1, reps + 1):
@@ -561,6 +791,15 @@ def run_ablation(
                     msg = f"{run_id} (rep {rep_idx}) parse error: {exc}"
                     run_errs.append(msg)
                     errors.append(msg)
+                # Optional kernel_counts embedded in JSON probe stdout
+                if "{" in stdout:
+                    try:
+                        j_obj = json.loads(stdout.strip())
+                        if isinstance(j_obj, Mapping) and isinstance(j_obj.get("kernel_counts"), Mapping):
+                            for kn, kc in j_obj["kernel_counts"].items():
+                                run_kernel_counts[str(kn)] = run_kernel_counts.get(str(kn), 0) + int(kc)
+                    except (ValueError, TypeError):
+                        pass
 
             rec = dict(r)
             rec["samples"] = samples
@@ -574,6 +813,8 @@ def run_ablation(
                     pk: round(statistics.mean(vals), 9)
                     for pk, vals in non_empty_paired.items()
                 }
+            if run_kernel_counts:
+                rec["kernel_counts"] = run_kernel_counts
             rec["errors"] = run_errs
             recorded_runs.append(rec)
     finally:
@@ -582,10 +823,43 @@ def run_ablation(
             if server_meta is not None:
                 server_meta["teardown"] = td_info
 
+    assert_needles = _normalize_assert_active(assert_active)
+    assert_report: dict[str, Any] | None = None
+    if assert_needles:
+        # Also allow stdout JSON to provide trace paths or kernel_counts if flags not passed
+        eff_sqlite = nsys_sqlite
+        eff_csv = nsys_csv
+        eff_summary = nsys_summary
+        agg_counts: dict[str, int] = {}
+        for rec in recorded_runs:
+            for k, v in (rec.get("kernel_counts") or {}).items():
+                agg_counts[str(k)] = agg_counts.get(str(k), 0) + int(v)
+        active_ok, assert_report = check_assert_active_kernels(
+            assert_needles,
+            nsys_sqlite=eff_sqlite,
+            nsys_csv=eff_csv,
+            nsys_summary=eff_summary,
+            kernel_counts=agg_counts or None,
+            decode_only=decode_only,
+        )
+        if not active_ok:
+            if assert_report.get("missing"):
+                errors.append(
+                    f"NOT_ACTIVE: asserted kernel(s) had 0 captured calls: {', '.join(assert_report['missing'])}"
+                )
+            for ae in assert_report.get("errors") or []:
+                errors.append(ae)
+
     ok = len(errors) == 0 and all(r["metric"] is not None for r in recorded_runs)
+    verdict: str | None = None
+    if assert_report is not None and not assert_report.get("ok"):
+        verdict = "NOT_ACTIVE"
+    elif assert_report is not None and ok:
+        verdict = "ACTIVE"
     result: dict[str, Any] = {
         "schema": ABLATE_RESULTS_SCHEMA,
         "ok": ok,
+        **({"verdict": verdict} if verdict is not None else {}),
         "toggles": list(plan_obj["toggles"]),
         "k": int(plan_obj["k"]),
         "design": str(plan_obj["design"]),
@@ -595,15 +869,17 @@ def run_ablation(
         "cmd_template": eff_cmd_template,
         "metric_key": metric_key,
         **({"warm_server": server_meta} if server_meta is not None else {}),
+        **({"assert_active": assert_report} if assert_report is not None else {}),
         "elapsed_s": round(time.perf_counter() - t0, 3),
         "runs": recorded_runs,
         "errors": errors,
         "exit_code": 0 if ok else 2,
     }
+    status_label = verdict if verdict == "NOT_ACTIVE" else ("OK" if ok else "ERRORS")
     result["summary_text"] = (
         f"=== CUDA X-Ray ABLATE RUN ({result['design']}) ===\n"
         f"Completed {sum(1 for r in recorded_runs if r['metric'] is not None)}/{len(recorded_runs)} runs "
-        f"(x{reps} rep) in {result['elapsed_s']:.2f}s | Status: {'OK' if ok else 'ERRORS'}"
+        f"(x{reps} rep) in {result['elapsed_s']:.2f}s | Status: {status_label}"
     )
 
     if out_path is not None:
@@ -862,7 +1138,7 @@ def _is_beneficial(effect: float, direction: str) -> bool:
 
 
 def format_ablate_analysis_summary(res: Mapping[str, Any]) -> str:
-    if not res.get("ok"):
+    if not res.get("ok") and res.get("verdict") != "NOT_ACTIVE":
         return f"=== CUDA X-Ray ABLATE ANALYZE Error ===\n{res.get('error')}\n"
     gap = res["additivity"]
     rec = res["recommendation"]
@@ -904,6 +1180,14 @@ def format_ablate_analysis_summary(res: Mapping[str, Any]) -> str:
     for w in res.get("warnings") or []:
         if isinstance(w, Mapping):
             lines.append(f"[WARN] {w.get('code')}: {w.get('message')}")
+    aa = res.get("assert_active")
+    if isinstance(aa, Mapping) and aa.get("checked"):
+        if aa.get("ok"):
+            cnt_s = ", ".join(f"{k}={v}" for k, v in (aa.get("counts") or {}).items())
+            lines.append(f"[ACTIVE] assert-active verified: {cnt_s}")
+        else:
+            miss_s = ", ".join(aa.get("missing") or [])
+            lines.append(f"[NOT_ACTIVE] assert-active FAILED (0 captured calls): {miss_s}")
     if res.get("stage2_needed") and res.get("stage2_recommended_command"):
         lines.append(f"[!] Stage-2 Escalation Required: {res['stage2_recommended_command']}")
     return "\n".join(lines)
@@ -1056,6 +1340,11 @@ def analyze_ablation(
     ptx_path: str | Path | None = None,
     ptx_text: str | None = None,
     tau_cv_warn_pct: float = 2.5,
+    assert_active: Sequence[str] | str | None = None,
+    nsys_sqlite: str | Path | None = None,
+    nsys_csv: str | Path | None = None,
+    nsys_summary: str | Path | None = None,
+    decode_only: bool = False,
     out_path: str | Path | None = None,
     _skip_paired: bool = False,
 ) -> dict[str, Any]:
@@ -1389,9 +1678,37 @@ def analyze_ablation(
             paired_block = pb
         paired_warnings = pw
 
+    assert_needles = _normalize_assert_active(assert_active)
+    assert_report: dict[str, Any] | None = None
+    assert_ok = True
+    if assert_needles:
+        agg_kc: dict[str, int] = {}
+        if isinstance(data.get("kernel_counts"), Mapping):
+            for k_name, v in data["kernel_counts"].items():
+                try:
+                    agg_kc[str(k_name)] = agg_kc.get(str(k_name), 0) + int(v)
+                except (TypeError, ValueError):
+                    continue
+        if not nsys_sqlite and not nsys_csv and not nsys_summary and not agg_kc:
+            if isinstance(data.get("assert_active"), Mapping) and isinstance(data["assert_active"].get("counts"), Mapping):
+                for k_name, v in data["assert_active"]["counts"].items():
+                    try:
+                        agg_kc[str(k_name)] = agg_kc.get(str(k_name), 0) + int(v)
+                    except (TypeError, ValueError):
+                        continue
+        assert_ok, assert_report = check_assert_active_kernels(
+            assert_needles,
+            nsys_sqlite=nsys_sqlite,
+            nsys_csv=nsys_csv,
+            nsys_summary=nsys_summary,
+            kernel_counts=agg_kc or None,
+            decode_only=decode_only,
+        )
+
     result: dict[str, Any] = {
         "schema": ABLATE_ANALYSIS_SCHEMA,
-        "ok": True,
+        "ok": assert_ok,
+        **({"verdict": "ACTIVE" if assert_ok else "NOT_ACTIVE"} if assert_report is not None else {}),
         "toggles": toggles,
         "k": k,
         "design": des,
@@ -1428,15 +1745,16 @@ def analyze_ablation(
             "best_observed_run_id": best_obs_run["run_id"],
             "best_observed_toggles": best_obs_run["toggles_on"],
             "best_observed_metric": round(best_obs_run["metric"], 9),
-            "safe_to_ship_without_stage2": not stage2_needed,
+            "safe_to_ship_without_stage2": bool(not stage2_needed and assert_ok),
         },
         **({"paired_metrics": paired_block} if paired_block is not None else {}),
         **({"warnings": paired_warnings} if paired_warnings else {}),
+        **({"assert_active": assert_report} if assert_report is not None else {}),
         "stage2_needed": stage2_needed,
         "stage2_recommended_command": stage2_recommended_command,
         "stage2_plan": stage2_plan,
         "stage2_targeted_factorial": stage2_targeted_factorial,
-        "exit_code": 0,
+        "exit_code": 0 if assert_ok else 2,
     }
     result["summary_text"] = format_ablate_analysis_summary(result)
 

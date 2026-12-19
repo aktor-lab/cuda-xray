@@ -3,19 +3,19 @@ name: cuda-xray
 description: >-
   Make local AI, inference engines, distributed RoCEv2/NCCL workloads, and CUDA
   kernels run faster on NVIDIA GPUs (sm_86, sm_89, sm_120/120a, sm_121/121a).
-  v0.6.1 4-verb agent loop (inspect -> check -> race [--graduate] -> ablate)
+  v0.6.2 4-verb agent loop (inspect -> check -> race [--graduate] -> ablate)
   with stateful next-step coach, soft ROI priority rotation, <0.5s cached CPU
-  pre-gate, warm-server ablation with paired {ms_per_round, tau, tok_s}, and
-  multi-build-system build-fast.
+  pre-gate, warm-server ablation with --assert-active and paired
+  {ms_per_round, tau, tok_s}, and multi-build-system build-fast.
 ---
 
-# CUDA X-Ray v0.6.1: 4-Verb Agent Kernel Optimizer
+# CUDA X-Ray v0.6.2: 4-Verb Agent Kernel Optimizer
 
 Use `cuda-xray` (on `$PATH`, or [`./scripts/cuda-xray`](./scripts/cuda-xray)). Supported GPUs: **Ampere (`sm_86`)**, **Ada (`sm_89`)**, **Blackwell (`sm_120`/`120a`, live-verified on RTX PRO 6000 Blackwell & RTX PRO 4500 Blackwell)**, **GB10 (`sm_121`/`121a`)** across **111 SKUs** (`sm_80`/`sm_90`/`sm_100`/`sm_103`/`sm_75` fail closed).
 
 **Anti-Checklist Rule:** Do **NOT** execute 10+ subcommands as a ritual checklist. Follow the **4-Verb Default Loop** below and run extra plumbing commands in `references/` **ONLY** when the Stateful Coach or a concrete failure triggers them.
 
-- **Single-device default:** If a model fits on 1 GPU (`parallel-plan`), optimize single-device (`TP=1`) and run orthogonal tracks across spare GPUs; shard (`TP`/`PP`) ONLY on VRAM overflow or explicit multi-GPU latency requests.
+- **Single-device default:** On 1 GPU (`parallel-plan`), optimize `TP=1` and run orthogonal tracks on spare GPUs; shard (`TP`/`PP`) ONLY on VRAM overflow or explicit multi-GPU latency.
 - **Cross-model reuse first:** Before writing new kernels for a model, carry over proven fused kernels whose assumptions match.
 - **Ban manual `>3`-point E2E knob sweeps:** NEVER write bash loops running 10-100 cold-start E2E engine invocations to test flags or toggles. Use warm-server `cuda-xray ablate --design auto` (loads weights ONCE, detects 2-factor interactions).
 - **Prefer `<0.5s` exact `check` over `surrogate score`:** Exact cached `check` (`dev-check`) reads real `ptxas -v` register/spill/SMEM counts and skips full-TU SASS dumps by default; do not rely on raw SSA virtual-reg heuristics when `check` is available.
@@ -65,7 +65,7 @@ CUDA_VISIBLE_DEVICES="" cuda-xray check kernel.cu --arch sm_120a --entry my_kern
 CUDA_VISIBLE_DEVICES="" cuda-xray check kernel.cu --arch sm_120a --target-arch sm_121a --entry my_kernel
 ```
 
-- Exits `0` (`GO_TO_GPU`) or `2` (`FIX_BEFORE_GPU`).
+- Exits `0` (`GO_TO_GPU`) or `2` (`FIX_BEFORE_GPU`). Flags predicated `@p bar.sync` and divergent `__syncthreads()` / early-return-before-barrier.
 - Pass a previous `check`/`dev-check` `.json` or `.cu` to `--baseline` (raw `.ptx` lacks physical `ptxas` register counts and emits `BASELINE_PTX_NO_REGCOUNTS`).
 - If `verify-sync` reports `EVTCHK_NOT_FOUND` (e.g., on ARM64 Linux hosts), run `CUDA_VISIBLE_DEVICES="" cuda-xray verify-sync --install-hint` or `./scripts/install_lachesis_arm64.sh`.
 
@@ -82,9 +82,9 @@ cuda-xray race --baseline bench_base.cu --candidate bench_cand.cu --arch sm_120a
   --shapes "M=1,N=4096;M=4,N=4096"
 cuda-xray race --tournament --baseline base.cu --variants v1.cu,v2.cu,v3.cu --arch sm_120a --entry my_kernel --json
 
-# ONE-COMMAND GRADUATION at sprint end (ZERO bespoke grad_runner.cu / diff_spec.json boilerplate!)
+# ONE-COMMAND GRADUATION (autotuned + fusion guard; --fuzz-odd-tails for odd tails)
 cuda-xray race --graduate --baseline bench_base.cu --candidate bench_cand.cu \
-  --entry my_kernel --arch sm_120a --out grad_receipt.json
+  --entry my_kernel --arch sm_120a --baseline-kind autotuned --out grad_receipt.json
 ```
 
 - `--graduate` automatically resolves base/substring `--entry` to the exact mangled PTX symbol, generates ephemeral `diff_spec.json`, runs `diff-test` + rotated cold-L2 ABBA `pick --auto-telemetry` + strict `verify-sync` + `graduate`, and writes the signed `GRADUATED` receipt in one command! Use `--dry-run-plan` on CPU to inspect the resolved symbol and ephemeral spec first.
@@ -99,7 +99,7 @@ CUDA_VISIBLE_DEVICES="" cuda-xray ablate plan --toggles a,b,c,d --design auto --
 cuda-xray ablate run --plan plan.json \
   --server-cmd './engine --serve --port 8080' --server-ready-url http://127.0.0.1:8080/health \
   --probe-cmd './probe --url http://127.0.0.1:8080 {exp_flags}' --replicates 2 --out results.json
-CUDA_VISIBLE_DEVICES="" cuda-xray ablate analyze --results results.json --ptx cand.ptx --json
+CUDA_VISIBLE_DEVICES="" cuda-xray ablate analyze --results results.json --ptx cand.ptx --assert-active my_kernel --nsys-sqlite trace.sqlite --json
 CUDA_VISIBLE_DEVICES="" cuda-xray ablate emit-toggle-header --lang cpp --toggles a,b,c --out xray_exp.hpp
 ```
 

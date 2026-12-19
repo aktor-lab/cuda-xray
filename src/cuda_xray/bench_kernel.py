@@ -49,6 +49,46 @@ _NON_OUTPUT_SHAPE_KEYS: frozenset[str] = frozenset({
 _RE_VALID_IDENT = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 
 
+ODD_TAIL_M_VALUES: tuple[int, ...] = (1, 3, 15, 17)
+ODD_TAIL_N_VALUES: tuple[int, ...] = (384, 640, 202112)
+VALID_BASELINE_KINDS: tuple[str, ...] = ("autotuned", "untuned", "eager")
+
+
+def generate_odd_tail_fuzz_shapes(
+    base_shapes: Sequence[str] | str | None = None,
+    *,
+    m_values: Sequence[int] = ODD_TAIL_M_VALUES,
+    n_values: Sequence[int] = ODD_TAIL_N_VALUES,
+) -> list[str]:
+    """Generate odd-block and non-power-of-2 tail fuzz shapes for `race`.
+
+    Includes `M=1,3,15,17` and odd `N>>7` dimensions such as `384` (`384>>7 == 3`)
+    and `202112` (`202112>>7 == 1579`, `1579 % 4 == 3`) to expose divergent barrier
+    deadlocks and tail-mask bugs before graduation.
+    """
+    extra_kv: dict[str, int] = {}
+    if base_shapes:
+        parsed_base = parse_shapes_spec(base_shapes)
+        if parsed_base and parsed_base[0] != "default":
+            for m in re.finditer(r"([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(\d+)", parsed_base[0]):
+                key, val = m.group(1), int(m.group(2))
+                if key not in ("M", "N", "m", "n"):
+                    extra_kv[key] = val
+
+    out: list[str] = []
+    seen: set[str] = set()
+    for n_val in n_values:
+        for m_val in m_values:
+            parts = [f"M={int(m_val)}", f"N={int(n_val)}"]
+            for k, v in extra_kv.items():
+                parts.append(f"{k}={v}")
+            spec = ",".join(parts)
+            if spec not in seen:
+                seen.add(spec)
+                out.append(spec)
+    return out
+
+
 def parse_shapes_spec(shapes: Sequence[str] | str | None) -> list[str]:
     """Normalize single, repeatable, or semicolon-separated `--shapes` specs into an ordered list.
 
@@ -824,6 +864,7 @@ def run_bench_kernel(
     warmup: int = 5,
     iters: int = 30,
     no_gpu: bool = False,
+    fuzz_odd_tails: bool = False,
     allow_spills: bool = False,
     skip_dev_check: bool = False,
     cache_dir: str | Path | None = None,
@@ -835,6 +876,17 @@ def run_bench_kernel(
     t0 = time.perf_counter()
     norm_arch = normalize_arch(arch or "sm_120a")
     eff_shapes = parse_shapes_spec(shapes)
+    fuzz_shapes: list[str] = []
+    if fuzz_odd_tails:
+        fuzz_shapes = generate_odd_tail_fuzz_shapes(eff_shapes)
+        base_clean = [] if eff_shapes == ["default"] else list(eff_shapes)
+        merged: list[str] = []
+        seen_s: set[str] = set()
+        for s in base_clean + fuzz_shapes:
+            if s not in seen_s:
+                seen_s.add(s)
+                merged.append(s)
+        eff_shapes = merged or ["default"]
 
     if not runner and (baseline is None or candidate is None):
         return {
@@ -1604,6 +1656,9 @@ def run_bench_kernel_graduate(
     rtol: float = 1e-4,
     min_gain_pct: float = 3.0,
     max_clock_drift_pct: float | None = None,
+    baseline_kind: str = "autotuned",
+    breaks_fusion: bool = False,
+    fuzz_odd_tails: bool = False,
     cuobjdump_path: str | Path | None = None,
     include_dirs: Sequence[str] = (),
     defines: Sequence[str] = (),
@@ -1627,10 +1682,19 @@ def run_bench_kernel_graduate(
       2. Compiles standalone `--grad-mode` binaries (or reuses precompiled binaries).
       3. Generates ephemeral `diff_spec.json` conforming to RUNNER_CONTRACT.
       4. Runs `diff-test` + rotated cold-L2 ABBA `pick --auto-telemetry` + `verify-sync` + `graduate`.
-      5. Emits the signed `GRADUATED` receipt in one command.
+      5. Enforces autotuned baseline and fusion-boundary guards before emitting `GRADUATED`.
     """
     t0 = time.perf_counter()
     norm_arch = normalize_arch(arch or "sm_120a")
+    norm_baseline_kind = str(baseline_kind or "autotuned").strip().lower()
+    if norm_baseline_kind not in VALID_BASELINE_KINDS:
+        return {
+            "schema": BENCH_GRADUATE_SCHEMA,
+            "ok": False,
+            "verdict": "INVALID_INPUT",
+            "error": f"Invalid --baseline-kind {baseline_kind!r}. Expected autotuned, untuned, or eager.",
+            "exit_code": 1,
+        }
     base_p = Path(baseline)
     cand_p = Path(candidate)
     if not base_p.is_file():
@@ -1651,6 +1715,17 @@ def run_bench_kernel_graduate(
         }
 
     eff_shapes = parse_shapes_spec(shapes)
+    fuzz_shapes: list[str] = []
+    if fuzz_odd_tails:
+        fuzz_shapes = generate_odd_tail_fuzz_shapes(eff_shapes)
+        base_clean = [] if eff_shapes == ["default"] else list(eff_shapes)
+        merged: list[str] = []
+        seen_s: set[str] = set()
+        for s in base_clean + fuzz_shapes:
+            if s not in seen_s:
+                seen_s.add(s)
+                merged.append(s)
+        eff_shapes = merged or ["default"]
     base_shape_dict, _ = _parse_shape_dict(eff_shapes[0])
     if output_elements is not None:
         base_elems, base_elems_expr = _parse_output_elements_override(output_elements, base_shape_dict)
@@ -1673,6 +1748,25 @@ def run_bench_kernel_graduate(
     )
     resolved_entry = str(entry_info["resolved_entry"])
 
+    guard_reasons: list[str] = []
+    if norm_baseline_kind != "autotuned":
+        guard_reasons.append(f"baseline_kind='{norm_baseline_kind}' is not 'autotuned'")
+    if breaks_fusion:
+        guard_reasons.append("breaks_fusion=true (candidate breaks an existing fused kernel/epilogue boundary)")
+    provisional_only = bool(guard_reasons)
+    graduation_guard = {
+        "baseline_kind": norm_baseline_kind,
+        "breaks_fusion": bool(breaks_fusion),
+        "allowed_graduate": not provisional_only,
+        "reasons": guard_reasons,
+        "recommended_action": (
+            f"Run paired in-graph `cuda-xray ablate run --assert-active {resolved_entry}` "
+            "proving E2E ms/round gain against the autotuned production stack before graduating."
+            if provisional_only
+            else None
+        ),
+    }
+
     if dry_run_plan:
         ephemeral_spec = _build_ephemeral_diff_spec(
             baseline_bin=base_p,
@@ -1694,11 +1788,16 @@ def run_bench_kernel_graduate(
         res_plan: dict[str, Any] = {
             "schema": BENCH_GRADUATE_SCHEMA,
             "ok": True,
-            "verdict": "DRY_RUN_PLAN",
+            "verdict": "PROVISIONAL_MICRO_ONLY" if provisional_only else "DRY_RUN_PLAN",
             "arch": norm_arch,
             "chip": chip,
             "baseline": str(base_p),
             "candidate": str(cand_p),
+            "baseline_kind": norm_baseline_kind,
+            "breaks_fusion": bool(breaks_fusion),
+            "graduation_guard": graduation_guard,
+            "odd_tail_fuzz_enabled": bool(fuzz_odd_tails),
+            **({"odd_tail_fuzz_shapes": fuzz_shapes} if fuzz_shapes else {}),
             "requested_entry": entry,
             "resolved_entry": resolved_entry,
             "entry_resolution": entry_info,
@@ -1940,18 +2039,30 @@ def run_bench_kernel_graduate(
                 defines=defines,
                 nvcc_flags=nvcc_flags,
                 cache_dir=cache_dir,
+                baseline_kind=norm_baseline_kind,
+                breaks_fusion=bool(breaks_fusion),
                 out_path=None,
             )
 
-        grad_ok = bool(isinstance(grad_res, Mapping) and grad_res.get("ok") and grad_res.get("verdict") == "GRADUATED")
+        raw_grad_ok = bool(isinstance(grad_res, Mapping) and grad_res.get("ok") and grad_res.get("verdict") == "GRADUATED")
+        grad_ok = bool(raw_grad_ok and not provisional_only)
+        if provisional_only:
+            final_verdict = "PROVISIONAL_MICRO_ONLY"
+        else:
+            final_verdict = str((grad_res or {}).get("verdict") or ("GRADUATED" if grad_ok else "BLOCKED_FROM_GRADUATION"))
         unified: dict[str, Any] = {
             "schema": BENCH_GRADUATE_SCHEMA,
             "ok": grad_ok,
-            "verdict": str((grad_res or {}).get("verdict") or ("GRADUATED" if grad_ok else "BLOCKED_FROM_GRADUATION")),
+            "verdict": final_verdict,
             "arch": norm_arch,
             "chip": chip,
             "baseline": str(base_p),
             "candidate": str(cand_p),
+            "baseline_kind": norm_baseline_kind,
+            "breaks_fusion": bool(breaks_fusion),
+            "graduation_guard": graduation_guard,
+            "odd_tail_fuzz_enabled": bool(fuzz_odd_tails),
+            **({"odd_tail_fuzz_shapes": fuzz_shapes} if fuzz_shapes else {}),
             "requested_entry": entry,
             "resolved_entry": resolved_entry,
             "entry_resolution": entry_info,
@@ -1970,11 +2081,16 @@ def run_bench_kernel_graduate(
             "elapsed_s": round(time.perf_counter() - t0, 3),
             "exit_code": 0 if grad_ok else 2,
         }
+        guard_note = (
+            f"\n[GUARD] PROVISIONAL_MICRO_ONLY: {'; '.join(guard_reasons)}. {graduation_guard['recommended_action']}"
+            if provisional_only
+            else ""
+        )
         unified["summary_text"] = (
             f"=== CUDA X-Ray BENCH-KERNEL --GRADUATE: {unified['verdict']} ({unified['elapsed_s']:.2f}s) ===\n"
-            f"Resolved Entry: {resolved_entry} ({norm_arch})\n"
+            f"Resolved Entry: {resolved_entry} ({norm_arch}) | Baseline: {norm_baseline_kind} | Breaks Fusion: {bool(breaks_fusion)}\n"
             f"Diff-Test: PASS | Pick: {pick_res.get('status')} (winner={pick_res.get('winner_label')}) | "
-            f"Graduate: {unified['verdict']}"
+            f"Graduate: {unified['verdict']}{guard_note}"
         )
         if out_path is not None:
             op = Path(out_path)

@@ -137,6 +137,73 @@ def _git_provenance(start_dir: Path) -> dict[str, Any]:
 # 1. `cuda-xray next`: Hierarchical Amdahl Priority Engine
 # ---------------------------------------------------------------------------
 
+_RE_CUTLASS_B12X_OP = re.compile(
+    r"(?:kernel_cutlass_(?:kernel_)?(?:nwarp_)?(?:b12x[a-z0-9_]*?)?)"
+    r"([A-Z][A-Za-z0-9]*(?:Gemm|Gemv|Attention|Merge|Norm|Reduce|Softmax|Rope|Kernel)[A-Za-z0-9]*)"
+    r"(?:_object_at_|$)"
+)
+_RE_CUTLASS_CPP_OP = re.compile(
+    r"cutlass::[^<\s]*?([A-Za-z_][A-Za-z0-9_]*(?:Gemm|Gemv|Kernel)[A-Za-z0-9_]*)\b"
+)
+
+
+def _extract_cutlass_b12x_short_op(name: str) -> str | None:
+    """Extract a readable kernel op name from mangled CUTLASS/b12x symbols."""
+    if not name:
+        return None
+    s = str(name)
+    m = _RE_CUTLASS_B12X_OP.search(s)
+    if m:
+        return m.group(1)
+    if "b12x" in s.lower() or "kernel_cutlass_" in s.lower():
+        m2 = re.search(r"([A-Z][A-Za-z0-9]+Kernel)(?:_object_at_|\b)", s)
+        if m2:
+            return m2.group(1)
+    m3 = _RE_CUTLASS_CPP_OP.search(s)
+    if m3 and ("_object_at_" in s or len(s) > 120):
+        return m3.group(1)
+    return None
+
+
+def _is_mangled_cutlass_b12x(k: Mapping[str, Any]) -> bool:
+    for field in ("kernel", "mangled_name", "demangled_name", "short_name", "base_name"):
+        val = str(k.get(field) or "")
+        if "kernel_cutlass_" in val.lower() or ("b12x" in val.lower() and "_object_at_" in val.lower()):
+            return True
+    return False
+
+
+def _format_smem_short(smem_bytes: int | None) -> str:
+    if smem_bytes is None or int(smem_bytes) <= 0:
+        return "sm0"
+    sb = int(smem_bytes)
+    if sb >= 1024:
+        return f"sm{sb // 1024}K"
+    return f"sm{sb}B"
+
+
+def _format_cutlass_distinct_label(
+    op_name: str,
+    *,
+    grid_ctas: int | None,
+    shared_mem_bytes: int | None,
+    avg_us: float | None,
+    nvtx_op: str | None = None,
+) -> str:
+    parts: list[str] = []
+    if nvtx_op:
+        parts.append(str(nvtx_op).strip())
+    if grid_ctas is not None and int(grid_ctas) > 0:
+        parts.append(f"g{int(grid_ctas)}")
+    if shared_mem_bytes is not None and int(shared_mem_bytes) > 0:
+        parts.append(_format_smem_short(int(shared_mem_bytes)))
+    if avg_us is not None and float(avg_us) > 0.0:
+        parts.append(f"{float(avg_us):.1f}us")
+    if parts:
+        return f"{op_name}[{','.join(parts)}]"
+    return op_name
+
+
 def _clean_kernel_display_name(
     *,
     mangled: str | None,
@@ -145,6 +212,11 @@ def _clean_kernel_display_name(
     kernel: str,
 ) -> tuple[str, str]:
     """Return clean `(short_name, base_name)` without mangled template/arg suffix leaks."""
+    for candidate in (demangled, mangled, kernel, short_name):
+        if candidate:
+            op = _extract_cutlass_b12x_short_op(str(candidate))
+            if op:
+                return op, op
     base = ""
     for candidate in (demangled, mangled, kernel, short_name):
         if not candidate:
@@ -934,6 +1006,13 @@ def _classify_bottleneck_tier(
     sol_cmp = ncu.get("sol_compute_pct")
     ach_occ = ncu.get("achieved_occupancy_pct")
     l2_hit = ncu.get("l2_hit_pct")
+    est_bw = top_kernel.get("est_bw_pct")
+    eff_bw_pct: float | None = None
+    for bw_cand in (sol_bw, sol_mem, est_bw):
+        if bw_cand is not None:
+            eff_bw_pct = float(bw_cand)
+            break
+    roofline_stop = bool(eff_bw_pct is not None and eff_bw_pct >= 85.0)
 
     # Detect signals across tiers
     tier0_reasons: list[str] = []
@@ -991,7 +1070,18 @@ def _classify_bottleneck_tier(
 
     # Hierarchical priority decision: Tier 0 > Tier 2 (if spills/occupancy cliff) / Tier 1 > Tier 3
     secondary_tier: str | None = None
-    if tier0_reasons:
+    if roofline_stop and not tier0_reasons and k_lmem == 0:
+        primary_tier = TIER_1
+        bw_val = float(eff_bw_pct) if eff_bw_pct is not None else 85.0
+        diagnosis = f"ROOFLINE_STOP: effective memory bandwidth {bw_val:.1f}% of peak (>=85%)"
+        if tier2_reasons:
+            secondary_tier = TIER_2
+        hint = (
+            f"ROOFLINE_STOP: `{k_name}` is at {bw_val:.1f}% of peak bandwidth (>=85%). "
+            "Register-pressure / split-K rewrites will not beat the memory roofline; "
+            "pivot to algorithmic, fusion, L2-retention, or lower-bit weight-repack levers."
+        )
+    elif tier0_reasons:
         primary_tier = TIER_0
         diagnosis = "; ".join(tier0_reasons[:2])
         if tier1_reasons:
@@ -1055,6 +1145,7 @@ def _classify_bottleneck_tier(
         "secondary_tier": secondary_tier,
         "diagnosis": diagnosis,
         "rewrite_hint": hint,
+        "roofline_stop": roofline_stop,
         "stop_sweeping_knobs": stop_sweeping_knobs,
         "stop_sweeping_reason": stop_reason,
     }
@@ -1113,23 +1204,68 @@ def _build_compare_summary(
 
 
 def _group_kernels_by_base_symbol(kernels: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
-    """Merge C++ template instantiations sharing a base kernel symbol for accurate Amdahl ranking."""
+    """Merge C++ template instantiations sharing a base kernel symbol for accurate Amdahl ranking.
+
+    For mangled CUTLASS/b12x kernels whose truncated prefixes collide, disambiguate by
+    `(op_name, grid_ctas, shared_mem_bytes, avg_us, nvtx_op)` so distinct layers stay readable.
+    """
     groups: dict[str, dict[str, Any]] = {}
     for k in kernels:
-        bname = str(k.get("base_name") or k.get("short_name") or k.get("kernel") or "").strip()
-        gkey = bname or str(k.get("kernel") or "")
+        raw_kernel = str(k.get("kernel") or "")
+        raw_bname = str(k.get("base_name") or k.get("short_name") or raw_kernel).strip()
+        is_cutlass_b12x = _is_mangled_cutlass_b12x(k)
+        nvtx_op = str(k.get("nvtx_op") or k.get("nvtx_range") or "").strip() or None
+        grid_ctas = k.get("grid_ctas")
+        if grid_ctas is None and isinstance(k.get("grid"), (list, tuple)) and len(k["grid"]) >= 1:
+            try:
+                prod = 1
+                for d in k["grid"]:
+                    prod *= max(1, int(d))
+                grid_ctas = prod
+            except (TypeError, ValueError):
+                grid_ctas = None
+        smem_bytes = k.get("shared_mem_bytes")
+        calls = int(k.get("calls") or 0)
+        tot_u = float(k.get("total_us") or 0.0)
+        avg_us = float(k.get("avg_us")) if k.get("avg_us") is not None else (tot_u / max(1, calls))
+
+        if is_cutlass_b12x:
+            op_name = (
+                _extract_cutlass_b12x_short_op(raw_bname)
+                or _extract_cutlass_b12x_short_op(raw_kernel)
+                or _extract_cutlass_b12x_short_op(str(k.get("mangled_name") or ""))
+                or raw_bname
+            )
+            label = _format_cutlass_distinct_label(
+                op_name,
+                grid_ctas=int(grid_ctas) if grid_ctas is not None else None,
+                shared_mem_bytes=int(smem_bytes) if smem_bytes is not None else None,
+                avg_us=avg_us,
+                nvtx_op=nvtx_op,
+            )
+            gkey = f"{op_name}|g={grid_ctas}|sm={smem_bytes}|us={avg_us:.1f}|nvtx={nvtx_op or ''}"
+            bname = op_name
+            display_short = label
+        else:
+            bname = raw_bname
+            gkey = bname or raw_kernel
+            display_short = bname or str(k.get("short_name") or raw_kernel)
+
         crit_u = float(k.get("critical_path_us") if k.get("critical_path_us") is not None else (k.get("exclusive_us") or 0.0))
         excl_u = float(k.get("exclusive_us") or 0.0)
-        tot_u = float(k.get("total_us") or 0.0)
         wait_u = float(k.get("pdl_wait_us") or 0.0)
-        calls = int(k.get("calls") or 0)
         g_calls = int(k.get("graph_calls") or 0)
         e_calls = int(k.get("eager_calls") or max(0, calls - g_calls))
 
         if gkey not in groups:
             entry = dict(k)
-            entry["short_name"] = bname or str(k.get("short_name") or k.get("kernel") or "")
-            entry["base_name"] = bname or entry["short_name"]
+            entry["short_name"] = display_short
+            entry["display_label"] = display_short
+            entry["base_name"] = bname or display_short
+            if nvtx_op is not None:
+                entry["nvtx_op"] = nvtx_op
+            if grid_ctas is not None:
+                entry["grid_ctas"] = int(grid_ctas)
             entry["critical_path_us"] = crit_u
             entry["exclusive_us"] = excl_u
             entry["total_us"] = tot_u
@@ -1138,7 +1274,7 @@ def _group_kernels_by_base_symbol(kernels: Sequence[Mapping[str, Any]]) -> list[
             entry["graph_calls"] = g_calls
             entry["eager_calls"] = e_calls
             entry["instantiation_count"] = 1
-            entry["instantiations"] = [str(k.get("kernel") or bname)]
+            entry["instantiations"] = [raw_kernel or bname]
             entry["_dom_crit_us"] = crit_u
             groups[gkey] = entry
         else:
@@ -1151,7 +1287,7 @@ def _group_kernels_by_base_symbol(kernels: Sequence[Mapping[str, Any]]) -> list[
             g["graph_calls"] = int(g["graph_calls"]) + g_calls
             g["eager_calls"] = int(g["eager_calls"]) + e_calls
             g["instantiation_count"] = int(g["instantiation_count"]) + 1
-            ksym = str(k.get("kernel") or bname)
+            ksym = raw_kernel or bname
             if ksym not in g["instantiations"]:
                 g["instantiations"].append(ksym)
             # Keep worst resource metrics across template instantiations
@@ -1716,6 +1852,7 @@ def run_next(
         "secondary_tier": tier_info["secondary_tier"],
         "diagnosis": tier_info["diagnosis"],
         "rewrite_hint": tier_info["rewrite_hint"],
+        "roofline_stop": bool(tier_info.get("roofline_stop", False)),
         "stop_sweeping_knobs": tier_info["stop_sweeping_knobs"],
         "stop_sweeping_reason": tier_info["stop_sweeping_reason"],
         "next_command": next_cmd,
@@ -1839,6 +1976,198 @@ def format_next_action_card(res: Mapping[str, Any]) -> str:
 # 2. `cuda-xray dev-check`: Fast Zero-Ceremony CPU Inner-Loop Check
 # ---------------------------------------------------------------------------
 
+_RE_PTX_PREDICATED_BAR_SYNC = re.compile(r"^\s*@!?\s*%?[A-Za-z_][A-Za-z0-9_]*\s+bar\.sync\b")
+_RE_SRC_DIVERGENT_COND = re.compile(
+    r"\b(?:active|valid|in_bounds|is_active|is_valid|has_work|row_valid|col_valid|n_valid|"
+    r"threadIdx|lane|lane_id|laneId|tid|warp_id|warpId|tail|mask)\b"
+    r"|(?:%|&)\s*[248]\b"
+    r"|\b(?:row|col|idx|out_idx|n_idx|m_idx|col_idx|row_idx)\s*(?:<|<=|>|>=|!=|==)"
+)
+
+
+def _strip_c_comments_preserve_lines(src: str) -> str:
+    """Strip C/C++ line and block comments while keeping line count intact."""
+    out: list[str] = []
+    i = 0
+    n = len(src)
+    while i < n:
+        ch = src[i]
+        nxt = src[i + 1] if i + 1 < n else ""
+        if ch == "/" and nxt == "/":
+            i += 2
+            while i < n and src[i] != "\n":
+                i += 1
+        elif ch == "/" and nxt == "*":
+            i += 2
+            while i + 1 < n and not (src[i] == "*" and src[i + 1] == "/"):
+                if src[i] == "\n":
+                    out.append("\n")
+                i += 1
+            i += 2
+        elif ch in ('"', "'"):
+            q = ch
+            out.append(ch)
+            i += 1
+            while i < n:
+                c2 = src[i]
+                out.append(c2)
+                if c2 == "\\" and i + 1 < n:
+                    out.append(src[i + 1])
+                    i += 2
+                    continue
+                i += 1
+                if c2 == q:
+                    break
+        else:
+            out.append(ch)
+            i += 1
+    return "".join(out)
+
+
+def _lint_predicated_bar_sync_ptx(ptx_text: str) -> list[dict[str, Any]]:
+    """Detect predicated `@p bar.sync` / `@!p bar.sync` instructions in PTX."""
+    blockers: list[dict[str, Any]] = []
+    for lineno, raw_line in enumerate(ptx_text.splitlines(), start=1):
+        code_part = raw_line.split("//", 1)[0]
+        if _RE_PTX_PREDICATED_BAR_SYNC.match(code_part):
+            blockers.append({
+                "code": "PREDICATED_BAR_SYNC",
+                "severity": "ERROR",
+                "line": lineno,
+                "location": f"line {lineno}",
+                "message": (
+                    f"Predicated PTX barrier `{code_part.strip()}` at line {lineno} can deadlock "
+                    "on odd-block/tail CTAs where not all threads/warps enter the predicate. "
+                    "Move `bar.sync` outside divergent predicates so all CTA threads arrive uniformly."
+                ),
+            })
+    return blockers
+
+
+def _lint_divergent_syncthreads_source(source_text: str) -> list[dict[str, Any]]:
+    """Detect `__syncthreads()` inside divergent guards or after divergent early `return;`."""
+    clean = _strip_c_comments_preserve_lines(source_text)
+    lines = clean.splitlines()
+    blockers: list[dict[str, Any]] = []
+
+    # Track brace nesting stack of tuples: (kind, is_divergent, start_line)
+    # kind in {"func", "div_if", "if", "loop", "other"}
+    stack: list[tuple[str, bool, int]] = []
+    early_return_lines: list[tuple[int, str]] = []
+    pending_header: tuple[str, bool, int] | None = None
+
+    for lineno, line in enumerate(lines, start=1):
+        stripped = line.strip()
+        if not stripped:
+            continue
+
+        # Detect single-line guarded `__syncthreads()` without braces:
+        # e.g. `if (active) __syncthreads();`
+        m_inline_sync = re.match(r"^(?:else\s+)?if\s*\((.+?)\)\s*__syncthreads(?:_count|_and|_or)?\s*\(", stripped)
+        if m_inline_sync:
+            cond = m_inline_sync.group(1)
+            if _RE_SRC_DIVERGENT_COND.search(cond):
+                blockers.append({
+                    "code": "DIVERGENT_SYNCTHREADS",
+                    "severity": "ERROR",
+                    "line": lineno,
+                    "location": f"line {lineno}",
+                    "message": (
+                        f"`__syncthreads()` guarded by divergent condition `if ({cond.strip()})` at line {lineno} "
+                        "risks a CTA deadlock on odd-tile / tail shapes. Use a CTA-uniform loop bound and keep "
+                        "`__syncthreads()` outside the active/tail guard."
+                    ),
+                })
+
+        # Detect single-line guarded early return without braces:
+        # e.g. `if (!active) return;` or `if (row >= N) return;`
+        m_inline_ret = re.match(r"^(?:else\s+)?if\s*\((.+?)\)\s*return\b", stripped)
+        if m_inline_ret:
+            cond = m_inline_ret.group(1)
+            if _RE_SRC_DIVERGENT_COND.search(cond):
+                early_return_lines.append((lineno, cond.strip()))
+
+        # Detect `if (...) {` or `else if (...) {` or `else {` or `for (...) {`
+        m_if = re.match(r"^(?:else\s+)?if\s*\((.+)\)\s*\{?\s*$", stripped)
+        m_else = re.match(r"^\}?\s*else\s*\{?\s*$", stripped)
+        m_loop = re.match(r"^(?:for|while)\s*\((.+)\)\s*\{?\s*$", stripped)
+
+        if "__syncthreads" in stripped and not m_inline_sync:
+            # Check if currently inside a divergent `if` / `else` branch
+            div_ancestor = next((entry for entry in reversed(stack) if entry[0] == "div_if"), None)
+            if div_ancestor is not None:
+                blockers.append({
+                    "code": "DIVERGENT_SYNCTHREADS",
+                    "severity": "ERROR",
+                    "line": lineno,
+                    "location": f"line {lineno}",
+                    "message": (
+                        f"`__syncthreads()` at line {lineno} is nested inside divergent guard opened at "
+                        f"line {div_ancestor[2]}. Move barrier outside the divergent branch so all CTA threads arrive uniformly."
+                    ),
+                })
+            elif early_return_lines:
+                ret_line, ret_cond = early_return_lines[-1]
+                blockers.append({
+                    "code": "DIVERGENT_SYNCTHREADS",
+                    "severity": "ERROR",
+                    "line": lineno,
+                    "location": f"line {lineno}",
+                    "message": (
+                        f"`__syncthreads()` at line {lineno} follows divergent early return `if ({ret_cond}) return;` "
+                        f"at line {ret_line}. Threads exiting early will deadlock the remaining CTA threads at the barrier."
+                    ),
+                })
+
+        # Track standalone `return;` directly inside a divergent `if` block
+        if re.match(r"^return\b", stripped):
+            div_ancestor = next((entry for entry in reversed(stack) if entry[0] == "div_if"), None)
+            if div_ancestor is not None:
+                early_return_lines.append((lineno, f"guard at line {div_ancestor[2]}"))
+
+        # Classify headers for brace matching
+        if m_if and "{" not in stripped:
+            cond = m_if.group(1)
+            is_div = bool(_RE_SRC_DIVERGENT_COND.search(cond))
+            pending_header = ("div_if" if is_div else "if", is_div, lineno)
+        elif m_else and "{" not in stripped:
+            pending_header = ("if", False, lineno)
+        elif m_loop and "{" not in stripped:
+            pending_header = ("loop", False, lineno)
+        elif stripped.endswith(";") and pending_header is not None:
+            pending_header = None
+
+        # Process braces on this line
+        for ch in line:
+            if ch == "{":
+                if pending_header is not None:
+                    stack.append(pending_header)
+                    pending_header = None
+                elif m_if:
+                    cond = m_if.group(1)
+                    is_div = bool(_RE_SRC_DIVERGENT_COND.search(cond))
+                    stack.append(("div_if" if is_div else "if", is_div, lineno))
+                    m_if = None
+                elif m_else:
+                    stack.append(("if", False, lineno))
+                    m_else = None
+                elif m_loop:
+                    stack.append(("loop", False, lineno))
+                    m_loop = None
+                else:
+                    # Top-level brace starts a new function scope -> reset early return tracking
+                    if not stack:
+                        early_return_lines = []
+                    stack.append(("func" if not stack else "other", False, lineno))
+            elif ch == "}":
+                if stack:
+                    popped = stack.pop()
+                    if popped[0] == "func" or not stack:
+                        early_return_lines = []
+
+    return blockers
+
+
 def _lint_blackwell_antipatterns(
     *,
     source_text: str | None,
@@ -1941,6 +2270,13 @@ def _lint_blackwell_antipatterns(
                     "instructions (cross-warp shared-memory data race hazard)."
                 ),
             })
+
+        # Predicated `@p bar.sync` PTX deadlock check
+        blockers.extend(_lint_predicated_bar_sync_ptx(ptx_text))
+
+    # Divergent `__syncthreads()` / early-return-before-barrier CUDA source check
+    if source_text:
+        blockers.extend(_lint_divergent_syncthreads_source(source_text))
 
     return blockers, warnings
 
@@ -2371,7 +2707,8 @@ def format_dev_check_summary(res: Mapping[str, Any]) -> str:
             f"(delta {bd.get('register_delta')}), spills {bd.get('baseline_spill_bytes')}->{bd.get('candidate_spill_bytes')} B"
         )
     for b in res.get("blockers") or []:
-        lines.append(f"[BLOCKER] {b['code']}: {b['message']}")
+        loc = f" ({b['location']})" if b.get("location") else ""
+        lines.append(f"[BLOCKER] {b['code']}{loc}: {b['message']}")
     for w in res.get("warnings") or []:
         lines.append(f"[WARN]    {w['code']}: {w['message']}")
     if verdict == "GO_TO_GPU":
@@ -2564,6 +2901,8 @@ def run_graduate(
     min_gain_pct: float = 3.0,
     max_kl: float = 0.0,
     require_clean_git: bool = False,
+    baseline_kind: str = "autotuned",
+    breaks_fusion: bool = False,
     agent_tier: str = "auto",
     lachesis_root: str | Path | None = None,
     evtchk_bin: str | Path | None = None,
@@ -2838,7 +3177,49 @@ def run_graduate(
             "run recommended lean-proof scaffold/check commands or supply --lean-receipt to attach proof."
         )
 
-    verdict = "GRADUATED" if not failed_gates else "BLOCKED_FROM_GRADUATION"
+    norm_baseline_kind = str(baseline_kind or "autotuned").strip().lower()
+    if norm_baseline_kind not in ("autotuned", "untuned", "eager"):
+        return {
+            "schema": GRADUATE_SCHEMA,
+            "ok": False,
+            "verdict": "INVALID_INPUT",
+            "error": f"Invalid --baseline-kind {baseline_kind!r}. Expected autotuned, untuned, or eager.",
+            "exit_code": 1,
+        }
+    guard_reasons: list[str] = []
+    if norm_baseline_kind != "autotuned":
+        guard_reasons.append(f"baseline_kind='{norm_baseline_kind}' is not 'autotuned'")
+    if breaks_fusion:
+        guard_reasons.append("breaks_fusion=true (candidate breaks an existing fused kernel/epilogue boundary)")
+    provisional_only = bool(guard_reasons)
+    graduation_guard = {
+        "baseline_kind": norm_baseline_kind,
+        "breaks_fusion": bool(breaks_fusion),
+        "allowed_graduate": not provisional_only,
+        "reasons": guard_reasons,
+        "recommended_action": (
+            f"Run paired in-graph `cuda-xray ablate run --assert-active {resolved_entry or entry or '<kernel>'}` "
+            "proving E2E ms/round gain against the autotuned production stack before graduating."
+            if provisional_only
+            else None
+        ),
+    }
+    if provisional_only:
+        failed_gates.append({
+            "gate": "production_baseline_fusion_guard",
+            "reason": (
+                "PROVISIONAL_MICRO_ONLY: " + "; ".join(guard_reasons) + ". "
+                + str(graduation_guard["recommended_action"])
+            ),
+        })
+
+    if not failed_gates:
+        verdict = "GRADUATED"
+    elif provisional_only and all(fg.get("gate") == "production_baseline_fusion_guard" for fg in failed_gates):
+        verdict = "PROVISIONAL_MICRO_ONLY"
+    else:
+        verdict = "BLOCKED_FROM_GRADUATION"
+
     result: dict[str, Any] = {
         "schema": GRADUATE_SCHEMA,
         "ok": verdict == "GRADUATED",
@@ -2847,6 +3228,9 @@ def run_graduate(
         "input": str(src_file),
         "entry": resolved_entry or lp_gate.get("entry"),
         "arch": norm_arch,
+        "baseline_kind": norm_baseline_kind,
+        "breaks_fusion": bool(breaks_fusion),
+        "graduation_guard": graduation_guard,
         "provenance": {
             "git_commit_sha": git_info.get("commit_sha"),
             "git_dirty": git_info.get("dirty"),
@@ -2860,6 +3244,7 @@ def run_graduate(
             "parity_kl": diff_check,
             "verify_sync": sync_check,
             "lean_proof": lean_check,
+            "production_baseline_fusion_guard": graduation_guard,
         },
         "failed_gates": failed_gates,
         "warnings": warnings,
@@ -2891,6 +3276,7 @@ def format_graduate_summary(res: Mapping[str, Any]) -> str:
         f"Parity / KL: ok={gates.get('parity_kl', {}).get('ok')} (kl={gates.get('parity_kl', {}).get('kl_divergence')})",
         f"Verify-Sync: ok={gates.get('verify_sync', {}).get('ok')} ({gates.get('verify_sync', {}).get('verification_status')})",
         f"Lean Proof:  eligible={gates.get('lean_proof', {}).get('eligible')} ({gates.get('lean_proof', {}).get('reason_code')}, linkage={gates.get('lean_proof', {}).get('proof_linkage')})",
+        f"Baseline/Fusion: kind={res.get('baseline_kind', 'autotuned')}, breaks_fusion={bool(res.get('breaks_fusion', False))}",
     ]
     for fg in res.get("failed_gates") or []:
         lines.append(f"[FAILED GATE] {fg['gate']}: {fg['reason']}")

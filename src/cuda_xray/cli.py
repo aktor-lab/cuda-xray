@@ -723,6 +723,8 @@ def _cmd_graduate(args: argparse.Namespace) -> int:
             min_gain_pct=args.min_gain_pct,
             max_kl=args.max_kl,
             require_clean_git=args.require_clean_git,
+            baseline_kind=str(getattr(args, "baseline_kind", "autotuned") or "autotuned"),
+            breaks_fusion=bool(getattr(args, "breaks_fusion", False)),
             agent_tier=args.agent_tier,
             lachesis_root=args.lachesis_root,
             evtchk_bin=args.evtchk_bin,
@@ -802,6 +804,9 @@ def _cmd_bench_kernel(args: argparse.Namespace) -> int:
                 rtol=args.rtol,
                 min_gain_pct=float(args.min_gain_pct if args.min_gain_pct > 0.0 else 3.0),
                 max_clock_drift_pct=getattr(args, "max_clock_drift_pct", None),
+                baseline_kind=str(getattr(args, "baseline_kind", "autotuned") or "autotuned"),
+                breaks_fusion=bool(getattr(args, "breaks_fusion", False)),
+                fuzz_odd_tails=bool(getattr(args, "fuzz_odd_tails", False)),
                 cuobjdump_path=getattr(args, "cuobjdump", None),
                 include_dirs=args.include_dir or [],
                 defines=args.define or [],
@@ -860,6 +865,7 @@ def _cmd_bench_kernel(args: argparse.Namespace) -> int:
                 warmup=args.warmup,
                 iters=args.iters,
                 no_gpu=bool(args.no_gpu or getattr(args, "dry_run", False)),
+                fuzz_odd_tails=bool(getattr(args, "fuzz_odd_tails", False)),
                 allow_spills=args.allow_spills,
                 skip_dev_check=args.skip_dev_check,
                 cache_dir=args.cache_dir,
@@ -950,6 +956,11 @@ def _cmd_ablate(args: argparse.Namespace) -> int:
                 replicates=args.replicates,
                 metric_key=args.metric_key,
                 timeout_s=float(args.timeout_s),
+                assert_active=getattr(args, "assert_active", None) or [],
+                nsys_sqlite=getattr(args, "nsys_sqlite", None),
+                nsys_csv=getattr(args, "nsys_csv", None),
+                nsys_summary=getattr(args, "nsys_summary", None),
+                decode_only=bool(getattr(args, "decode_only", False)),
                 out_path=args.out,
             )
         elif subcmd == "analyze":
@@ -960,6 +971,11 @@ def _cmd_ablate(args: argparse.Namespace) -> int:
                 gap_threshold_pct=float(args.gap_threshold_pct),
                 ptx_path=getattr(args, "ptx", None),
                 tau_cv_warn_pct=float(getattr(args, "tau_cv_warn_pct", 2.5)),
+                assert_active=getattr(args, "assert_active", None) or [],
+                nsys_sqlite=getattr(args, "nsys_sqlite", None),
+                nsys_csv=getattr(args, "nsys_csv", None),
+                nsys_summary=getattr(args, "nsys_summary", None),
+                decode_only=bool(getattr(args, "decode_only", False)),
                 out_path=args.out,
             )
         elif subcmd == "emit-toggle-header":
@@ -3130,6 +3146,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_gr.add_argument("--min-gain-pct", type=float, default=3.0, help="Minimum measured speedup percentage to graduate (default: 3.0)")
     p_gr.add_argument("--max-kl", type=float, default=0.0, help="Maximum allowed KL divergence (default: 0.0)")
     p_gr.add_argument("--require-clean-git", action="store_true", help="Fail graduation if git working tree has uncommitted changes")
+    p_gr.add_argument("--baseline-kind", default="autotuned", choices=("autotuned", "untuned", "eager"), help="Baseline quality class (default: autotuned; untuned/eager emit PROVISIONAL_MICRO_ONLY)")
+    p_gr.add_argument("--breaks-fusion", action="store_true", help="Flag candidate as breaking an existing fused kernel/epilogue boundary (emits PROVISIONAL_MICRO_ONLY)")
     p_gr.add_argument("--agent-tier", default="auto", choices=ALLOWED_AGENT_TIERS, help="Agent capability tier for lean-proof gate (default: auto)")
     p_gr.add_argument("--lachesis-root", default=None, help="Read-only path to pre-built Lachesis Lean 4 project root")
     p_gr.add_argument("--evtchk-bin", default=None, help="Explicit path to Lachesis evtchk binary")
@@ -3179,6 +3197,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_bk.add_argument("--rounds", type=int, default=3, help="ABBA pick rounds for --graduate (default: 3)")
     p_bk.add_argument("--output-elements", default=None, help="Explicit output element count or shape expression (e.g. 2048 or 'T*K') for --graduate")
     p_bk.add_argument("--max-clock-drift-pct", type=float, default=None, help="Override SM clock drift threshold percent for --graduate ABBA pick")
+    p_bk.add_argument("--fuzz-odd-tails", action="store_true", help="Append odd-block and non-power-of-2 tail shapes (M=1,3,15,17; odd N>>7 incl. 384 and 202112)")
+    p_bk.add_argument("--baseline-kind", default="autotuned", choices=("autotuned", "untuned", "eager"), help="Baseline quality class for --graduate (default: autotuned; untuned/eager emit PROVISIONAL_MICRO_ONLY)")
+    p_bk.add_argument("--breaks-fusion", action="store_true", help="Flag candidate as breaking an existing fused kernel/epilogue boundary (emits PROVISIONAL_MICRO_ONLY)")
     p_bk.add_argument("--cuobjdump", default=None, help="Optional explicit path to cuobjdump binary for --graduate diff-test")
     p_bk.add_argument("--cache-dir", default=None, help="Override PTX/binary cache directory")
     p_bk.add_argument("--out", default=None, help="Write scaffold .cu (with --scaffold) or full JSON report to file")
@@ -3357,6 +3378,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_ab_run.add_argument("--replicates", type=int, default=None, help="Override replicate count per row")
     p_ab_run.add_argument("--metric-key", default=None, help="Optional JSON key to extract from command stdout")
     p_ab_run.add_argument("--timeout-s", type=float, default=120.0, help="Per-invocation timeout in seconds (default: 120)")
+    p_ab_run.add_argument("--assert-active", action="append", default=[], help="Repeatable kernel substring that must have >0 captured calls in trace output (fails NOT_ACTIVE otherwise)")
+    p_ab_run.add_argument("--nsys-sqlite", default=None, help="Path to captured nsys .sqlite trace for --assert-active verification")
+    p_ab_run.add_argument("--nsys-csv", default=None, help="Path to captured nsys .csv trace for --assert-active verification")
+    p_ab_run.add_argument("--nsys-summary", default=None, help="Path to captured nsys summary JSON or text stats for --assert-active verification")
+    p_ab_run.add_argument("--decode-only", action="store_true", help="Restrict --assert-active sqlite inspection to steady-state decode window")
     p_ab_run.add_argument("--out", default=None, help="Write results JSON to file")
     p_ab_run.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON to stdout")
 
@@ -3367,6 +3393,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_ab_an.add_argument("--gap-threshold-pct", type=float, default=1.5, help="Relative additivity gap percent threshold for INTERACTION_DETECTED (default: 1.5)")
     p_ab_an.add_argument("--ptx", default=None, help="Optional modified PTX file to check for atom.global.add / red.global.add non-deterministic tau risk")
     p_ab_an.add_argument("--tau-cv-warn-pct", type=float, default=2.5, help="CV(tau) percent threshold for NON_DETERMINISTIC_TAU_WARNING (default: 2.5)")
+    p_ab_an.add_argument("--assert-active", action="append", default=[], help="Repeatable kernel substring that must have >0 captured calls in trace output (fails NOT_ACTIVE otherwise)")
+    p_ab_an.add_argument("--nsys-sqlite", default=None, help="Path to captured nsys .sqlite trace for --assert-active verification")
+    p_ab_an.add_argument("--nsys-csv", default=None, help="Path to captured nsys .csv trace for --assert-active verification")
+    p_ab_an.add_argument("--nsys-summary", default=None, help="Path to captured nsys summary JSON or text stats for --assert-active verification")
+    p_ab_an.add_argument("--decode-only", action="store_true", help="Restrict --assert-active sqlite inspection to steady-state decode window")
     p_ab_an.add_argument("--out", default=None, help="Write analysis JSON to file")
     p_ab_an.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON to stdout")
 
@@ -3483,6 +3514,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_rc.add_argument("--rounds", type=int, default=3, help="ABBA pick rounds for --graduate (default: 3)")
     p_rc.add_argument("--output-elements", default=None, help="Explicit output element count or shape expression (e.g. 2048 or 'T*K') for --graduate")
     p_rc.add_argument("--max-clock-drift-pct", type=float, default=None, help="Override SM clock drift threshold percent for --graduate ABBA pick")
+    p_rc.add_argument("--fuzz-odd-tails", action="store_true", help="Append odd-block and non-power-of-2 tail shapes (M=1,3,15,17; odd N>>7 incl. 384 and 202112)")
+    p_rc.add_argument("--baseline-kind", default="autotuned", choices=("autotuned", "untuned", "eager"), help="Baseline quality class for --graduate (default: autotuned; untuned/eager emit PROVISIONAL_MICRO_ONLY)")
+    p_rc.add_argument("--breaks-fusion", action="store_true", help="Flag candidate as breaking an existing fused kernel/epilogue boundary (emits PROVISIONAL_MICRO_ONLY)")
     p_rc.add_argument("--cuobjdump", default=None, help="Optional explicit path to cuobjdump binary for --graduate diff-test")
     p_rc.add_argument("--l2-flush-mib", type=int, default=256, help="Cold-L2 flush size in MiB (default: 256)")
     p_rc.add_argument("--no-gpu", action="store_true", help="CPU-only dry-run mode")

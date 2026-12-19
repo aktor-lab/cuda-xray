@@ -8,7 +8,14 @@ Point `cuda-xray` (or your coding agent via the bundled [`skills/cuda-xray`](ski
 
 Built by Lasse ([`@lasse_ai`](https://x.com/lasse_ai) / [`Maxrio9`](https://github.com/Maxrio9)) and Niklas Lenz ([`@niklaslenz_ai`](https://x.com/niklaslenz_ai) / [`Nipale-ai`](https://github.com/Nipale-ai)). Concept, workflow architecture, and MIT license adapted from and crediting [Metal X-Ray (`jasontitus/metal-xray`)](https://github.com/jasontitus/metal-xray) by Jason Titus (`Copyright (c) 2026 Jason Titus`).
 
-> **Supported GPUs & Scope (v0.5.0):** Supports **111 primary-source NVIDIA consumer, workstation, PCIe server, laptop, and DGX Spark GPUs** across `sm_86`, `sm_89`, `sm_120`/`sm_120a`, and `sm_121`/`sm_121a` ([full catalog](docs/SKU_CATALOG.md)). Datacenter SXM/PCIe Hopper/B200/A100 (`sm_80`, `sm_90`, `sm_100`, `sm_103`) and Turing (`sm_75`) fail closed, `capture`/`replay` is shape-only, and `arch-check` / `parallel-plan` are strictly offline (`runtime_verified: false`).
+> **Supported GPUs & Scope (v0.6.2):** Supports **111 primary-source NVIDIA consumer, workstation, PCIe server, laptop, and DGX Spark GPUs** across `sm_86`, `sm_89`, `sm_120`/`sm_120a`, and `sm_121`/`sm_121a` ([full catalog](docs/SKU_CATALOG.md)). Datacenter SXM/PCIe Hopper/B200/A100 (`sm_80`, `sm_90`, `sm_100`, `sm_103`) and Turing (`sm_75`) fail closed, `capture`/`replay` is shape-only, and `arch-check` / `parallel-plan` are strictly offline (`runtime_verified: false`).
+
+## What's New in v0.6.2
+
+- **`ablate --assert-active <kernel_substr>` (repeatable):** Checks captured `nsys` SQLite, CSV, or summary output (optionally scoped with `--decode-only`) and fails with `NOT_ACTIVE` (exit `2`) when any asserted kernel substring has `0` captured calls.
+- **Divergent barrier lint in `check` & odd-tail fuzz in `race`:** `check` now emits `FIX_BEFORE_GPU` with exact line numbers for predicated `@p bar.sync`, divergent-guarded `__syncthreads()`, and divergent early `return;` before a barrier while allowing CTA-uniform loops. `race --fuzz-odd-tails` appends odd-block and non-power-of-2 shapes (`M=1,3,15,17`, odd `N>>7` including `384` and `202112`).
+- **Autotuned baseline & fusion-boundary guard in `race --graduate` / `graduate`:** Adds `--baseline-kind autotuned|untuned|eager` and `--breaks-fusion`, emitting `PROVISIONAL_MICRO_ONLY` instead of silent `GRADUATED` unless proven against an autotuned production stack without breaking fusion.
+- **CUTLASS/`b12x` op grouping & `ROOFLINE_STOP` in `inspect`:** Disambiguates mangled CUTLASS/`b12x` `_object_at_` symbols by `(op_name, grid_ctas, shared_mem_bytes, avg_us, nvtx_op)` and suppresses register-pressure / split-K rewrite hints when effective bandwidth is `>= 85%` of peak BW.
 
 ---
 

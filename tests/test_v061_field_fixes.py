@@ -931,7 +931,7 @@ class TestV061LachesisAndSkillFixes(unittest.TestCase):
                 self.assertIn("cta-barsync", r_bad["mode_b"]["failed_templates"])
 
     def test_skill_md_out_flag_budget_and_standing_policy(self) -> None:
-        self.assertEqual(cuda_xray.__version__, "0.6.1")
+        self.assertEqual(cuda_xray.__version__, "0.6.2")
         skill_path = REPO_ROOT / "skills" / "cuda-xray" / "SKILL.md"
         raw = skill_path.read_bytes()
         self.assertLessEqual(len(raw), 12000, f"SKILL.md is {len(raw)} bytes (> 12,000)")
