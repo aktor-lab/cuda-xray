@@ -970,7 +970,9 @@ def _cmd_ablate(args: argparse.Namespace) -> int:
         if subcmd == "compare-mixed-prefill":
             from .mixed_prefill import compare_mixed_prefill
             try:
-                result = compare_mixed_prefill(args.baseline, args.candidate)
+                result = compare_mixed_prefill(args.baseline, args.candidate,
+                                               baseline_trace=args.baseline_trace,
+                                               candidate_trace=args.candidate_trace)
             except (OSError, ValueError, OverflowError) as exc:
                 _emit_error(str(exc))
                 return 2
@@ -3417,6 +3419,8 @@ def build_parser() -> argparse.ArgumentParser:
     concurrency.add_argument("--candidate", nargs="+", required=True, help="Corresponding candidate receipts")
 
     mixed = ab_sub.add_parser("compare-mixed-prefill", help="Audit five-domain prefill cohorts and timing leverage")
+    mixed.add_argument("--baseline-trace", help="Nsight attribution JSON for the baseline replay")
+    mixed.add_argument("--candidate-trace", help="Nsight attribution JSON for the candidate replay")
     mixed.add_argument("--baseline", required=True, help="Baseline five-domain JSON")
     mixed.add_argument("--candidate", required=True, help="Candidate five-domain JSON")
 

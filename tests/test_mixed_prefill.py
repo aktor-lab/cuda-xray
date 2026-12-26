@@ -52,6 +52,63 @@ class MixedPrefillTests(unittest.TestCase):
         self.assertNotIn("rate_change_pct", report["cohorts"]["cold_changed_launches"])
         self.assertEqual(report["cohorts"]["cached_matched_launches"]["rate_change_pct"], 0)
 
+    def traced(self, left, right, mutate=None):
+        with tempfile.TemporaryDirectory() as folder:
+            paths, traces = [], []
+            for arm, widths in (("a", left), ("b", right)):
+                path = Path(folder) / arm
+                r = row(1, 25, launches=len(widths))
+                r.update(t_mono_start_s=2.5)
+                data = receipt([r])
+                data.update(arm_label=arm, order_mode="original")
+                graphs = [dict(idx=i, correlationId=i+10, graph_width=f"prefill{w}")
+                          for i, w in enumerate(widths)]
+                record = dict(r, stage="five_domain", position_in_panel=0,
+                              expected_prefill_launches=len(widths), nsys_prefill_launches_matched=len(widths),
+                              actual_prefill_graph_widths=[g["graph_width"] for g in graphs],
+                              graphs=[dict(g) for g in graphs])
+                trace = dict(arm_label=arm, order_mode="original", replay_json_path=arm,
+                             exact_prefill_launch_count_match=True, total_nsys_prefill_graphs=len(widths),
+                             expected_prom_prefill_launches=len(widths), attributed_requests=[record],
+                             all_prefill_graphs_raw=graphs)
+                if arm == "b" and mutate:
+                    mutate(trace, record)
+                paths.append(path)
+                path.write_text(json.dumps(data))
+                traces.append(path.with_suffix(".trace"))
+                traces[-1].write_text(json.dumps(trace))
+            return compare_mixed_prefill(*paths, baseline_trace=traces[0], candidate_trace=traces[1])
+
+    def test_width_order_matters(self):
+        same = self.traced([64, 512], [64, 512])
+        self.assertEqual(same["scope"], "profiled_diagnostic_only")
+        self.assertEqual(same["cohorts"]["cold_matched_widths"]["rate_change_pct"], 0)
+        changed = self.traced([64, 512], [512, 64])
+        self.assertEqual(changed["excluded_from_rate_comparison"], ["1"])
+        self.assertEqual(changed["rows"][0]["launches"], [2, 2])
+        self.assertFalse(changed["rows"][0]["width_sequence_match"])
+        self.assertNotIn("rate_change_pct", changed["cohorts"]["cold_changed_widths"])
+        other = self.traced([256], [64, 256])
+        self.assertEqual(other["rows"][0]["exclusions"], ["launch_mismatch", "width_sequence_mismatch"])
+
+    def test_invalid_trace(self):
+        with self.assertRaises(ValueError):
+            compare_mixed_prefill("a", "b", baseline_trace="a.trace")
+        for change in (lambda t, r: t.update(arm_label="a"),
+                       lambda t, r: t.update(replay_json_path="different"),
+                       lambda t, r: t.update(exact_prefill_launch_count_match=False),
+                       lambda t, r: t.update(total_nsys_prefill_graphs=3),
+                       lambda t, r: r.update(t_mono_start_s=2.6),
+                       lambda t, r: r.update(position_in_panel=1),
+                       lambda t, r: r.update(expected_prefill_launches=True),
+                       lambda t, r: r.update(actual_prefill_graph_widths=[]),
+                       lambda t, r: r["graphs"].reverse(),
+                       lambda t, r: t["all_prefill_graphs_raw"].reverse(),
+                       lambda t, r: r["graphs"][0].update(graph_width="prefill4096"),
+                       lambda t, r: t.update(attributed_requests=[])):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                self.traced([64, 256], [64, 256], change)
+
     def test_data_errors(self):
         a = receipt([row(1, 10)])
         for k, v in (("id", "2"), ("token_ids", [2]), ("finish_reason", "length"),

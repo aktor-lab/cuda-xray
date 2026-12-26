@@ -37,3 +37,30 @@ prompt processing. It excludes decode and does not measure wall TTFT.
 Exit 0 means the audit completed, including any exclusions. Exit 2 rejects
 invalid inputs or failed identity checks. Keep the source files with the
 report and use controlled repeats before attributing any change.
+
+## Compare ordered graph widths in profiled replays
+
+When both arms have Nsight attribution JSON, supply the two matching
+instrumented replay files and their traces together.
+
+```sh
+cuda-xray ablate compare-mixed-prefill \
+  --baseline replay_a.json --candidate replay_b.json \
+  --baseline-trace attr_a.json --candidate-trace attr_b.json
+```
+
+The trace must name its replay file and match its arm label, order mode,
+panel positions, prompt IDs, domains, prompt and cache counts, start times
+and prompt timings. The audit checks every attributed launch against the
+ordered raw graph list by index, correlation ID and graph width, including
+warmup and probes. Each trace reports a file hash and separate total and
+panel launch counts. Missing or inconsistent evidence exits 2.
+
+Each row lists both ordered `width_sequences`. For equal counts the cohort
+suffix becomes `matched_widths` or `changed_widths`. A different width
+or order excludes the pair from rate comparison even when both counts
+are one. Rows with unequal counts retain the `changed_launches` suffix.
+The resulting rates are profiled diagnostics only. A matching sequence
+does not prove kernel activation or identify a scheduler decision.
+Never attach a separate profiling run to uninstrumented timing rows.
+Without traces the original count-only report is unchanged.
