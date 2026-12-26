@@ -944,6 +944,15 @@ def _cmd_ablate(args: argparse.Namespace) -> int:
                 return 2
             _emit_json(result)
             return 0 if result["ok"] else 2
+        if subcmd == "compare-mixed-prefill":
+            from .mixed_prefill import compare_mixed_prefill
+            try:
+                result = compare_mixed_prefill(args.baseline, args.candidate)
+            except (OSError, ValueError, OverflowError) as exc:
+                _emit_error(str(exc))
+                return 2
+            _emit_json(result)
+            return 0
         if subcmd == "compare-prefill":
             from .paired_prefill import compare_prefill
             try:
@@ -3379,6 +3388,10 @@ def build_parser() -> argparse.ArgumentParser:
     concurrency = ab_sub.add_parser("compare-concurrency", help="Audit paired cold and warm wall throughput")
     concurrency.add_argument("--baseline", nargs="+", required=True, help="Ordered control receipts")
     concurrency.add_argument("--candidate", nargs="+", required=True, help="Corresponding candidate receipts")
+
+    mixed = ab_sub.add_parser("compare-mixed-prefill", help="Audit five-domain prefill cohorts and timing leverage")
+    mixed.add_argument("--baseline", required=True, help="Baseline five-domain JSON")
+    mixed.add_argument("--candidate", required=True, help="Candidate five-domain JSON")
 
     compare = ab_sub.add_parser("compare-prefill", help="Audit paired cold prefill ladders and emit JSON")
     compare.add_argument("--baseline", required=True, help="Baseline ladder JSON")
