@@ -59,3 +59,31 @@ Equal counts alone cannot establish equal graph widths or causality.
 Add `--require-matched-launches` for exit 2 with the full report when
 any pair is excluded from that subset. `launch_match_excluded_pairs`
 counts affected pairs once, even if several checks fail.
+
+## Compare M1 and D3 on one core
+
+    cuda-xray ablate compare-concurrency --same-core-m1-vs-d3 pins.json \
+      --baseline m1.json --candidate d3.json --require-matched-launches
+
+Use the inspected model file SHA-256 from each job. The operator supplies a
+JSON array with exactly one entry per input, for example (replace placeholders
+with full lowercase 64-digit hashes of the original bytes)
+
+    [
+      {"tag":"m1_cand_r1","sha256":"<M1 receipt hash>","core_sha256":"<model file hash>"},
+      {"tag":"d3_cand_r1","sha256":"<D3 receipt hash>","core_sha256":"<model file hash>"}
+    ]
+
+This binds an operator attestation to exact receipt bytes. Keep job and
+inspection records as independent evidence of which core ran. All repeats
+must share one core hash and any embedded core_sha256 must agree. The
+report records the manifest digest. Without this option, same-policy
+control and candidate tags remain mandatory.
+
+Only paired pl02_matched_conc waves with ordered m1_cand_rN and d3_cand_rN
+tags qualify. Each M1 wave must show decode with no speculation. Each D3
+wave must show speculation. The audit checks speculative rounds against
+graph counters, requires consistent explicit prefill counts and recomputes
+p50 TTFT in milliseconds from request times. A positive D3/M1 throughput
+change can coincide with longer TTFT. This compares policies on one build.
+Cache and launch exclusions above still apply.

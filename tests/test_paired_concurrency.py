@@ -151,3 +151,85 @@ class ConcurrencyTests(unittest.TestCase):
         self.cand["items"][16]["id"] = "1"
         with self.assertRaises(ValueError):
             self.compare()
+
+
+class SameCoreTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.paths = [self.root / mode for mode in ("m1", "d3")]
+        self.manifest = self.root / "pins.json"
+        self.data = []
+        for i, times in enumerate(((10.78, 132.41, 132.51, 132.76), (8.76, 256.33, 256.63, 256.92))):
+            data = receipt("cand", 2)
+            data.update(tag=self.paths[i].name + "_cand_r1", levels=[4], pool_ids=list("0123"))
+            for mode, block in data["modes"].items():
+                cell = wave(mode, 2, 4)
+                block["results"] = {"c4": cell}
+                launches = int(mode == "cold")
+                if not launches:
+                    block["prime_info"]["primed_count"] = 4
+                    for row in cell["items"]:
+                        row.update(cached_prompt_tokens=3, uncached_prompt_tokens=0)
+                    cell.update(total_cached_prompt_tokens=12, total_uncached_prompt_tokens=0)
+                for row, ms in zip(cell["items"], times):
+                    row["ttft_s"] = ms / 1000
+                cell.update(prefill_graph_launches=launches, p50_ttft_ms=(132.46, 256.48)[i],
+                            p95_ttft_ms=times[-1], round_stats={"spec_rounds": i},
+                            prom_delta={"graphs": dict(prefill=launches, speculative=i, decode=1-i)})
+            self.data.append(data)
+        self.pin()
+
+    def pin(self):
+        self.pins = []
+        for path, data in zip(self.paths, self.data):
+            path.write_text(json.dumps(data))
+            self.pins.append(dict(tag=data["tag"], core_sha256="b"*64,
+                                  sha256=hashlib.sha256(path.read_bytes()).hexdigest()))
+
+    def compare(self):
+        self.manifest.write_text(json.dumps(self.pins))
+        return compare_concurrency([self.paths[0]], [self.paths[1]], same_core_m1_vs_d3=self.manifest)
+
+    def test_explicit_and_raw_median(self):
+        with self.assertRaises(ValueError):
+            compare_concurrency([self.paths[0]], [self.paths[1]])
+        result = self.compare()
+        self.assertTrue(result["ok"])
+        self.assertEqual(result["core_sha256"], "b"*64)
+        pair = result["waves"]["warm_c4"]["pairs"][0]
+        self.assertAlmostEqual(pair["baseline"]["p50_ttft_ms"], 132.46)
+        self.assertAlmostEqual(pair["candidate"]["p50_ttft_ms"], 256.48)
+        self.paths.reverse()
+        with self.assertRaises(ValueError):
+            self.compare()
+
+    def test_pins(self):
+        for key, value in (("tag", "bad"), ("sha256", "d"*64), ("core_sha256", "c"*64),
+                           ("core_sha256", "short")):
+            self.pin()
+            self.pins[1][key] = value
+            with self.subTest(key=key), self.assertRaises(ValueError):
+                self.compare()
+        self.pins.pop()
+        with self.assertRaises(ValueError):
+            self.compare()
+
+    def test_rebound_invalid_evidence(self):
+        data = self.data[1]
+        cell = data["modes"]["warm"]["results"]["c4"]
+        for obj, key, value in ((data, "tag", "d3_ctrl_r1"), (data, "tag", "d3_cand_r2"),
+                                (data, "core_sha256", "a"*64), (data["sampling_payload"], "seed", 7),
+                                (cell, "p50_ttft_ms", 256.92), (cell, "prefill_graph_launches", 1),
+                                (cell["prom_delta"]["graphs"], "speculative", 0),
+                                (cell["items"][0], "finish_reason", "stop")):
+            old = obj.get(key)
+            obj[key] = value
+            self.pin()
+            with self.subTest(key=key), self.assertRaises(ValueError):
+                self.compare()
+            if old is None:
+                obj.pop(key)
+            else:
+                obj[key] = old
