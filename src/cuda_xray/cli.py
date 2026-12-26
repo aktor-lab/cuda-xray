@@ -935,6 +935,15 @@ def _cmd_attribute_nsys(args: argparse.Namespace) -> int:
 def _cmd_ablate(args: argparse.Namespace) -> int:
     subcmd = args.ablate_cmd
     try:
+        if subcmd == "compare-concurrency":
+            from .paired_concurrency import compare_concurrency
+            try:
+                result = compare_concurrency(args.baseline, args.candidate)
+            except (OSError, ValueError, OverflowError) as exc:
+                _emit_error(str(exc))
+                return 2
+            _emit_json(result)
+            return 0 if result["ok"] else 2
         if subcmd == "compare-prefill":
             from .paired_prefill import compare_prefill
             try:
@@ -3366,6 +3375,10 @@ def build_parser() -> argparse.ArgumentParser:
         help="Runtime `--exp` warm-server ablation (LOO, Plackett-Burman, Resolution IV foldover, 2^k factorial) & interaction attribution",
     )
     ab_sub = p_ab.add_subparsers(dest="ablate_cmd", required=True)
+
+    concurrency = ab_sub.add_parser("compare-concurrency", help="Audit paired cold and warm wall throughput")
+    concurrency.add_argument("--baseline", nargs="+", required=True, help="Ordered control receipts")
+    concurrency.add_argument("--candidate", nargs="+", required=True, help="Corresponding candidate receipts")
 
     compare = ab_sub.add_parser("compare-prefill", help="Audit paired cold prefill ladders and emit JSON")
     compare.add_argument("--baseline", required=True, help="Baseline ladder JSON")
