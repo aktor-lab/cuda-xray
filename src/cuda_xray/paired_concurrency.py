@@ -21,6 +21,31 @@ def _time(value):
     return type(value) in (float, int) and math.isfinite(value) and value > 0
 
 
+def _launch_count(cell):
+    # Sparse counters omit zero values. Absence cannot establish equal schedules.
+    delta = cell.get("prom_delta")
+    graphs = delta.get("graphs") if isinstance(delta, dict) else None
+    count = graphs.get("prefill") if isinstance(graphs, dict) else None
+    if count is None:
+        return None, "missing"
+    if not _count(count, int(cell["total_uncached_prompt_tokens"] > 0)):
+        return None, "invalid"
+    return count, "reported"
+
+
+def _launch_summary(pairs):
+    selected = [p for p in pairs if not p["launch_match_exclusions"]]
+    result = {"matched_pairs": len(selected), "excluded_pairs": len(pairs) - len(selected),
+              "repeats": [p["repeat"] for p in selected]}
+    if selected:
+        result["median_paired_gain_pct"] = 100 * (median(p["speedup_x"] for p in selected) - 1)
+        for arm in ("baseline", "candidate"):
+            tokens = sum(p[arm]["completion_tokens"] for p in selected)
+            wall = math.fsum(p[arm]["wall_s"] for p in selected)
+            result[arm] = {"completion_tokens": tokens, "wall_s": wall, "wall_e2e_tok_s": tokens / wall}
+    return result
+
+
 def _cell(cell, mode, n, pool, limit):
     _check(isinstance(cell, dict) and _count(cell.get("concurrency"), 1)
            and cell["concurrency"] == n, "invalid concurrency")
@@ -62,7 +87,9 @@ def _cell(cell, mode, n, pool, limit):
     reported = cell.get("wall_e2e_tok_s")
     _check(_time(reported) and math.isclose(rate, reported, rel_tol=1e-8), "wall throughput mismatch")
     state = "cold" if not cached else ("partially_warm" if cell["total_uncached_prompt_tokens"] else "fully_warm")
-    return by_slot, {"cache_state": state, "wall_s": wall, "wall_e2e_tok_s": rate, "cached_tokens": cached,
+    launches, status = _launch_count(cell)
+    return by_slot, {"prefill_launches": launches, "prefill_launch_status": status,
+                     "cache_state": state, "wall_s": wall, "wall_e2e_tok_s": rate, "cached_tokens": cached,
                      "uncached_tokens": cell["total_uncached_prompt_tokens"],
                      "completion_tokens": cell["total_completion_tokens"]}
 
@@ -129,7 +156,7 @@ def _read(path):
     return meta, arm, repeat, seeds, cells, hashlib.sha256(raw).hexdigest()
 
 
-def compare_concurrency(baselines, candidates):
+def compare_concurrency(baselines, candidates, *, require_matched_launches=False):
     """Exclude cache mismatches from ratios. Reject any identity or timing failure."""
     _check(baselines and len(baselines) == len(candidates), "expected equal nonempty arm lists")
     series, sources = {}, {}
@@ -152,7 +179,19 @@ def compare_concurrency(baselines, candidates):
                     _check(row[field] == b[slot][field], f"{rep} {name} slot {slot}: {field} mismatch")
                 if row["cached_prompt_tokens"] != b[slot]["cached_prompt_tokens"]:
                     mismatches.append(slot)
-            pair = {"repeat": rep, "baseline": x, "candidate": y, "cache_mismatch_slots": mismatches,
+            reasons = ["cache_mismatch"] if mismatches else []
+            counts = (x["prefill_launches"], y["prefill_launches"])
+            if None in counts:
+                launch_match = None
+                for arm_name, stats in (("baseline", x), ("candidate", y)):
+                    if stats["prefill_launches"] is None:
+                        reasons.append(f"{arm_name}_{stats['prefill_launch_status']}_launches")
+            else:
+                launch_match = counts[0] == counts[1]
+                if not launch_match:
+                    reasons.append("launch_mismatch")
+            pair = {"prefill_launch_match": launch_match, "launch_match_exclusions": reasons,
+                    "repeat": rep, "baseline": x, "candidate": y, "cache_mismatch_slots": mismatches,
                     "exact_requests": len(a)}
             if mismatches:
                 excluded += 1
@@ -162,8 +201,12 @@ def compare_concurrency(baselines, candidates):
     waves = {}
     for name, pairs in series.items():
         ratios = [p["speedup_x"] for p in pairs if "speedup_x" in p]
-        waves[name] = {"pairs": pairs, "matched_pairs": len(ratios)}
+        waves[name] = {"pairs": pairs, "matched_pairs": len(ratios),
+                       "launch_matched": _launch_summary(pairs)}
         if len(ratios) == len(pairs):
             waves[name]["median_paired_gain_pct"] = 100 * (median(ratios) - 1)
-    return {"ok": excluded == 0, "excluded_pairs": excluded, "suite": common[0],
+    rejected = sum(w["launch_matched"]["excluded_pairs"] for w in waves.values())
+    return {"ok": excluded == 0 and (not require_matched_launches or rejected == 0),
+            "require_matched_launches": require_matched_launches, "launch_match_excluded_pairs": rejected,
+            "excluded_pairs": excluded, "suite": common[0],
             "policy": common[3], "sources": sources, "waves": waves}

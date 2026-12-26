@@ -960,7 +960,8 @@ def _cmd_ablate(args: argparse.Namespace) -> int:
         if subcmd == "compare-concurrency":
             from .paired_concurrency import compare_concurrency
             try:
-                result = compare_concurrency(args.baseline, args.candidate)
+                result = compare_concurrency(args.baseline, args.candidate,
+                                             require_matched_launches=args.require_matched_launches)
             except (OSError, ValueError, OverflowError) as exc:
                 _emit_error(str(exc))
                 return 2
@@ -3410,6 +3411,8 @@ def build_parser() -> argparse.ArgumentParser:
     ab_sub = p_ab.add_subparsers(dest="ablate_cmd", required=True)
 
     concurrency = ab_sub.add_parser("compare-concurrency", help="Audit paired cold and warm wall throughput")
+    concurrency.add_argument("--require-matched-launches", action="store_true",
+                             help="Exit 2 if any pair lacks equal, explicit prefill launch counts")
     concurrency.add_argument("--baseline", nargs="+", required=True, help="Ordered control receipts")
     concurrency.add_argument("--candidate", nargs="+", required=True, help="Corresponding candidate receipts")
 

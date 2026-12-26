@@ -60,13 +60,62 @@ class ConcurrencyTests(unittest.TestCase):
         for row in self.cand["modes"]["warm"]["results"]["c2"]["items"]:
             row["cached_prompt_tokens"] = 3 - row["idx"]
             row["uncached_prompt_tokens"] = row["idx"]
+        for arm in (self.base, self.cand):
+            arm["modes"]["warm"]["results"]["c2"]["prom_delta"] = {"graphs": {"prefill": 1}}
         result = self.compare()
+        self.assertEqual(result["waves"]["warm_c2"]["launch_matched"]["matched_pairs"], 0)
         self.assertFalse(result["ok"])
         self.assertEqual(result["excluded_pairs"], 1)
         warm = result["waves"]["warm_c2"]
         self.assertNotIn("median_paired_gain_pct", warm)
         self.assertNotIn("speedup_x", warm["pairs"][0])
         self.assertEqual(warm["pairs"][0]["cache_mismatch_slots"], [0, 1])
+
+    def test_missing_and_invalid_launches_are_never_matches(self):
+        for count in (None, True, 1.0, -1, 0, "1"):
+            with self.subTest(count=count):
+                for arm in (self.base, self.cand):
+                    cell = arm["modes"]["cold"]["results"]["c2"]
+                    cell["prom_delta"] = {"graphs": {"prefill": count}}
+                result = self.compare()
+                self.assertTrue(result["ok"])
+                cold = result["waves"]["cold_c2"]
+                self.assertIsNone(cold["pairs"][0]["prefill_launch_match"])
+                self.assertEqual(cold["launch_matched"]["matched_pairs"], 0)
+                self.assertNotIn("median_paired_gain_pct", cold["launch_matched"])
+                self.assertEqual(result["launch_match_excluded_pairs"], 2)
+
+    def test_launch_subset_and_strict_exit(self):
+        paths = {"ctrl": [], "cand": []}
+        for rep, counts in enumerate(((2, 2), (3, 2), (3, None)), 1):
+            for arm, wall, count in zip(paths, (2, rep), counts):
+                data = receipt(arm, wall)
+                data["tag"] = f"test_{arm}_r{rep}"
+                cold = data["modes"]["cold"]["results"]["c2"]
+                if count is not None:
+                    cold["prom_delta"] = {"graphs": {"prefill": count}}
+                warm = data["modes"]["warm"]["results"]["c2"]
+                for row in warm["items"]:
+                    row.update(cached_prompt_tokens=3, uncached_prompt_tokens=0)
+                warm.update(total_cached_prompt_tokens=6, total_uncached_prompt_tokens=0,
+                            prom_delta={"graphs": {"prefill": 0}})
+                p = self.root / data["tag"]
+                p.write_text(json.dumps(data))
+                paths[arm].append(p)
+        a, b = paths.values()
+        self.assertTrue(compare_concurrency(a[:1], b[:1], require_matched_launches=True)["ok"])
+        result = compare_concurrency(a, b, require_matched_launches=True)
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["launch_match_excluded_pairs"], 2)
+        cold = result["waves"]["cold_c2"]
+        self.assertEqual(cold["median_paired_gain_pct"], 0)
+        self.assertEqual(cold["launch_matched"]["median_paired_gain_pct"], 100)
+        self.assertEqual(cold["launch_matched"]["repeats"], ["r1"])
+        self.assertEqual(cold["pairs"][1]["launch_match_exclusions"], ["launch_mismatch"])
+        self.assertEqual(cold["pairs"][2]["launch_match_exclusions"], ["candidate_missing_launches"])
+        warm = result["waves"]["warm_c2"]["launch_matched"]
+        self.assertEqual(warm["matched_pairs"], 3)
+        self.assertEqual(warm["candidate"], {"wall_s": 6, "completion_tokens": 12, "wall_e2e_tok_s": 2})
 
     def test_invalid_inputs(self):
         for field, value in (("idx", 1), ("id", "other"), ("rendered_input_sha256", "a" * 64),

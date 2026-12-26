@@ -33,9 +33,29 @@ the reported rate and token totals but cannot independently reconstruct
 start and end timestamps or establish build identity. Keep the build pins
 alongside the input file hashes in the report.
 
-Exit 0 means all pairs matched. Exit 2 with a comparison report indicates
+By default, exit 0 means all request and cache checks passed. Exit 2 with a comparison report indicates
 cache mismatches. Inspect `cache_mismatch_slots` and `excluded_pairs`.
 Affected pairs have no speedup, and a wave with any exclusion has no
 median. For complete waves the reported gain is 100 times the median
 of paired candidate/control throughput ratios minus 100. Invalid receipts,
 timing or identity failures exit 2 without a comparison report.
+
+## Separate scheduling differences
+
+Each arm records `prefill_launches` from the wave's `prom_delta.graphs.prefill`.
+Missing counts stay null, including on fully warm waves. Explicit zero is
+valid only with zero uncached tokens. Negative, boolean and non-integer
+counts are invalid. Each pair reports `prefill_launch_match` and lists
+all cache and launch exclusions in `launch_match_exclusions`.
+
+The original wave median describes cache-matched wall performance across
+all schedules. Use the separate `launch_matched` object for comparisons
+limited to repeats with equal explicit counts and matching cache use.
+It lists included repeats and exclusion counts. Its median uses paired
+ratios. Each pooled rate divides total completion tokens by total wall
+seconds over that subset. An empty subset has no median or rates.
+Equal counts alone cannot establish equal graph widths or causality.
+
+Add `--require-matched-launches` for exit 2 with the full report when
+any pair is excluded from that subset. `launch_match_excluded_pairs`
+counts affected pairs once, even if several checks fail.
