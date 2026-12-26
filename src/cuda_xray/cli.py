@@ -935,6 +935,15 @@ def _cmd_attribute_nsys(args: argparse.Namespace) -> int:
 def _cmd_ablate(args: argparse.Namespace) -> int:
     subcmd = args.ablate_cmd
     try:
+        if subcmd == "compare-prefill":
+            from .paired_prefill import compare_prefill
+            try:
+                result = compare_prefill(args.baseline, args.candidate)
+            except (OSError, ValueError, OverflowError) as exc:
+                _emit_error(str(exc))
+                return 2
+            _emit_json(result)
+            return 0
         if subcmd == "plan":
             res = plan_ablation(
                 args.toggles,
@@ -3357,6 +3366,10 @@ def build_parser() -> argparse.ArgumentParser:
         help="Runtime `--exp` warm-server ablation (LOO, Plackett-Burman, Resolution IV foldover, 2^k factorial) & interaction attribution",
     )
     ab_sub = p_ab.add_subparsers(dest="ablate_cmd", required=True)
+
+    compare = ab_sub.add_parser("compare-prefill", help="Audit paired cold prefill ladders and emit JSON")
+    compare.add_argument("--baseline", required=True, help="Baseline ladder JSON")
+    compare.add_argument("--candidate", required=True, help="Candidate ladder JSON")
 
     p_ab_plan = ab_sub.add_parser("plan", help="Emit an exact warm-server ablation schedule (`loo`, `pb`, `pb-foldover`, `factorial`)")
     p_ab_plan.add_argument("--toggles", required=True, action="append", help="Comma-separated or repeatable toggle names (e.g. a,b,c)")
