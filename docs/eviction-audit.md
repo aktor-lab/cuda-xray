@@ -36,9 +36,21 @@ audit is a warning for compatibility. The audit runs before graduation,
 after measurement. It does not change picker cache policy.
 
 The bundled native runners and newly generated benchmark and tournament
-scaffolds use writes and report dirty_write. They cannot pass strict mode.
-Existing binaries without tags remain unknown. For a clean run use a
-runner that actually reads the eviction buffer without rewriting it before
-each timed iteration, consumes the read result, orders eviction before the
-start event, and reports clean_read in every timed JSON record. Keep the
-same eviction setup across arms. Never relabel a historical receipt.
+scaffolds default to dirty_write. Rebuild existing runners and regenerate
+old scaffolds before opting in. Set the same environment for both arms.
+
+```sh
+export CUDA_XRAY_L2_EVICTION_METHOD=clean_read
+cuda-xray race --graduate --require-clean-eviction --baseline base.cu --candidate cand.cu --entry example --arch sm_120a
+```
+
+Clean mode reads an initialized eviction buffer before the start event.
+The runner consumes the reduction outside the timed interval. Each clean
+slot must report clean_read and an unsigned 64-bit l2_eviction_checksum
+in JSON. Missing, boolean and out-of-range values fail strict graduation.
+The checksum makes the reduction observable. It cannot prove hardware
+cache residency. Verify that separately before making performance claims.
+
+Use `cuda-xray race --audit-eviction` on a saved pick or combined race
+receipt to check the original slot evidence. Existing binaries without
+tags remain unknown. Never relabel a historical receipt.

@@ -3,6 +3,22 @@
 import math
 
 
+def slot_evidence(pick):
+    """Retain the fields needed to repeat a race audit after temporary files expire."""
+    evidence = {key: pick.get(key) for key in (
+        "cold_l2_verified", "actual_l2_bytes_observed", "rounds", "variant_labels", "execution_order"
+    )}
+    fields = ("variant", "slot", "l2_cache_bytes", "l2_flushed_bytes",
+              "l2_eviction_method", "l2_eviction_checksum")
+    samples = pick.get("raw_samples")
+    if isinstance(samples, list):
+        evidence["raw_samples"] = [
+            {key: row.get(key) for key in fields} if isinstance(row, dict) else None
+            for row in samples
+        ]
+    return evidence
+
+
 def audit_pick(pick):
     """Recompute evidence from every timed slot, never trust a summary flag alone."""
     samples = pick.get("raw_samples")
@@ -37,6 +53,9 @@ def audit_pick(pick):
         if method not in ("clean_read", "dirty_write"):
             method = "unknown"
         methods[method] = methods.get(method, 0) + 1
+        checksum = row.get("l2_eviction_checksum")
+        if method == "clean_read" and (type(checksum) is not int or not 0 <= checksum < 2**64):
+            errors.append(f"slot {i} missing or invalid read checksum")
         if not width or row.get("variant") != order[i] or row.get("slot") != f"r{i//width}_s{i%width}_{order[i]}":
             errors.append(f"slot {i} identity mismatch")
         flushed = row.get("l2_flushed_bytes")

@@ -2270,6 +2270,7 @@ def run_pick(
                 "l2_cache_bytes": rep_l2_b,
                 "l2_flushed_bytes": flushed,
                 "l2_eviction_method": res.get("l2_eviction_method", "unknown"),
+                "l2_eviction_checksum": res.get("l2_eviction_checksum"),
                 "warmup_requested": req_warmup,
                 "warmup": int(res["warmup"]),
                 "warmup_executed": res.get("warmup_executed", int(res["warmup"])),

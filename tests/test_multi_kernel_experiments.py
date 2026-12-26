@@ -737,7 +737,8 @@ class TestBenchKernelTournamentAndCompat(unittest.TestCase):
                 "    us, vals = 50.0, [1.0, 2.0, 9.5, 4.0]  # faster but parity fail!\n"
                 "arr = array.array('d', vals)\n"
                 "out_bin.write_bytes(arr.tobytes())\n"
-                "print(json.dumps({'ok': True, 'median_us': us}))\n",
+                "print(json.dumps({'ok': True, 'median_us': us, "
+                "'l2_eviction_method': 'clean_read', 'l2_eviction_checksum': 42}))\n",
                 encoding="utf-8",
             )
 
@@ -752,6 +753,11 @@ class TestBenchKernelTournamentAndCompat(unittest.TestCase):
             )
             self.assertTrue(res["ok"])
             self.assertEqual(res["winner"], "v_fast")
+            self.assertEqual(res["eviction_slots"], [
+                {"shape": shape, "variant": arm, "l2_eviction_method": "clean_read",
+                 "l2_eviction_checksum": 42}
+                for shape, arms in res["executed_interleaved_orders"].items() for arm in arms
+            ])
             lb = {r["variant"]: r for r in res["leaderboard"]}
             self.assertTrue(lb["v_fast"]["parity_pass"])
             self.assertAlmostEqual(lb["v_fast"]["speedup_vs_base_pct"], 30.0, places=1)

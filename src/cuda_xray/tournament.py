@@ -189,12 +189,144 @@ def render_tournament_harness(
         }}                                                                         \\
     }} while (0)
 
+enum class _XrayL2EvictionMethod {{ DirtyWrite, CleanRead }};
+
 __global__ void _xray_l2_flush_kernel(uint32_t* __restrict__ buf, size_t n) {{
     size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
     size_t stride = (size_t)gridDim.x * blockDim.x;
     for (size_t i = idx; i < n; i += stride) {{
         buf[i] = buf[i] + 1u;
     }}
+}}
+
+__device__ __forceinline__ unsigned long long _xray_clean_evict_mix_u4(uint4 v, uint32_t salt) {{
+    unsigned long long lo =
+        static_cast<unsigned long long>(v.x ^ salt) |
+        (static_cast<unsigned long long>(v.y ^ (salt * 2654435761u)) << 32);
+    unsigned long long hi =
+        static_cast<unsigned long long>(v.z ^ (salt + 0x9e3779b9u)) |
+        (static_cast<unsigned long long>(v.w ^ (salt ^ 0xa5a55a5au)) << 32);
+    return (lo * 0x9e3779b97f4a7c15ULL) ^ (hi + 0xbf58476d1ce4e5b9ULL);
+}}
+
+__global__ void _xray_l2_clean_init_kernel(uint32_t* __restrict__ buf, size_t flush_bytes) {{
+    size_t n_words = flush_bytes / sizeof(uint32_t);
+    bool aligned16 = (reinterpret_cast<uintptr_t>(buf) & 15u) == 0u;
+    size_t n_vec = aligned16 ? (n_words / 4ULL) : 0ULL;
+    size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    size_t stride = static_cast<size_t>(gridDim.x) * blockDim.x;
+
+    uint4* vec_buf = reinterpret_cast<uint4*>(buf);
+    for (size_t i = idx; i < n_vec; i += stride) {{
+        size_t base = i * 4ULL;
+        uint4 v;
+        v.x = (static_cast<uint32_t>(base + 0ULL) * 2654435761u) ^ 0x9e3779b9u;
+        v.y = (static_cast<uint32_t>(base + 1ULL) * 2654435761u) ^ 0x9e3779b9u;
+        v.z = (static_cast<uint32_t>(base + 2ULL) * 2654435761u) ^ 0x9e3779b9u;
+        v.w = (static_cast<uint32_t>(base + 3ULL) * 2654435761u) ^ 0x9e3779b9u;
+        __stwt(vec_buf + i, v);
+    }}
+    for (size_t i = n_vec * 4ULL + idx; i < n_words; i += stride) {{
+        unsigned int w = (static_cast<uint32_t>(i) * 2654435761u) ^ 0x9e3779b9u;
+        __stwt(reinterpret_cast<unsigned int*>(buf + i), w);
+    }}
+    unsigned char* byte_buf = reinterpret_cast<unsigned char*>(buf);
+    for (size_t b = n_words * sizeof(uint32_t) + idx; b < flush_bytes; b += stride) {{
+        unsigned char val = static_cast<unsigned char>(((b * 131u) ^ 0xA5u) & 0xFFu);
+        __stwt(byte_buf + b, val);
+    }}
+}}
+
+__global__ void _xray_l2_clean_read_kernel(
+    const uint32_t* __restrict__ buf,
+    size_t flush_bytes,
+    uint32_t salt,
+    unsigned long long* __restrict__ warp_partials,
+    int accumulate
+) {{
+    size_t n_words = flush_bytes / sizeof(uint32_t);
+    bool aligned16 = (reinterpret_cast<uintptr_t>(buf) & 15u) == 0u;
+    size_t n_vec = aligned16 ? (n_words / 4ULL) : 0ULL;
+    size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    size_t stride = static_cast<size_t>(gridDim.x) * blockDim.x;
+
+    unsigned long long acc = 0ULL;
+    const uint4* vec_buf = reinterpret_cast<const uint4*>(buf);
+    for (size_t i = idx; i < n_vec; i += stride) {{
+        uint4 v = __ldca(vec_buf + i);
+        acc += _xray_clean_evict_mix_u4(v, salt);
+    }}
+    for (size_t i = n_vec * 4ULL + idx; i < n_words; i += stride) {{
+        unsigned int w = __ldca(reinterpret_cast<const unsigned int*>(buf + i));
+        unsigned long long x = static_cast<unsigned long long>(w ^ salt) + 0x9e3779b97f4a7c15ULL;
+        acc += x * 0xbf58476d1ce4e5b9ULL;
+    }}
+    const unsigned char* byte_buf = reinterpret_cast<const unsigned char*>(buf);
+    for (size_t b = n_words * sizeof(uint32_t) + idx; b < flush_bytes; b += stride) {{
+        unsigned char v = __ldca(byte_buf + b);
+        unsigned long long x = static_cast<unsigned long long>(v ^ (salt & 0xFFu)) + 0x517cc1b727220a95ULL;
+        acc += x * 0x94d049bb133111ebULL;
+    }}
+
+    for (unsigned int offset = 16u; offset > 0u; offset >>= 1u) {{
+        acc += __shfl_down_sync(0xFFFFFFFFu, acc, offset);
+    }}
+    if ((threadIdx.x & 31u) == 0u) {{
+        size_t warp_idx = (static_cast<size_t>(blockIdx.x) * (static_cast<size_t>(blockDim.x) >> 5)) +
+                          static_cast<size_t>(threadIdx.x >> 5);
+        unsigned long long out_val = acc;
+        if (accumulate != 0) {{
+            out_val += __ldcg(warp_partials + warp_idx);
+        }}
+        __stwt(warp_partials + warp_idx, out_val);
+    }}
+}}
+
+static std::string _xray_json_escape(const std::string& s) {{
+    std::string out;
+    out.reserve(s.size() + 8);
+    for (unsigned char c : s) {{
+        if (c == '"' || c == '\\\\') {{
+            out.push_back('\\\\');
+            out.push_back(static_cast<char>(c));
+        }} else if (c >= 0x20) {{
+            out.push_back(static_cast<char>(c));
+        }}
+    }}
+    return out;
+}}
+
+static bool _xray_parse_l2_eviction_method(_XrayL2EvictionMethod& out, std::string& raw_out) {{
+    const char* env = std::getenv("CUDA_XRAY_L2_EVICTION_METHOD");
+    if (env == nullptr) {{
+        out = _XrayL2EvictionMethod::DirtyWrite;
+        raw_out = "dirty_write";
+        return true;
+    }}
+    raw_out = env;
+    if (raw_out == "dirty_write") {{
+        out = _XrayL2EvictionMethod::DirtyWrite;
+        return true;
+    }}
+    if (raw_out == "clean_read") {{
+        out = _XrayL2EvictionMethod::CleanRead;
+        return true;
+    }}
+    return false;
+}}
+
+static unsigned int _xray_compute_clean_grid(const cudaDeviceProp& prop, size_t flush_bytes) {{
+    constexpr uint64_t kBlock = 256ULL;
+    uint64_t n_words = static_cast<uint64_t>(flush_bytes / sizeof(uint32_t));
+    uint64_t n_vec = n_words / 4ULL;
+    uint64_t work_items = (n_vec > 0ULL) ? n_vec : std::max<uint64_t>(1ULL, static_cast<uint64_t>(flush_bytes));
+    uint64_t needed_blocks = (work_items + kBlock - 1ULL) / kBlock;
+    uint64_t sm_blocks = prop.multiProcessorCount > 0
+                             ? static_cast<uint64_t>(prop.multiProcessorCount) * 4ULL
+                             : 256ULL;
+    uint64_t cap = std::max<uint64_t>(64ULL, std::min<uint64_t>(1024ULL, sm_blocks));
+    uint64_t grid = std::max<uint64_t>(1ULL, std::min<uint64_t>(needed_blocks, cap));
+    return static_cast<unsigned int>(grid);
 }}
 
 // Baseline reference kernel `{safe_k}`
@@ -311,6 +443,24 @@ int main(int argc, char** argv) {{
         else if (a == "--device-index" && i + 1 < argc) device_index = std::max(0, std::atoi(argv[++i]));
     }}
 
+    _XrayL2EvictionMethod eviction_method = _XrayL2EvictionMethod::DirtyWrite;
+    std::string raw_eviction_method;
+    if (!_xray_parse_l2_eviction_method(eviction_method, raw_eviction_method)) {{
+        std::fprintf(
+            stderr,
+            "{{\\"ok\\":false,\\"error\\":\\"invalid CUDA_XRAY_L2_EVICTION_METHOD '%s' (expected 'dirty_write' or 'clean_read')\\"}}\\n",
+            _xray_json_escape(raw_eviction_method).c_str()
+        );
+        return 2;
+    }}
+    if (eviction_method == _XrayL2EvictionMethod::CleanRead && l2_flush_mib <= 0) {{
+        std::fprintf(
+            stderr,
+            "{{\\"ok\\":false,\\"error\\":\\"clean_read L2 eviction requires --l2-flush-mib > 0\\"}}\\n"
+        );
+        return 2;
+    }}
+
     XRAY_CUDA_CHECK(cudaSetDevice(device_index));
     cudaDeviceProp prop{{}};
     XRAY_CUDA_CHECK(cudaGetDeviceProperties(&prop, device_index));
@@ -340,10 +490,28 @@ int main(int argc, char** argv) {{
 
     uint32_t* d_flush = nullptr;
     size_t flush_elems = 0;
+    size_t flush_bytes = 0;
+    unsigned int clean_grid = 0;
+    size_t clean_num_warps = 0;
+    unsigned long long* d_evict_partials = nullptr;
     if (l2_flush_mib > 0) {{
-        flush_elems = ((size_t)l2_flush_mib * 1024ULL * 1024ULL) / sizeof(uint32_t);
-        XRAY_CUDA_CHECK(cudaMalloc(&d_flush, flush_elems * sizeof(uint32_t)));
-        XRAY_CUDA_CHECK(cudaMemset(d_flush, 0, flush_elems * sizeof(uint32_t)));
+        flush_bytes = static_cast<size_t>(l2_flush_mib) * 1024ULL * 1024ULL;
+        flush_elems = flush_bytes / sizeof(uint32_t);
+        XRAY_CUDA_CHECK(cudaMalloc(&d_flush, flush_bytes));
+        if (eviction_method == _XrayL2EvictionMethod::CleanRead) {{
+            clean_grid = _xray_compute_clean_grid(prop, flush_bytes);
+            clean_num_warps = static_cast<size_t>(clean_grid) * 8ULL;
+            XRAY_CUDA_CHECK(cudaMalloc(&d_evict_partials, clean_num_warps * sizeof(unsigned long long)));
+            _xray_l2_clean_init_kernel<<<clean_grid, 256u>>>(d_flush, flush_bytes);
+            XRAY_CUDA_CHECK(cudaGetLastError());
+            _xray_l2_clean_read_kernel<<<clean_grid, 256u>>>(d_flush, flush_bytes, 0x51a70001u, d_evict_partials, 0);
+            XRAY_CUDA_CHECK(cudaGetLastError());
+            _xray_l2_clean_read_kernel<<<clean_grid, 256u>>>(d_flush, flush_bytes, 0x51a70002u, d_evict_partials, 0);
+            XRAY_CUDA_CHECK(cudaGetLastError());
+            XRAY_CUDA_CHECK(cudaDeviceSynchronize());
+        }} else {{
+            XRAY_CUDA_CHECK(cudaMemset(d_flush, 0, flush_bytes));
+        }}
     }}
 
     // Step 1: Compute ONE shared FP64 reference oracle from baseline
@@ -369,6 +537,11 @@ int main(int argc, char** argv) {{
         for (int s = 0; s < num_slots; ++s) slots[s].launch(d_x, d_y, n);
     }}
     XRAY_CUDA_CHECK(cudaDeviceSynchronize());
+    if (eviction_method == _XrayL2EvictionMethod::CleanRead && d_flush && flush_elems > 0) {{
+        _xray_l2_clean_read_kernel<<<clean_grid, 256u>>>(d_flush, flush_bytes, 0x51a70003u, d_evict_partials, 0);
+        XRAY_CUDA_CHECK(cudaGetLastError());
+        XRAY_CUDA_CHECK(cudaDeviceSynchronize());
+    }}
 
     // Step 4: Randomized interleaved race with cold-L2 flush before every timed launch
     cudaEvent_t ev_start, ev_stop;
@@ -380,11 +553,22 @@ int main(int argc, char** argv) {{
     std::mt19937_64 prng(seed);
 
     const double meas_start_s = now_epoch_s();
+    uint32_t flush_seq = 0u;
     for (int it = 0; it < iters; ++it) {{
         std::shuffle(order.begin(), order.end(), prng);
         for (int s : order) {{
             if (d_flush && flush_elems > 0) {{
-                _xray_l2_flush_kernel<<<256, 256>>>(d_flush, flush_elems);
+                if (eviction_method == _XrayL2EvictionMethod::CleanRead) {{
+                    _xray_l2_clean_read_kernel<<<clean_grid, 256u>>>(
+                        d_flush, flush_bytes, 0x1000u + flush_seq,
+                        d_evict_partials, (flush_seq == 0u) ? 0 : 1
+                    );
+                    XRAY_CUDA_CHECK(cudaGetLastError());
+                    ++flush_seq;
+                }} else {{
+                    _xray_l2_flush_kernel<<<256, 256>>>(d_flush, flush_elems);
+                    XRAY_CUDA_CHECK(cudaGetLastError());
+                }}
             }}
             XRAY_CUDA_CHECK(cudaEventRecord(ev_start));
             slots[s].launch(d_x, d_y, n);
@@ -396,6 +580,21 @@ int main(int argc, char** argv) {{
         }}
     }}
     const double meas_end_s = now_epoch_s();
+
+    uint64_t l2_eviction_checksum = 0ULL;
+    const bool clean_eviction_executed =
+        (eviction_method == _XrayL2EvictionMethod::CleanRead && d_evict_partials != nullptr);
+    if (clean_eviction_executed) {{
+        std::vector<unsigned long long> h_partials(clean_num_warps, 0ULL);
+        XRAY_CUDA_CHECK(cudaMemcpy(
+            h_partials.data(), d_evict_partials,
+            clean_num_warps * sizeof(unsigned long long), cudaMemcpyDeviceToHost
+        ));
+        for (unsigned long long v : h_partials) {{
+            l2_eviction_checksum += static_cast<uint64_t>(v);
+        }}
+    }}
+    const char* reported_eviction_method = clean_eviction_executed ? "clean_read" : "dirty_write";
     const bool canary_ok = true;
 
     // Step 5: Compute median us, speedup_vs_base, and emit JSON leaderboard
@@ -415,17 +614,29 @@ int main(int argc, char** argv) {{
         std::printf(
             "{{\\"ok\\": true, \\"kernel\\": \\"{safe_k}\\", \\"shape\\": \\"%s\\", \\"winner\\": \\"%s\\", "
             "\\"slot\\": \\"%s\\", \\"inputs_immutable\\": true, "
-            "\\"device_uuid\\": \\"%s\\", \\"l2_cache_bytes\\": %lld, \\"l2_eviction_method\\":\\"dirty_write\\",\\"l2_flushed_bytes\\": %lld, "
+            "\\"device_uuid\\": \\"%s\\", \\"l2_cache_bytes\\": %lld, \\"l2_eviction_method\\": \\"%s\\", \\"l2_flushed_bytes\\": %lld, ",
+            shape.c_str(), slots[winner_idx].name, slot.c_str(), dev_uuid.c_str(),
+            static_cast<long long>(l2_cache_bytes), reported_eviction_method, static_cast<long long>(l2_flushed_bytes)
+        );
+        if (clean_eviction_executed) {{
+            std::printf("\\"l2_eviction_checksum\\": %llu, ", static_cast<unsigned long long>(l2_eviction_checksum));
+        }}
+        std::printf(
             "\\"measurement_start_s\\": %.6f, \\"measurement_end_s\\": %.6f, "
             "\\"run_nonce\\": \\"%s\\", \\"binary_sha256\\": \\"%s\\", \\"canary_ok\\": %s, \\"leaderboard\\": [",
-            shape.c_str(), slots[winner_idx].name, slot.c_str(), dev_uuid.c_str(),
-            static_cast<long long>(l2_cache_bytes), static_cast<long long>(l2_flushed_bytes),
             meas_start_s, meas_end_s, run_nonce.c_str(), binary_sha256.c_str(),
             canary_ok ? "true" : "false"
         );
     }} else {{
-        std::printf("{{\\"ok\\": true, \\"kernel\\": \\"{safe_k}\\", \\"shape\\": \\"%s\\", \\"winner\\": \\"%s\\", \\"leaderboard\\": [",
-                    shape.c_str(), slots[winner_idx].name);
+        std::printf(
+            "{{\\"ok\\": true, \\"kernel\\": \\"{safe_k}\\", \\"shape\\": \\"%s\\", \\"winner\\": \\"%s\\", "
+            "\\"l2_eviction_method\\": \\"%s\\", ",
+            shape.c_str(), slots[winner_idx].name, reported_eviction_method
+        );
+        if (clean_eviction_executed) {{
+            std::printf("\\"l2_eviction_checksum\\": %llu, ", static_cast<unsigned long long>(l2_eviction_checksum));
+        }}
+        std::printf("\\"leaderboard\\": [");
     }}
     for (int s = 0; s < num_slots; ++s) {{
         double sp = (base_us > 0.0) ? ((base_us - med_us[s]) / base_us * 100.0) : 0.0;
@@ -439,6 +650,7 @@ int main(int argc, char** argv) {{
 
     cudaEventDestroy(ev_start);
     cudaEventDestroy(ev_stop);
+    if (d_evict_partials) cudaFree(d_evict_partials);
     if (d_flush) cudaFree(d_flush);
     cudaFree(d_x);
     cudaFree(d_y);
@@ -853,6 +1065,7 @@ def run_bench_tournament(
     per_arm_parity: dict[str, list[dict[str, Any]]] = {s["variant"]: [] for s in survivors}
     per_arm_errors: dict[str, str] = {}
     executed_orders: dict[str, list[str]] = {}
+    eviction_slots = []
 
     rng = random.Random(int(seed))
     with tempfile.TemporaryDirectory(prefix="cuda_xray_tournament_") as tmpdir:
@@ -876,6 +1089,8 @@ def run_bench_tournament(
                         dump_path=dump_p,
                         run_fn=run_fn,
                     )
+                    eviction_slots.append({"shape": shp, "variant": arm,
+                                           **shape_results[arm].get("eviction", {})})
                 except (RuntimeError, ValueError, OSError) as exc:
                     if arm == "baseline":
                         res = {
@@ -1053,6 +1268,7 @@ def run_bench_tournament(
         "winner_stats": winner_row,
         "leaderboard": leaderboard,
         "executed_interleaved_orders": executed_orders,
+        "eviction_slots": eviction_slots,
         "harness_path": written_harness,
         "runtime_verified": True,
         "elapsed_s": round(time.perf_counter() - t0, 3),

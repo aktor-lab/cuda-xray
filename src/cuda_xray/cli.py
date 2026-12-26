@@ -757,6 +757,8 @@ def _cmd_bench_kernel(args: argparse.Namespace) -> int:
                 data = json.loads(Path(args.audit_eviction).read_text(encoding="utf-8"))
                 if not isinstance(data, dict):
                     raise ValueError("expected an object")
+                if "raw_samples" not in data and isinstance(data.get("eviction_evidence"), dict):
+                    data = data["eviction_evidence"]
                 report = (audit_screen(data, args.min_gain_pct or 3.0)
                           if isinstance(data.get("variants"), dict) and "raw_samples" not in data
                           else audit_pick(data))

@@ -337,6 +337,8 @@ class TestPickStatsAndDiffParity(unittest.TestCase):
                     "timestamp": t1,
                     "l2_cache_bytes": 96 * 1024 * 1024,
                     "l2_flushed_bytes": flush_mib * 1024 * 1024,
+                    "l2_eviction_method": "clean_read",
+                    "l2_eviction_checksum": len(slot) + 1,
                 }
 
             with TelemetryCollector(
@@ -360,7 +362,10 @@ class TestPickStatsAndDiffParity(unittest.TestCase):
             self.assertTrue(res["ok"], res)
             self.assertEqual(res["status"], "PICKED")
             self.assertEqual(res["winner_label"], "c1")
+            self.assertTrue(res["eviction_audit"]["ok"], res["eviction_audit"])
             for s in res["raw_samples"]:
+                self.assertEqual(s["l2_eviction_method"], "clean_read")
+                self.assertEqual(s["l2_eviction_checksum"], len(s["slot"]) + 1)
                 self.assertTrue(s["telemetry_provenance_ok"])
                 self.assertGreaterEqual(s["telemetry_sample_count"], 1)
                 self.assertEqual(len(s["binary_sha256"]), 64)
