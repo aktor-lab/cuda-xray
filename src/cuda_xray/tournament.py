@@ -415,7 +415,7 @@ int main(int argc, char** argv) {{
         std::printf(
             "{{\\"ok\\": true, \\"kernel\\": \\"{safe_k}\\", \\"shape\\": \\"%s\\", \\"winner\\": \\"%s\\", "
             "\\"slot\\": \\"%s\\", \\"inputs_immutable\\": true, "
-            "\\"device_uuid\\": \\"%s\\", \\"l2_cache_bytes\\": %lld, \\"l2_flushed_bytes\\": %lld, "
+            "\\"device_uuid\\": \\"%s\\", \\"l2_cache_bytes\\": %lld, \\"l2_eviction_method\\":\\"dirty_write\\",\\"l2_flushed_bytes\\": %lld, "
             "\\"measurement_start_s\\": %.6f, \\"measurement_end_s\\": %.6f, "
             "\\"run_nonce\\": \\"%s\\", \\"binary_sha256\\": \\"%s\\", \\"canary_ok\\": %s, \\"leaderboard\\": [",
             shape.c_str(), slots[winner_idx].name, slot.c_str(), dev_uuid.c_str(),

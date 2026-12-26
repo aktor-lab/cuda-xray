@@ -1581,7 +1581,7 @@ int main(int argc, char** argv) {
         "\"sm_arch\":\"sm_%d%d\",\"device\":\"%s\",\"device_index\":%d,\"device_uuid\":\"%s\","
         "\"dtype\":\"%s\",\"output_elements\":%llu,\"warmup\":%llu,\"iters\":%llu,"
         "\"median_us\":%.4f,\"measurement_start_s\":%.6f,\"measurement_end_s\":%.6f,\"timestamp\":%.6f,"
-        "\"l2_cache_bytes\":%d,\"l2_flushed_bytes\":%zu,\"canary_ok\":%s,\"output_sha256\":\"%s\"",
+        "\"l2_cache_bytes\":%d,\"l2_eviction_method\":\"dirty_write\",\"l2_flushed_bytes\":%zu,\"canary_ok\":%s,\"output_sha256\":\"%s\"",
         canary_ok ? "true" : "false",
         json_escape(variant_lbl).c_str(), json_escape(kernel_name).c_str(),
         binary_sha.c_str(), module_sha.c_str(),

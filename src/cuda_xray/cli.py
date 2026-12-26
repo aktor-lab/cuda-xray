@@ -725,6 +725,7 @@ def _cmd_graduate(args: argparse.Namespace) -> int:
             require_clean_git=args.require_clean_git,
             baseline_kind=str(getattr(args, "baseline_kind", "autotuned") or "autotuned"),
             breaks_fusion=bool(getattr(args, "breaks_fusion", False)),
+            require_clean_eviction=args.require_clean_eviction,
             agent_tier=args.agent_tier,
             lachesis_root=args.lachesis_root,
             evtchk_bin=args.evtchk_bin,
@@ -748,6 +749,24 @@ def _cmd_graduate(args: argparse.Namespace) -> int:
 
 def _cmd_bench_kernel(args: argparse.Namespace) -> int:
     try:
+        if getattr(args, "audit_eviction", None):
+            from .eviction import audit_pick, audit_screen
+            if args.graduate or args.scaffold or args.tournament or args.require_clean_eviction:
+                raise ValueError("use --audit-eviction separately from graduation or benchmarking")
+            try:
+                data = json.loads(Path(args.audit_eviction).read_text(encoding="utf-8"))
+                if not isinstance(data, dict):
+                    raise ValueError("expected an object")
+                report = (audit_screen(data, args.min_gain_pct or 3.0)
+                          if isinstance(data.get("variants"), dict) and "raw_samples" not in data
+                          else audit_pick(data))
+            except (OSError, ValueError, OverflowError) as exc:
+                _emit_error(str(exc))
+                return 2
+            _emit_json(report)
+            return 0 if report["ok"] else 2
+        if args.require_clean_eviction and not args.graduate:
+            raise ValueError("--require-clean-eviction requires --graduate")
         use_tournament = bool(
             getattr(args, "tournament", False)
             or getattr(args, "variants", None)
@@ -806,6 +825,7 @@ def _cmd_bench_kernel(args: argparse.Namespace) -> int:
                 max_clock_drift_pct=getattr(args, "max_clock_drift_pct", None),
                 baseline_kind=str(getattr(args, "baseline_kind", "autotuned") or "autotuned"),
                 breaks_fusion=bool(getattr(args, "breaks_fusion", False)),
+                require_clean_eviction=args.require_clean_eviction,
                 fuzz_odd_tails=bool(getattr(args, "fuzz_odd_tails", False)),
                 cuobjdump_path=getattr(args, "cuobjdump", None),
                 include_dirs=args.include_dir or [],
@@ -3174,6 +3194,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_gr.add_argument("--max-kl", type=float, default=0.0, help="Maximum allowed KL divergence (default: 0.0)")
     p_gr.add_argument("--require-clean-git", action="store_true", help="Fail graduation if git working tree has uncommitted changes")
     p_gr.add_argument("--baseline-kind", default="autotuned", choices=("autotuned", "untuned", "eager"), help="Baseline quality class (default: autotuned; untuned/eager emit PROVISIONAL_MICRO_ONLY)")
+    p_gr.add_argument("--require-clean-eviction", action="store_true", help="Require read-only eviction on every timed graduation slot")
     p_gr.add_argument("--breaks-fusion", action="store_true", help="Flag candidate as breaking an existing fused kernel/epilogue boundary (emits PROVISIONAL_MICRO_ONLY)")
     p_gr.add_argument("--agent-tier", default="auto", choices=ALLOWED_AGENT_TIERS, help="Agent capability tier for lean-proof gate (default: auto)")
     p_gr.add_argument("--lachesis-root", default=None, help="Read-only path to pre-built Lachesis Lean 4 project root")
@@ -3226,6 +3247,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_bk.add_argument("--max-clock-drift-pct", type=float, default=None, help="Override SM clock drift threshold percent for --graduate ABBA pick")
     p_bk.add_argument("--fuzz-odd-tails", action="store_true", help="Append odd-block and non-power-of-2 tail shapes (M=1,3,15,17; odd N>>7 incl. 384 and 202112)")
     p_bk.add_argument("--baseline-kind", default="autotuned", choices=("autotuned", "untuned", "eager"), help="Baseline quality class for --graduate (default: autotuned; untuned/eager emit PROVISIONAL_MICRO_ONLY)")
+    p_bk.add_argument("--require-clean-eviction", action="store_true", help="Require read-only eviction on every timed graduation slot")
     p_bk.add_argument("--breaks-fusion", action="store_true", help="Flag candidate as breaking an existing fused kernel/epilogue boundary (emits PROVISIONAL_MICRO_ONLY)")
     p_bk.add_argument("--cuobjdump", default=None, help="Optional explicit path to cuobjdump binary for --graduate diff-test")
     p_bk.add_argument("--cache-dir", default=None, help="Override PTX/binary cache directory")
@@ -3555,6 +3577,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_rc.add_argument("--max-clock-drift-pct", type=float, default=None, help="Override SM clock drift threshold percent for --graduate ABBA pick")
     p_rc.add_argument("--fuzz-odd-tails", action="store_true", help="Append odd-block and non-power-of-2 tail shapes (M=1,3,15,17; odd N>>7 incl. 384 and 202112)")
     p_rc.add_argument("--baseline-kind", default="autotuned", choices=("autotuned", "untuned", "eager"), help="Baseline quality class for --graduate (default: autotuned; untuned/eager emit PROVISIONAL_MICRO_ONLY)")
+    p_rc.add_argument("--require-clean-eviction", action="store_true", help="Require read-only eviction on every timed graduation slot")
     p_rc.add_argument("--breaks-fusion", action="store_true", help="Flag candidate as breaking an existing fused kernel/epilogue boundary (emits PROVISIONAL_MICRO_ONLY)")
     p_rc.add_argument("--cuobjdump", default=None, help="Optional explicit path to cuobjdump binary for --graduate diff-test")
     p_rc.add_argument("--l2-flush-mib", type=int, default=256, help="Cold-L2 flush size in MiB (default: 256)")
@@ -3573,6 +3596,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_rc.add_argument("--cache-dir", default=None, help="Override PTX/binary cache directory")
     p_rc.add_argument("--out", default=None, help="Write scaffold .cu or full JSON report/receipt to file")
     p_rc.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON to stdout")
+    p_rc.add_argument("--audit-eviction", help="Audit a pick or paired dirty/clean screen JSON offline")
     p_rc.set_defaults(func=_cmd_bench_kernel)
 
     return ap

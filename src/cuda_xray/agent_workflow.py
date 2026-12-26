@@ -2929,6 +2929,7 @@ def run_graduate(
     require_clean_git: bool = False,
     baseline_kind: str = "autotuned",
     breaks_fusion: bool = False,
+    require_clean_eviction: bool = False,
     agent_tier: str = "auto",
     lachesis_root: str | Path | None = None,
     evtchk_bin: str | Path | None = None,
@@ -3019,7 +3020,12 @@ def run_graduate(
         rounds_ok = (rounds is None) or (int(rounds) >= 2)
         gain_ok = (gain_pct is None) or (gain_pct >= float(min_gain_pct))
 
+        from .eviction import audit_pick
+        eviction = audit_pick(pick_obj)
         issues: list[str] = []
+        if not eviction["ok"]:
+            target = issues if require_clean_eviction else warnings
+            target.append("Unverified clean eviction: " + "; ".join(eviction["errors"][:3]))
         if not (pick_ok and winner_ok):
             issues.append("pick receipt does not show a verified winning pick")
         if not drift_ok:
@@ -3034,6 +3040,8 @@ def run_graduate(
         pick_check = {
             "ok": not issues,
             "path": str(pp),
+            "eviction_audit": eviction,
+            "require_clean_eviction": require_clean_eviction,
             "winner_label": pick_obj.get("winner_label"),
             "speedup_pct": gain_pct,
             "min_gain_pct": float(min_gain_pct),

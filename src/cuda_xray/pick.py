@@ -1508,6 +1508,9 @@ def run_pick(
             out.setdefault("diff_receipt_digest", prov_receipt_sha256)
         if prov_variant_labels is not None:
             out.setdefault("variant_labels", list(prov_variant_labels))
+        if out.get("cold_l2_verified") is True:
+            from .eviction import audit_pick
+            out["eviction_audit"] = audit_pick(out)
         if prov_variant_hashes is not None:
             out.setdefault("variant_hashes", dict(prov_variant_hashes))
         if prov_obs_dev is not None:
@@ -2266,6 +2269,7 @@ def run_pick(
                 "reported_median_us": _finite_pos(res.get("median_us")),
                 "l2_cache_bytes": rep_l2_b,
                 "l2_flushed_bytes": flushed,
+                "l2_eviction_method": res.get("l2_eviction_method", "unknown"),
                 "warmup_requested": req_warmup,
                 "warmup": int(res["warmup"]),
                 "warmup_executed": res.get("warmup_executed", int(res["warmup"])),

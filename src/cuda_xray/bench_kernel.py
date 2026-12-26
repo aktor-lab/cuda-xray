@@ -438,7 +438,7 @@ int main(int argc, char** argv) {{
         std::printf(
             "}}, \\"output_elements\\": %d, \\"output_bytes\\": %zu, \\"canary_bytes\\": %zu, "
             "\\"warmup\\": %d, \\"warmup_executed\\": %d, \\"iters\\": %d, "
-            "\\"l2_cache_bytes\\": %lld, \\"l2_flushed_bytes\\": %lld, "
+            "\\"l2_cache_bytes\\": %lld, \\"l2_eviction_method\\":\\"dirty_write\\",\\"l2_flushed_bytes\\": %lld, "
             "\\"measurement_start_s\\": %.6f, \\"measurement_end_s\\": %.6f, "
             "\\"run_nonce\\": \\"%s\\", \\"canary_ok\\": %s, ",
             n, y_bytes, canary_bytes, warmup, warmup, iters,
@@ -1675,6 +1675,7 @@ def run_bench_kernel_graduate(
     max_clock_drift_pct: float | None = None,
     baseline_kind: str = "autotuned",
     breaks_fusion: bool = False,
+    require_clean_eviction: bool = False,
     fuzz_odd_tails: bool = False,
     cuobjdump_path: str | Path | None = None,
     include_dirs: Sequence[str] = (),
@@ -2084,6 +2085,17 @@ def run_bench_kernel_graduate(
                 op.write_text(json.dumps(res_pfail, indent=2) + "\n", encoding="utf-8")
             return res_pfail
 
+        from .eviction import audit_pick
+        eviction = audit_pick(pick_res)
+        if require_clean_eviction and not eviction["ok"]:
+            blocked = {"schema": BENCH_GRADUATE_SCHEMA, "ok": False, "exit_code": 2,
+                       "verdict": "BLOCKED_FROM_GRADUATION", "eviction_audit": eviction,
+                       "summary_text": "Clean eviction required: " + "; ".join(eviction["errors"][:3])}
+            if out_path is not None:
+                Path(out_path).parent.mkdir(parents=True, exist_ok=True)
+                Path(out_path).write_text(json.dumps(blocked, indent=2) + "\n", encoding="utf-8")
+            return blocked
+
         # Stage 5: Run `verify-sync` + `graduate` to emit the signed GRADUATED receipt
         if graduate_fn is not None:
             grad_res = graduate_fn(
@@ -2115,6 +2127,7 @@ def run_bench_kernel_graduate(
                 cache_dir=cache_dir,
                 baseline_kind=norm_baseline_kind,
                 breaks_fusion=bool(breaks_fusion),
+                require_clean_eviction=require_clean_eviction,
                 out_path=None,
             )
 
@@ -2145,6 +2158,7 @@ def run_bench_kernel_graduate(
                 "diff_test": {"ok": True, "parity_passed": diff_res.get("parity_passed", True)},
                 "pick": {
                     "ok": True,
+                    "eviction_audit": eviction,
                     "status": pick_res.get("status"),
                     "winner_label": pick_res.get("winner_label"),
                     "winner_stats": pick_res.get("winner_stats"),
@@ -2165,6 +2179,7 @@ def run_bench_kernel_graduate(
             f"Resolved Entry: {resolved_entry} ({norm_arch}) | Baseline: {norm_baseline_kind} | Breaks Fusion: {bool(breaks_fusion)}\n"
             f"Diff-Test: PASS | Pick: {pick_res.get('status')} (winner={pick_res.get('winner_label')}) | "
             f"Graduate: {unified['verdict']}{guard_note}"
+            + ("" if eviction["ok"] else "\nWarning: clean L2 eviction unverified")
         )
         if out_path is not None:
             op = Path(out_path)

@@ -755,7 +755,7 @@ int main(int argc, char** argv) {
         "{\"ok\":true,\"mode\":\"bench\",\"variant\":\"%s\",\"sm_arch\":\"sm_%d%d\","
         "\"device\":\"%s\",\"device_index\":%d,\"device_uuid\":\"%s\",\"dtype\":\"f32\",\"n\":%zu,\"output_elements\":%zu,"
         "\"warmup\":%llu,\"iters\":%llu,\"median_us\":%.4f,\"measurement_start_s\":%.6f,\"measurement_end_s\":%.6f,\"timestamp\":%.6f,"
-        "\"l2_cache_bytes\":%d,\"l2_flushed_bytes\":%zu",
+        "\"l2_cache_bytes\":%d,\"l2_eviction_method\":\"dirty_write\",\"l2_flushed_bytes\":%zu",
         variant.c_str(), prop.major, prop.minor, dev_name.c_str(), device_id, dev_uuid.c_str(),
         n_sz, n_sz,
         static_cast<unsigned long long>(warmup), static_cast<unsigned long long>(iters),
