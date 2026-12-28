@@ -16,26 +16,38 @@ import os
 from pathlib import Path
 import re
 import subprocess
+import time
 from typing import Any, Callable, Mapping, Sequence
 
 DEFAULT_TIMEOUT_S = 2.0
 FUSION_PDL_OPS: frozenset[str] = frozenset({"fusion", "megakernel", "pdl"})
 
 _OP_PATTERNS: tuple[tuple[str, tuple[str, ...]], ...] = (
-    ("pdl", ("pdl", "griddepcontrol")),
-    ("megakernel", ("megakernel", "mega_fusion")),
-    ("fusion", ("fused", "fusion", "sandwich", "ihc")),
     ("flashmla", ("flashmla", "mla")),
+    ("speculative", ("draft", "dflash", "dfly", "spec", "verify")),
     ("moe", ("moe", "expert", "router")),
+    ("attention", ("gqa", "attn", "attention", "flash", "sdpa", "swa", "indexer")),
+    ("fusion", ("sandwich", "ihc")),
     ("gemv", ("gemv", "mmvq", "lm_head")),
     ("gemm", ("gemm", "wgemm", "matmul", "cutlass", "cublas")),
-    ("attention", ("gqa", "attn", "attention", "flash", "sdpa")),
     ("rmsnorm", ("rmsnorm", "rms_norm", "layernorm", "norm")),
     ("softmax", ("softmax",)),
     ("rope", ("rope", "rotary")),
     ("swiglu", ("swiglu", "silu", "geglu")),
-    ("quant", ("quant", "dequant", "exl3", "nvfp4", "mxfp8", "fp4", "fp8", "trellis", "fitq")),
-    ("speculative", ("draft", "dflash", "spec", "verify")),
+    ("quant", ("quant", "dequant", "exl3", "nvfp4", "mxfp8", "fp4", "fp8", "trellis", "fitq", "hadamard", "fwht")),
+    ("pdl", ("pdl", "griddepcontrol")),
+    ("megakernel", ("megakernel", "mega_fusion")),
+    ("fusion", ("fused", "fusion")),
+)
+
+_QUANT_PATTERNS: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("exl3", ("exl3", "trellis")),
+    ("nvfp4", ("nvfp4", "fp4")),
+    ("mxfp8", ("mxfp8",)),
+    ("fp8", ("fp8",)),
+    ("bf16", ("bf16",)),
+    ("int4", ("int4", "w4a")),
+    ("int8", ("int8", "w8a")),
 )
 
 _COMPACT_HIT_KEYS: tuple[str, ...] = (
@@ -43,13 +55,21 @@ _COMPACT_HIT_KEYS: tuple[str, ...] = (
     "title",
     "name",
     "op",
+    "op_family",
     "arch",
+    "arch_status",
+    "maturity",
     "score",
     "status",
     "donor_status",
+    "regs",
+    "lmem_spill_bytes",
     "summary",
     "path",
+    "source_rel",
     "source",
+    "license",
+    "exportable_to_public",
 )
 
 
@@ -120,6 +140,43 @@ def resolve_klib_config(env: Mapping[str, str] | None = None) -> dict[str, str |
     }
 
 
+def _item_blob(item: Mapping[str, Any]) -> str:
+    return " ".join(
+        str(item.get(k) or "")
+        for k in ("short_name", "base_name", "kernel")
+    ).lower()
+
+
+def _match_op_patterns(item: Mapping[str, Any]) -> str | None:
+    blob = _item_blob(item)
+    for op_name, needles in _OP_PATTERNS:
+        if any(needle in blob for needle in needles):
+            return op_name
+    return None
+
+
+def _structural_tier0_op(
+    tier0_fusion_pdl: bool,
+    mega_fusion_candidates: Sequence[Mapping[str, Any]],
+) -> str | None:
+    if not (tier0_fusion_pdl or mega_fusion_candidates):
+        return None
+    if mega_fusion_candidates and isinstance(mega_fusion_candidates[0], Mapping):
+        triggers = list(mega_fusion_candidates[0].get("triggers") or [])
+        if triggers == ["zero_pdl_repeated_layers"]:
+            return "pdl"
+    return "megakernel"
+
+
+def infer_external_quant(bottleneck: Mapping[str, Any]) -> str | None:
+    """Infer an optional concise `--quant` token from a kernel name."""
+    blob = _item_blob(bottleneck)
+    for quant_name, needles in _QUANT_PATTERNS:
+        if any(needle in blob for needle in needles):
+            return quant_name
+    return None
+
+
 def infer_external_op(
     bottleneck: Mapping[str, Any],
     *,
@@ -127,21 +184,14 @@ def infer_external_op(
     mega_fusion_candidates: Sequence[Mapping[str, Any]] = (),
 ) -> str:
     """Infer a concise `--op` token from the active bottleneck or fusion/PDL detector."""
-    if tier0_fusion_pdl or mega_fusion_candidates:
-        if mega_fusion_candidates and isinstance(mega_fusion_candidates[0], Mapping):
-            triggers = list(mega_fusion_candidates[0].get("triggers") or [])
-            if triggers == ["zero_pdl_repeated_layers"]:
-                return "pdl"
-        return "megakernel"
-
-    blob = " ".join(
-        str(bottleneck.get(k) or "")
-        for k in ("short_name", "base_name", "kernel")
-    ).lower()
-    for op_name, needles in _OP_PATTERNS:
-        if any(needle in blob for needle in needles):
-            return op_name
-
+    matched = _match_op_patterns(bottleneck)
+    if matched is not None and matched not in ("fusion", "megakernel", "pdl"):
+        return matched
+    structural = _structural_tier0_op(tier0_fusion_pdl, mega_fusion_candidates)
+    if structural is not None:
+        return structural
+    if matched is not None:
+        return matched
     fallback = re.sub(r"[^a-z0-9_]+", "_", str(bottleneck.get("short_name") or "").lower()).strip("_")
     return fallback[:48] if fallback else "kernel"
 
@@ -197,6 +247,107 @@ def _compact_hits(payload: Any, *, top_n: int = 3) -> list[dict[str, Any]]:
     return compact
 
 
+def _run_one_klib_query(
+    *,
+    cfg: Mapping[str, str | None],
+    arch: str,
+    op: str,
+    quant: str | None,
+    timeout_s: float,
+    sub_env: Mapping[str, str],
+    runner: Callable[..., subprocess.CompletedProcess[str]],
+) -> list[dict[str, Any]]:
+    cmd = [
+        str(cfg["bin"]),
+        "match",
+        "--backend",
+        "cuda",
+        "--arch",
+        str(arch),
+        "--op",
+        op,
+    ]
+    if quant:
+        cmd.extend(["--quant", str(quant)])
+    cmd.extend(["--top", "3", "--json"])
+    if cfg.get("root"):
+        cmd.extend(["--root", str(cfg["root"])])
+
+    try:
+        proc = runner(
+            cmd,
+            capture_output=True,
+            text=True,
+            timeout=max(0.05, float(timeout_s)),
+            check=False,
+            env=dict(sub_env),
+        )
+    except (OSError, subprocess.SubprocessError, ValueError, TypeError):
+        return []
+
+    if getattr(proc, "returncode", 1) != 0:
+        return []
+    raw_out = getattr(proc, "stdout", "") or ""
+    if not raw_out.strip():
+        return []
+
+    try:
+        parsed = json.loads(raw_out)
+    except ValueError:
+        return []
+    return _compact_hits(parsed, top_n=3)
+
+
+def _build_external_queries(
+    *,
+    bottleneck: Mapping[str, Any],
+    tier0_fusion_pdl: bool,
+    mega_fusion_candidates: Sequence[Mapping[str, Any]],
+    top_kernels: Sequence[Mapping[str, Any]],
+    prefill_dequant_once: Mapping[str, Any] | None,
+    drafter_audit: Mapping[str, Any] | None,
+    primary_op: str,
+) -> list[tuple[str, str | None]]:
+    queries: list[tuple[str, str | None]] = []
+    seen: set[tuple[str, str | None]] = set()
+
+    def _add(op: str, quant: str | None) -> None:
+        key = (str(op), str(quant) if quant else None)
+        if not key[0] or key in seen or len(queries) >= 3:
+            return
+        seen.add(key)
+        queries.append(key)
+
+    _add(primary_op, infer_external_quant(bottleneck))
+
+    structural_op = _structural_tier0_op(tier0_fusion_pdl, mega_fusion_candidates)
+    if structural_op is not None:
+        _add(structural_op, None)
+
+    for k in top_kernels[:3]:
+        if not isinstance(k, Mapping):
+            continue
+        if bool(k.get("amdahl_skip_micro", False)):
+            continue
+        if str(k.get("priority") or "").strip() != "PRIORITY: HIGH":
+            continue
+        _add(infer_external_op(k), infer_external_quant(k))
+
+    if isinstance(drafter_audit, Mapping) and bool(drafter_audit.get("detected")) and (drafter_audit.get("flags") or []):
+        _add("speculative", None)
+
+    if isinstance(prefill_dequant_once, Mapping) and bool(prefill_dequant_once.get("triggered")):
+        dq_quant: str | None = None
+        for fk in (prefill_dequant_once.get("flagged_kernels") or []):
+            if isinstance(fk, Mapping):
+                dq_quant = infer_external_quant(fk)
+                if dq_quant:
+                    break
+        _add("quant", dq_quant)
+
+    return queries
+
+
 def query_external_library(
     *,
     arch: str,
@@ -205,6 +356,9 @@ def query_external_library(
     roofline_stop: bool = False,
     tier0_fusion_pdl: bool = False,
     mega_fusion_candidates: Sequence[Mapping[str, Any]] = (),
+    top_kernels: Sequence[Mapping[str, Any]] = (),
+    prefill_dequant_once: Mapping[str, Any] | None = None,
+    drafter_audit: Mapping[str, Any] | None = None,
     timeout_s: float = DEFAULT_TIMEOUT_S,
     env: Mapping[str, str] | None = None,
     run_fn: Callable[..., subprocess.CompletedProcess[str]] | None = None,
@@ -217,7 +371,7 @@ def query_external_library(
     if cfg is None:
         return None
 
-    op = infer_external_op(
+    primary_op = infer_external_op(
         bottleneck,
         tier0_fusion_pdl=tier0_fusion_pdl,
         mega_fusion_candidates=mega_fusion_candidates,
@@ -226,73 +380,103 @@ def query_external_library(
         bottleneck=bottleneck,
         tier=tier,
         roofline_stop=roofline_stop,
-        op=op,
+        op=primary_op,
     ):
         return None
 
-    cmd = [
-        str(cfg["bin"]),
-        "match",
-        "--backend",
-        "cuda",
-        "--arch",
-        str(arch),
-        "--op",
-        op,
-        "--top",
-        "3",
-        "--json",
-    ]
-    if cfg.get("root"):
-        cmd.extend(["--root", str(cfg["root"])])
+    queries = _build_external_queries(
+        bottleneck=bottleneck,
+        tier0_fusion_pdl=tier0_fusion_pdl,
+        mega_fusion_candidates=mega_fusion_candidates,
+        top_kernels=top_kernels,
+        prefill_dequant_once=prefill_dequant_once,
+        drafter_audit=drafter_audit,
+        primary_op=primary_op,
+    )
 
     sub_env = dict(os.environ if env is None else env)
     sub_env["CUDA_VISIBLE_DEVICES"] = ""
     runner = subprocess.run if run_fn is None else run_fn
+    deadline = time.monotonic() + float(timeout_s)
 
-    try:
-        proc = runner(
-            cmd,
-            capture_output=True,
-            text=True,
-            timeout=float(timeout_s),
-            check=False,
-            env=sub_env,
+    collected: list[dict[str, Any]] = []
+    seen_ids: set[str] = set()
+    for q_op, q_quant in queries:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0.0:
+            break
+        used_quant = q_quant
+        hits = _run_one_klib_query(
+            cfg=cfg,
+            arch=arch,
+            op=q_op,
+            quant=q_quant,
+            timeout_s=remaining,
+            sub_env=sub_env,
+            runner=runner,
         )
-    except (OSError, subprocess.SubprocessError, ValueError, TypeError):
-        return None
+        if not hits and q_quant:
+            remaining = deadline - time.monotonic()
+            if remaining > 0.0:
+                used_quant = None
+                hits = _run_one_klib_query(
+                    cfg=cfg,
+                    arch=arch,
+                    op=q_op,
+                    quant=None,
+                    timeout_s=remaining,
+                    sub_env=sub_env,
+                    runner=runner,
+                )
+        for h in hits:
+            hit_id = str(h.get("id") or h.get("title") or h.get("name") or "").strip()
+            if not hit_id or hit_id in seen_ids:
+                continue
+            seen_ids.add(hit_id)
+            enriched = dict(h)
+            enriched["matched_op"] = q_op
+            if used_quant:
+                enriched["matched_quant"] = used_quant
+            collected.append(enriched)
+            if len(collected) >= 6:
+                break
+        if len(collected) >= 6:
+            break
 
-    if getattr(proc, "returncode", 1) != 0:
-        return None
-    raw_out = getattr(proc, "stdout", "") or ""
-    if not raw_out.strip():
-        return None
-
-    try:
-        parsed = json.loads(raw_out)
-    except ValueError:
-        return None
-
-    hits = _compact_hits(parsed, top_n=3)
-    return hits if hits else None
+    return collected if collected else None
 
 
 def format_external_library_hits_line(hits: Sequence[Mapping[str, Any]] | None) -> str | None:
-    """Format a concise 1-line summary of external library hits for text output."""
+    """Format a concise summary of external library hits (plus optional tournament tip)."""
     if not hits:
         return None
     parts: list[str] = []
-    for h in hits[:3]:
+    for h in hits[:6]:
         label = str(h.get("id") or h.get("title") or h.get("name") or "").strip()
         if not label:
             continue
         meta_bits: list[str] = []
-        status = h.get("status") or h.get("donor_status")
+        m_op = str(h.get("matched_op") or "").strip()
+        m_quant = str(h.get("matched_quant") or "").strip()
+        if m_op:
+            meta_bits.append(f"{m_op}/{m_quant}" if m_quant else m_op)
+        status = h.get("arch_status") or h.get("status") or h.get("donor_status")
         if status:
             meta_bits.append(str(status))
+        regs = h.get("regs")
+        spill = h.get("lmem_spill_bytes")
+        if regs is not None and int(regs) > 0:
+            spill_val = int(spill) if spill is not None else 0
+            meta_bits.append(f"{int(regs)}r/{spill_val}sp")
         if h.get("score") is not None:
             meta_bits.append(f"score={h['score']}")
         parts.append(f"{label} ({', '.join(meta_bits)})" if meta_bits else label)
     if not parts:
         return None
-    return f"External Library Hits: {'; '.join(parts)}"
+    line = f"External Library Hits: {'; '.join(parts)}"
+    if len(hits) >= 2:
+        line += (
+            "\n  External Library Race Tip: inspect top donors and batch-race via "
+            "`cuda-xray race --tournament --variants <v1.cu,v2.cu,...>`"
+        )
+    return line

@@ -3281,6 +3281,9 @@ def run_next(
         roofline_stop=bool(tier_info.get("roofline_stop", False)),
         tier0_fusion_pdl=bool(tier_info.get("tier0_fusion_pdl", False)),
         mega_fusion_candidates=mega_fusion_candidates,
+        top_kernels=ranked[:3],
+        prefill_dequant_once=prefill_dequant_once,
+        drafter_audit=drafter_audit,
     )
     if ext_hits:
         result["external_library_hits"] = ext_hits

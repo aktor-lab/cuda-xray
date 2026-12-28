@@ -14,6 +14,7 @@ Features:
 """
 from __future__ import annotations
 
+import concurrent.futures
 import json
 import math
 from pathlib import Path
@@ -842,12 +843,34 @@ def run_bench_tournament(
     survivors: list[dict[str, Any]] = []
     rejected: list[dict[str, Any]] = []
 
-    for vs in variant_specs:
-        vp: Path = vs["path"]
-        dc_res: dict[str, Any] | None = None
-        if not skip_dev_check and vp.suffix.lower() in (".cu", ".ptx"):
-            dc_res = dc_caller(
-                vp,
+    if not skip_dev_check and variant_specs:
+        dc_inputs = [
+            vs for vs in variant_specs if vs["path"].suffix.lower() in (".cu", ".ptx")
+        ]
+        dc_results: dict[str, dict[str, Any]] = {}
+        if len(dc_inputs) > 1:
+            with concurrent.futures.ThreadPoolExecutor(max_workers=min(4, len(dc_inputs))) as pool:
+                fut_map = {
+                    vs["path_str"]: pool.submit(
+                        dc_caller,
+                        vs["path"],
+                        arch=norm_arch,
+                        entry=entry,
+                        baseline_path=base_for_dc,
+                        include_dirs=include_dirs,
+                        defines=defines,
+                        nvcc_flags=nvcc_flags,
+                        allow_spills=allow_spills,
+                        cache_dir=cache_dir,
+                    )
+                    for vs in dc_inputs
+                }
+                for key, fut in fut_map.items():
+                    dc_results[key] = fut.result()
+        elif len(dc_inputs) == 1:
+            vs0 = dc_inputs[0]
+            dc_results[vs0["path_str"]] = dc_caller(
+                vs0["path"],
                 arch=norm_arch,
                 entry=entry,
                 baseline_path=base_for_dc,
@@ -857,7 +880,11 @@ def run_bench_tournament(
                 allow_spills=allow_spills,
                 cache_dir=cache_dir,
             )
-            if not dc_res.get("ok") or dc_res.get("verdict") != "GO_TO_GPU":
+
+        for vs in variant_specs:
+            vp: Path = vs["path"]
+            dc_res: dict[str, Any] | None = dc_results.get(vs["path_str"])
+            if dc_res is not None and (not dc_res.get("ok") or dc_res.get("verdict") != "GO_TO_GPU"):
                 rejected.append({
                     "variant": vs["name"],
                     "path": vs["path_str"],
@@ -870,12 +897,20 @@ def run_bench_tournament(
                     "dev_check": dc_res,
                 })
                 continue
-        survivors.append({
-            "variant": vs["name"],
-            "path": vp,
-            "path_str": vs["path_str"],
-            "dev_check": dc_res,
-        })
+            survivors.append({
+                "variant": vs["name"],
+                "path": vp,
+                "path_str": vs["path_str"],
+                "dev_check": dc_res,
+            })
+    else:
+        for vs in variant_specs:
+            survivors.append({
+                "variant": vs["name"],
+                "path": vs["path"],
+                "path_str": vs["path_str"],
+                "dev_check": None,
+            })
 
     # Step 2: Emit unified single-binary tournament harness for all surviving variants
     kernel_label = entry or (base_p.stem if base_p is not None else "tournament_kernel")
@@ -1007,9 +1042,36 @@ def run_bench_tournament(
     # Step 3: Compile surviving `.cu` files if needed (unless `--runner` invokes them directly)
     arm_bins: dict[str, Path | None] = {"baseline": base_p}
     if not runner:
+        cu_tasks: list[tuple[str, Path]] = []
         if base_p is not None and base_p.suffix.lower() == ".cu":
-            b_bin, b_err, _ = _compile_standalone_cu(
-                base_p,
+            cu_tasks.append(("__baseline__", base_p))
+        for s in survivors:
+            sp: Path = s["path"]
+            if sp.suffix.lower() == ".cu":
+                cu_tasks.append((s["variant"], sp))
+
+        compiled: dict[str, tuple[Path | None, str | None, Any]] = {}
+        if len(cu_tasks) > 1:
+            with concurrent.futures.ThreadPoolExecutor(max_workers=min(4, len(cu_tasks))) as pool:
+                fut_map = {
+                    key: pool.submit(
+                        _compile_standalone_cu,
+                        src_p,
+                        arch=norm_arch,
+                        include_dirs=include_dirs,
+                        defines=defines,
+                        nvcc_flags=nvcc_flags,
+                        cache_dir=cache_dir,
+                        run_fn=run_fn,
+                    )
+                    for key, src_p in cu_tasks
+                }
+                for key, fut in fut_map.items():
+                    compiled[key] = fut.result()
+        elif len(cu_tasks) == 1:
+            key0, src0 = cu_tasks[0]
+            compiled[key0] = _compile_standalone_cu(
+                src0,
                 arch=norm_arch,
                 include_dirs=include_dirs,
                 defines=defines,
@@ -1017,6 +1079,9 @@ def run_bench_tournament(
                 cache_dir=cache_dir,
                 run_fn=run_fn,
             )
+
+        if "__baseline__" in compiled:
+            b_bin, b_err, _ = compiled["__baseline__"]
             if b_err or b_bin is None:
                 res = {
                     "schema": TOURNAMENT_SCHEMA,
@@ -1031,17 +1096,9 @@ def run_bench_tournament(
 
         live_survivors: list[dict[str, Any]] = []
         for s in survivors:
-            sp: Path = s["path"]
+            sp = s["path"]
             if sp.suffix.lower() == ".cu":
-                v_bin, v_err, _ = _compile_standalone_cu(
-                    sp,
-                    arch=norm_arch,
-                    include_dirs=include_dirs,
-                    defines=defines,
-                    nvcc_flags=nvcc_flags,
-                    cache_dir=cache_dir,
-                    run_fn=run_fn,
-                )
+                v_bin, v_err, _ = compiled[s["variant"]]
                 if v_err or v_bin is None:
                     rejected.append({
                         "variant": s["variant"],

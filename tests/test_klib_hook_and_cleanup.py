@@ -17,7 +17,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from cuda_xray import agent_workflow, cli, klib_hook, lean_proof
+from cuda_xray import agent_workflow, cli, klib_hook, lean_proof, tournament
 
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -399,6 +399,127 @@ class TestLeanProofLinkageAndSymlinkFix(unittest.TestCase):
 
             detected = lean_proof._detect_elan_home_from_bin(user_bin, None, bin_path=sym_lake)
             self.assertEqual(detected, str(custom_elan.resolve()))
+
+
+class TestKlibPrecisionAndParallelTournament(unittest.TestCase):
+    def test_op_and_quant_inference_prefers_specific_ops(self) -> None:
+        self.assertEqual(
+            klib_hook.infer_external_op({"short_name": "hy41_moe_tc_stage1_m64_k4_fused"}),
+            "moe",
+        )
+        self.assertEqual(
+            klib_hook.infer_external_op({"short_name": "exl3_trellis_prefill_tc_m128_k6"}),
+            "quant",
+        )
+        self.assertEqual(
+            klib_hook.infer_external_quant({"short_name": "exl3_trellis_prefill_tc_m128_k6"}),
+            "exl3",
+        )
+        self.assertEqual(
+            klib_hook.infer_external_op(
+                {"short_name": "generic_kernel"},
+                mega_fusion_candidates=[{"triggers": ["zero_pdl_repeated_layers"]}],
+            ),
+            "pdl",
+        )
+        self.assertEqual(
+            klib_hook.infer_external_op(
+                {"short_name": "generic_kernel"},
+                tier0_fusion_pdl=True,
+            ),
+            "megakernel",
+        )
+
+    def test_multi_query_dedup_quant_fallback_and_tournament_tip(self) -> None:
+        calls: list[list[str]] = []
+
+        def fake_run(cmd, **_kwargs):
+            calls.append(list(cmd))
+            if "--op" in cmd and cmd[cmd.index("--op") + 1] == "moe" and "--quant" in cmd:
+                # Force retry without --quant
+                return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps({"hits": []}), stderr="")
+            if "--op" in cmd and cmd[cmd.index("--op") + 1] == "moe":
+                return subprocess.CompletedProcess(
+                    cmd,
+                    0,
+                    stdout=json.dumps({"hits": [
+                        {"id": "k_moe_1", "arch_status": "verified_gpu", "regs": 48, "lmem_spill_bytes": 0, "score": 90},
+                        {"id": "k_shared", "arch_status": "cpu_verified", "regs": 56, "lmem_spill_bytes": 0, "score": 70},
+                    ]}),
+                    stderr="",
+                )
+            if "--op" in cmd and cmd[cmd.index("--op") + 1] == "speculative":
+                return subprocess.CompletedProcess(
+                    cmd,
+                    0,
+                    stdout=json.dumps({"hits": [
+                        {"id": "k_shared", "arch_status": "cpu_verified", "regs": 56, "lmem_spill_bytes": 0, "score": 70},
+                        {"id": "k_spec_1", "arch_status": "cpu_verified", "regs": 64, "lmem_spill_bytes": 0, "score": 85},
+                    ]}),
+                    stderr="",
+                )
+            return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps({"hits": []}), stderr="")
+
+        hits = klib_hook.query_external_library(
+            arch="sm_120a",
+            bottleneck={"short_name": "hy41_exl3_moe_stage1_fused", "priority": "PRIORITY: HIGH", "amdahl_skip_micro": False},
+            tier=agent_workflow.TIER_1,
+            top_kernels=[
+                {"short_name": "hy41_exl3_moe_stage1_fused", "priority": "PRIORITY: HIGH", "amdahl_skip_micro": False},
+                {"short_name": "tiny_micro", "priority": "PRIORITY: AMDAHL_SKIP_MICRO", "amdahl_skip_micro": True},
+            ],
+            drafter_audit={"detected": True, "flags": ["UNFUSED_DRAFTER"]},
+            env={"CUDA_XRAY_KLIB_BIN": "/fake/klib"},
+            run_fn=fake_run,
+        )
+        assert hits is not None
+        ids = [h["id"] for h in hits]
+        self.assertEqual(ids, ["k_moe_1", "k_shared", "k_spec_1"])
+        # Verify --quant exl3 was tried and fell back to no --quant
+        self.assertTrue(any("--quant" in c and "exl3" in c for c in calls))
+        self.assertTrue(any("--op" in c and "moe" in c and "--quant" not in c for c in calls))
+        self.assertTrue(any("--op" in c and "speculative" in c for c in calls))
+
+        line_multi = klib_hook.format_external_library_hits_line(hits)
+        assert line_multi is not None
+        self.assertIn("cuda-xray race --tournament --variants", line_multi)
+        self.assertIn("48r/0sp", line_multi)
+
+        line_single = klib_hook.format_external_library_hits_line(hits[:1])
+        assert line_single is not None
+        self.assertNotIn("tournament", line_single)
+
+    def test_tournament_parallel_pregate_preserves_order(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            base = root / "base.cu"
+            base.write_text("__global__ void k() {}\n", encoding="utf-8")
+            variants = []
+            for i in range(4):
+                vp = root / f"v{i}.cu"
+                vp.write_text(f"// variant {i}\n__global__ void k() {{}}\n", encoding="utf-8")
+                variants.append(vp)
+
+            def fake_dc(path, **_kwargs):
+                name = Path(path).stem
+                if name == "v2":
+                    return {"ok": False, "verdict": "FIX_BEFORE_GPU", "blockers": [{"code": "SPILL", "message": "64B spill"}]}
+                return {"ok": True, "verdict": "GO_TO_GPU"}
+
+            res = tournament.run_bench_tournament(
+                baseline=base,
+                variants=[str(p) for p in variants],
+                arch="sm_120a",
+                entry="k",
+                dry_run=True,
+                dev_check_fn=fake_dc,
+            )
+            self.assertTrue(res["ok"])
+            self.assertEqual(res["survived_pregate_count"], 3)
+            self.assertEqual(res["rejected_pregate_count"], 1)
+            surv_names = [row["variant"] for row in res["leaderboard"] if row["status"] == "SURVIVED_PREGATE"]
+            self.assertEqual(surv_names, ["v0", "v1", "v3"])
+            self.assertEqual(res["rejected"][0]["variant"], "v2")
 
 
 if __name__ == "__main__":
