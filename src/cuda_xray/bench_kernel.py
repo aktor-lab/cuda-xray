@@ -2018,6 +2018,7 @@ def run_bench_kernel_graduate(
     require_clean_eviction: bool = False,
     fuzz_odd_tails: bool = False,
     cuobjdump_path: str | Path | None = None,
+    donor_id: str | None = None,
     include_dirs: Sequence[str] = (),
     defines: Sequence[str] = (),
     nvcc_flags: Sequence[str] = (),
@@ -2541,6 +2542,16 @@ def run_bench_kernel_graduate(
             f"Graduate: {unified['verdict']}{guard_note}"
             + ("" if eviction["ok"] else "\nWarning: clean L2 eviction unverified")
         )
+        if grad_ok and donor_id:
+            from .klib_hook import writeback_external_graduate
+            wb = writeback_external_graduate(
+                unified,
+                donor_id=donor_id,
+                arch=norm_arch,
+                sku=chip,
+            )
+            if wb is not None:
+                unified["external_library_writeback"] = wb
         if out_path is not None:
             op = Path(out_path)
             op.parent.mkdir(parents=True, exist_ok=True)

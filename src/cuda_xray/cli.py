@@ -843,6 +843,7 @@ def _cmd_bench_kernel(args: argparse.Namespace) -> int:
                 require_clean_eviction=args.require_clean_eviction,
                 fuzz_odd_tails=bool(getattr(args, "fuzz_odd_tails", False)),
                 cuobjdump_path=getattr(args, "cuobjdump", None),
+                donor_id=getattr(args, "donor_id", None),
                 include_dirs=args.include_dir or [],
                 defines=args.define or [],
                 nvcc_flags=args.nvcc_flag or [],
@@ -882,6 +883,7 @@ def _cmd_bench_kernel(args: argparse.Namespace) -> int:
                 allow_spills=args.allow_spills,
                 skip_dev_check=args.skip_dev_check,
                 harness_out=getattr(args, "harness_out", None),
+                donor_map=getattr(args, "donor_map", None),
                 cache_dir=args.cache_dir,
                 out_path=args.out,
             )
@@ -1068,6 +1070,7 @@ def _cmd_ablate(args: argparse.Namespace) -> int:
                 nsys_csv=getattr(args, "nsys_csv", None),
                 nsys_summary=getattr(args, "nsys_summary", None),
                 decode_only=bool(getattr(args, "decode_only", False)),
+                donor_map=getattr(args, "donor_map", None),
                 out_path=args.out,
             )
         elif subcmd == "emit-toggle-header":
@@ -3308,6 +3311,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_bk.add_argument("--variants-dir", default=None, help="Directory of candidate variant .cu/.ptx files for --tournament")
     p_bk.add_argument("--seed", type=int, default=42, help="Deterministic PRNG seed for randomized interleaved tournament schedule (default: 42)")
     p_bk.add_argument("--harness-out", default=None, help="Optional output path for generated unified single-binary tournament .cu harness")
+    p_bk.add_argument("--donor-map", default=None, help="Optional JSON map of variant names to external library IDs for opt-in write-back")
+    p_bk.add_argument("--donor-id", default=None, help="Optional external library ID for opt-in write-back on --graduate")
     p_bk.add_argument("--allow-spills", action="store_true", help="Downgrade non-zero spills to warning in dev-check pre-gate")
     p_bk.add_argument("--skip-dev-check", action="store_true", help="Skip CPU dev-check pre-gate (for precompiled binaries)")
     p_bk.add_argument("--scaffold", default=None, help="Emit a ready-to-fill standalone .cu benchmark harness (or unified tournament harness with --tournament)")
@@ -3552,6 +3557,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_ab_an.add_argument("--nsys-csv", default=None, help="Path to captured nsys .csv trace for --assert-active verification")
     p_ab_an.add_argument("--nsys-summary", default=None, help="Path to captured nsys summary JSON or text stats for --assert-active verification")
     p_ab_an.add_argument("--decode-only", action="store_true", help="Restrict --assert-active sqlite inspection to steady-state decode window")
+    p_ab_an.add_argument("--donor-map", default=None, help="Optional JSON map of factor names to external library IDs for opt-in write-back")
     p_ab_an.add_argument("--parity-mode", default=DEFAULT_PARITY_MODE, choices=CLI_PARITY_MODES, help="Parity mode for ablation parity/KL checks: kl_tol (default) or bit_exact")
     p_ab_an.add_argument("--max-kl", type=float, default=DEFAULT_MAX_KL, help=f"Maximum allowed KL divergence in kl_tol mode (default: {DEFAULT_MAX_KL})")
     p_ab_an.add_argument("--out", default=None, help="Write analysis JSON to file")

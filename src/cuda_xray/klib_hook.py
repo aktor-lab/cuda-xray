@@ -16,6 +16,7 @@ import os
 from pathlib import Path
 import re
 import subprocess
+import tempfile
 import time
 from typing import Any, Callable, Mapping, Sequence
 
@@ -90,14 +91,22 @@ def _expand_path(raw: str, home_dir: Path | None) -> str:
     return str(Path(s).expanduser())
 
 
-def resolve_klib_config(env: Mapping[str, str] | None = None) -> dict[str, str | None] | None:
+def _parse_bool_flag(raw: Any) -> bool:
+    if isinstance(raw, bool):
+        return raw
+    if isinstance(raw, str):
+        return raw.strip().lower() in ("1", "true", "yes", "on")
+    return False
+
+
+def resolve_klib_config(env: Mapping[str, str] | None = None) -> dict[str, Any] | None:
     """Resolve optional local external library configuration.
 
     Lookup order:
-      1. `CUDA_XRAY_KLIB_BIN` (with optional `CUDA_XRAY_KLIB_ROOT`)
-      2. `~/.config/cuda-xray/klib.json` (`{"bin": "...", "root": "..."}`)
+      1. `CUDA_XRAY_KLIB_BIN` (with optional `CUDA_XRAY_KLIB_ROOT`, `CUDA_XRAY_KLIB_WRITEBACK`)
+      2. `~/.config/cuda-xray/klib.json` (`{"bin": "...", "root": "...", "writeback": false}`)
 
-    Returns `None` immediately when unconfigured.
+    Returns `None` immediately when unconfigured. Write-back defaults strictly to `False`.
     """
     e = os.environ if env is None else env
     home_dir = _resolve_home_dir(env)
@@ -108,6 +117,7 @@ def resolve_klib_config(env: Mapping[str, str] | None = None) -> dict[str, str |
         return {
             "bin": _expand_path(raw_bin, home_dir),
             "root": _expand_path(raw_root, home_dir) if raw_root else None,
+            "writeback": _parse_bool_flag(e.get("CUDA_XRAY_KLIB_WRITEBACK")),
             "source": "env",
         }
 
@@ -133,9 +143,12 @@ def resolve_klib_config(env: Mapping[str, str] | None = None) -> dict[str, str |
         if isinstance(cfg_root, str) and cfg_root.strip()
         else None
     )
+    wb_env = e.get("CUDA_XRAY_KLIB_WRITEBACK")
+    writeback = _parse_bool_flag(wb_env) if wb_env is not None else bool(loaded.get("writeback") is True)
     return {
         "bin": _expand_path(cfg_bin, home_dir),
         "root": root_val,
+        "writeback": writeback,
         "source": "config",
     }
 
@@ -480,3 +493,145 @@ def format_external_library_hits_line(hits: Sequence[Mapping[str, Any]] | None) 
             "`cuda-xray race --tournament --variants <v1.cu,v2.cu,...>`"
         )
     return line
+
+
+def _invoke_writeback(
+    cmd: Sequence[str],
+    *,
+    timeout_s: float,
+    env: Mapping[str, str] | None,
+    run_fn: Callable[..., subprocess.CompletedProcess[str]] | None,
+) -> dict[str, Any] | None:
+    sub_env = dict(os.environ if env is None else env)
+    sub_env["CUDA_VISIBLE_DEVICES"] = ""
+    runner = subprocess.run if run_fn is None else run_fn
+    try:
+        proc = runner(
+            list(cmd),
+            capture_output=True,
+            text=True,
+            timeout=max(0.1, float(timeout_s)),
+            check=False,
+            env=sub_env,
+        )
+    except (OSError, subprocess.SubprocessError, ValueError, TypeError):
+        return None
+    if getattr(proc, "returncode", 1) != 0:
+        return None
+    raw_out = getattr(proc, "stdout", "") or ""
+    if not raw_out.strip():
+        return {"ok": True}
+    try:
+        parsed = json.loads(raw_out)
+        return parsed if isinstance(parsed, dict) else {"ok": True}
+    except ValueError:
+        return {"ok": True}
+
+
+def writeback_external_tournament(
+    result: Mapping[str, Any],
+    *,
+    donor_map_path: str | Path | None = None,
+    sku: str | None = None,
+    cuda_version: str | None = None,
+    condition: str | None = None,
+    timeout_s: float = 5.0,
+    env: Mapping[str, str] | None = None,
+    run_fn: Callable[..., subprocess.CompletedProcess[str]] | None = None,
+) -> dict[str, Any] | None:
+    """Fail-open opt-in write-back for executed tournament receipts."""
+    cfg = resolve_klib_config(env=env)
+    if cfg is None or not cfg.get("writeback"):
+        return None
+    if not result.get("runtime_verified") and result.get("mode") != "executed":
+        return None
+    with tempfile.TemporaryDirectory(prefix="cxray_wb_") as td:
+        rec_p = Path(td) / "tournament.json"
+        rec_p.write_text(json.dumps(dict(result)), encoding="utf-8")
+        cmd = [str(cfg["bin"]), "ingest-tournament", str(rec_p)]
+        if donor_map_path:
+            cmd.extend(["--donor-map", str(donor_map_path)])
+        if sku:
+            cmd.extend(["--sku", str(sku)])
+        if cuda_version:
+            cmd.extend(["--cuda", str(cuda_version)])
+        if condition:
+            cmd.extend(["--condition", str(condition)])
+        if cfg.get("root"):
+            cmd.extend(["--root", str(cfg["root"])])
+        cmd.append("--json")
+        return _invoke_writeback(cmd, timeout_s=timeout_s, env=env, run_fn=run_fn)
+
+
+def writeback_external_ablate(
+    result: Mapping[str, Any],
+    *,
+    donor_map_path: str | Path | None = None,
+    arch: str | None = None,
+    condition: str | None = None,
+    timeout_s: float = 5.0,
+    env: Mapping[str, str] | None = None,
+    run_fn: Callable[..., subprocess.CompletedProcess[str]] | None = None,
+) -> dict[str, Any] | None:
+    """Fail-open opt-in write-back for pairwise interaction terms from ablation analysis."""
+    cfg = resolve_klib_config(env=env)
+    if cfg is None or not cfg.get("writeback"):
+        return None
+    pairs = result.get("pairwise_interactions")
+    if not isinstance(pairs, list) or not pairs:
+        return None
+    with tempfile.TemporaryDirectory(prefix="cxray_wb_") as td:
+        rec_p = Path(td) / "ablate.json"
+        rec_p.write_text(json.dumps(dict(result)), encoding="utf-8")
+        cmd = [str(cfg["bin"]), "ingest-ablate", str(rec_p)]
+        if donor_map_path:
+            cmd.extend(["--donor-map", str(donor_map_path)])
+        if arch:
+            cmd.extend(["--arch", str(arch)])
+        if condition:
+            cmd.extend(["--condition", str(condition)])
+        if cfg.get("root"):
+            cmd.extend(["--root", str(cfg["root"])])
+        cmd.append("--json")
+        return _invoke_writeback(cmd, timeout_s=timeout_s, env=env, run_fn=run_fn)
+
+
+def writeback_external_graduate(
+    result: Mapping[str, Any],
+    *,
+    donor_id: str | None = None,
+    arch: str | None = None,
+    sku: str | None = None,
+    cuda_version: str | None = None,
+    timeout_s: float = 5.0,
+    env: Mapping[str, str] | None = None,
+    run_fn: Callable[..., subprocess.CompletedProcess[str]] | None = None,
+) -> dict[str, Any] | None:
+    """Fail-open opt-in write-back for graduated kernel receipts."""
+    cfg = resolve_klib_config(env=env)
+    if cfg is None or not cfg.get("writeback"):
+        return None
+    if not donor_id or str(result.get("verdict") or "") != "GRADUATED":
+        return None
+    cmd = [
+        str(cfg["bin"]),
+        "record-receipt",
+        str(donor_id),
+        "--arch",
+        str(arch or result.get("arch") or "sm_120a"),
+        "--status",
+        "verified_gpu",
+    ]
+    if sku:
+        cmd.extend(["--sku", str(sku)])
+    if cuda_version:
+        cmd.extend(["--cuda", str(cuda_version)])
+    pick = result.get("pick_result")
+    if isinstance(pick, Mapping):
+        gain = pick.get("speedup_pct") or pick.get("median_gain_pct")
+        if gain is not None:
+            cmd.extend(["--speedup", f"+{float(gain):.1f}%"])
+    if cfg.get("root"):
+        cmd.extend(["--root", str(cfg["root"])])
+    cmd.append("--json")
+    return _invoke_writeback(cmd, timeout_s=timeout_s, env=env, run_fn=run_fn)

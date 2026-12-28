@@ -521,6 +521,73 @@ class TestKlibPrecisionAndParallelTournament(unittest.TestCase):
             self.assertEqual(surv_names, ["v0", "v1", "v3"])
             self.assertEqual(res["rejected"][0]["variant"], "v2")
 
+    def test_writeback_inert_by_default_and_fires_when_opted_in(self) -> None:
+        sample_tour = {
+            "mode": "executed",
+            "runtime_verified": True,
+            "arch": "sm_120a",
+            "leaderboard": [{"variant": "v1", "status": "PASSED", "speedup_vs_base_pct": 20.0, "parity_pass": True}],
+        }
+        sample_ablate = {
+            "arch": "sm_120a",
+            "pairwise_interactions": [{"pair": ["a", "b"], "beta_ij": 1.2, "binary_beta_ij": 4.8, "kind": "synergy"}],
+        }
+
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td)
+            cfg = home / ".config" / "cuda-xray" / "klib.json"
+            cfg.parent.mkdir(parents=True)
+            cfg.write_text(json.dumps({"bin": "/fake/klib", "root": "/srv/klib"}), encoding="utf-8")
+
+            # Unconfigured or writeback omitted -> zero calls
+            with patch.dict(os.environ, {"HOME": str(home), "PATH": ""}, clear=True):
+                self.assertIsNone(
+                    klib_hook.writeback_external_tournament(
+                        sample_tour,
+                        run_fn=lambda *_a, **_k: (_ for _ in ()).throw(AssertionError("must not run")),
+                    )
+                )
+                self.assertIsNone(
+                    klib_hook.writeback_external_ablate(
+                        sample_ablate,
+                        run_fn=lambda *_a, **_k: (_ for _ in ()).throw(AssertionError("must not run")),
+                    )
+                )
+
+            # Opt-in writeback=true -> invokes ingest-tournament & ingest-ablate with --donor-map
+            cfg.write_text(json.dumps({"bin": "/fake/klib", "root": "/srv/klib", "writeback": True}), encoding="utf-8")
+            seen_cmds: list[list[str]] = []
+
+            def fake_wb(cmd, **_kwargs):
+                seen_cmds.append(list(cmd))
+                return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps({"ok": True, "receipts_recorded": 1}), stderr="")
+
+            with patch.dict(os.environ, {"HOME": str(home), "PATH": ""}, clear=True):
+                wb_t = klib_hook.writeback_external_tournament(sample_tour, donor_map_path="/tmp/dm.json", run_fn=fake_wb)
+                wb_a = klib_hook.writeback_external_ablate(sample_ablate, donor_map_path="/tmp/fm.json", run_fn=fake_wb)
+                wb_g = klib_hook.writeback_external_graduate(
+                    {"verdict": "GRADUATED", "arch": "sm_120a", "pick_result": {"speedup_pct": 12.5}},
+                    donor_id="my_donor",
+                    run_fn=fake_wb,
+                )
+
+            self.assertEqual(wb_t, {"ok": True, "receipts_recorded": 1})
+            self.assertEqual(wb_a, {"ok": True, "receipts_recorded": 1})
+            self.assertEqual(wb_g, {"ok": True, "receipts_recorded": 1})
+            self.assertEqual(seen_cmds[0][1], "ingest-tournament")
+            self.assertIn("--donor-map", seen_cmds[0])
+            self.assertEqual(seen_cmds[1][1], "ingest-ablate")
+            self.assertIn("--donor-map", seen_cmds[1])
+            self.assertEqual(seen_cmds[2][1], "record-receipt")
+            self.assertIn("my_donor", seen_cmds[2])
+
+            # Fail-open on nonzero exit
+            def fake_fail(cmd, **_kwargs):
+                return subprocess.CompletedProcess(cmd, 2, stdout="", stderr="boom")
+
+            with patch.dict(os.environ, {"HOME": str(home), "PATH": ""}, clear=True):
+                self.assertIsNone(klib_hook.writeback_external_tournament(sample_tour, run_fn=fake_fail))
+
 
 if __name__ == "__main__":
     unittest.main()

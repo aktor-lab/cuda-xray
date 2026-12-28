@@ -26,6 +26,7 @@ import time
 from typing import Any, Callable, Mapping, Sequence
 
 from .agent_workflow import run_dev_check
+from .klib_hook import writeback_external_tournament
 from .bench_kernel import (
     _compile_standalone_cu,
     _invoke_bench_arm,
@@ -780,6 +781,7 @@ def run_bench_tournament(
     allow_spills: bool = False,
     skip_dev_check: bool = False,
     harness_out: str | Path | None = None,
+    donor_map: str | Path | None = None,
     cache_dir: str | Path | None = None,
     out_path: str | Path | None = None,
     run_fn: Callable[..., Any] | None = None,
@@ -1379,6 +1381,14 @@ def run_bench_tournament(
         "exit_code": 0 if (winner is not None and winner != "baseline") else 2,
     }
     res["summary_text"] = format_tournament_summary(res)
+
+    wb = writeback_external_tournament(
+        res,
+        donor_map_path=donor_map,
+        run_fn=run_fn,
+    )
+    if wb is not None:
+        res["external_library_writeback"] = wb
 
     if out_path is not None:
         op = Path(out_path)

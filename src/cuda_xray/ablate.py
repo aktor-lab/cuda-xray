@@ -1364,6 +1364,7 @@ def analyze_ablation(
     nsys_csv: str | Path | None = None,
     nsys_summary: str | Path | None = None,
     decode_only: bool = False,
+    donor_map: str | Path | None = None,
     out_path: str | Path | None = None,
     _skip_paired: bool = False,
 ) -> dict[str, Any]:
@@ -1862,6 +1863,16 @@ def analyze_ablation(
         "exit_code": 0 if overall_ok else 2,
     }
     result["summary_text"] = format_ablate_analysis_summary(result)
+
+    if not _skip_paired:
+        from .klib_hook import writeback_external_ablate
+        wb = writeback_external_ablate(
+            result,
+            donor_map_path=donor_map,
+            run_fn=None,
+        )
+        if wb is not None:
+            result["external_library_writeback"] = wb
 
     if out_path is not None:
         op = Path(out_path)
