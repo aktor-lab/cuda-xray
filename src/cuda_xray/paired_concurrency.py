@@ -35,6 +35,10 @@ def _launch_count(cell):
 
 def _launch_summary(pairs):
     selected = [p for p in pairs if not p["launch_match_exclusions"]]
+    return _summary(pairs, selected)
+
+
+def _summary(pairs, selected):
     result = {"matched_pairs": len(selected), "excluded_pairs": len(pairs) - len(selected),
               "repeats": [p["repeat"] for p in selected]}
     if selected:
@@ -44,6 +48,67 @@ def _launch_summary(pairs):
             wall = math.fsum(p[arm]["wall_s"] for p in selected)
             result[arm] = {"completion_tokens": tokens, "wall_s": wall, "wall_e2e_tok_s": tokens / wall}
     return result
+
+
+def _refresh(cell):
+    """Use wave deltas, checking optional mirrors including rounded scheduler time."""
+    delta = cell.get("prom_delta")
+    if not isinstance(delta, dict):
+        delta = {}
+    count = delta.get("timing_refresh_count")
+    ms = delta.get("timing_refresh_ms")
+    errors = []
+    if not _count(count):
+        errors.append("missing_or_invalid_count")
+        count = None
+    if type(ms) not in (int, float) or not 0 <= ms < math.inf:
+        errors.append("missing_or_invalid_ms")
+        ms = None
+    if count is not None and ms is not None and (count == 0) != (ms == 0):
+        errors.append("inconsistent_count_ms")
+    for field, value in (("timing_refresh_count", count), ("timing_refresh_ms", ms)):
+        if field in cell and (type(cell[field]) is bool or cell[field] != value
+                              or (field.endswith("count") and not _count(cell[field]))):
+            errors.append("conflicting_" + field)
+    for key, expected in (("scheduler_executions", count), ("scheduler_execution_ms", ms),
+                          ("scheduler_execution_ns", ms)):
+        if key not in delta:
+            continue
+        block = delta[key]
+        actual = block.get("timing_refresh") if isinstance(block, dict) else None
+        if key == "scheduler_execution_ns":
+            valid = (_count(actual) and expected is not None and (actual == 0) == (expected == 0)
+                     and abs(actual - expected * 1_000_000) <= 500.000001)
+        elif key == "scheduler_executions":
+            valid = _count(actual) and actual == expected
+        else:
+            valid = type(actual) in (float, int) and actual == expected
+        if not valid:
+            errors.append("conflicting_" + key)
+    return dict(timing_refresh_count=count, timing_refresh_ms=ms, timing_refresh_errors=errors)
+
+
+def _sensitivity(pairs):
+    equal, zero = [], []
+    invalid = []
+    for pair in pairs:
+        reasons = list(pair["launch_match_exclusions"])
+        errors = [arm + "_" + error for arm in ("baseline", "candidate")
+                  for error in pair[arm]["timing_refresh_errors"]]
+        a, b = (pair[arm]["timing_refresh_count"] for arm in ("baseline", "candidate"))
+        if errors:
+            invalid.append(pair["repeat"])
+            reasons.extend(errors)
+        elif a != b:
+            reasons.append("refresh_count_mismatch")
+        if not reasons:
+            equal.append(pair)
+            if a == 0:
+                zero.append(pair)
+        pair["equal_count_exclusions"] = reasons
+        pair["zero_refresh_exclusions"] = reasons + (["refresh_present"] if a or b else [])
+    return {"ok": not invalid, "invalid_repeats": invalid, "total_pairs": len(pairs),
+            "equal_count": _summary(pairs, equal), "zero_refresh": _summary(pairs, zero)}
 
 
 def _cell(cell, mode, n, pool, limit):
@@ -94,13 +159,31 @@ def _cell(cell, mode, n, pool, limit):
                      "completion_tokens": cell["total_completion_tokens"]}
 
 
-def _pins(path):
+def _job(record):
+    """Normalize operator pins and embedded job evidence without assuming success."""
+    for key in ("state", "status"):
+        if key in record:
+            _check(record[key] in ("passed", "succeeded", "ok"), f"unsuccessful source {key}")
+    job = record.get("job", {})
+    _check(isinstance(job, dict), "invalid job provenance")
+    states = [obj[key] for obj, key in ((record, "job_state"), (record, "job_status"),
+                                        (job, "state"), (job, "status")) if key in obj]
+    ids = [obj[key] for obj, key in ((record, "job_id"), (job, "id")) if key in obj]
+    _check(all(isinstance(value, str) and value.strip() and value == ids[0] for value in ids),
+           "invalid or conflicting job ID")
+    _check(all(state == "succeeded" for state in states), f"unsuccessful job provenance: {states}")
+    return {"job_id": ids[0] if ids else None, "job_state": "succeeded" if states else "unknown"}
+
+
+def _pins(path, *, single=False):
     raw = Path(path).read_bytes()
     entries = json.loads(raw)
     _check(isinstance(entries, list) and entries, "expected a nonempty receipt pin list")
     pins = {}
+    fields = {"tag", "sha256", "core_sha256"}
     for entry in entries:
-        _check(isinstance(entry, dict) and set(entry) == {"tag", "sha256", "core_sha256"},
+        _check(isinstance(entry, dict) and (set(entry) == fields or
+               (single and set(entry) == fields | {"job_id", "job_state"})),
                "expected tag, sha256 and core_sha256 in each pin")
         for field in ("sha256", "core_sha256"):
             value = entry[field]
@@ -108,8 +191,8 @@ def _pins(path):
                    and value != "0" * 64, f"invalid {field}")
         tag = entry["tag"]
         _check(isinstance(tag, str) and tag not in pins, "duplicate or invalid receipt tag")
-        pins[tag] = entry["sha256"]
-    _check(len(set(pins.values())) == len(pins), "duplicate receipt digest")
+        pins[tag] = entry
+    _check(len({p["sha256"] for p in pins.values()}) == len(pins), "duplicate receipt digest")
     cores = {entry["core_sha256"] for entry in entries}
     _check(len(cores) == 1, "different core hashes")
     return pins, {"core_sha256": cores.pop(), "operator_manifest_sha256": hashlib.sha256(raw).hexdigest(),
@@ -136,7 +219,8 @@ def _mode_stats(cell, stats, policy):
     stats.update(p50_ttft_ms=p50, speculative_launches=spec, decode_launches=graphs["decode"])
 
 
-def _read(path, *, expected_policy=None, pins=None, core=None):
+def _read(path, *, expected_policy=None, pins=None, core=None, cache_mode=None, provenance=None,
+          timing_refresh_sensitivity=False):
     raw = Path(path).read_bytes()
     data = json.loads(raw)
     _check(isinstance(data, dict) and data.get("passed", True) is True and not data.get("failures"),
@@ -153,7 +237,14 @@ def _read(path, *, expected_policy=None, pins=None, core=None):
     sha = hashlib.sha256(raw).hexdigest()
     if expected_policy:
         _check(policy == expected_policy and arm == "cand", "expected M1 then D3 candidate tags")
-        _check(pins.pop(tag, None) == sha, "missing or mismatched receipt pin")
+        pin = pins.pop(tag, {})
+        _check(pin.get("sha256") == sha, "missing or mismatched receipt pin")
+        if cache_mode:
+            source, bound = _job(data), _job(pin)
+            if bound["job_id"]:
+                _check(source["job_id"] in (None, bound["job_id"]), "job ID mismatch")
+                source = bound
+            provenance[tag] = source
         _check(data.get("core_sha256", core) == core, "conflicting embedded core hash")
     model = data.get("model_id")
     _check(isinstance(model, str) and model, "missing model")
@@ -178,11 +269,19 @@ def _read(path, *, expected_policy=None, pins=None, core=None):
                and all(isinstance(k, str) and k for k in pool) and len(set(pool)) == len(pool),
                "invalid request pool")
         modes = data.get("modes")
-        _check(isinstance(modes, dict) and set(modes) == {"cold", "warm"}, "expected cold and warm modes")
+        if cache_mode:
+            _check(isinstance(modes, dict) and cache_mode in modes and set(modes) <= {"cold", "warm"},
+                   f"missing selected {cache_mode} mode or unknown mode")
+            meta += (sorted(modes), data.get("subsuite"), data.get("disjoint_audit"))
+        else:
+            _check(isinstance(modes, dict) and set(modes) == {"cold", "warm"}, "expected cold and warm modes")
         meta += (pool, levels, limit)
-        for mode in ("cold", "warm"):
+        for mode in sorted(modes):
             block = modes[mode]
             _check(isinstance(block, dict) and block.get("cache_mode") == mode, "wrong cache mode")
+            if cache_mode:
+                _job(block)
+                _check(block.get("passed", True) is True and not block.get("failures"), "failed mode")
             info = block.get("prime_info")
             seed = mode + "_seed"
             _check(isinstance(info, dict) and isinstance(data.get(seed), str) and data[seed]
@@ -198,7 +297,21 @@ def _read(path, *, expected_policy=None, pins=None, core=None):
             for n in levels:
                 cell = results[f"c{n}"]
                 _check(isinstance(cell, dict) and cell.get("cache_mode") == mode, "wrong wave mode")
-                cells[f"{mode}_c{n}"] = _cell(cell, mode, n, pool, limit)
+                rows, stats = _cell(cell, mode, n, pool, limit)
+                if cache_mode:
+                    _job(cell)
+                    _check(cell.get("passed", True) is True and not cell.get("failures"), "failed wave")
+                    _check(cell.get("cache_state", stats["cache_state"]) == stats["cache_state"],
+                           "inconsistent cache state")
+                cells[f"{mode}_c{n}"] = rows, stats
+    if timing_refresh_sensitivity:
+        for name, (_, stats) in cells.items():
+            if suite == "pl02_matched_conc":
+                mode, level = name.split("_")
+                cell = modes[mode]["results"][level]
+            else:
+                cell = data
+            stats.update(_refresh(cell))
     seeds = (data.get("cold_seed"), data.get("warm_seed"))
     if expected_policy:
         _check(suite == "pl02_matched_conc", "expected matched cold and warm waves")
@@ -208,15 +321,23 @@ def _read(path, *, expected_policy=None, pins=None, core=None):
     return meta, arm, repeat, seeds, cells, sha
 
 
-def compare_concurrency(baselines, candidates, *, require_matched_launches=False, same_core_m1_vs_d3=None):
+def compare_concurrency(baselines, candidates, *, require_matched_launches=False,
+                        same_core_m1_vs_d3=None, cache_mode=None, timing_refresh_sensitivity=False):
     """Exclude cache mismatches from ratios. Reject any identity or timing failure."""
     _check(baselines and len(baselines) == len(candidates), "expected equal nonempty arm lists")
     series, sources = {}, {}
     cross = same_core_m1_vs_d3 is not None
-    pins, evidence = _pins(same_core_m1_vs_d3) if cross else (None, {})
+    _check(cache_mode is None or (cross and cache_mode in ("cold", "warm")),
+           "cache mode selection requires pinned same-core M1 vs D3 and cold or warm")
+    pins, evidence = _pins(same_core_m1_vs_d3, single=bool(cache_mode)) if cross else (None, {})
+    if cache_mode:
+        require_matched_launches = True
+        evidence.update(selected_cache_mode=cache_mode, job_provenance={}, unselected_waves={})
     common = None
-    excluded = 0
     options = {"pins": pins, "core": evidence["core_sha256"]} if cross else {}
+    if cache_mode:
+        options.update(cache_mode=cache_mode, provenance=evidence["job_provenance"])
+    options["timing_refresh_sensitivity"] = timing_refresh_sensitivity
     for base, cand in zip(baselines, candidates):
         meta, arm, rep, seeds, left, sha = _read(base, expected_policy="m1" if cross else None, **options)
         other, role, repeat, other_seeds, right, digest = _read(cand, expected_policy="d3" if cross else None, **options)
@@ -246,12 +367,12 @@ def compare_concurrency(baselines, candidates, *, require_matched_launches=False
                 launch_match = counts[0] == counts[1]
                 if not launch_match:
                     reasons.append("launch_mismatch")
+            if cache_mode and "partially_warm" in (x["cache_state"], y["cache_state"]):
+                reasons.append("partial_cache")
             pair = {"prefill_launch_match": launch_match, "launch_match_exclusions": reasons,
                     "repeat": rep, "baseline": x, "candidate": y, "cache_mismatch_slots": mismatches,
                     "exact_requests": len(a)}
-            if mismatches:
-                excluded += 1
-            else:
+            if not mismatches and not (cache_mode and reasons):
                 pair["speedup_x"] = y["wall_e2e_tok_s"] / x["wall_e2e_tok_s"]
             series.setdefault(name, []).append(pair)
     _check(not pins, "unused receipt pins")
@@ -260,10 +381,24 @@ def compare_concurrency(baselines, candidates, *, require_matched_launches=False
         ratios = [p["speedup_x"] for p in pairs if "speedup_x" in p]
         waves[name] = {"pairs": pairs, "matched_pairs": len(ratios),
                        "launch_matched": _launch_summary(pairs)}
+        if timing_refresh_sensitivity:
+            waves[name]["timing_refresh_sensitivity"] = _sensitivity(pairs)
         if len(ratios) == len(pairs):
             waves[name]["median_paired_gain_pct"] = 100 * (median(ratios) - 1)
+    if cache_mode:
+        for name in list(waves):
+            if not name.startswith(cache_mode + "_"):
+                evidence["unselected_waves"][name] = waves.pop(name)
+        evidence["unknown_job_tags"] = sorted(tag for tag, job in evidence["job_provenance"].items()
+                                              if job["job_state"] == "unknown")
+    excluded = sum(len(w["pairs"]) - w["matched_pairs"] for w in waves.values())
     rejected = sum(w["launch_matched"]["excluded_pairs"] for w in waves.values())
-    return {"ok": excluded == 0 and (not require_matched_launches or rejected == 0),
+    ok = excluded == 0 and (not require_matched_launches or rejected == 0)
+    if timing_refresh_sensitivity:
+        valid = all(w["timing_refresh_sensitivity"]["ok"] for w in waves.values())
+        evidence.update(cache_launch_ok=ok, timing_refresh_telemetry_ok=valid)
+        ok = ok and valid
+    return {"ok": ok,
             "require_matched_launches": require_matched_launches, "launch_match_excluded_pairs": rejected,
             "excluded_pairs": excluded, "suite": common[0],
             "policy": common[3], **evidence, "sources": sources, "waves": waves}

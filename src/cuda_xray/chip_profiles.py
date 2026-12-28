@@ -1081,7 +1081,7 @@ def resolve_live_device_profile(device: Mapping[str, Any]) -> dict[str, Any]:
             ),
         }
 
-    # Single surviving candidate — enforce conservative disambiguation policies!
+    # Single surviving candidate -- enforce conservative disambiguation policies!
     chosen = surviving[0]
     if len(name_candidates) > 1 and chosen.live_match_policy == "requires_edition":
         return {
@@ -2104,3 +2104,90 @@ def build_chip_info(
         "curated_reference": curated,
         "live_query": live_info,
     }
+
+
+# ---------------------------------------------------------------------------
+# SM Underfill & Dense BF16 Tensor Core Peak TFLOPS Helpers
+# ---------------------------------------------------------------------------
+
+SM_UNDERFILL_RATIO: float = 0.85
+
+# Conservative dense (non-sparse) BF16/FP16 Tensor Core peak TFLOPS for common SKUs.
+_CURATED_DENSE_BF16_TC_TFLOPS: dict[str, float] = {
+    "rtx_pro_6000_blackwell_workstation": 503.8,
+    "rtx_pro_6000_blackwell_max_q": 440.0,
+    "rtx_pro_6000_blackwell_server": 503.8,
+    "rtx_5090": 419.0,
+    "rtx_5080": 225.0,
+    "gb10": 125.0,
+    "rtx_6000_ada": 364.2,
+    "rtx_4090": 330.3,
+    "rtx_4080_super": 208.0,
+    "rtx_4080": 195.0,
+    "rtx_3090_ti": 160.0,
+    "rtx_3090": 142.0,
+}
+
+_DEFAULT_ARCH_SM_COUNTS: dict[str, int] = {
+    "sm_120": 188,
+    "sm_121": 48,
+    "sm_89": 128,
+    "sm_86": 82,
+}
+
+_DEFAULT_ARCH_BOOST_GHZ: dict[str, float] = {
+    "sm_120": 2.50,
+    "sm_121": 2.40,
+    "sm_89": 2.50,
+    "sm_86": 1.70,
+}
+
+
+def sm_underfill_threshold(sm_count: int) -> float:
+    """Return the 0.85 * sm_count CTA threshold below which a heavy kernel underfills the GPU."""
+    return float(max(1, int(sm_count))) * SM_UNDERFILL_RATIO
+
+
+def resolve_chip_from_sqlite_gpu(gpu_name: str | None) -> ChipProfile | None:
+    """Best-effort offline ChipProfile lookup from a Nsight Systems TARGET_INFO_GPU name."""
+    if not gpu_name or not str(gpu_name).strip():
+        return None
+    try:
+        return resolve_chip_profile(str(gpu_name).strip())
+    except ValueError:
+        return None
+
+
+def estimate_peak_tc_bf16_tflops(
+    *,
+    chip: ChipProfile | None = None,
+    arch: str | None = None,
+    sm_count: int | None = None,
+    clock_ghz: float | None = None,
+) -> float | None:
+    """Estimate dense BF16/FP16 Tensor Core peak TFLOPS for prefill TC SOL roofline checks.
+
+    Uses curated SKU figures when available and otherwise derives a conservative estimate
+    from SM count and boost clock (1024 dense BF16 TC FLOPs/cycle/SM).
+    """
+    if chip is not None and chip.chip_id in _CURATED_DENSE_BF16_TC_TFLOPS:
+        return _CURATED_DENSE_BF16_TC_TFLOPS[chip.chip_id]
+    eff_base: str | None = None
+    if chip is not None:
+        eff_base = chip.arch
+    elif arch is not None:
+        try:
+            eff_base = base_arch(arch)
+        except ValueError:
+            eff_base = None
+    eff_sm = sm_count
+    if eff_sm is None and chip is not None:
+        eff_sm = chip.sm_count
+    if eff_sm is None and eff_base is not None:
+        eff_sm = _DEFAULT_ARCH_SM_COUNTS.get(eff_base)
+    if eff_sm is None or int(eff_sm) <= 0:
+        return None
+    eff_ghz = float(clock_ghz) if (clock_ghz is not None and float(clock_ghz) > 0.0) else (
+        _DEFAULT_ARCH_BOOST_GHZ.get(eff_base or "", 2.40)
+    )
+    return round((int(eff_sm) * 1024.0 * eff_ghz) / 1000.0, 2)

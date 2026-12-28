@@ -367,6 +367,10 @@ Run the offline unit test suite (CPU-only, zero GPU queries):
 CUDA_VISIBLE_DEVICES="" PYTHONPATH=src python3 -m unittest discover -s tests -v
 ```
 
+Build the [optional Rust PTX and SASS parser](rust/README.md) to include
+full Python/Rust output comparisons in this suite. The same guide covers
+the single-threaded Linux CPU and peak RSS benchmark.
+
 Public hardware verification receipts:
 - [`receipts/rtxpro4500-sm120-v0.2.0-fresh-clone-20261215/README.md`](receipts/rtxpro4500-sm120-v0.2.0-fresh-clone-20261215/README.md) — NVIDIA RTX PRO 4500 Blackwell (`sm_120`) fresh-clone end-to-end verification on `v0.2.0` (`1286b002`; `nsys` + wall receipt + `diff-test` + cold-L2 `pick` `NO_WINNER` + fail-closed `worker-status` / `dossier` / strict-drift `pick`, honestly disclosing absent `ncu` / `cuobjdump`).
 

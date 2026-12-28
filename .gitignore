@@ -22,3 +22,5 @@ dist/
 *.sqlite-shm
 *.sqlite-wal
 *.log
+
+/rust/target/

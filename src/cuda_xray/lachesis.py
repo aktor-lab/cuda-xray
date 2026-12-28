@@ -15,6 +15,7 @@ Zero hand-written Lean required:
 """
 from __future__ import annotations
 
+import math
 import os
 from pathlib import Path
 import re
@@ -24,6 +25,7 @@ import tempfile
 import time
 from typing import Any, Callable, Mapping, Sequence
 
+from . import ptx_lex
 from .chip_profiles import normalize_arch
 from .ptx_cache import (
     compute_cu_cache_key,
@@ -52,18 +54,20 @@ DEFAULT_EVTCHK_CANDIDATES: tuple[Path, ...] = (
 _RE_CACHE_HINT = re.compile(
     r"\.(?:L1::no_allocate|L1::evict_(?:normal|first|last|unchanged)|L2::evict_(?:normal|first|last|unchanged))"
 )
+# A replacement ending in a line comment must never swallow another
+# statement on the same line. Leave unsupported compound lines intact.
 _RE_LD_ST_L2_CACHE_HINT = re.compile(
     r"^(?P<indent>[ \t]*)"
     r"(?P<guard>@!?%[A-Za-z0-9_$]+\s+)?"
     r"(?P<op>(?:ld|st)(?:\.[A-Za-z0-9_:]+)*)\.L2::cache_hint(?P<op_tail>(?:\.[A-Za-z0-9_:]+)*)\s+"
-    r"(?P<operands>[^;\n]+),\s*%[A-Za-z0-9_$]+\s*;(?P<tail>[^\n]*)$",
+    r"(?P<operands>[^;\n]+),\s*%[A-Za-z0-9_$]+\s*;(?=[ \t]*(?://[^\n]*)?\r?$)",
     re.MULTILINE,
 )
 _RE_L2_BULK_PREFETCH = re.compile(
     r"^(?P<indent>[ \t]*)"
     r"(?P<guard>@!?%[A-Za-z0-9_$]+\s+)?"
     r"cp\.async\.bulk\.prefetch(?:\.[A-Za-z0-9_:]+)*\s+[^\n;]*;"
-    r"(?P<tail>[^\n]*)$",
+    r"(?=[ \t]*(?://[^\n]*)?\r?$)",
     re.MULTILINE,
 )
 _RE_CUDA_GRAPH_COND_PROTO = re.compile(
@@ -76,28 +80,28 @@ _RE_CUDA_GRAPH_COND_CALL = re.compile(
     r"^(?P<indent>[ \t]*)"
     r"(?P<guard>@!?%[A-Za-z0-9_$]+\s+)?"
     r"call(?:\.uni)?\s+(?:\([^)]*\)\s*,\s*)?cudaGraphSetConditional\b[^\n;]*;"
-    r"(?P<tail>[^\n]*)$",
+    r"(?=[ \t]*(?://[^\n]*)?\r?$)",
     re.MULTILINE,
 )
 _RE_BLOCK_SCALED_MMA = re.compile(
     r"^(?P<indent>[ \t]*)"
     r"(?P<guard>@!?%[A-Za-z0-9_$]+\s+)?"
     r"mma\.sync\.aligned\.kind::(?:mxf8f6f4|mxf4nvf4|mxf4)[^\n;]*;"
-    r"(?P<tail>[^\n]*)$",
+    r"(?=[ \t]*(?://[^\n]*)?\r?$)",
     re.MULTILINE,
 )
 _RE_INT8_MMA = re.compile(
     r"^(?P<indent>[ \t]*)"
     r"(?P<guard>@!?%[A-Za-z0-9_$]+\s+)?"
     r"mma\.sync\.aligned\.m16n8k(?:64|32|16)\.row\.col(?:\.satfinite)?\.s32\.(?:u8|s8|u4|s4)\.(?:u8|s8|u4|s4)\.s32[^\n;]*;"
-    r"(?P<tail>[^\n]*)$",
+    r"(?=[ \t]*(?://[^\n]*)?\r?$)",
     re.MULTILINE,
 )
 _RE_FP8_MMA = re.compile(
     r"^(?P<indent>[ \t]*)"
     r"(?P<guard>@!?%[A-Za-z0-9_$]+\s+)?"
     r"mma\.sync\.aligned\.m16n8k(?:32|16)\.row\.col(?:\.satfinite)?\.(?:f32|f16)\.(?:e4m3|e5m2)\.(?:e4m3|e5m2)\.(?:f32|f16)[^\n;]*;"
-    r"(?P<tail>[^\n]*)$",
+    r"(?=[ \t]*(?://[^\n]*)?\r?$)",
     re.MULTILINE,
 )
 _RE_CVT_TF32 = re.compile(
@@ -105,7 +109,7 @@ _RE_CVT_TF32 = re.compile(
     r"(?P<guard>@!?%[A-Za-z0-9_$]+\s+)?"
     r"cvt(?:\.[a-z0-9_]+)*\.tf32\.f32\s+"
     r"(?P<dst>%[A-Za-z0-9_$]+)\s*,\s*"
-    r"(?P<src>[^;\n]+);(?P<tail>[^\n]*)$",
+    r"(?P<src>[^;\n]+);(?=[ \t]*(?://[^\n]*)?\r?$)",
     re.MULTILINE,
 )
 _RE_DP4A = re.compile(
@@ -115,7 +119,7 @@ _RE_DP4A = re.compile(
     r"(?P<dst>%[A-Za-z0-9_$]+)\s*,\s*"
     r"(?P<a>[^,\n;]+)\s*,\s*"
     r"(?P<b>[^,\n;]+)\s*,\s*"
-    r"(?P<c>[^;\n]+);(?P<tail>[^\n]*)$",
+    r"(?P<c>[^;\n]+);(?=[ \t]*(?://[^\n]*)?\r?$)",
     re.MULTILINE,
 )
 _RE_CVT_FLOAT_INT_RND = re.compile(
@@ -123,7 +127,7 @@ _RE_CVT_FLOAT_INT_RND = re.compile(
     r"(?P<guard>@!?%[A-Za-z0-9_$]+\s+)?"
     r"cvt\.(?:rni|rzi|rmi|rpi)(?:\.ftz)?(?:\.sat)?\.(?P<fty>f32|f64|f16|bf16)\.(?P=fty)\s+"
     r"(?P<dst>%[A-Za-z0-9_$]+)\s*,\s*"
-    r"(?P<src>[^;\n]+);(?P<tail>[^\n]*)$",
+    r"(?P<src>[^;\n]+);(?=[ \t]*(?://[^\n]*)?\r?$)",
     re.MULTILINE,
 )
 _RE_ABS_INT = re.compile(
@@ -131,7 +135,7 @@ _RE_ABS_INT = re.compile(
     r"(?P<guard>@!?%[A-Za-z0-9_$]+\s+)?"
     r"abs\.(?P<sty>s16|s32|s64)\s+"
     r"(?P<dst>%[A-Za-z0-9_$]+)\s*,\s*"
-    r"(?P<src>[^;\n]+);(?P<tail>[^\n]*)$",
+    r"(?P<src>[^;\n]+);(?=[ \t]*(?://[^\n]*)?\r?$)",
     re.MULTILINE,
 )
 _RE_CVT_FP4_PACKED = re.compile(
@@ -139,14 +143,14 @@ _RE_CVT_FP4_PACKED = re.compile(
     r"(?P<guard>@!?%[A-Za-z0-9_$]+\s+)?"
     r"cvt(?:\.[a-z0-9_]+)*\.(?:e2m1x2|e2m3x2|e3m2x2|ue8m0x2)(?:\.[a-z0-9_]+)*\s+"
     r"(?P<dst>%[A-Za-z0-9_$]+)\s*,\s*"
-    r"(?P<rest>[^;\n]+);(?P<tail>[^\n]*)$",
+    r"(?P<rest>[^;\n]+);(?=[ \t]*(?://[^\n]*)?\r?$)",
     re.MULTILINE,
 )
 _RE_MOV_VEC4_UNPACK = re.compile(
     r"^(?P<indent>[ \t]*)"
     r"(?P<guard>@!?%[A-Za-z0-9_$]+\s+)?"
     r"mov\.b32\s+\{\s*(?P<d0>[^,\s}]+)\s*,\s*(?P<d1>[^,\s}]+)\s*,\s*(?P<d2>[^,\s}]+)\s*,\s*(?P<d3>[^,\s}]+)\s*\}\s*,\s*"
-    r"(?P<src>[^;\n]+);(?P<tail>[^\n]*)$",
+    r"(?P<src>[^;\n]+);(?=[ \t]*(?://[^\n]*)?\r?$)",
     re.MULTILINE,
 )
 _RE_BAR_RED = re.compile(
@@ -154,7 +158,7 @@ _RE_BAR_RED = re.compile(
     r"(?P<guard>@!?%[A-Za-z0-9_$]+\s+)?"
     r"(?:bar|barrier)(?:\.cta)?\.red\.(?P<redop>and|or|popc)\.(?P<ty>pred|u32)(?:\.aligned)?\s+"
     r"(?P<dst>%[A-Za-z0-9_$]+|_)\s*,\s*"
-    r"(?P<rest>[^;\n]+);(?P<tail>[^\n]*)$",
+    r"(?P<rest>[^;\n]+);(?=[ \t]*(?://[^\n]*)?\r?$)",
     re.MULTILINE,
 )
 
@@ -212,24 +216,24 @@ def discover_evtchk(
     """
     if explicit:
         p = Path(explicit)
-        return (str(p), "cli_flag") if _is_executable(p) else (None, None)
+        return (str(p.absolute()), "cli_flag") if _is_executable(p) else (None, None)
 
     e = os.environ if env is None else env
     env_bin = e.get("CUDA_XRAY_EVTCHK")
     if env_bin:
         p = Path(env_bin)
         if _is_executable(p):
-            return str(p), "env_CUDA_XRAY_EVTCHK"
+            return str(p.absolute()), "env_CUDA_XRAY_EVTCHK"
         return None, None
 
     on_path = shutil.which("evtchk", path=e.get("PATH"))
     if on_path and _is_executable(Path(on_path)):
-        return on_path, "PATH"
+        return str(Path(on_path).absolute()), "PATH"
 
     for cand in list(extra_candidates) + list(DEFAULT_EVTCHK_CANDIDATES):
         p = Path(cand)
         if _is_executable(p):
-            return str(p), "default_search"
+            return str(p.absolute()), "default_search"
 
     return None, None
 
@@ -261,9 +265,7 @@ def _strip_comments_for_scan(line: str, in_block_comment: bool) -> tuple[str, bo
             continue
         ch = line[i]
         if in_str:
-            out.append(ch)
             if ch == "\\" and i + 1 < n:
-                out.append(line[i + 1])
                 i += 2
                 continue
             if ch == '"':
@@ -272,17 +274,44 @@ def _strip_comments_for_scan(line: str, in_block_comment: bool) -> tuple[str, bo
             continue
         if ch == '"':
             in_str = True
-            out.append(ch)
+            out.append(" ")
             i += 1
         elif ch == "/" and i + 1 < n and line[i + 1] == "/":
             break
         elif ch == "/" and i + 1 < n and line[i + 1] == "*":
+            out.append(" ")
             in_block_comment = True
             i += 2
         else:
             out.append(ch)
             i += 1
     return "".join(out), in_block_comment
+
+
+def _valid_index(data: Mapping[str, Any], count: int) -> bool:
+    """Check all ranges and references before taking slices from a disk index."""
+    if type(data.get("line_count")) is not int or data["line_count"] != count:
+        return False
+    if not all(isinstance(data.get(k), list) for k in ("entries", "header_ranges", "func_order")):
+        return False
+    if not all(isinstance(data.get(k), dict) for k in ("funcs", "func_protos")):
+        return False
+    ranges = list(data["header_ranges"]) + list(data["funcs"].values()) + list(data["func_protos"].values())
+    for item in data["entries"]:
+        if not isinstance(item, dict) or not isinstance(item.get("name"), str) or not item["name"]:
+            return False
+        if type(item.get("is_prototype")) is not bool:
+            return False
+        ranges.append([item.get("start"), item.get("end")])
+    for span in ranges:
+        if not isinstance(span, list) or len(span) != 2 or not all(type(v) is int for v in span):
+            return False
+        if not 0 <= span[0] < span[1] <= count:
+            return False
+    if data["func_order"] != sorted(data["funcs"], key=data["funcs"].get):
+        return False
+    ordered = sorted(ranges)
+    return all(a[1] <= b[0] for a, b in zip(ordered, ordered[1:]))
 
 
 def _parse_ptx_top_level(
@@ -296,11 +325,11 @@ def _parse_ptx_top_level(
     is explicitly provided) so repeated per-entry slicing skips full-file rescanning.
     """
     lines = ptx_text.splitlines(keepends=True)
-    use_disk_cache = (cache_dir is not None) or (len(ptx_text) >= 16384)
+    use_disk_cache = cache_dir != "off" and (cache_dir is not None or len(ptx_text) >= 16384)
     ptx_sha = compute_ptx_sha256(ptx_text) if use_disk_cache else None
     if ptx_sha is not None:
         cached = lookup_ptx_index(ptx_sha, cache_dir=cache_dir)
-        if cached is not None and int(cached.get("line_count", -1)) == len(lines):
+        if cached is not None and _valid_index(cached, len(lines)):
             header_out: list[str] = []
             for s_ln, e_ln in cached.get("header_ranges") or []:
                 header_out.extend(lines[s_ln:e_ln])
@@ -348,6 +377,7 @@ def _parse_ptx_top_level(
     n = len(lines)
     in_block_comment = False
     seen_code_block = False
+    error = "Unexpected NUL byte in PTX." if "\x00" in ptx_text else None
 
     while i < n:
         line = lines[i]
@@ -370,6 +400,8 @@ def _parse_ptx_top_level(
                     break
                 l2 = lines[i]
                 c2, in_block_comment = _strip_comments_for_scan(l2, in_block_comment)
+                if _RE_TOP_DECL_START.match(c2.lstrip()):
+                    error = f"Nested or incomplete PTX definition at line {i + 1}."
                 block_lines.append(l2)
                 if not seen_brace:
                     sig_chunks.append(c2)
@@ -382,10 +414,16 @@ def _parse_ptx_top_level(
                 if seen_brace and depth <= 0:
                     break
             blk_end = i
+            if depth != 0 or not (seen_brace or is_proto):
+                error = f"Unbalanced or incomplete PTX .{kind} starting at line {blk_start + 1}."
+            if len(re.findall(r"\.(?:entry|func)\b", code)) > 1:
+                error = "Multiple PTX definitions on one line cannot be isolated."
 
             sig_text = " ".join(s.strip() for s in sig_chunks)
             if kind == "entry":
                 nm_m = _RE_ENTRY_NAME.search(sig_text)
+                if not nm_m:
+                    error = f"Malformed PTX .entry at line {blk_start + 1}."
                 name = nm_m.group("name") if nm_m else f"<anonymous_entry_{len(entries)}>"
                 entries.append({
                     "name": name,
@@ -438,6 +476,11 @@ def _parse_ptx_top_level(
                         continue
             i += 1
 
+    if in_block_comment:
+        error = "Unclosed PTX block comment."
+    if error:
+        return {"error": error, "entries": [], "funcs": {}, "func_order": [],
+                "header": [], "func_protos": {}, "index_cache_hit": False}
     if ptx_sha is not None:
         store_ptx_index(
             ptx_sha,
@@ -483,6 +526,8 @@ def list_ptx_entries(
 
 def slice_ptx_entry_from_parsed(parsed: Mapping[str, Any], entry: str | None = None) -> dict[str, Any]:
     """Mechanically extract a single `.entry` (+ transitively referenced `.func` helpers) from a pre-parsed module."""
+    if parsed.get("error"):
+        return {"ok": False, "code": "INVALID_PTX", "error": parsed["error"], "available_entries": []}
     defs = [e for e in parsed["entries"] if not e["is_prototype"]]
     names = [e["name"] for e in defs]
 
@@ -511,7 +556,7 @@ def slice_ptx_entry_from_parsed(parsed: Mapping[str, Any], entry: str | None = N
             }
     else:
         query = entry.strip()
-        if not query:
+        if not query.rstrip("("):
             return {
                 "ok": False,
                 "code": "ENTRY_NOT_FOUND",
@@ -570,7 +615,7 @@ def slice_ptx_entry_from_parsed(parsed: Mapping[str, Any], entry: str | None = N
     queue: list[str] = ["".join(selected["lines"])]
     while queue:
         body_text = queue.pop()
-        for m in _RE_CALL_TARGET.finditer(body_text):
+        for m in _RE_CALL_TARGET.finditer(ptx_lex.mask_ptx(body_text)):
             callee = m.group("callee")
             if callee in needed_funcs:
                 continue
@@ -761,7 +806,7 @@ def normalize_safe_blackwell_noops(ptx_text: str) -> tuple[str, dict[str, Any]]:
         nonlocal cond_proto_count
         cond_proto_count += 1
         indent = m.group("indent")
-        return f"{indent}// cuda-xray device-graph conditional prototype (cudaGraphSetConditional) normalized"
+        return f"{indent}// cuda-xray device-graph conditional prototype (cudaGraphSetConditional) normalized\n"
 
     text = _RE_CUDA_GRAPH_COND_PROTO.sub(_strip_cond_proto, text)
 
@@ -1131,11 +1176,11 @@ def _parse_warnings(text: str) -> tuple[list[dict[str, Any]], dict[str, int]]:
 def parse_evtchk_ptx_output(stdout: str) -> dict[str, Any]:
     """Parse one-line tab-separated `evtchk` output for a `.ptx` file."""
     lines = [ln for ln in stdout.splitlines() if ln.strip()]
-    if not lines:
+    if len(lines) != 1 or re.search(r"\d{20}", "\t".join(lines[0].split("\t")[2:])):
         return {
             "status": "ERROR",
             "verdict_raw": "",
-            "refusal_reason": "evtchk produced empty output",
+            "refusal_reason": "evtchk produced empty output" if not lines else "Invalid evtchk decode record",
             "warnings": [],
             "warning_counts": {"guarded_bra_uni": 0, "unguarded_bra_uni": 0, "unfused_float": 0},
         }
@@ -1147,7 +1192,10 @@ def parse_evtchk_ptx_output(stdout: str) -> dict[str, Any]:
     refusal_reason: str | None = None
     if status in ("REFUSED", "NOTCOV"):
         refusal_reason = tail.strip() or line.strip()
-    elif status != "DECODED":
+    elif (
+        status != "DECODED" or len(parts) < 3 or not parts[1].strip() or parts[2].strip() != "-"
+        or any(field.strip().upper().startswith(("REFUSED", "NOTCOV", "ERROR")) for field in parts[3:])
+    ):
         status = "ERROR"
         refusal_reason = line.strip()
     return {
@@ -1162,7 +1210,7 @@ def parse_evtchk_ptx_output(stdout: str) -> dict[str, Any]:
 def parse_evtchk_litmus_output(stdout: str, *, audit: bool = False) -> dict[str, Any]:
     """Parse tab-separated `evtchk` output for a `.litmus` file (normal or `--audit`)."""
     lines = [ln for ln in stdout.splitlines() if ln.strip()]
-    if not lines:
+    if not lines or (not audit and len(lines) != 1) or any(re.search(r"\d{20}", "\t".join(line.split("\t")[2:])) for line in lines):
         return {
             "mark": "ERROR",
             "verdict": "error",
@@ -1180,7 +1228,10 @@ def parse_evtchk_litmus_output(stdout: str, *, audit: bool = False) -> dict[str,
         }
 
     if audit:
-        audit_line = next((ln for ln in lines if ln.startswith("AUDIT\t")), lines[0])
+        audits = [ln for ln in lines if ln.startswith("AUDIT\t")]
+        if len(audits) != 1 or any(not ln.startswith(("DIS\t", "AUDIT\t")) for ln in lines):
+            return parse_evtchk_litmus_output("")
+        audit_line = audits[0]
         parts = audit_line.split("\t")
         dis_lines = [ln for ln in lines if ln.startswith("DIS\t")]
         kv: dict[str, Any] = {}
@@ -1193,8 +1244,12 @@ def parse_evtchk_litmus_output(stdout: str, *, audit: bool = False) -> dict[str,
             sp = tok.strip().split(" ", 1)
             if len(sp) == 2:
                 k, v = sp[0], sp[1]
-                kv[k] = int(v) if v.isdigit() else v
-        disagreements = int(kv.get("disagreements", len(dis_lines)))
+                if k in kv:
+                    return parse_evtchk_litmus_output("")
+                kv[k] = int(v) if v.isascii() and v.isdecimal() else v
+        disagreements = kv.get("disagreements")
+        if not parts[1].strip() or type(disagreements) is not int or disagreements < len(dis_lines):
+            return parse_evtchk_litmus_output("")
         warnings, counts = _parse_warnings(audit_line)
         return {
             "mark": "AUDIT",
@@ -1238,6 +1293,8 @@ def parse_evtchk_litmus_output(stdout: str, *, audit: bool = False) -> dict[str,
         elif m := _RE_MS.match(s):
             evtchk_ms = int(m.group(1))
         elif s in ("checked", "unchecked", "refused", "-"):
+            if checked_status != "-":
+                return parse_evtchk_litmus_output("")
             checked_status = s
             if idx + 1 < len(parts):
                 nxt = parts[idx + 1].strip()
@@ -1257,12 +1314,11 @@ def parse_evtchk_litmus_output(stdout: str, *, audit: bool = False) -> dict[str,
         verdict = "refused"
     elif faults or "bad [" in v_low or v_low.startswith("bad"):
         verdict = "bad"
-    elif v_low.startswith("clean"):
-        verdict = "clean"
-    elif v_low.startswith("no fault found"):
-        verdict = "clean"
     elif "undecided" in v_low:
         verdict = "undecided"
+    elif re.match(r"^(?:clean|no fault found)(?:,|$)", v_low):
+        passed = mark == "PASS" and parts[1].strip() and checked_status != "refused" and not race_witness
+        verdict = "clean" if passed else "error"
     else:
         verdict = "error"
 
@@ -1315,8 +1371,9 @@ def _compile_cu_to_ptx(
             kind="ptx",
             include_dirs=include_dirs,
             defines=defines,
-            nvcc_flags=nvcc_flags,
+            nvcc_flags=("-O3", *nvcc_flags),
             nvcc_bin=nvcc_bin,
+            env=env,
         )
         hit = lookup_cached_ptx(cache_key, cache_dir=cache_dir)
         if hit is not None:
@@ -1348,6 +1405,8 @@ def _compile_cu_to_ptx(
             check=False,
             env=_cpu_only_env(env),
         )
+    except (OSError, UnicodeError, OverflowError) as exc:
+        return {"ok": False, "code": "NVCC_COMPILE_FAILED", "exit_code": 2, "error": str(exc)}
     except subprocess.TimeoutExpired:
         return {
             "ok": False,
@@ -1405,6 +1464,18 @@ def _not_found_response(mode: str, explicit: str | Path | None) -> dict[str, Any
     }
 
 
+def _verification_error(mode: str, message: str, *, code: str = "EVTCHK_FAILED", exit_code: int = 2) -> dict[str, Any]:
+    return {
+        "schema": VERIFY_SYNC_SCHEMA, "mode": mode, "ok": False, "code": code,
+        "error": message[:2000], "exit_code": exit_code, "runtime_verified": False,
+        "verification_scope": "sync_and_decode_only", "numerical_equivalence_verified": False,
+    }
+
+
+def _valid_timeout(value: float) -> bool:
+    return type(value) in (int, float) and 0 < value < math.inf
+
+
 def verify_ptx_sync(
     *,
     ptx_path: str | Path | None = None,
@@ -1418,6 +1489,7 @@ def verify_ptx_sync(
     include_dirs: Sequence[str] = (),
     defines: Sequence[str] = (),
     nvcc_flags: Sequence[str] = (),
+    cache_dir: str | Path | None = None,
     env: Mapping[str, str] | None = None,
     run_fn: Callable[..., subprocess.CompletedProcess[str]] | None = None,
 ) -> dict[str, Any]:
@@ -1435,6 +1507,9 @@ def verify_ptx_sync(
             "exit_code": 1,
         }
 
+    if not _valid_timeout(timeout_s):
+        return _verification_error("ptx_decode", "Timeout must be finite and positive.",
+                                   code="INVALID_INPUT", exit_code=1)
     resolved_bin, bin_source = discover_evtchk(explicit=evtchk_bin, env=env)
     if not resolved_bin:
         return _not_found_response("ptx_decode", evtchk_bin)
@@ -1465,6 +1540,7 @@ def verify_ptx_sync(
                 include_dirs=include_dirs,
                 defines=defines,
                 nvcc_flags=nvcc_flags,
+                cache_dir=cache_dir,
                 timeout_s=max(timeout_s, 60.0),
                 env=env,
             )
@@ -1503,7 +1579,7 @@ def verify_ptx_sync(
             raw_ptx_text = src_ptx.read_text(encoding="utf-8", errors="replace")
             input_label = str(src_ptx)
 
-        sliced = slice_ptx_entry(raw_ptx_text, entry=entry)
+        sliced = slice_ptx_entry(raw_ptx_text, entry=entry, cache_dir=cache_dir)
         if not sliced["ok"]:
             return {
                 "schema": VERIFY_SYNC_SCHEMA,
@@ -1580,8 +1656,11 @@ def verify_ptx_sync(
                 "exit_code": 2,
             }
 
-        combined = (proc.stdout or "") + ("\n" + proc.stderr if proc.stderr else "")
-        parsed = parse_evtchk_ptx_output(combined)
+        except (OSError, UnicodeError, OverflowError) as exc:
+            return _verification_error("ptx_decode", str(exc))
+        if proc.returncode:
+            return _verification_error("ptx_decode", f"evtchk exited {proc.returncode}: {proc.stderr}")
+        parsed = parse_evtchk_ptx_output(proc.stdout or "")
 
         # Transparently retry with strictly memory-consistency no-op normalization ONLY when native
         # evtchk rejects combined cache-policy hints (L1::no_allocate.L2::evict_first), L2 bulk
@@ -1603,8 +1682,9 @@ def verify_ptx_sync(
                         env=_cpu_only_env(env),
                     )
                     elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
-                    combined2 = (proc2.stdout or "") + ("\n" + proc2.stderr if proc2.stderr else "")
-                    parsed2 = parse_evtchk_ptx_output(combined2)
+                    if proc2.returncode:
+                        return _verification_error("ptx_decode", f"evtchk exited {proc2.returncode}: {proc2.stderr}")
+                    parsed2 = parse_evtchk_ptx_output(proc2.stdout or "")
                     if parsed2["status"] == "DECODED":
                         parsed = parsed2
                         norm_meta["noops_normalized"] = True
@@ -1615,7 +1695,9 @@ def verify_ptx_sync(
                         norm_meta["cvt_tf32_count"] = noop_meta.get("cvt_tf32_count", 0)
                         norm_meta["fp8_mma_count"] = noop_meta.get("fp8_mma_count", 0)
                 except subprocess.TimeoutExpired:
-                    pass
+                    return _verification_error("ptx_decode", "evtchk retry timed out.", code="EVTCHK_TIMEOUT")
+                except (OSError, UnicodeError, OverflowError) as exc:
+                    return _verification_error("ptx_decode", str(exc))
 
     status = parsed["status"]
     warning_counts = parsed["warning_counts"]
@@ -2221,6 +2303,9 @@ def verify_litmus_sync(
             "exit_code": 1,
         }
 
+    if not _valid_timeout(timeout_s) or not _valid_timeout(check_s):
+        return _verification_error("litmus", "Timeout must be finite and positive.",
+                                   code="INVALID_INPUT", exit_code=1)
     resolved_bin, bin_source = discover_evtchk(explicit=evtchk_bin, env=env)
     if not resolved_bin:
         return _not_found_response("litmus_template" if template else "litmus_file", evtchk_bin)
@@ -2269,7 +2354,7 @@ def verify_litmus_sync(
             run_file = Path(tmpdir) / f"{template}.litmus"
             run_file.write_text(litmus_text, encoding="utf-8")
         else:
-            run_file = Path(litmus_path)  # type: ignore[arg-type]
+            run_file = src.absolute()
 
         cmd = [resolved_bin]
         if audit:
@@ -2312,15 +2397,19 @@ def verify_litmus_sync(
                 "exit_code": 2,
             }
 
-        combined = (proc.stdout or "") + ("\n" + proc.stderr if proc.stderr else "")
-        parsed = parse_evtchk_litmus_output(combined, audit=audit)
+        except (OSError, UnicodeError, OverflowError) as exc:
+            return _verification_error("litmus_template" if template else "litmus_file", str(exc))
+        if proc.returncode:
+            return _verification_error("litmus_template" if template else "litmus_file",
+                                       f"evtchk exited {proc.returncode}: {proc.stderr}")
+        parsed = parse_evtchk_litmus_output(proc.stdout or "", audit=audit)
 
     verdict = parsed["verdict"]
     if audit:
         ok = (parsed.get("audit") or {}).get("disagreements", 1) == 0
-        code = "OK" if ok else "AUDIT_DISAGREEMENT"
+        code = "OK" if ok else ("AUDIT_ERROR" if verdict == "error" else "AUDIT_DISAGREEMENT")
     elif match_expect and litmus_path is not None:
-        ok = parsed["mark"] == "PASS"
+        ok = parsed["mark"] == "PASS" and verdict in ("bad", "clean")
         code = "OK" if ok else f"LITMUS_{parsed['mark']}"
     else:
         ok = verdict == "clean"
@@ -2369,17 +2458,11 @@ def verify_litmus_sync(
 # Smart Auto-Applicability & Deterministic PTX-to-Template Parameter Extraction
 # ---------------------------------------------------------------------------
 
-_RE_PTX_INST = re.compile(
-    r"^(?:(?P<label>[A-Za-z0-9_$.]+)\s*:\s*)?"
-    r"(?:(?P<guard>@!?%[A-Za-z0-9_$]+)\s+)?"
-    r"(?P<op>[A-Za-z][A-Za-z0-9_.:]+)"
-    r"(?:\s+(?P<operands>[^;]*))?;?\s*$"
-)
 _RE_PTX_ST_SHARED = re.compile(r"^st(?:\.[a-z0-9_:]+)*\.shared(?:::cta)?(?:\.|$)")
 _RE_PTX_LD_SHARED = re.compile(r"^ld(?:\.[a-z0-9_:]+)*\.shared(?:::cta)?(?:\.|$)")
 _RE_PTX_ST_GLOBAL = re.compile(r"^st(?:\.[a-z0-9_:]+)*\.global(?:\.|$)")
 _RE_PTX_LD_GLOBAL = re.compile(r"^ld(?:\.[a-z0-9_:]+)*\.global(?:\.|$)")
-_RE_PTX_ATOM_GLOBAL = re.compile(r"^atom(?:\.[a-z0-9_:]+)*\.global(?:\.|$)")
+_RE_PTX_ATOM_GLOBAL = re.compile(r"^(?:atom|red)(?:\.[a-z0-9_:]+)*\.global(?:\.|$)")
 _RE_PTX_BAR_SYNC = re.compile(r"^(?:bar|barrier)(?:\.cta)?\.sync(?:\.|$)")
 _RE_PTX_BAR_RED_OP = re.compile(r"^(?:bar|barrier)(?:\.cta)?\.red(?:\.|$)")
 _RE_PTX_BAR_WARP = re.compile(r"^(?:bar|barrier)\.warp\.sync(?:\.|$)")
@@ -2404,7 +2487,7 @@ _SOURCE_SYNC_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
 
 def _parse_int_literal(token: str) -> int | None:
     s = token.strip()
-    if not _RE_INT_LIT.match(s):
+    if len(s) > 20 or not _RE_INT_LIT.match(s):
         return None
     try:
         return int(s, 0)
@@ -2442,64 +2525,27 @@ def _parse_ptx_body_instructions(ptx_text: str) -> tuple[list[dict[str, Any]], i
 
     Returns `(instructions, reqntid_threads)`.
     """
-    parsed = _parse_ptx_top_level(ptx_text)
-    block_lines: list[str] = []
+    parsed = _parse_ptx_top_level(ptx_text, cache_dir="off")
+    insts: list[dict[str, Any]] = []
     reqntid: int | None = None
 
+    def append_body(body: str) -> None:
+        for guard, op, operands in ptx_lex.instructions(body):
+            insts.append({"idx": len(insts), "guard": guard, "op": op, "operands": operands})
+
     for fn in parsed["func_order"]:
-        block_lines.extend(parsed["funcs"][fn])
+        code = ptx_lex.mask_ptx("".join(parsed["funcs"][fn]))
+        append_body(code.partition("{")[2].rpartition("}")[0])
     for ent in parsed["entries"]:
         if ent.get("is_prototype"):
             continue
-        ent_lines = ent["lines"]
-        sig_preview = "".join(ent_lines[:20])
-        m_req = _RE_PTX_REQNTID.search(sig_preview)
-        if m_req and reqntid is None:
-            nx = int(m_req.group(1))
-            ny = int(m_req.group(2)) if m_req.group(2) else 1
-            nz = int(m_req.group(3)) if m_req.group(3) else 1
+        code = ptx_lex.mask_ptx("".join(ent["lines"]))
+        signature, _, body = code.partition("{")
+        m_req = _RE_PTX_REQNTID.search(signature)
+        if m_req and reqntid is None and all(len(v or "") <= 10 for v in m_req.groups()):
+            nx, ny, nz = (int(v or "1") for v in m_req.groups())
             reqntid = nx * ny * nz
-        block_lines.extend(ent_lines)
-
-    insts: list[dict[str, Any]] = []
-    in_block_comment = False
-    in_body = False
-    brace_depth = 0
-
-    for raw_line in block_lines:
-        code, in_block_comment = _strip_comments_for_scan(raw_line, in_block_comment)
-        stripped = code.strip()
-        if not stripped:
-            continue
-        if not in_body:
-            if "{" in stripped:
-                in_body = True
-                brace_depth = stripped.count("{") - stripped.count("}")
-            continue
-        brace_depth += stripped.count("{") - stripped.count("}")
-        if brace_depth <= 0:
-            in_body = False
-            brace_depth = 0
-            continue
-        if stripped.startswith((".", "{", "}")):
-            continue
-        # Label-only line
-        if stripped.endswith(":") and " " not in stripped and "\t" not in stripped:
-            continue
-        m = _RE_PTX_INST.match(stripped)
-        if not m:
-            continue
-        op = m.group("op").lower()
-        operands = (m.group("operands") or "").strip()
-        guard = (m.group("guard") or "").strip()
-        insts.append({
-            "idx": len(insts),
-            "guard": guard,
-            "op": op,
-            "operands": operands,
-            "raw": stripped,
-        })
-
+        append_body(body.rpartition("}")[0])
     return insts, reqntid
 
 
@@ -2714,9 +2760,9 @@ def extract_litmus_params_from_ptx(sliced_ptx: str) -> dict[str, Any]:
             for ins in (cp_async_bulk_data_ops + mbarrier_expect_tx_ops + mbarrier_arrive_plain_ops + mbarrier_wait_parity_ops)
         ]
         if mbarrier_init_ops:
-            min_init = min(ins["idx"] for ins in mbarrier_init_ops)
-            max_use = max(first_use_candidates) if first_use_candidates else 10**9
-            has_post_init_bar = any(min_init < b["idx"] < max_use for b in cta_bar_ops)
+            last_init = max(ins["idx"] for ins in mbarrier_init_ops)
+            first_use = min(first_use_candidates) if first_use_candidates else 10**9
+            has_post_init_bar = any(last_init < b["idx"] < first_use for b in cta_bar_ops)
             init_barrier = has_post_init_bar
             if not has_post_init_bar:
                 notes.append("mbarrier.init found without a subsequent CTA bar.sync before TMA/mbarrier use.")
@@ -2938,8 +2984,8 @@ def extract_litmus_params_from_ptx(sliced_ptx: str) -> dict[str, Any]:
         # Check warp/CTA sync between wait_group and shared load
         sync_barriers = bar_warp_ops + cta_bar_ops
         if wait_pairs and ld_shared_ops:
-            max_ld_s = max(ins["idx"] for ins in ld_shared_ops)
-            warp_sync = any(steady_idx < b["idx"] < max_ld_s for b in sync_barriers)
+            first_load = min((ins["idx"] for ins in ld_shared_ops if ins["idx"] > steady_idx), default=-1)
+            warp_sync = any(steady_idx < b["idx"] < first_load for b in sync_barriers)
             if not warp_sync:
                 notes.append("No bar.warp.sync or bar.sync found between cp.async.wait_group and ld.shared.")
         else:
@@ -3118,8 +3164,8 @@ def extract_litmus_params_from_ptx(sliced_ptx: str) -> dict[str, Any]:
         max_ld = max(ins["idx"] for ins in ld_shared_ops)
         barrier_id = 0
         if has_cta_bar:
-            # Parse barrier ID from first bar.sync / bar.red
-            first_bar = cta_bar_ops[0]
+            between_bars = [b for b in cta_bar_ops if min_st < b["idx"] < max_ld]
+            first_bar = (between_bars or cta_bar_ops)[0]
             ops = _split_operands_top_level(first_bar["operands"])
             if _RE_PTX_BAR_RED_OP.match(first_bar["op"]):
                 # bar.red.<op>.<ty> dst, bar_id[, count], pred
@@ -3130,7 +3176,6 @@ def extract_litmus_params_from_ptx(sliced_ptx: str) -> dict[str, Any]:
             if bid_lit is not None and 0 <= bid_lit <= 15:
                 barrier_id = bid_lit
 
-            between_bars = [b for b in cta_bar_ops if min_st < b["idx"] < max_ld]
             if between_bars:
                 placement = "between"
                 confidence = "exact"
@@ -3143,9 +3188,9 @@ def extract_litmus_params_from_ptx(sliced_ptx: str) -> dict[str, Any]:
                 confidence = "inferred"
                 notes.append("All CTA barriers appear after the last ld.shared instruction.")
             else:
-                placement = "between"
+                placement = "none"
                 confidence = "inferred"
-                notes.append("Shared store/load ordering spans control-flow blocks; modeled as placement=between.")
+                notes.append("No CTA barrier between the first shared store and last load.")
             if bar_red_ops and not bar_sync_ops:
                 notes.append("CTA barrier provided by bar.red / barrier.red (modeled as CTA bar.sync).")
         else:
@@ -3364,6 +3409,7 @@ def verify_sync_from_ptx(
     include_dirs: Sequence[str] = (),
     defines: Sequence[str] = (),
     nvcc_flags: Sequence[str] = (),
+    cache_dir: str | Path | None = None,
     env: Mapping[str, str] | None = None,
     run_fn: Callable[..., subprocess.CompletedProcess[str]] | None = None,
 ) -> dict[str, Any]:
@@ -3405,6 +3451,9 @@ def verify_sync_from_ptx(
             "exit_code": 1,
         }
 
+    if not _valid_timeout(timeout_s) or not _valid_timeout(check_s):
+        return _verification_error("from_ptx", "Timeout must be finite and positive.",
+                                   code="INVALID_INPUT", exit_code=1)
     resolved_bin, bin_source = discover_evtchk(explicit=evtchk_bin, env=env)
     if not resolved_bin:
         nf = _not_found_response("from_ptx", evtchk_bin)
@@ -3438,6 +3487,7 @@ def verify_sync_from_ptx(
                 include_dirs=include_dirs,
                 defines=defines,
                 nvcc_flags=nvcc_flags,
+                cache_dir=cache_dir,
                 timeout_s=max(timeout_s, 60.0),
                 env=env,
             )
@@ -3458,7 +3508,6 @@ def verify_sync_from_ptx(
                     "exit_code": int(comp["exit_code"]),
                 }
             compile_meta = comp
-            effective_ptx_path = compiled_ptx
             raw_ptx_text = compiled_ptx.read_text(encoding="utf-8", errors="replace")
             input_label = str(src_cu)
         else:
@@ -3476,11 +3525,10 @@ def verify_sync_from_ptx(
                     "runtime_verified": False,
                     "exit_code": 1,
                 }
-            effective_ptx_path = src_ptx
             raw_ptx_text = src_ptx.read_text(encoding="utf-8", errors="replace")
             input_label = str(src_ptx)
 
-        sliced = slice_ptx_entry(raw_ptx_text, entry=entry)
+        sliced = slice_ptx_entry(raw_ptx_text, entry=entry, cache_dir=cache_dir)
         if not sliced["ok"]:
             return {
                 "schema": VERIFY_SYNC_SCHEMA,
@@ -3510,6 +3558,7 @@ def verify_sync_from_ptx(
         # Mode A: PTX decode audit on the compiled/input PTX (exact sliced entry)
         mode_a_res = verify_ptx_sync(
             ptx_path=presliced_ptx_path,
+            cache_dir=cache_dir,
             entry=resolved_entry,
             allow_blackwell_shims=allow_blackwell_shims,
             strict_bra_uni=strict_bra_uni,
@@ -3563,7 +3612,7 @@ def verify_sync_from_ptx(
     elif not mode_a_ok:
         verification_status = "BLOCKED_UNSUPPORTED_OP"
     elif mode_b_ran:
-        verification_status = "VERIFIED_LITMUS_CLEAN"
+        verification_status = "AUDIT_AGREEMENT" if audit else "VERIFIED_LITMUS_CLEAN"
     else:
         verification_status = "DECODED_NO_LITMUS_MATCH"
 
@@ -3578,12 +3627,12 @@ def verify_sync_from_ptx(
     mode_b_status = (
         "FAILURE"
         if failed_templates
-        else ("CLEAN" if mode_b_ran else "NO_TEMPLATE_MATCH")
+        else (("AUDIT_AGREEMENT" if audit else "CLEAN") if mode_b_ran else "NO_TEMPLATE_MATCH")
     )
     mode_b_block: dict[str, Any] = {
         "ran": mode_b_ran,
         "status": mode_b_status,
-        "all_clean": mode_b_all_clean,
+        "all_clean": None if audit else mode_b_all_clean,
         "templates_run": matched_templates,
         "failed_templates": failed_templates,
         "results": mode_b_results,

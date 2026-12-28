@@ -21,4 +21,4 @@ cuda-xray = "cuda_xray.cli:main"
 where = ["src"]
 
 [tool.setuptools.package-data]
-cuda_xray = ["native/*.cu", "native/*.cuh", "native/*.h", "native/*.c"]
+cuda_xray = ["native/*.cu", "native/*.cuh", "native/*.h", "native/*.c", "vault_index.json"]

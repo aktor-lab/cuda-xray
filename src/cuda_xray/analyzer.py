@@ -12,12 +12,14 @@ are reported explicitly as `None` and listed in `unavailable_fields`, never fabr
 from __future__ import annotations
 
 import functools
+import hashlib
 import re
 import subprocess
 import tempfile
 from pathlib import Path
 from typing import Any, Callable, Sequence
 
+from . import ptx_lex
 from .chip_profiles import (
     CHIP_PROFILES,
     ChipProfile,
@@ -436,14 +438,14 @@ def _sass_width_bucket(opcode: str) -> str:
 _RE_SASS_FN = re.compile(r"^\s*Function\s*:\s*(\S+)")
 _RE_SASS_ARCH = re.compile(r"code\s+for\s+(sm_\d+[a-z]?)", re.IGNORECASE)
 _RE_SASS_TARGET = re.compile(r"^\s*\.target\s+(sm_\d+[a-z]?)", re.IGNORECASE)
-_RE_SASS_LINE = re.compile(r"^\s*/\*[0-9a-fA-F]+\*/\s+(?:@!?U?P\d+\s+)?([A-Z][A-Z0-9_.]+)(.*)")
+_RE_SASS_LINE = re.compile(r"^\s*/\*[0-9a-fA-F]+\*/\s+(?:@!?U?P(?:[0-9]+|T)\s+)?([A-Z][A-Z0-9_.]+)(.*)")
 
 
 def parse_sass(text: str) -> tuple[str | None, dict[str, dict[str, Any]]]:
     """Parse `cuobjdump --dump-sass` output into (detected_arch, {kernel_name: inst_stats})."""
     detected_arch: str | None = None
     per_fn: dict[str, dict[str, Any]] = {}
-    barrier_ids: dict[str, set[str]] = {}
+    barrier_ids: dict[str, set[int]] = {}
     cur_fn: str | None = None
 
     for line in (text or "").splitlines():
@@ -469,10 +471,11 @@ def parse_sass(text: str) -> tuple[str | None, dict[str, dict[str, Any]]]:
         st = per_fn[cur_fn]
         st["total_instructions"] += 1
 
-        if op.startswith("BAR.SYNC") or op == "BAR":
+        if op.startswith(("BAR.SYNC", "BAR.CTA.SYNC")) or op == "BAR":
             st["bar_sync_count"] += 1
-            m_bid = re.search(r"(0x[0-9a-fA-F]+|\d+)", operands)
-            barrier_ids[cur_fn].add(m_bid.group(1).lower() if m_bid else "0x0")
+            bid = ptx_lex.barrier_id(operands)
+            if bid is not None:
+                barrier_ids[cur_fn].add(bid)
         elif op.startswith("BSYNC"):
             st["bsync_count"] += 1
         elif op.startswith("DEPBAR"):
@@ -561,13 +564,7 @@ def parse_sass(text: str) -> tuple[str | None, dict[str, dict[str, Any]]]:
     for fn, st in per_fn.items():
         ids = barrier_ids.get(fn, set())
         st["distinct_barriers_used"] = len(ids)
-        max_id = -1
-        for bid in ids:
-            try:
-                max_id = max(max_id, int(bid, 0))
-            except ValueError:
-                pass
-        st["allocated_barriers_est"] = (max_id + 1) if max_id >= 0 else len(ids)
+        st["allocated_barriers_est"] = max(ids, default=-1) + 1
     return detected_arch, per_fn
 
 
@@ -607,73 +604,30 @@ def _ptx_width_bucket(op: str) -> str:
     return "other"
 
 
-_RE_PTX_COMMENTS = re.compile(r"//[^\n]*|/\*.*?\*/", re.DOTALL)
-_RE_PTX_TARGET = re.compile(r"^\s*\.target\s+(sm_\d+[a-z]?)", re.IGNORECASE)
-_RE_PTX_ENTRY = re.compile(r"^\s*(?:\.visible\s+)?\.entry\s+([A-Za-z0-9_$]+)")
-# Include `:` and uppercase letters in PTX opcodes so modifiers like
-# `kind::mxf4nvf4`, `scale_vec::4X`, `shared::cta` parse completely.
-_RE_PTX_OP = re.compile(r"^\s*(?:@!?%p\d+\s+)?([A-Za-z][A-Za-z0-9_.:]+)(?:\s+(.*))?$")
-
-
-def _strip_ptx_comments(text: str) -> str:
-    return _RE_PTX_COMMENTS.sub(
-        lambda m: ("\n" * m.group(0).count("\n") + " ") if m.group(0).startswith("/*") else "",
-        text or "",
-    )
+_RE_PTX_TARGET = re.compile(r"^\s*\.target\s+(sm_[0-9]+[a-z]?)", re.IGNORECASE | re.MULTILINE)
+_strip_ptx_comments = ptx_lex.mask_ptx
 
 
 def parse_ptx(text: str) -> tuple[str | None, dict[str, dict[str, Any]]]:
     """Parse PTX text into (target_arch, {kernel_name: inst_stats})."""
-    detected_arch: str | None = None
-    per_fn: dict[str, dict[str, Any]] = {}
-    barrier_ids: dict[str, set[str]] = {}
-    cur_fn: str | None = None
-    in_body = False
-    brace_depth = 0
+    code = ptx_lex.mask_ptx(text or "")
+    target = _RE_PTX_TARGET.search(code)
+    detected_arch = target[1].lower() if target else None
+    per_fn = {name: _ptx_stats(body) for name, body in ptx_lex.entry_bodies(code)}
+    return detected_arch, per_fn
 
-    for raw_line in _strip_ptx_comments(text or "").splitlines():
-        line = raw_line.strip()
-        if not line:
-            continue
-        m_tgt = _RE_PTX_TARGET.match(line)
-        if m_tgt and detected_arch is None:
-            detected_arch = m_tgt.group(1).lower()
-            continue
-        m_ent = _RE_PTX_ENTRY.match(line)
-        if m_ent:
-            cur_fn = m_ent.group(1)
-            per_fn[cur_fn] = _empty_inst_stats("ptx")
-            barrier_ids[cur_fn] = set()
-            in_body = "{" in line
-            brace_depth = line.count("{") - line.count("}")
-            continue
-        if cur_fn is None:
-            continue
-        if not in_body:
-            if "{" in line:
-                in_body = True
-                brace_depth += line.count("{") - line.count("}")
-            continue
-        brace_depth += line.count("{") - line.count("}")
-        if brace_depth <= 0:
-            in_body = False
-            cur_fn = None
-            continue
-        if line.startswith((".", "{", "}", "$")):
-            continue
-        m_op = _RE_PTX_OP.match(line.rstrip(";").strip())
-        if not m_op:
-            continue
-        op = m_op.group(1).lower()
-        operands = (m_op.group(2) or "").strip()
-        st = per_fn[cur_fn]
+
+def _ptx_stats(body: str) -> dict[str, Any]:
+    st = _empty_inst_stats("ptx")
+    ids: set[int] = set()
+    for _, op, operands in ptx_lex.instructions(body):
         st["total_instructions"] += 1
-
-        if op.startswith(("bar.sync", "barrier.sync")):
+        if op.startswith(("bar.sync", "barrier.sync", "bar.cta.sync", "barrier.cta.sync")):
             st["bar_sync_count"] += 1
-            m_bid = re.match(r"(\d+|0x[0-9a-f]+)", operands, re.IGNORECASE)
-            barrier_ids[cur_fn].add(m_bid.group(1).lower() if m_bid else "0")
-        elif op.startswith("bar.warp.sync"):
+            bid = ptx_lex.barrier_id(operands)
+            if bid is not None:
+                ids.add(bid)
+        elif op.startswith(("bar.warp.sync", "barrier.warp.sync")):
             st["warpsync_count"] += 1
         elif op.startswith(("membar", "fence")):
             st["membar_count"] += 1
@@ -695,10 +649,17 @@ def parse_ptx(text: str) -> tuple[str | None, dict[str, dict[str, Any]]]:
             if "l1::no_allocate" in op:
                 cph["l1_no_allocate"] += 1
 
-        if op.startswith("ld.local"):
-            st["local_loads"] += 1
-        elif op.startswith("st.local"):
-            st["local_stores"] += 1
+        if op.startswith(("ld.", "st.")):
+            # Memory ordering and scope may precede the address space.
+            space = next((p.split("::")[0] for p in op.split(".")
+                          if p in ("local", "global", "shared") or p.startswith("shared::")), None)
+            if space:
+                field = space + ("_loads" if op.startswith("ld.") else "_stores")
+                if space == "local":
+                    st[field] += 1
+                else:
+                    st[field][_ptx_width_bucket(op)] += 1
+                    st[field]["total"] += 1
         elif op.startswith("cp.async.bulk"):
             # Separate TMA control/sync ops from actual TMA data copy operations!
             if any(ctrl in op for ctrl in (".commit_group", ".wait_group", ".prefetch")):
@@ -708,22 +669,6 @@ def parse_ptx(text: str) -> tuple[str | None, dict[str, dict[str, Any]]]:
         elif op.startswith("cp.async"):
             if not any(ctrl in op for ctrl in (".commit_group", ".wait_group", ".wait_all")):
                 st["async_copy_count"] += 1
-        elif op.startswith("ld.global"):
-            b = _ptx_width_bucket(op)
-            st["global_loads"][b] += 1
-            st["global_loads"]["total"] += 1
-        elif op.startswith("st.global"):
-            b = _ptx_width_bucket(op)
-            st["global_stores"][b] += 1
-            st["global_stores"]["total"] += 1
-        elif op.startswith("ld.shared"):
-            b = _ptx_width_bucket(op)
-            st["shared_loads"][b] += 1
-            st["shared_loads"]["total"] += 1
-        elif op.startswith("st.shared"):
-            b = _ptx_width_bucket(op)
-            st["shared_stores"][b] += 1
-            st["shared_stores"]["total"] += 1
         elif op.startswith("shfl"):
             st["shfl_count"] += 1
         elif op.startswith(("atom.", "red.")):
@@ -746,17 +691,9 @@ def parse_ptx(text: str) -> tuple[str | None, dict[str, dict[str, Any]]]:
         elif ("e4m3" in op or "e5m2" in op) and not op.startswith("mma.sync"):
             st["fp8_ops"] += 1
 
-    for fn, st in per_fn.items():
-        ids = barrier_ids.get(fn, set())
-        st["distinct_barriers_used"] = len(ids)
-        max_id = -1
-        for bid in ids:
-            try:
-                max_id = max(max_id, int(bid, 0))
-            except ValueError:
-                pass
-        st["allocated_barriers_est"] = (max_id + 1) if max_id >= 0 else len(ids)
-    return detected_arch, per_fn
+    st["distinct_barriers_used"] = len(ids)
+    st["allocated_barriers_est"] = max(ids, default=-1) + 1
+    return st
 
 
 # --------------------------------------------------------------------------- Labeled Heuristics & FP8/NVFP4 Notes
@@ -1166,8 +1103,6 @@ def _unavailable_occupancy(
 
 
 _RE_PTX_TARGET_QUICK = re.compile(r"(?:^|\s)\.target\s+([A-Za-z0-9_]+)", re.MULTILINE)
-_RE_PTX_BLOCK_COMMENT = re.compile(r"/\*.*?\*/", re.DOTALL)
-_RE_PTX_LINE_COMMENT = re.compile(r"//[^\n]*")
 
 
 def _quick_ptx_target(ptx_text: str) -> str | None:
@@ -1175,11 +1110,11 @@ def _quick_ptx_target(ptx_text: str) -> str | None:
     if not ptx_text:
         return None
     head = ptx_text[:8192]
-    head_clean = _RE_PTX_LINE_COMMENT.sub("", _RE_PTX_BLOCK_COMMENT.sub(" ", head))
+    head_clean = ptx_lex.mask_ptx(head)
     m = _RE_PTX_TARGET_QUICK.search(head_clean)
     if m:
         return m.group(1).strip()
-    full_clean = _RE_PTX_LINE_COMMENT.sub("", _RE_PTX_BLOCK_COMMENT.sub(" ", ptx_text))
+    full_clean = ptx_lex.mask_ptx(ptx_text)
     m = _RE_PTX_TARGET_QUICK.search(full_clean)
     return m.group(1).strip() if m else None
 
@@ -1207,8 +1142,12 @@ def analyze_file(
     compile_timeout_s: int = DEFAULT_COMPILE_TIMEOUT_S,
     include_sass: bool = True,
     dev_mode: bool = False,
+    ptx_slices: dict[str, str] | None = None,
 ) -> dict[str, Any]:
-    """Analyze a `.cu`, `.ptx`, or `.cubin` artifact offline (100% CPU-only)."""
+    """Analyze a .cu, .ptx, or .cubin artifact offline.
+
+    Optional ptx_slices receives the matched snapshots for downstream checks.
+    """
     path = Path(input_path)
     if not path.is_file():
         raise FileNotFoundError(f"Input file not found: {path}")
@@ -1419,9 +1358,20 @@ def analyze_file(
             cubin_path = path
 
         if cubin_path is not None and cubin_path.is_file():
+            # Resource metadata belongs to the exact binary and dump tool.
+            meta_key = None
+            if cubin_key and cuobjdump:
+                try:
+                    tool_stat = Path(cuobjdump).stat()
+                    tool_id = (cuobjdump, tool_stat.st_ino, tool_stat.st_ctime_ns)
+                except OSError:
+                    tool_id = (cuobjdump,)
+                digest = hashlib.sha256(cubin_path.read_bytes())
+                digest.update(repr(tool_id).encode())
+                meta_key = digest.hexdigest()
             cached_meta = (
-                lookup_cached_cubin_meta(cubin_key, cache_dir=cache_dir)
-                if (cubin_key and cache_enabled and ext == ".cu")
+                lookup_cached_cubin_meta(meta_key, cache_dir=cache_dir)
+                if meta_key
                 else None
             )
             if cached_meta is not None:
@@ -1449,9 +1399,9 @@ def analyze_file(
                 else:
                     limitations.append(f"cuobjdump --dump-resource-usage unavailable (rc={rc_ru}): {err_ru.strip()}")
 
-                if cubin_key and cache_enabled and ext == ".cu":
+                if meta_key and rc_elf == 0 and out_elf.strip() and rc_ru == 0 and out_ru.strip():
                     store_cached_cubin_meta(
-                        cubin_key,
+                        meta_key,
                         {"elf_info": elf_info, "resource_usage_text": resource_usage_text},
                         cache_dir=cache_dir,
                     )
@@ -1513,6 +1463,9 @@ def analyze_file(
                 _note_missing_tool("cuobjdump")
                 limitations.append("cuobjdump not found; cubin SASS/ELF/resource-usage extraction skipped.")
 
+    if dev_mode and ext in (".cu", ".ptx") and not ptx_available:
+        return _fail("The pre-gate needs PTX for synchronization checks. " + " ".join(limitations))
+
     ptxas_entries = parse_ptxas_verbose(ptxas_text)
     ru_map = parse_cuobjdump_resource_usage(resource_usage_text)
     sass_arch, sass_map = parse_sass(sass_text) if sass_available else (None, {})
@@ -1524,6 +1477,8 @@ def analyze_file(
         else None
     )
     if parsed_ptx_mod is not None:
+        if parsed_ptx_mod.get("error"):
+            return _fail(parsed_ptx_mod["error"])
         cache_hits["ptx_index"] = bool(parsed_ptx_mod.get("index_cache_hit", False))
 
     # Single-pass entry-scoped PTX parsing: slice matching entries via the cached PTX index BEFORE parse_ptx()
@@ -1865,8 +1820,12 @@ def analyze_file(
         sliced_k_ptx: str | None = None
         if parsed_ptx_mod is not None:
             sl_k = slice_ptx_entry_from_parsed(parsed_ptx_mod, entry=kname)
-            if sl_k.get("ok"):
-                sliced_k_ptx = sl_k.get("ptx")
+            if sl_k.get("ok") and sl_k["entry"] == kname:
+                sliced_k_ptx = sl_k["ptx"]
+                if ptx_slices is not None:
+                    ptx_slices[kname] = sliced_k_ptx
+            elif dev_mode and ext in (".cu", ".ptx"):
+                return _fail(sl_k.get("error") or f"Could not isolate PTX entry {kname!r}.")
         k_gate = assess_verify_sync_gate(
             sliced_k_ptx,
             kernel_name=kname,

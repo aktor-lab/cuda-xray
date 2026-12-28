@@ -188,9 +188,9 @@ class SameCoreTests(unittest.TestCase):
             self.pins.append(dict(tag=data["tag"], core_sha256="b"*64,
                                   sha256=hashlib.sha256(path.read_bytes()).hexdigest()))
 
-    def compare(self):
+    def compare(self, **kwargs):
         self.manifest.write_text(json.dumps(self.pins))
-        return compare_concurrency([self.paths[0]], [self.paths[1]], same_core_m1_vs_d3=self.manifest)
+        return compare_concurrency([self.paths[0]], [self.paths[1]], same_core_m1_vs_d3=self.manifest, **kwargs)
 
     def test_explicit_and_raw_median(self):
         with self.assertRaises(ValueError):
@@ -233,3 +233,119 @@ class SameCoreTests(unittest.TestCase):
                 obj.pop(key)
             else:
                 obj[key] = old
+
+    def test_explicit_single_mode(self):
+        for mode, other in (("warm", "cold"), ("cold", "warm")):
+            with self.subTest(mode=mode):
+                saved = [data["modes"].pop(other) for data in self.data]
+                self.pin()
+                with self.assertRaises(ValueError):
+                    self.compare()
+                with self.assertRaises(ValueError):
+                    self.compare(cache_mode=other)
+                with self.assertRaises(ValueError):
+                    compare_concurrency([self.paths[0]], [self.paths[1]], cache_mode=mode)
+                report = self.compare(cache_mode=mode)
+                self.assertTrue(report["ok"])
+                self.assertEqual(list(report["waves"]), [mode + "_c4"])
+                self.assertEqual(len(report["unknown_job_tags"]), 2)
+                for data, block in zip(self.data, saved):
+                    data["modes"][other] = block
+                    self.pin()
+                    if data is self.data[0]:
+                        with self.assertRaises(ValueError):
+                            self.compare(cache_mode=mode)
+                self.assertIn(other + "_c4", self.compare(cache_mode=mode)["unselected_waves"])
+
+    def test_missing_selected_arm(self):
+        self.data[1]["modes"].pop("warm")
+        self.pin()
+        with self.assertRaisesRegex(ValueError, "missing selected warm"):
+            self.compare(cache_mode="warm")
+
+    def test_partial_and_different_launches(self):
+        for data in self.data:
+            cell = data["modes"]["warm"]["results"]["c4"]
+            cell["items"][0].update(cached_prompt_tokens=2, uncached_prompt_tokens=1)
+            cell.update(total_cached_prompt_tokens=11, total_uncached_prompt_tokens=1,
+                        prefill_graph_launches=1)
+            cell["prom_delta"]["graphs"]["prefill"] = 1
+        cold = self.data[1]["modes"]["cold"]["results"]["c4"]
+        cold["prefill_graph_launches"] = cold["prom_delta"]["graphs"]["prefill"] = 2
+        self.pin()
+        for mode, reason in (("warm", "partial_cache"), ("cold", "launch_mismatch")):
+            report = self.compare(cache_mode=mode)
+            self.assertFalse(report["ok"])
+            wave = report["waves"][mode + "_c4"]
+            self.assertEqual(wave["launch_matched"]["matched_pairs"], 0)
+            self.assertEqual(wave["pairs"][0]["launch_match_exclusions"], [reason])
+            self.assertNotIn("speedup_x", wave["pairs"][0])
+
+    def test_failed_provenance(self):
+        for pin in self.pins:
+            pin.update(job_id="job-1", job_state="succeeded")
+        self.assertEqual(self.compare(cache_mode="warm")["unknown_job_tags"], [])
+        self.pins[0]["job_state"] = "failed"
+        with self.assertRaisesRegex(ValueError, "unsuccessful job"):
+            self.compare(cache_mode="warm")
+        self.data[1]["job"] = {"id": "job-1", "state": "failed"}
+        self.pin()
+        self.pins[1].update(job_id="job-1", job_state="succeeded")
+        with self.assertRaisesRegex(ValueError, "unsuccessful job"):
+            self.compare(cache_mode="warm")
+
+
+class RefreshTests(unittest.TestCase):
+    def audit(self, mutate=None, enabled=True):
+        with tempfile.TemporaryDirectory() as root:
+            paths = [[], []]
+            for i, count in enumerate([0, 1, 0], 1):
+                for side, arm in enumerate(("ctrl", "cand")):
+                    data = receipt(arm, 2 - side)
+                    data["tag"] = f"test_{arm}_r{i}"
+                    for block in data["modes"].values():
+                        cell = block["results"]["c2"]
+                        n = count + int(i == 3 and side == 1)
+                        cell["prom_delta"] = dict(graphs=dict(prefill=1), timing_refresh_count=n,
+                                                  timing_refresh_ms=n * (1 + side))
+                    if mutate and side and i == 1:
+                        mutate(data["modes"]["cold"]["results"]["c2"])
+                    path = Path(root) / data["tag"]
+                    path.write_text(json.dumps(data))
+                    paths[side].append(path)
+            return compare_concurrency(*paths, timing_refresh_sensitivity=enabled)
+
+    def test_subsets(self):
+        result = self.audit()
+        self.assertTrue(result["ok"])
+        wave = result["waves"]["cold_c2"]
+        self.assertEqual(wave["launch_matched"]["matched_pairs"], 3)
+        s = wave["timing_refresh_sensitivity"]
+        self.assertEqual(s["equal_count"]["repeats"], ["r1", "r2"])
+        self.assertEqual(s["zero_refresh"]["repeats"], ["r1"])
+        self.assertEqual(s["equal_count"]["candidate"],
+                         dict(completion_tokens=8, wall_s=2, wall_e2e_tok_s=4))
+        self.assertEqual(wave["pairs"][2]["equal_count_exclusions"], ["refresh_count_mismatch"])
+        self.assertNotIn("timing_refresh_sensitivity", self.audit(enabled=False)["waves"]["cold_c2"])
+
+    def test_launch_exclusion(self):
+        result = self.audit(lambda cell: cell["prom_delta"]["graphs"].update(prefill=2))
+        s = result["waves"]["cold_c2"]["timing_refresh_sensitivity"]
+        self.assertEqual(s["equal_count"]["repeats"], ["r2"])
+        self.assertEqual(s["zero_refresh"], dict(matched_pairs=0, excluded_pairs=3, repeats=[]))
+
+    def test_invalid_telemetry(self):
+        for change in (lambda c: c.update(timing_refresh_ms=1),
+                       lambda c: c["prom_delta"].pop("timing_refresh_count"),
+                       lambda c: c["prom_delta"].pop("timing_refresh_ms"),
+                       lambda c: c["prom_delta"].update(timing_refresh_count=False),
+                       lambda c: c["prom_delta"].update(timing_refresh_ms=float("nan")),
+                       lambda c: c["prom_delta"].update(timing_refresh_ms=-1),
+                       lambda c: c["prom_delta"].update(timing_refresh_count=1),
+                       lambda c: c["prom_delta"].update(scheduler_execution_ns=dict(timing_refresh=9))):
+            result = self.audit(change)
+            self.assertTrue(result["cache_launch_ok"])
+            self.assertFalse(result["ok"])
+            s = result["waves"]["cold_c2"]["timing_refresh_sensitivity"]
+            self.assertEqual(s["invalid_repeats"], ["r1"])
+            self.assertEqual(s["zero_refresh"]["matched_pairs"], 0)

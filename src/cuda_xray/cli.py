@@ -146,6 +146,18 @@ from .toolchain import (
 from .topo import probe_topology
 from .tournament import generate_tournament_scaffold, run_bench_tournament
 from .trace_analyzer import analyze_trace
+from .vault import (
+    VALID_ENGINES as VAULT_VALID_ENGINES,
+    VALID_STATUSES as VAULT_VALID_STATUSES,
+    format_vault_list_text,
+    format_vault_match_text,
+    format_vault_show_text,
+    format_vault_sync_text,
+    list_vault,
+    match_vault,
+    show_vault,
+    sync_vault_index,
+)
 
 
 def _emit_json(obj: Any, *, compact: bool = False) -> None:
@@ -587,6 +599,13 @@ def _cmd_next(args: argparse.Namespace) -> int:
             min_ts_ms=args.min_ts_ms,
             max_ts_ms=args.max_ts_ms,
             decode_only=bool(args.decode_only),
+            prefill=bool(getattr(args, "prefill", False)),
+            all_phases=bool(getattr(args, "all_phases", False)),
+            prefill_tokens=getattr(args, "prefill_tokens", None),
+            active_params_b=getattr(args, "active_params_b", None),
+            drafter_regex=getattr(args, "drafter_regex", None),
+            drafter_bpw=getattr(args, "drafter_bpw", None),
+            drafter_launches=getattr(args, "drafter_launches", None),
             state_file=getattr(args, "state_file", None),
             active_bytes_gb=getattr(args, "active_bytes_gb", None),
             out_path=args.out,
@@ -962,7 +981,9 @@ def _cmd_ablate(args: argparse.Namespace) -> int:
             try:
                 result = compare_concurrency(args.baseline, args.candidate,
                                              require_matched_launches=args.require_matched_launches,
-                                             same_core_m1_vs_d3=args.same_core_m1_vs_d3)
+                                             timing_refresh_sensitivity=args.timing_refresh_sensitivity,
+                                             same_core_m1_vs_d3=args.same_core_m1_vs_d3,
+                                             cache_mode=args.cache_mode)
             except (OSError, ValueError, OverflowError) as exc:
                 _emit_error(str(exc))
                 return 2
@@ -979,15 +1000,31 @@ def _cmd_ablate(args: argparse.Namespace) -> int:
                 return 2
             _emit_json(result)
             return 0
+        if subcmd == "compare-decode":
+            from .paired_decode import compare_decode
+            if args.capped_abba is not None:
+                from .capped_abba import compare_abba
+                result = compare_abba(args.receipts, args.capped_abba)
+            elif args.capped_pairs is not None:
+                from .capped_decode import compare_capped
+                result = compare_capped(args.receipts, args.capped_pairs)
+            elif args.spark_pairs is not None:
+                from .spark_decode import compare_spark
+                result = compare_spark(args.receipts, args.spark_pairs)
+            else:
+                result = compare_decode(args.receipts)
+            _emit_json(result)
+            return 0 if result["ok"] else 2
         if subcmd == "compare-prefill":
             from .paired_prefill import compare_prefill
             try:
-                result = compare_prefill(args.baseline, args.candidate)
+                result = compare_prefill(args.baseline, args.candidate, report_width_errors=True,
+                                         long_context=args.long_context)
             except (OSError, ValueError, OverflowError) as exc:
                 _emit_error(str(exc))
                 return 2
             _emit_json(result)
-            return 0
+            return 0 if result["ok"] else 2
         if subcmd == "plan":
             res = plan_ablation(
                 args.toggles,
@@ -2463,6 +2500,63 @@ def _cmd_experience(args: argparse.Namespace) -> int:
     return 1
 
 
+def _cmd_vault(args: argparse.Namespace) -> int:
+    subcmd = args.vault_cmd
+    try:
+        if subcmd == "list":
+            res = list_vault(
+                arch=args.arch,
+                engine=args.engine,
+                status=args.status,
+                index_path=args.index,
+            )
+            if args.as_json:
+                _emit_json(res)
+            else:
+                print(format_vault_list_text(res))
+            return int(res.get("exit_code", 0))
+        if subcmd == "match":
+            res = match_vault(
+                arch=args.arch,
+                ops=args.ops,
+                engine=args.engine,
+                top_n=int(args.top),
+                index_path=args.index,
+            )
+            if args.as_json:
+                _emit_json(res)
+            else:
+                print(format_vault_match_text(res))
+            return int(res.get("exit_code", 0))
+        if subcmd == "show":
+            res = show_vault(
+                args.id,
+                index_path=args.index,
+            )
+            if args.as_json:
+                _emit_json(res)
+            else:
+                print(format_vault_show_text(res))
+            return int(res.get("exit_code", 0 if res.get("ok") else 1))
+        if subcmd == "sync-index":
+            res = sync_vault_index(
+                experience_path=args.experience,
+                rosetta_dir=args.rosetta_dir,
+                evo_dir=args.evo_dir,
+                output_path=args.output,
+            )
+            if args.as_json:
+                _emit_json(res)
+            else:
+                print(format_vault_sync_text(res))
+            return int(res.get("exit_code", 0))
+    except (FileNotFoundError, ValueError) as exc:
+        _emit_error(str(exc))
+        return 1
+    _emit_error(f"Unknown vault subcommand: {subcmd!r}")
+    return 1
+
+
 def _cmd_surrogate(args: argparse.Namespace) -> int:
     subcmd = args.surrogate_cmd
     if subcmd == "score":
@@ -3145,6 +3239,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_nxt.add_argument("--src-dir", default=None, help="Optional source root to map #1 hotspot directly to a .cu/.ptx file")
     p_nxt.add_argument("--top-n", type=int, default=5, help="Number of top kernels to include in report (default: 5)")
     p_nxt.add_argument("--decode-only", action="store_true", help="Auto-trim initial and interleaved eager prefill bursts (NVTX decode / multi-phase CUDA Graph steady state) and report trimmed window")
+    p_nxt.add_argument("--prefill", action="store_true", help="Inspect prefill bursts without stripping prefill kernels; enables PREFILL_DEQUANT_ONCE_CUBLAS_CANDIDATE & TC SOL audit")
+    p_nxt.add_argument("--all-phases", action="store_true", help="Inspect all trace phases (prefill + decode + draft + verify) without stripping prefill bursts")
+    p_nxt.add_argument("--prefill-tokens", type=int, default=None, help="Optional prefill prompt token count for analytical prefill TC SOL roofline calculation")
+    p_nxt.add_argument("--active-params-b", type=float, default=None, help="Optional active model parameters in billions for analytical prefill TC SOL calculation")
+    p_nxt.add_argument("--drafter-regex", default=None, help="Optional regex identifying speculative drafter kernels in trace or packed CUDA graphs")
+    p_nxt.add_argument("--drafter-bpw", type=float, default=None, help="Optional drafter bits-per-weight (e.g. 6.0) for DRAFTER_AUDIT oversized check")
+    p_nxt.add_argument("--drafter-launches", type=int, default=None, help="Optional drafter launch count per step override for DRAFTER_AUDIT unfused check")
     p_nxt.add_argument("--nvtx-range", default=None, help="Scope strictly to kernels inside NVTX ranges matching this regex")
     p_nxt.add_argument("--after-kernel", default=None, help="Scope strictly to kernels starting after the last occurrence of a kernel matching this regex")
     p_nxt.add_argument("--min-ts-ms", type=float, default=None, help="Lower timestamp bound in trace milliseconds")
@@ -3329,6 +3430,42 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_exp.set_defaults(func=_cmd_experience)
 
+    # vault (offline proven kernel / megakernel / Rosetta / Evo vault)
+    p_v = sub.add_parser(
+        "vault",
+        help="Offline Kernel Vault CLI: list, match, show, and sync-index across experience.jsonl, Rosetta Stone, and Evo Factory manifests",
+    )
+    v_sub = p_v.add_subparsers(dest="vault_cmd", required=True)
+
+    p_v_list = v_sub.add_parser("list", help="List vault entries filtered by arch, engine, and donor_status")
+    p_v_list.add_argument("--arch", default=None, choices=("sm_120a", "sm_121a", "sm_120", "sm_121"), help="Filter by target SM architecture (sm_120a or sm_121a)")
+    p_v_list.add_argument("--engine", default=None, choices=VAULT_VALID_ENGINES, help="Filter by inference engine (hyperflare, basalt, tensorfold)")
+    p_v_list.add_argument("--status", default=None, choices=VAULT_VALID_STATUSES, help="Filter by donor status (measured_gpu or cpu_verified_only)")
+    p_v_list.add_argument("--index", default=None, help="Optional path to custom vault index JSON")
+    p_v_list.add_argument("--json", action="store_true", dest="as_json", help="Emit structured JSON output")
+
+    p_v_match = v_sub.add_parser("match", help="Rank matching vault kernels/megakernels by arch, ops, engine, and measured_gpu priority")
+    p_v_match.add_argument("--arch", required=True, choices=("sm_120a", "sm_121a", "sm_120", "sm_121"), help="Target SM architecture (sm_120a or sm_121a)")
+    p_v_match.add_argument("--ops", required=True, help="Comma-separated operator tags (e.g. moe,exl3,gemm or rmsnorm,megakernel,pdl)")
+    p_v_match.add_argument("--engine", required=True, choices=VAULT_VALID_ENGINES, help="Target inference engine (hyperflare, basalt, tensorfold)")
+    p_v_match.add_argument("--top", type=int, default=5, help="Maximum ranked entries to return (default: 5)")
+    p_v_match.add_argument("--index", default=None, help="Optional path to custom vault index JSON")
+    p_v_match.add_argument("--json", action="store_true", dest="as_json", help="Emit structured JSON output")
+
+    p_v_show = v_sub.add_parser("show", help="Show full structured metadata, preconditions, and anti-patterns for a vault entry ID")
+    p_v_show.add_argument("id", help="Exact vault entry ID")
+    p_v_show.add_argument("--index", default=None, help="Optional path to custom vault index JSON")
+    p_v_show.add_argument("--json", action="store_true", dest="as_json", help="Emit structured JSON output")
+
+    p_v_sync = v_sub.add_parser("sync-index", help="Read-only deterministic rebuild of the offline vault index JSON from all 3 seed sources")
+    p_v_sync.add_argument("--experience", default=None, help="Read-only path to experience.jsonl")
+    p_v_sync.add_argument("--rosetta-dir", default=None, help="Read-only path to Kernel Rosetta Stone run directory")
+    p_v_sync.add_argument("--evo-dir", default=None, help="Read-only path to CUDA Evo Factory top15_gpu_race_manifests directory")
+    p_v_sync.add_argument("--output", default=None, help="Output vault index JSON path (default: package vault_index.json)")
+    p_v_sync.add_argument("--json", action="store_true", dest="as_json", help="Emit structured JSON output")
+
+    p_v.set_defaults(func=_cmd_vault)
+
     # surrogate (static PTX roofline surrogate & uGraph CTA fusion hints)
     p_sur = sub.add_parser(
         "surrogate",
@@ -3413,11 +3550,22 @@ def build_parser() -> argparse.ArgumentParser:
     )
     ab_sub = p_ab.add_subparsers(dest="ablate_cmd", required=True)
 
+    decode = ab_sub.add_parser("compare-decode", help="Audit paired c1 decode repeats across disjoint panels")
+    decode.add_argument("--receipts", required=True, help="Directory holding ordered repeat receipts")
+    formats = decode.add_mutually_exclusive_group()
+    formats.add_argument("--capped-abba", metavar="PINS.json", help="Audit capped short ABBA decode panels")
+    formats.add_argument("--capped-pairs", metavar="PINS.json", help="Audit capped single-pass M1 and D3 panels")
+    formats.add_argument("--spark-pairs", metavar="PINS.json", help="Audit a pinned Spark M1 or D3 ABBA panel")
+
     concurrency = ab_sub.add_parser("compare-concurrency", help="Audit paired cold and warm wall throughput")
+    concurrency.add_argument("--cache-mode", choices=("cold", "warm"),
+                             help="Audit one pinned M1 vs D3 mode with strict cache and launch matching")
     concurrency.add_argument("--same-core-m1-vs-d3", metavar="PINS.json",
                              help="Compare M1 and D3 candidate waves using operator-supplied receipt and core hashes")
     concurrency.add_argument("--require-matched-launches", action="store_true",
                              help="Exit 2 if any pair lacks equal, explicit prefill launch counts")
+    concurrency.add_argument("--timing-refresh-sensitivity", action="store_true",
+                             help="Audit equal-count and zero-refresh subsets of launch-matched waves")
     concurrency.add_argument("--baseline", nargs="+", required=True, help="Ordered control receipts")
     concurrency.add_argument("--candidate", nargs="+", required=True, help="Corresponding candidate receipts")
 
@@ -3428,6 +3576,8 @@ def build_parser() -> argparse.ArgumentParser:
     mixed.add_argument("--candidate", required=True, help="Candidate five-domain JSON")
 
     compare = ab_sub.add_parser("compare-prefill", help="Audit paired cold prefill ladders and emit JSON")
+    compare.add_argument("--long-context", action="store_true",
+                         help="Also audit split cold, cached replay and long suffix requests")
     compare.add_argument("--baseline", required=True, help="Baseline ladder JSON")
     compare.add_argument("--candidate", required=True, help="Candidate ladder JSON")
 
@@ -3525,6 +3675,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_insp.add_argument("--src-dir", default=None, help="Optional source root to map target kernel directly to .cu/.ptx")
     p_insp.add_argument("--top-n", type=int, default=5, help="Number of top kernels to include (default: 5)")
     p_insp.add_argument("--decode-only", action="store_true", help="Exclude initial and interleaved eager prefill bursts to isolate steady-state decode")
+    p_insp.add_argument("--prefill", action="store_true", help="Inspect prefill bursts without stripping prefill kernels; enables PREFILL_DEQUANT_ONCE_CUBLAS_CANDIDATE & TC SOL audit")
+    p_insp.add_argument("--all-phases", action="store_true", help="Inspect all trace phases (prefill + decode + draft + verify) without stripping prefill bursts")
+    p_insp.add_argument("--prefill-tokens", type=int, default=None, help="Optional prefill prompt token count for analytical prefill TC SOL roofline calculation")
+    p_insp.add_argument("--active-params-b", type=float, default=None, help="Optional active model parameters in billions for analytical prefill TC SOL calculation")
+    p_insp.add_argument("--drafter-regex", default=None, help="Optional regex identifying speculative drafter kernels in trace or packed CUDA graphs")
+    p_insp.add_argument("--drafter-bpw", type=float, default=None, help="Optional drafter bits-per-weight (e.g. 6.0) for DRAFTER_AUDIT oversized check")
+    p_insp.add_argument("--drafter-launches", type=int, default=None, help="Optional drafter launch count per step override for DRAFTER_AUDIT unfused check")
     p_insp.add_argument("--nvtx-range", default=None, help="Scope strictly to NVTX ranges matching this regex")
     p_insp.add_argument("--after-kernel", default=None, help="Scope strictly after last kernel matching this regex")
     p_insp.add_argument("--min-ts-ms", type=float, default=None, help="Lower timestamp bound in trace milliseconds")

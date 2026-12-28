@@ -87,3 +87,46 @@ graph counters, requires consistent explicit prefill counts and recomputes
 p50 TTFT in milliseconds from request times. A positive D3/M1 throughput
 change can coincide with longer TTFT. This compares policies on one build.
 Cache and launch exclusions above still apply.
+
+## Select one cache mode
+
+    cuda-xray ablate compare-concurrency --same-core-m1-vs-d3 pins.json \
+      --cache-mode warm --baseline m1-warm.json --candidate d3-warm.json
+
+Use `--cache-mode warm` or `--cache-mode cold` only with pinned M1 and D3
+candidate receipts. Both arms and every repeat must contain the selected
+mode with identical mode coverage. If both modes are present, the audit
+validates both and keeps the other mode in `unselected_waves`. Only the
+selected waves contribute to totals and the comparison verdict. Omitting
+the flag still requires both modes.
+
+Selection enforces explicit, equal launch counts and full cache coverage
+for warm waves. Partial hits and differing counts produce labeled
+exclusions, no ratio for that pair and exit 2 for affected selected waves.
+Missing or contradictory counters invalidate the input.
+
+For single-mode comparisons, add `"job_id":"job-123","job_state":"succeeded"`
+to each pin using the producing job's final record. The report retains
+these operator attestations in `job_provenance`. Failed or unfinished jobs
+and conflicting embedded IDs invalidate the comparison. Older inputs
+without job status appear in `unknown_job_tags`. An audit pass measures
+wave comparability only. Check job records separately before qualification.
+
+## Timing refresh sensitivity
+
+Add `--timing-refresh-sensitivity` to compare scheduler refreshes within
+each wave. Run different request pools separately. Each arm must report
+`prom_delta.timing_refresh_count` and `prom_delta.timing_refresh_ms`.
+The audit checks duplicate wave and scheduler fields when present,
+allowing half a microsecond for rounding nanoseconds to three decimal
+places in milliseconds. Missing, invalid or conflicting telemetry excludes
+that pair from both subsets and returns exit 2 for selected waves.
+`cache_launch_ok` retains the original verdict under the chosen flags.
+
+Both subsets require matching cache and explicit equal prefill launch
+counts. `equal_count` allows equal positive counts with different durations.
+`zero_refresh` requires zero in both arms. Different counts alone are
+valid telemetry. Each subset lists included repeats and counts exclusions
+against all pairs. Inspect the pair for reasons. Empty subsets have no
+rate or gain. Rates use total completion tokens divided by total wall
+seconds, including all refresh time. Median gains use paired wall rates.

@@ -19,18 +19,27 @@ from pathlib import Path
 import re
 import sqlite3
 import subprocess
+import tempfile
 import time
 from typing import Any, Callable, Mapping, Sequence
 
+from . import ptx_lex
 from .analyzer import analyze_file, demangle_short_name
-from .chip_profiles import ChipProfile, normalize_arch, resolve_chip_profile
+from .chip_profiles import (
+    ChipProfile,
+    SM_UNDERFILL_RATIO,
+    estimate_peak_tc_bf16_tflops,
+    normalize_arch,
+    resolve_chip_from_sqlite_gpu,
+    resolve_chip_profile,
+    sm_underfill_threshold,
+)
 from .dossier import extract_unqualified_kernel_base
 from .lachesis import (
     DEFAULT_CHECK_S,
     DEFAULT_TIMEOUT_S,
     discover_evtchk,
     extract_litmus_params_from_ptx,
-    slice_ptx_entry,
     verify_sync_from_ptx,
 )
 from .lean_proof import (
@@ -46,12 +55,70 @@ from .profiler import (
     read_text_maybe_gz,
 )
 from .trace_analyzer import _find_source_matches, _index_source_root
+from .vault import match_vault, normalize_ops_csv
 
 NEXT_SCHEMA = "cuda-xray-next/1"
 DEV_CHECK_SCHEMA = "cuda-xray-dev-check/1"
 GRADUATE_SCHEMA = "cuda-xray-graduate/1"
 
-TIER_0 = "TIER 0 (LAUNCH / SYNC / BATCHING)"
+AMDAHL_SKIP_MICRO_THRESHOLD_PCT = 3.0
+AMDAHL_SKIP_MICRO_TAG = "PRIORITY: AMDAHL_SKIP_MICRO"
+MEGA_FUSION_CODE = "MEGA_FUSION_CANDIDATE"
+PREFILL_DEQUANT_ONCE_CODE = "PREFILL_DEQUANT_ONCE_CUBLAS_CANDIDATE"
+SM_UNDERFILL_CODE = "SM_UNDERFILL"
+DRAFTER_AUDIT_CODE = "DRAFTER_AUDIT"
+HIGH_LAUNCH_DENSITY_THRESHOLD_PER_MS = 50.0
+FRAGMENTED_DECODE_MIN_LAUNCHES = 500
+FRAGMENTED_OTHER_GLUE_MIN_SHARE_PCT = 10.0
+REPEATED_LAYER_MIN_CALLS = 8
+REPEATED_LAYER_MIN_KERNELS = 2
+PREFILL_LOW_TC_SOL_THRESHOLD_PCT = 30.0
+SM_UNDERFILL_MIN_SHARE_PCT = 5.0
+SM_UNDERFILL_MIN_TOTAL_MS = 10.0
+DRAFTER_UNFUSED_LAUNCH_THRESHOLD = 50
+DRAFTER_OVERSIZED_BPW_THRESHOLD = 4.0
+DRAFTER_OVERSIZED_SHARE_PCT = 8.0
+
+ELEVATED_STRUCTURAL_LEVERS: tuple[dict[str, Any], ...] = (
+    {
+        "id": "megakernel_fusion",
+        "name": "Megakernel fusion",
+        "recommendation": (
+            "Fuse consecutive short memory-bound kernels (sandwich / iHC / RMSNorm+RoPE+epilogue) "
+            "into register-resident or single-CTA megakernels to cut launch overhead and DRAM traffic."
+        ),
+        "vault_ops": ["megakernel", "fusion", "sandwich", "ihc", "rmsnorm"],
+    },
+    {
+        "id": "pdl_overlap",
+        "name": "PDL overlap",
+        "recommendation": (
+            "Use Blackwell Programmatic Dependent Launch (deferred final-tile griddepcontrol.launch_dependents "
+            "+ prologue-hiding griddepcontrol.wait) across repeated layer chains."
+        ),
+        "vault_ops": ["pdl", "moe", "gemv"],
+    },
+    {
+        "id": "speculative_tau_hybrid_suffix_drafter",
+        "name": "Speculative tau / hybrid suffix drafter",
+        "recommendation": (
+            "Raise accepted tokens per round (tau) via hybrid suffix drafter with online E(t)/cost_ms(t) "
+            "DraftPolicy, DFlash-2 grouped projections, or two-stage LM shortlist."
+        ),
+        "vault_ops": ["speculative", "suffix_drafter", "dflash", "shortlist"],
+    },
+    {
+        "id": "pcie_offload_staging",
+        "name": "PCIe offload staging / consumer-VRAM MoE offload",
+        "recommendation": (
+            "Optimize PCIe/UMA expert offload staging (coalesced vec4 UVA, prefault DMA pack, "
+            "double-buffered cp.async, FP8 Engram tables, and NVMe APST / VmSwap hygiene)."
+        ),
+        "vault_ops": ["pcie_offload", "uva", "uma", "engram", "storage_hygiene"],
+    },
+)
+
+TIER_0 = "TIER 0 (LAUNCH / FUSION / PDL)"
 TIER_1 = "TIER 1 (MEMORY / L2 ROOFLINE)"
 TIER_2 = "TIER 2 (COMPUTE / SPILLS / OCCUPANCY)"
 TIER_3 = "TIER 3 (KNOBS / FLAGS)"
@@ -417,17 +484,254 @@ def _compute_sqlite_pdl_and_critical_path(
     return stats
 
 
+_RE_MAIN_MODEL_LAYER_ANCHOR = re.compile(
+    r"(?:hy41_ihc|hy41_exl3_moe|moe_stage[12]|router_topk|expert_gemm|target_layer)",
+    re.IGNORECASE,
+)
+_RE_LM_HEAD_ANCHOR = re.compile(
+    r"(?:lm_head|vocab|logits|_k8_f32|exl3_trellis_gemv_mr\d+_k8)",
+    re.IGNORECASE,
+)
+_RE_TARGET_PREAMBLE_ANCHOR = re.compile(
+    r"(?:engram_hash|_publish)",
+    re.IGNORECASE,
+)
+
+
+def _compile_drafter_pattern(drafter_regex: str | None) -> re.Pattern[str]:
+    """Return combined regex matching built-in drafter markers plus optional --drafter-regex."""
+    if not drafter_regex:
+        return _RE_PHASE_DRAFT
+    try:
+        re.compile(drafter_regex)
+    except re.error as exc:
+        raise ValueError(f"Invalid --drafter-regex {drafter_regex!r}: {exc}") from exc
+    return re.compile(f"(?:{_RE_PHASE_DRAFT.pattern})|(?:{drafter_regex})", re.IGNORECASE)
+
+
+def _parse_cuda_graph_drafter_phase(
+    con: sqlite3.Connection,
+    cols: set[str],
+    tables: set[str],
+    *,
+    where_sql: str,
+    where_params: Sequence[int],
+    str_map: Mapping[int, str],
+    drafter_regex: str | None = None,
+) -> dict[str, Any]:
+    """Attribute drafter kernels packed inside speculative-decoding CUDA graphs.
+
+    When speculative drafter layers are captured into the same CUDA graph as the target
+    model (e.g. Hy4.1 D3 graphs where only `_dfly21_fuse012_kernel` carries a drafter name
+    while the remaining ~200-320 drafter kernels reuse generic `exl3_trellis_gemv_*` and
+    elementwise ops), regex-only matching reports ~0.0 ms for Draft. This parser detects
+    per-launch `(graphId, correlationId)` segments containing drafter markers and attributes
+    the full packed drafter span without double-counting non-draft phases.
+    """
+    empty: dict[str, Any] = {
+        "detected": False,
+        "packed_graph_ids": [],
+        "packed_graph_launches": 0,
+        "total_draft_launches": 0,
+        "draft_launches_per_step": 0,
+        "total_draft_us": 0.0,
+        "reallocated_us_by_phase": {},
+        "reallocated_calls_by_phase": {},
+        "marker_kernels": [],
+    }
+    if not {"start", "end", "graphId"}.issubset(cols) or "StringIds" not in tables:
+        return empty
+
+    draft_pat = _compile_drafter_pattern(drafter_regex)
+    sel_s = "k.shortName" if "shortName" in cols else "NULL"
+    sel_d = "k.demangledName" if "demangledName" in cols else "NULL"
+    sel_m = "k.mangledName" if "mangledName" in cols else "NULL"
+    sel_corr = "k.correlationId" if "correlationId" in cols else "0"
+
+    extra_cond = "k.graphId IS NOT NULL AND k.graphId != 0"
+    if where_sql:
+        q_where = f"{where_sql} AND {extra_cond}"
+    else:
+        q_where = f"WHERE {extra_cond}"
+
+    rows = con.execute(
+        f"""
+        SELECT k.graphId, {sel_corr}, k.start, k."end", {sel_s}, {sel_d}, {sel_m}
+        FROM CUPTI_ACTIVITY_KIND_KERNEL k
+        {q_where}
+        ORDER BY k.graphId ASC, {sel_corr} ASC, k.start ASC
+        """,
+        list(where_params),
+    ).fetchall()
+    if not rows:
+        return empty
+
+    str_get = str_map.get
+    # Group chronological kernel executions per (graphId, correlationId) launch
+    launches: dict[tuple[int, int], list[tuple[int, int, str, str]]] = {}
+    for gid, corr_id, st_ns, en_ns, s_id, d_id, m_id in rows:
+        st = int(st_ns or 0)
+        en = int(en_ns or 0)
+        if en <= st:
+            continue
+        sn = str_get(s_id, "") if s_id is not None else ""
+        dn = str_get(d_id, "") if d_id is not None else ""
+        mn = str_get(m_id, "") if m_id is not None else ""
+        display = sn or dn or mn or ""
+        full_text = f"{sn} {dn} {mn}"
+        launches.setdefault((int(gid), int(corr_id or 0)), []).append((st, en, display, full_text))
+
+    if not launches:
+        return empty
+
+    # Estimate target-model preamble length from non-draft large graphs in the same trace
+    # (e.g. Hy4.1 non-speculative mr1 graphId=95 starts main-model iHC/MoE at idx ~81).
+    non_draft_preambles: list[int] = []
+    for (_gid, _cid), seq in launches.items():
+        if len(seq) < 200:
+            continue
+        has_marker = any(draft_pat.search(item[3]) for item in seq)
+        if has_marker:
+            continue
+        first_main = next(
+            (idx for idx, item in enumerate(seq) if _RE_MAIN_MODEL_LAYER_ANCHOR.search(item[2])),
+            None,
+        )
+        if first_main is not None and 0 < first_main < 200:
+            non_draft_preambles.append(first_main)
+    est_preamble_len = min(non_draft_preambles) if non_draft_preambles else 0
+
+    packed_gids: set[int] = set()
+    packed_launch_count = 0
+    per_launch_counts: list[int] = []
+    total_draft_launches = 0
+    total_draft_us = 0.0
+    realloc_us: dict[str, float] = {}
+    realloc_calls: dict[str, int] = {}
+    markers_seen: set[str] = set()
+
+    for (gid, _cid), seq in launches.items():
+        n = len(seq)
+        marker_idxs: list[int] = []
+        for idx, item in enumerate(seq):
+            if draft_pat.search(item[3]):
+                marker_idxs.append(idx)
+                if item[2]:
+                    markers_seen.add(item[2])
+        if not marker_idxs:
+            continue
+
+        # Identify main-model repeated layer anchor positions in this graph launch
+        main_idxs = [
+            idx for idx, item in enumerate(seq) if _RE_MAIN_MODEL_LAYER_ANCHOR.search(item[2])
+        ]
+        # Count distinct main-layer occurrences to confirm this is a packed draft+target graph
+        has_repeated_main = len(main_idxs) >= REPEATED_LAYER_MIN_CALLS
+
+        first_m = marker_idxs[0]
+        last_m = marker_idxs[-1]
+        if not has_repeated_main:
+            # Dedicated drafter CUDA graph: attribute entire graph launch
+            d_start, d_end = 0, n
+        elif first_m < main_idxs[0]:
+            # Drafter precedes main target model in packed graph (standard D3 / DFlash layout)
+            first_main = main_idxs[0]
+            d_start = 0
+            # Locate target preamble marker (e.g. engram_hash / _publish) if present before first_main
+            preamble_hits = [
+                idx for idx in range(first_m + 1, first_main)
+                if _RE_TARGET_PREAMBLE_ANCHOR.search(seq[idx][2])
+            ]
+            # Locate drafter LM head (e.g. lm_head / _k8_f32) before first_main
+            lm_hits = [
+                idx for idx in range(first_m + 1, first_main)
+                if _RE_LM_HEAD_ANCHOR.search(seq[idx][2])
+            ]
+            if preamble_hits:
+                # Stop before target-model input-prep preamble (keep a small margin before engram)
+                cand_end = preamble_hits[0]
+                if est_preamble_len > 0:
+                    cand_end = min(cand_end, max(lm_hits[-1] + 1 if lm_hits else first_m + 1, first_main - est_preamble_len))
+                d_end = max(last_m + 1, min(first_main, cand_end))
+            elif est_preamble_len > 0 and first_main > est_preamble_len:
+                cand_end = first_main - est_preamble_len
+                if lm_hits:
+                    cand_end = max(cand_end, lm_hits[-1] + 1)
+                d_end = max(last_m + 1, min(first_main, cand_end))
+            else:
+                d_end = first_main
+        elif first_m > main_idxs[-1]:
+            # Drafter trails main target model at end of packed graph
+            d_start = first_m
+            d_end = n
+        else:
+            # Interleaved markers: attribute span covering markers
+            d_start = first_m
+            d_end = min(n, last_m + 1)
+
+        if d_end <= d_start:
+            continue
+        packed_gids.add(gid)
+        packed_launch_count += 1
+        span_len = d_end - d_start
+        per_launch_counts.append(span_len)
+        total_draft_launches += span_len
+
+        for idx in range(d_start, d_end):
+            st, en, display, full_text = seq[idx]
+            dur_us = (en - st) / 1000.0
+            total_draft_us += dur_us
+            # Track non-Draft phase bucket so phase_breakdown can reallocate without double-counting
+            orig_phase = _classify_kernel_phase(
+                {"short_name": display, "base_name": display, "kernel": full_text},
+                drafter_pattern=draft_pat,
+            )
+            if orig_phase != "Draft":
+                realloc_us[orig_phase] = realloc_us.get(orig_phase, 0.0) + dur_us
+                realloc_calls[orig_phase] = realloc_calls.get(orig_phase, 0) + 1
+
+    if packed_launch_count == 0:
+        return empty
+
+    per_launch_counts.sort()
+    median_per_step = per_launch_counts[len(per_launch_counts) // 2]
+    return {
+        "detected": True,
+        "packed_graph_ids": sorted(packed_gids),
+        "packed_graph_launches": packed_launch_count,
+        "total_draft_launches": total_draft_launches,
+        "draft_launches_per_step": int(median_per_step),
+        "total_draft_us": round(total_draft_us, 3),
+        "reallocated_us_by_phase": {k: round(v, 3) for k, v in realloc_us.items()},
+        "reallocated_calls_by_phase": realloc_calls,
+        "marker_kernels": sorted(markers_seen)[:10],
+    }
+
+
 def _inspect_nsys_sqlite_extras(
     sqlite_path: Path,
     *,
     window_start_ns: int | None = None,
     window_end_ns: int | None = None,
     kept_intervals: Sequence[Sequence[int]] | None = None,
+    drafter_regex: str | None = None,
 ) -> dict[str, Any]:
-    """Read-only SQLite side-queries for spills, host syncs, stream counts, PDL overlaps, and runtime APIs."""
+    """Read-only SQLite side-queries for spills, host syncs, stream counts, PDL overlaps, GPU info, and packed-graph drafters."""
     out: dict[str, Any] = {
         "lmem_by_short_name": {},
         "pdl_by_kernel": {},
+        "gpu_info": {},
+        "graph_drafter_phase": {
+            "detected": False,
+            "packed_graph_ids": [],
+            "packed_graph_launches": 0,
+            "total_draft_launches": 0,
+            "draft_launches_per_step": 0,
+            "total_draft_us": 0.0,
+            "reallocated_us_by_phase": {},
+            "reallocated_calls_by_phase": {},
+            "marker_kernels": [],
+        },
         "sync_events_count": 0,
         "sync_events_us": 0.0,
         "host_sync_calls": 0,
@@ -465,6 +769,31 @@ def _inspect_nsys_sqlite_extras(
             r[0]
             for r in con.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
         }
+        if "TARGET_INFO_GPU" in tables:
+            gcols = {
+                r[1]
+                for r in con.execute("PRAGMA table_info(TARGET_INFO_GPU)").fetchall()
+            }
+            sel_cols = [c for c in ("name", "smCount", "l2CacheSize", "clockRate", "chipName") if c in gcols]
+            if sel_cols:
+                grow = con.execute(f"SELECT {', '.join(sel_cols)} FROM TARGET_INFO_GPU LIMIT 1").fetchone()
+                if grow:
+                    gdict = dict(zip(sel_cols, grow))
+                    g_info: dict[str, Any] = {}
+                    if gdict.get("name"):
+                        g_info["name"] = str(gdict["name"]).strip()
+                    if gdict.get("smCount") is not None and int(gdict["smCount"]) > 0:
+                        g_info["sm_count"] = int(gdict["smCount"])
+                    if gdict.get("l2CacheSize") is not None and int(gdict["l2CacheSize"]) > 0:
+                        g_info["l2_cache_mib"] = round(float(gdict["l2CacheSize"]) / (1024.0 * 1024.0), 1)
+                    if gdict.get("clockRate") is not None and int(gdict["clockRate"]) > 0:
+                        clk = float(gdict["clockRate"])
+                        # nsys TARGET_INFO_GPU.clockRate is in Hz (e.g. 2617000000) or kHz
+                        g_info["clock_ghz"] = round(clk / 1e9 if clk > 1e7 else clk / 1e6, 3)
+                    if gdict.get("chipName"):
+                        g_info["chip_name"] = str(gdict["chipName"]).strip()
+                    out["gpu_info"] = g_info
+
         str_map: dict[int, str] = (
             {
                 int(sid): str(val or "").strip()
@@ -496,6 +825,15 @@ def _inspect_nsys_sqlite_extras(
                 window_end_ns=window_end_ns,
                 kept_intervals=iv_list or None,
                 str_map=str_map,
+            )
+            out["graph_drafter_phase"] = _parse_cuda_graph_drafter_phase(
+                con,
+                cols,
+                tables,
+                where_sql=kw_sql,
+                where_params=kw_params,
+                str_map=str_map,
+                drafter_regex=drafter_regex,
             )
             if "localMemoryPerThread" in cols and "shortName" in cols and "StringIds" in tables:
                 rows = con.execute(
@@ -577,6 +915,7 @@ def _load_trace_summary(
     min_ts_ms: float | None = None,
     max_ts_ms: float | None = None,
     decode_only: bool = False,
+    drafter_regex: str | None = None,
 ) -> dict[str, Any]:
     """Ingest nsys `.sqlite`, NCU/nsys `.csv[.gz]`, or `cuda-xray` profile `.json` into a unified trace view."""
     if not target_path.is_file():
@@ -626,9 +965,12 @@ def _load_trace_summary(
             window_start_ns=extras_start_ns,
             window_end_ns=extras_end_ns,
             kept_intervals=extras_intervals,
+            drafter_regex=drafter_regex,
         )
         lmem_map = extras.get("lmem_by_short_name") or {}
         pdl_map = extras.get("pdl_by_kernel") or {}
+        gpu_info = extras.get("gpu_info") or {}
+        inferred_chip_prof = resolve_chip_from_sqlite_gpu(gpu_info.get("name"))
 
         kernels: list[dict[str, Any]] = []
         for row in tl.get("top_kernels") or []:
@@ -693,7 +1035,9 @@ def _load_trace_summary(
         return {
             "input_kind": "nsys_sqlite",
             "input_path": str(target_path),
-            "chip": None,
+            "chip": inferred_chip_prof.chip_id if inferred_chip_prof is not None else None,
+            "gpu_info": gpu_info,
+            "graph_drafter_phase": extras.get("graph_drafter_phase"),
             "wall_span_us": float(tl.get("wall_span_us") or 0.0),
             "gpu_busy_us": float(tl.get("gpu_busy_us") or 0.0),
             "gpu_idle_us": float(tl.get("gpu_idle_us") or 0.0),
@@ -972,10 +1316,40 @@ def _classify_bottleneck_tier(
     top_kernel: Mapping[str, Any],
     top3_kernel_share_pct: float,
     chip_prof: ChipProfile | None,
+    *,
+    norm_arch: str | None = None,
+    launches_per_ms: float | None = None,
+    pdl_overlap_kernels_detected: int | None = None,
+    repeated_layer_blocks_detected: bool = False,
+    phase_breakdown: Mapping[str, Any] | None = None,
+    top_kernels: Sequence[Mapping[str, Any]] | None = None,
+    sm_count_override: int | None = None,
 ) -> dict[str, Any]:
     """Classify the #1 bottleneck onto the strict 4-tier optimization ladder."""
-    l2_mib = round((float(chip_prof.l2_cache_mib) if (chip_prof is not None and chip_prof.l2_cache_mib is not None) else 128.0), 1)
-    sm_count = int(chip_prof.sm_count if (chip_prof is not None and chip_prof.sm_count is not None) else 188)
+    gpu_info = trace.get("gpu_info") if isinstance(trace.get("gpu_info"), Mapping) else {}
+    l2_mib = round(
+        float(
+            chip_prof.l2_cache_mib
+            if (chip_prof is not None and chip_prof.l2_cache_mib is not None)
+            else (gpu_info.get("l2_cache_mib") or 128.0)
+        ),
+        1,
+    )
+    sm_count = int(
+        sm_count_override
+        if (sm_count_override is not None and int(sm_count_override) > 0)
+        else (
+            chip_prof.sm_count
+            if (chip_prof is not None and chip_prof.sm_count is not None)
+            else (gpu_info.get("sm_count") or 188)
+        )
+    )
+    eff_arch = (
+        str(norm_arch)
+        if norm_arch
+        else (str(chip_prof.arch) if chip_prof is not None else "")
+    )
+    is_blackwell = eff_arch.startswith(("sm_120", "sm_121"))
 
     gpu_idle_pct = float(trace.get("gpu_idle_pct") or 0.0)
     macro_idle_gap_count = int(trace.get("macro_idle_gap_count") or 0)
@@ -995,6 +1369,37 @@ def _classify_bottleneck_tier(
     gpu_busy_us = float(trace.get("gpu_busy_us") or 0.0)
     graph_share = trace.get("graph_kernel_share_pct")
 
+    eff_launches_per_ms: float | None = (
+        float(launches_per_ms)
+        if launches_per_ms is not None
+        else (
+            float(trace["launches_per_ms"])
+            if trace.get("launches_per_ms") is not None
+            else (
+                (float(total_launches) / (gpu_busy_us / 1000.0))
+                if gpu_busy_us > 0.0
+                else None
+            )
+        )
+    )
+    eff_pdl_count: int | None = (
+        int(pdl_overlap_kernels_detected)
+        if pdl_overlap_kernels_detected is not None
+        else (
+            int(trace["pdl_overlap_kernels_detected"])
+            if trace.get("pdl_overlap_kernels_detected") is not None
+            else None
+        )
+    )
+    other_glue_share_pct = float(trace.get("other_glue_share_pct") or 0.0)
+    other_glue_calls = int(trace.get("other_glue_calls") or 0)
+    if isinstance(phase_breakdown, Mapping):
+        by_ph = phase_breakdown.get("by_phase") if isinstance(phase_breakdown.get("by_phase"), Mapping) else {}
+        other_b = by_ph.get("Other") if isinstance(by_ph.get("Other"), Mapping) else {}
+        if other_b:
+            other_glue_share_pct = float(other_b.get("share_pct") or 0.0)
+            other_glue_calls = int(other_b.get("calls") or 0)
+
     k_name = str(top_kernel.get("short_name") or top_kernel.get("kernel") or "")
     k_calls = int(top_kernel.get("calls") or 0)
     k_avg_us = float(top_kernel.get("avg_us") or 0.0)
@@ -1003,6 +1408,8 @@ def _classify_bottleneck_tier(
     k_lmem = int(top_kernel.get("local_mem_per_thread") or 0)
     k_smem = int(top_kernel.get("shared_mem_bytes") or 0)
     k_grid = top_kernel.get("grid_ctas")
+    k_share_pct = float(top_kernel.get("kernel_share_pct") or 0.0)
+    k_total_ms = float(top_kernel.get("total_us") or (k_avg_us * k_calls)) / 1000.0
     ncu = top_kernel.get("ncu") if isinstance(top_kernel.get("ncu"), Mapping) else {}
 
     sol_bw = ncu.get("sol_bw_pct")
@@ -1011,15 +1418,37 @@ def _classify_bottleneck_tier(
     ach_occ = ncu.get("achieved_occupancy_pct")
     l2_hit = ncu.get("l2_hit_pct")
     est_bw = top_kernel.get("est_bw_pct")
-    eff_bw_pct: float | None = None
-    for bw_cand in (sol_bw, sol_mem, est_bw):
-        if bw_cand is not None:
-            eff_bw_pct = float(bw_cand)
-            break
-    roofline_stop = bool(eff_bw_pct is not None and eff_bw_pct >= 85.0)
+
+    def _kernel_bw_pct(krec: Mapping[str, Any]) -> float | None:
+        k_ncu = krec.get("ncu") if isinstance(krec.get("ncu"), Mapping) else {}
+        for cand in (k_ncu.get("sol_bw_pct"), k_ncu.get("sol_memory_pct"), krec.get("est_bw_pct")):
+            if cand is not None:
+                return float(cand)
+        return None
+
+    eff_bw_pct = _kernel_bw_pct(top_kernel)
+    roofline_stop_kernels: list[str] = []
+    roofline_top_bw: float | None = None
+    if eff_bw_pct is not None and eff_bw_pct >= 85.0:
+        roofline_stop_kernels.append(k_name)
+        roofline_top_bw = eff_bw_pct
+    if top_kernels:
+        for tk in list(top_kernels)[:2]:
+            tk_name = str(tk.get("short_name") or tk.get("kernel") or "")
+            if not tk_name or tk_name in roofline_stop_kernels:
+                continue
+            tk_bw = _kernel_bw_pct(tk)
+            if tk_bw is not None and tk_bw >= 85.0 and (
+                _RE_MEM_KERNEL_NAME.search(tk_name) or _RE_PHASE_MOE_LIN.search(tk_name)
+            ):
+                roofline_stop_kernels.append(tk_name)
+                if roofline_top_bw is None:
+                    roofline_top_bw = tk_bw
+    roofline_stop = bool(roofline_stop_kernels)
 
     # Detect signals across tiers
     tier0_reasons: list[str] = []
+    tier0_fusion_pdl_reasons: list[str] = []
     if eff_idle_pct >= 35.0 and (host_sync_calls >= 50 or (gpu_busy_us > 0 and host_sync_us >= 0.15 * gpu_busy_us)):
         tier0_reasons.append(
             f"{eff_idle_pct:.1f}% GPU idle bubble with {host_sync_calls:,} host sync calls ({host_sync_us / 1000.0:.1f} ms)"
@@ -1041,6 +1470,58 @@ def _classify_bottleneck_tier(
             f"{eager_launches:,}/{total_launches:,} launches eager (ungraphed)"
         )
 
+    # Fix 1: Fragmented in-graph decode / launch-wall / zero-PDL / unfused-glue -> TIER_0 (LAUNCH / FUSION / PDL)
+    if eff_launches_per_ms is not None and eff_launches_per_ms > HIGH_LAUNCH_DENSITY_THRESHOLD_PER_MS:
+        msg = (
+            f"fragmented launch density ({eff_launches_per_ms:.1f} launches/ms > "
+            f"{HIGH_LAUNCH_DENSITY_THRESHOLD_PER_MS:.0f} launches/ms)"
+        )
+        tier0_reasons.append(msg)
+        tier0_fusion_pdl_reasons.append(msg)
+    if (
+        is_blackwell
+        and eff_pdl_count is not None
+        and eff_pdl_count == 0
+        and total_launches >= FRAGMENTED_DECODE_MIN_LAUNCHES
+        and (repeated_layer_blocks_detected or k_calls >= REPEATED_LAYER_MIN_CALLS)
+    ):
+        msg = (
+            f"zero Blackwell PDL overlap (pdl_overlap_kernels_detected=0 across "
+            f"{total_launches:,} repeated-layer launches on {eff_arch})"
+        )
+        tier0_reasons.append(msg)
+        tier0_fusion_pdl_reasons.append(msg)
+    if (
+        other_glue_share_pct >= FRAGMENTED_OTHER_GLUE_MIN_SHARE_PCT
+        and other_glue_calls >= FRAGMENTED_DECODE_MIN_LAUNCHES
+    ):
+        msg = (
+            f"unfused Other glue share {other_glue_share_pct:.1f}% (>= 10.0%) "
+            f"across {other_glue_calls:,} micro-calls"
+        )
+        tier0_reasons.append(msg)
+        tier0_fusion_pdl_reasons.append(msg)
+    tier0_fusion_pdl = bool(tier0_fusion_pdl_reasons)
+
+    # Fix 1: ROOFLINE_STOP non-veto guard on top-1/top-2 GEMV/MoE kernels
+    roofline_override_reasons: list[str] = []
+    if eff_launches_per_ms is not None and eff_launches_per_ms > HIGH_LAUNCH_DENSITY_THRESHOLD_PER_MS:
+        roofline_override_reasons.append(f"launches_per_ms={eff_launches_per_ms:.1f} > 50.0")
+    if other_glue_share_pct >= FRAGMENTED_OTHER_GLUE_MIN_SHARE_PCT:
+        roofline_override_reasons.append(f"Other glue={other_glue_share_pct:.1f}% >= 10.0%")
+    if is_blackwell and eff_pdl_count is not None and eff_pdl_count == 0:
+        roofline_override_reasons.append(f"pdl_overlap_kernels_detected=0 on Blackwell ({eff_arch})")
+
+    roofline_stop_overridden = bool(roofline_stop and roofline_override_reasons)
+    roofline_stop_override_note: str | None = None
+    if roofline_stop_overridden:
+        roofline_stop_override_note = (
+            f"ROOFLINE_STOP non-veto: {', '.join(roofline_stop_kernels)} hit >=85% BW, "
+            f"but trace shows {', '.join(roofline_override_reasons)} -- do NOT veto "
+            "megakernel fusion, Blackwell PDL overlap, drafter optimization, or prefill "
+            "dequant-once+cuBLAS structural levers."
+        )
+
     tier2_reasons: list[str] = []
     if k_lmem > 0:
         tier2_reasons.append(f"local-memory spills ({k_lmem} B/thread lmem)")
@@ -1048,9 +1529,19 @@ def _classify_bottleneck_tier(
         tier2_reasons.append(f"high register pressure ({int(k_regs)} regs/thread -> occupancy cliff)")
     if k_smem >= 65536:
         tier2_reasons.append(f"large SMEM footprint ({k_smem // 1024} KiB/CTA -> low active CTAs/SM)")
-    if k_grid is not None and 0 < int(k_grid) < max(8, sm_count // 2) and k_avg_us >= 40.0:
+    underfill_thresh = sm_underfill_threshold(sm_count)
+    if (
+        k_grid is not None
+        and 0 < int(k_grid) < underfill_thresh
+        and (
+            k_share_pct >= SM_UNDERFILL_MIN_SHARE_PCT
+            or k_total_ms >= SM_UNDERFILL_MIN_TOTAL_MS
+            or k_avg_us >= 40.0
+        )
+    ):
         tier2_reasons.append(
-            f"grid underfills GPU ({int(k_grid)} CTAs vs {sm_count} SMs -> add split-K / wave-tiling)"
+            f"{SM_UNDERFILL_CODE}: grid underfills GPU ({int(k_grid)} CTAs < 0.85 * {sm_count} SMs "
+            f"= {underfill_thresh:.1f} -> add split-K / split-KV / wave-tiling)"
         )
     if sol_cmp is not None and float(sol_cmp) >= 65.0:
         tier2_reasons.append(f"compute-bound ({float(sol_cmp):.1f}% SM SOL)")
@@ -1072,31 +1563,43 @@ def _classify_bottleneck_tier(
             f"memory/bandwidth-sensitive kernel `{k_name}` ({k_avg_us:.1f} us/call; L2={l2_mib:.0f} MiB)"
         )
 
-    # Hierarchical priority decision: Tier 0 > Tier 2 (if spills/occupancy cliff) / Tier 1 > Tier 3
+    # Hierarchical priority decision: Tier 0 (including fusion/PDL launch-wall) > Tier 1/2 > Tier 3
     secondary_tier: str | None = None
-    if roofline_stop and not tier0_reasons and k_lmem == 0:
+    if tier0_reasons:
+        primary_tier = TIER_0
+        diagnosis = "; ".join(tier0_reasons[:3])
+        if tier1_reasons or roofline_stop:
+            secondary_tier = TIER_1
+        elif tier2_reasons:
+            secondary_tier = TIER_2
+        if tier0_fusion_pdl:
+            hint = (
+                "Fragmented in-graph decode / launch-wall (TIER 0 LAUNCH / FUSION / PDL): "
+                "apply megakernel fusion to repeated micro-kernels (sandwich / iHC / RMSNorm / epilogue), "
+                "enable Blackwell PDL overlap (`griddepcontrol.launch_dependents` / `pdl_wait`), "
+                "and run `cuda-xray vault match` for proven fusion/PDL donors."
+            )
+            if roofline_stop_override_note:
+                hint += f" {roofline_stop_override_note}"
+        else:
+            hint = (
+                f"Capture decode/step loop into a CUDA Graph and eliminate host sync barriers "
+                f"(cudaStreamSynchronize), or batch repeated `{k_name}` launches; "
+                f"then optimize `{k_name}` kernel body directly."
+            )
+    elif roofline_stop and k_lmem == 0:
         primary_tier = TIER_1
-        bw_val = float(eff_bw_pct) if eff_bw_pct is not None else 85.0
+        bw_val = float(roofline_top_bw) if roofline_top_bw is not None else 85.0
         diagnosis = f"ROOFLINE_STOP: effective memory bandwidth {bw_val:.1f}% of peak (>=85%)"
         if tier2_reasons:
             secondary_tier = TIER_2
         hint = (
-            f"ROOFLINE_STOP: `{k_name}` is at {bw_val:.1f}% of peak bandwidth (>=85%). "
+            f"ROOFLINE_STOP: `{roofline_stop_kernels[0]}` is at {bw_val:.1f}% of peak bandwidth (>=85%). "
             "Register-pressure / split-K rewrites will not beat the memory roofline; "
             "pivot to algorithmic, fusion, L2-retention, or lower-bit weight-repack levers."
         )
-    elif tier0_reasons:
-        primary_tier = TIER_0
-        diagnosis = "; ".join(tier0_reasons[:2])
-        if tier1_reasons:
-            secondary_tier = TIER_1
-        elif tier2_reasons:
-            secondary_tier = TIER_2
-        hint = (
-            f"Capture decode/step loop into a CUDA Graph and eliminate host sync barriers "
-            f"(cudaStreamSynchronize), or batch repeated `{k_name}` launches; "
-            f"then optimize `{k_name}` kernel body directly."
-        )
+        if roofline_stop_override_note:
+            hint += f" {roofline_stop_override_note}"
     elif k_lmem > 0 or (tier2_reasons and not (sol_bw is not None and float(sol_bw) >= 65.0)):
         primary_tier = TIER_2
         diagnosis = "; ".join(tier2_reasons[:2])
@@ -1109,7 +1612,7 @@ def _classify_bottleneck_tier(
     elif tier1_reasons or top3_kernel_share_pct >= 50.0:
         primary_tier = TIER_1
         diagnosis = "; ".join(tier1_reasons[:2]) if tier1_reasons else (
-            f"top kernel `{k_name}` dominates GPU time ({k_avg_us:.1f} us/call) — inspect memory roofline & L2 reuse"
+            f"top kernel `{k_name}` dominates GPU time ({k_avg_us:.1f} us/call) -- inspect memory roofline & L2 reuse"
         )
         if tier2_reasons:
             secondary_tier = TIER_2
@@ -1147,9 +1650,15 @@ def _classify_bottleneck_tier(
     return {
         "tier": primary_tier,
         "secondary_tier": secondary_tier,
+        "tier0_fusion_pdl": tier0_fusion_pdl,
+        "tier0_fusion_pdl_reasons": tier0_fusion_pdl_reasons,
         "diagnosis": diagnosis,
         "rewrite_hint": hint,
         "roofline_stop": roofline_stop,
+        "roofline_stop_kernels": roofline_stop_kernels,
+        "roofline_stop_overridden": roofline_stop_overridden,
+        "roofline_stop_override_reasons": roofline_override_reasons,
+        "roofline_stop_override_note": roofline_stop_override_note,
         "stop_sweeping_knobs": stop_sweeping_knobs,
         "stop_sweeping_reason": stop_reason,
     }
@@ -1332,25 +1841,55 @@ def _group_kernels_by_base_symbol(kernels: Sequence[Mapping[str, Any]]) -> list[
     return merged
 
 
-_RE_PHASE_DRAFT = re.compile(r"(?:draft|spec_draft|eagle|mtp|proposal|speculate)", re.IGNORECASE)
+_RE_PHASE_DRAFT = re.compile(
+    r"(?:draft|spec_draft|eagle|mtp|proposal|speculate|dfly|dflash|prepared_logprobs|confidence_head)",
+    re.IGNORECASE,
+)
 _RE_PHASE_VERIFY = re.compile(r"(?:verify|spec_ver|tree_ver|accept_tok|rejection_sample)", re.IGNORECASE)
 _RE_PHASE_ROLLBACK = re.compile(r"(?:rollback|rewind|reject|commit_pos|kv_rewind|kv_rollback|revert)", re.IGNORECASE)
 _RE_PHASE_ATTN = re.compile(r"(?:attn|attention|flash|gqa|mha|mqa|sdpa|kv_cache|rope|rotary|paged_attn|softmax)", re.IGNORECASE)
 _RE_PHASE_MOE_LIN = re.compile(
-    r"(?:moe|expert|router|topk|gemm|gemv|mmq|mmvq|linear|mlp|ffn|matmul|cublas|cutlass|w1|w2|gate_proj|up_proj|down_proj|lm_head|vocab|quant|dequant)",
+    r"(?:moe|expert|router|topk|gemm|gemv|mmq|mmvq|linear|mlp|ffn|matmul|cublas|cutlass|"
+    r"w1|w2|gate_proj|up_proj|down_proj|lm_head|vocab|quant|dequant|trellis|exl3)",
+    re.IGNORECASE,
+)
+
+
+def _normalize_vault_arch(norm_arch: str) -> str:
+    if norm_arch in ("sm_120", "sm_121"):
+        return f"{norm_arch}a"
+    if norm_arch.startswith(("sm_120", "sm_121")):
+        return norm_arch
+    return "sm_120a"
+_RE_SW_DEQUANT_PREFILL_KERNEL = re.compile(
+    r"(?:exl3_trellis_prefill"
+    r"|(?:trellis|exl3|gptq|awq|gguf|q[2-8]_[0km]|q4|q6|dequant|unpack)[a-z0-9_]*prefill"
+    r"|prefill[a-z0-9_]*(?:trellis|exl3|gptq|awq|gguf|q[2-8]_[0km]|q4|q6|dequant|unpack)"
+    r"|hy41_moe_tc"
+    r"|(?:moe|expert)[a-z0-9_]*_tc(?:_|[0-9]|$)[a-z0-9_]*(?:stage[12]|m(?:16|32|64|128|256)|fused|k[2-8])"
+    r"|(?:trellis|exl3|q4|q6|dequant)[a-z0-9_]*(?:moe_tc|gemm_tc|tc_m(?:16|32|64|128|256)))",
+    re.IGNORECASE,
+)
+_RE_PREFILL_COMPUTE_KERNEL = re.compile(
+    r"(?:prefill|moe|gemm|wgemm|matmul|cutlass|cublas|trellis)",
     re.IGNORECASE,
 )
 
 SESSION_STATE_SCHEMA = "cuda-xray-session-state/1"
 
 
-def _classify_kernel_phase(k: Mapping[str, Any]) -> str:
+def _classify_kernel_phase(
+    k: Mapping[str, Any],
+    *,
+    drafter_pattern: re.Pattern[str] | None = None,
+) -> str:
     """Classify a kernel into a generic, engine-agnostic execution phase bucket."""
     nvtx_tag = str(k.get("nvtx_phase") or k.get("nvtx_range") or "")
     text = f"{nvtx_tag} {k.get('short_name') or ''} {k.get('base_name') or ''} {k.get('kernel') or ''}"
+    draft_re = drafter_pattern if drafter_pattern is not None else _RE_PHASE_DRAFT
     if _RE_PHASE_ROLLBACK.search(text):
         return "Rollback"
-    if _RE_PHASE_DRAFT.search(text):
+    if draft_re.search(text):
         return "Draft"
     if _RE_PHASE_VERIFY.search(text):
         return "Verify"
@@ -1364,6 +1903,9 @@ def _classify_kernel_phase(k: Mapping[str, Any]) -> str:
 def _build_phase_breakdown(
     kernels: Sequence[Mapping[str, Any]],
     trace: Mapping[str, Any],
+    *,
+    drafter_pattern: re.Pattern[str] | None = None,
+    graph_drafter_phase: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Compute generic engine / speculative-decoding phase breakdown across critical-path + host gap."""
     bucket_order = ("Draft", "Verify", "Rollback", "Attention", "MoE-Linear", "Other", "Host-Gap")
@@ -1376,12 +1918,33 @@ def _build_phase_breakdown(
         crit_us = float(k.get("critical_path_us") if k.get("critical_path_us") is not None else (k.get("exclusive_us") or 0.0))
         if crit_us <= 0.0:
             continue
-        ph = _classify_kernel_phase(k)
+        ph = _classify_kernel_phase(k, drafter_pattern=drafter_pattern)
         b = buckets[ph]
         b["time_ms"] += crit_us / 1000.0
         b["kernels"] += 1
         b["calls"] += int(k.get("calls") or 0)
         total_k_us += crit_us
+
+    # Reallocate packed CUDA-graph drafter kernels from non-Draft buckets into Draft (no double-counting)
+    if isinstance(graph_drafter_phase, Mapping) and graph_drafter_phase.get("detected"):
+        realloc_us = graph_drafter_phase.get("reallocated_us_by_phase") or {}
+        realloc_calls = graph_drafter_phase.get("reallocated_calls_by_phase") or {}
+        moved_ms = 0.0
+        moved_calls = 0
+        for src_phase, us_val in realloc_us.items():
+            if src_phase in buckets and src_phase not in ("Draft", "Host-Gap"):
+                avail_ms = max(0.0, float(buckets[src_phase]["time_ms"]))
+                take_ms = min(avail_ms, float(us_val or 0.0) / 1000.0)
+                buckets[src_phase]["time_ms"] = max(0.0, avail_ms - take_ms)
+                moved_ms += take_ms
+                c_take = min(int(buckets[src_phase]["calls"]), int(realloc_calls.get(src_phase) or 0))
+                buckets[src_phase]["calls"] = max(0, int(buckets[src_phase]["calls"]) - c_take)
+                moved_calls += c_take
+        if moved_ms > 0.0:
+            buckets["Draft"]["time_ms"] += moved_ms
+            buckets["Draft"]["calls"] += moved_calls
+            if buckets["Draft"]["kernels"] == 0:
+                buckets["Draft"]["kernels"] = max(1, len(graph_drafter_phase.get("marker_kernels") or []))
 
     host_gap_us = max(0.0, float(trace.get("gpu_idle_us") or 0.0))
     if host_gap_us > 0.0:
@@ -1450,6 +2013,491 @@ def _save_session_state(state_file: str | Path | None, state: Mapping[str, Any])
         pass
 
 
+def compute_max_e2e_gain_2x_pct(kernel_share_pct: float) -> float:
+    """Compute exact Amdahl E2E speedup ceiling (%) for a 2x kernel speedup.
+
+    Formula: `100.0 * (1.0 / (1.0 - 0.5 * share) - 1.0)` with `share` clamped to `[0.0, 1.0]`.
+    """
+    share = max(0.0, min(1.0, float(kernel_share_pct) / 100.0))
+    return 100.0 * (1.0 / (1.0 - 0.5 * share) - 1.0)
+
+
+def _infer_vault_ops_from_kernels(
+    kernels: Sequence[Mapping[str, Any]],
+    *,
+    include_pdl: bool = False,
+    include_cuda_graph: bool = False,
+) -> list[str]:
+    ops: list[str] = ["megakernel", "fusion"]
+    if include_pdl:
+        ops.append("pdl")
+    if include_cuda_graph:
+        ops.append("cuda_graph")
+    blob = " ".join(
+        f"{k.get('short_name', '')} {k.get('base_name', '')} {k.get('kernel', '')}"
+        for k in kernels[:12]
+    ).lower()
+    checks: tuple[tuple[str, tuple[str, ...]], ...] = (
+        ("rmsnorm", ("rmsnorm", "rms_norm", "layernorm", "norm")),
+        ("moe", ("moe", "expert", "router")),
+        ("gemv", ("gemv", "mmvq", "lm_head")),
+        ("gemm", ("gemm", "wgemm", "matmul", "cutlass")),
+        ("flashmla", ("mla", "flashmla")),
+        ("gqa", ("gqa", "attn", "attention", "flash")),
+        ("ihc", ("ihc", "hc_fused")),
+        ("sandwich", ("sandwich", "oproj")),
+        ("swiglu", ("swiglu", "silu", "fwht")),
+        ("exl3", ("exl3", "trellis")),
+        ("nvfp4", ("nvfp4", "fp4")),
+        ("mxfp8", ("mxfp8", "fp8")),
+        ("speculative", ("draft", "verify", "spec", "dflash", "dfly2")),
+        ("pcie_offload", ("pcie", "offload", "uva", "engram")),
+    )
+    for tag, needles in checks:
+        if any(n in blob for n in needles):
+            ops.append(tag)
+    return normalize_ops_csv(ops)
+
+
+def _detect_mega_fusion_opportunities(
+    kernels: Sequence[Mapping[str, Any]],
+    trace: Mapping[str, Any],
+    *,
+    norm_arch: str,
+    pdl_overlap_kernels_detected: int,
+    denom_kernel_us: float,
+) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    """Detect high launch density (>50 launches/ms) or zero PDL overlap across repeated layer blocks."""
+    gpu_busy_us = float(trace.get("gpu_busy_us") or 0.0)
+    wall_span_us = float(trace.get("wall_span_us") or 0.0)
+    active_us = gpu_busy_us if gpu_busy_us > 0.0 else (denom_kernel_us if denom_kernel_us > 0.0 else wall_span_us)
+    active_ms = active_us / 1000.0
+    total_launches = int(trace.get("total_launches") or sum(int(k.get("calls") or 0) for k in kernels))
+    launches_per_ms = round((total_launches / active_ms) if active_ms > 0.0 else 0.0, 2)
+
+    repeated_kernels = [
+        k for k in kernels if int(k.get("calls") or 0) >= REPEATED_LAYER_MIN_CALLS
+    ]
+    repeated_layer_blocks_detected = bool(len(repeated_kernels) >= REPEATED_LAYER_MIN_KERNELS)
+
+    high_launch_density = bool(launches_per_ms > HIGH_LAUNCH_DENSITY_THRESHOLD_PER_MS)
+    zero_pdl_repeated_layers = bool(
+        int(pdl_overlap_kernels_detected) == 0 and repeated_layer_blocks_detected
+    )
+
+    triggers: list[str] = []
+    if high_launch_density:
+        triggers.append("high_launch_density")
+    if zero_pdl_repeated_layers:
+        triggers.append("zero_pdl_repeated_layers")
+
+    candidates: list[dict[str, Any]] = []
+    if triggers:
+        ref_kernels = repeated_kernels or list(kernels)
+        inferred_ops = _infer_vault_ops_from_kernels(
+            ref_kernels,
+            include_pdl=zero_pdl_repeated_layers,
+            include_cuda_graph=high_launch_density,
+        )
+        vault_arch = _normalize_vault_arch(norm_arch)
+        vault_matches: list[dict[str, Any]] = []
+        try:
+            vm = match_vault(arch=vault_arch, ops=inferred_ops, engine=None, top_n=5)
+            for item in vm.get("matches") or []:
+                vault_matches.append({
+                    "id": item["id"],
+                    "title": item["title"],
+                    "source_kind": item["source_kind"],
+                    "engines": list(item.get("engines") or []),
+                    "donor_status": item["donor_status"],
+                    "arch_constraints": item["arch_constraints"],
+                    "anti_patterns": list(item.get("anti_patterns") or []),
+                    "measured_donor_gains": item.get("measured_donor_gains"),
+                    "patch_or_source_path": item.get("patch_or_source_path"),
+                    "score": item.get("score"),
+                })
+        except (FileNotFoundError, ValueError):
+            vault_matches = []
+
+        reason_bits: list[str] = []
+        if high_launch_density:
+            reason_bits.append(
+                f"high launch density ({launches_per_ms:.1f} launches/ms > {HIGH_LAUNCH_DENSITY_THRESHOLD_PER_MS:.0f} launches/ms)"
+            )
+        if zero_pdl_repeated_layers:
+            reason_bits.append(
+                f"pdl_overlap_kernels_detected == 0 across {len(repeated_kernels)} repeated layer-block kernels"
+            )
+        rec_text = (
+            f"{MEGA_FUSION_CODE}: " + " and ".join(reason_bits) + ". "
+            "Fuse consecutive short layer ops into megakernels (sandwich / iHC / norm+epilogue) "
+            "or enable Blackwell PDL overlap (`griddepcontrol.launch_dependents` / `pdl_wait`) "
+            "using matched vault donors before micro-tuning individual kernels."
+        )
+        candidates.append({
+            "code": MEGA_FUSION_CODE,
+            "triggers": triggers,
+            "launches_per_ms": launches_per_ms,
+            "pdl_overlap_kernels_detected": int(pdl_overlap_kernels_detected),
+            "repeated_layer_blocks_detected": repeated_layer_blocks_detected,
+            "repeated_layer_kernels": [str(k.get("short_name") or k.get("kernel") or "") for k in repeated_kernels[:8]],
+            "inferred_ops": inferred_ops,
+            "recommendation": rec_text,
+            "vault_matches": vault_matches,
+        })
+
+    detector = {
+        "triggered": bool(candidates),
+        "code": MEGA_FUSION_CODE if candidates else None,
+        "launches_per_ms": launches_per_ms,
+        "launch_density_threshold_per_ms": HIGH_LAUNCH_DENSITY_THRESHOLD_PER_MS,
+        "pdl_overlap_kernels_detected": int(pdl_overlap_kernels_detected),
+        "repeated_layer_blocks_detected": repeated_layer_blocks_detected,
+        "repeated_layer_kernel_count": len(repeated_kernels),
+        "triggers": triggers,
+        "candidate_count": len(candidates),
+    }
+    return detector, candidates
+
+
+def _detect_prefill_dequant_cublas(
+    kernels: Sequence[Mapping[str, Any]],
+    *,
+    denom_kernel_us: float,
+    chip_prof: ChipProfile | None,
+    norm_arch: str,
+    sm_count: int | None = None,
+    clock_ghz: float | None = None,
+    prefill_mode: bool = False,
+    prefill_tokens: int | None = None,
+    active_params_b: float | None = None,
+) -> dict[str, Any]:
+    """Detect software-dequant-in-MMA-loop dense/MoE prefill kernels and low prefill TC SOL (<30%)."""
+    flagged: list[dict[str, Any]] = []
+    combined_us = 0.0
+    low_ncu_tc_kernels: list[str] = []
+
+    for k in kernels:
+        sname = str(k.get("short_name") or k.get("kernel") or "")
+        bname = str(k.get("base_name") or "")
+        kraw = str(k.get("kernel") or "")
+        ident = f"{sname} {bname} {kraw}"
+        crit_us = float(
+            k.get("critical_path_us")
+            if k.get("critical_path_us") is not None
+            else (k.get("exclusive_us") or k.get("total_us") or 0.0)
+        )
+        share_pct = (crit_us / denom_kernel_us * 100.0) if denom_kernel_us > 0.0 else 0.0
+        low_ident = ident.lower()
+        is_gemv_only = "gemv" in low_ident and "prefill" not in low_ident
+        sw_dequant_hit = bool(_RE_SW_DEQUANT_PREFILL_KERNEL.search(ident) and not is_gemv_only)
+        ncu = k.get("ncu") if isinstance(k.get("ncu"), Mapping) else {}
+        ncu_cmp = ncu.get("sol_compute_pct")
+        ncu_low_tc = bool(
+            prefill_mode
+            and ncu_cmp is not None
+            and float(ncu_cmp) < PREFILL_LOW_TC_SOL_THRESHOLD_PCT
+            and _RE_PREFILL_COMPUTE_KERNEL.search(ident)
+            and not is_gemv_only
+        )
+        if ncu_low_tc:
+            low_ncu_tc_kernels.append(sname)
+        if sw_dequant_hit or ncu_low_tc:
+            combined_us += crit_us
+            flagged.append({
+                "short_name": sname,
+                "calls": int(k.get("calls") or 0),
+                "time_ms": round(crit_us / 1000.0, 2),
+                "share_pct": round(share_pct, 2),
+                "contains_tc_tag": "_tc" in low_ident,
+                "reason": (
+                    "software_dequant_in_mma_loop_prefill"
+                    if sw_dequant_hit
+                    else f"low_ncu_compute_sol ({float(ncu_cmp):.1f}% < 30.0%)"
+                ),
+            })
+
+    flagged.sort(key=lambda x: x["time_ms"], reverse=True)
+    combined_ms = round(combined_us / 1000.0, 2)
+    combined_share_pct = round((combined_us / denom_kernel_us * 100.0) if denom_kernel_us > 0.0 else 0.0, 2)
+
+    peak_tc_tflops = estimate_peak_tc_bf16_tflops(
+        chip=chip_prof,
+        arch=norm_arch,
+        sm_count=sm_count,
+        clock_ghz=clock_ghz,
+    )
+    achieved_tflops: float | None = None
+    effective_tc_sol_pct: float | None = None
+    prefill_tok_per_s: float | None = None
+    prefill_s = denom_kernel_us / 1e6 if denom_kernel_us > 0.0 else 0.0
+    if prefill_tokens is not None and int(prefill_tokens) > 0 and prefill_s > 0.0:
+        prefill_tok_per_s = round(float(prefill_tokens) / prefill_s, 1)
+        if active_params_b is not None and float(active_params_b) > 0.0:
+            total_flops = 2.0 * float(prefill_tokens) * float(active_params_b) * 1e9
+            achieved_tflops = round((total_flops / prefill_s) / 1e12, 2)
+            if peak_tc_tflops is not None and peak_tc_tflops > 0.0:
+                effective_tc_sol_pct = round((achieved_tflops / peak_tc_tflops) * 100.0, 2)
+
+    low_tc_sol_triggered = bool(
+        effective_tc_sol_pct is not None and effective_tc_sol_pct < PREFILL_LOW_TC_SOL_THRESHOLD_PCT
+    )
+    triggers: list[str] = []
+    if any(f["reason"] == "software_dequant_in_mma_loop_prefill" for f in flagged):
+        triggers.append("sw_dequant_in_mma_loop_prefill")
+    if low_tc_sol_triggered:
+        triggers.append("low_prefill_tc_sol")
+    if low_ncu_tc_kernels:
+        triggers.append("low_ncu_prefill_tc_sol")
+
+    triggered = bool(triggers)
+    recommendation: str | None = None
+    if triggered:
+        sol_note = (
+            f" (effective prefill TC SOL {effective_tc_sol_pct:.1f}% < 30.0%, "
+            f"{achieved_tflops:.1f}/{peak_tc_tflops:.1f} TFLOPS)"
+            if (effective_tc_sol_pct is not None and achieved_tflops is not None and peak_tc_tflops is not None)
+            else ""
+        )
+        recommendation = (
+            f"{PREFILL_DEQUANT_ONCE_CODE}: {len(flagged)} prefill kernel(s) ({combined_ms:.2f} ms, "
+            f"{combined_share_pct:.1f}% GPU time){sol_note}. "
+            "Replace software-dequant-in-MMA-loop kernels (even those tagged `_tc_`) with "
+            "bulk dequant-once to BF16/FP8 + native cuBLASLt/CUTLASS TC GEMM."
+        )
+
+    return {
+        "triggered": triggered,
+        "code": PREFILL_DEQUANT_ONCE_CODE if triggered else None,
+        "triggers": triggers,
+        "prefill_mode": bool(prefill_mode),
+        "prefill_tokens": int(prefill_tokens) if prefill_tokens is not None else None,
+        "active_params_b": float(active_params_b) if active_params_b is not None else None,
+        "prefill_tok_per_s": prefill_tok_per_s,
+        "achieved_tflops": achieved_tflops,
+        "peak_tc_tflops": peak_tc_tflops,
+        "effective_tc_sol_pct": effective_tc_sol_pct,
+        "tc_sol_threshold_pct": PREFILL_LOW_TC_SOL_THRESHOLD_PCT,
+        "combined_ms": combined_ms,
+        "combined_share_pct": combined_share_pct,
+        "flagged_count": len(flagged),
+        "flagged_kernels": flagged[:10],
+        "recommendation": recommendation,
+    }
+
+
+def _detect_sm_underfill(
+    kernels: Sequence[dict[str, Any]],
+    *,
+    sm_count: int,
+    denom_kernel_us: float,
+) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    """Detect kernels with 0 < grid_ctas < 0.85 * sm_count taking >=5% GPU share OR >=10 ms total."""
+    thresh_ctas = sm_underfill_threshold(sm_count)
+    findings: list[dict[str, Any]] = []
+    for k in kernels:
+        g_ctas = k.get("grid_ctas")
+        if g_ctas is None:
+            k["sm_underfill"] = False
+            continue
+        g_int = int(g_ctas)
+        crit_us = float(
+            k.get("critical_path_us")
+            if k.get("critical_path_us") is not None
+            else (k.get("exclusive_us") or k.get("total_us") or 0.0)
+        )
+        total_ms = float(k.get("total_us") or crit_us) / 1000.0
+        crit_ms = crit_us / 1000.0
+        share_pct = (crit_us / denom_kernel_us * 100.0) if denom_kernel_us > 0.0 else 0.0
+        is_heavy = bool(
+            share_pct >= SM_UNDERFILL_MIN_SHARE_PCT
+            or total_ms >= SM_UNDERFILL_MIN_TOTAL_MS
+            or crit_ms >= SM_UNDERFILL_MIN_TOTAL_MS
+        )
+        if 0 < g_int < thresh_ctas and is_heavy:
+            fill_pct = round((g_int / max(1, sm_count)) * 100.0, 1)
+            k["sm_underfill"] = True
+            sname = str(k.get("short_name") or k.get("kernel") or "")
+            findings.append({
+                "code": SM_UNDERFILL_CODE,
+                "short_name": sname,
+                "grid_ctas": g_int,
+                "sm_count": int(sm_count),
+                "threshold_ctas": round(thresh_ctas, 1),
+                "sm_fill_pct": fill_pct,
+                "kernel_share_pct": round(share_pct, 2),
+                "total_ms": round(max(total_ms, crit_ms), 2),
+                "calls": int(k.get("calls") or 0),
+                "recommendation": (
+                    f"{SM_UNDERFILL_CODE}: `{sname}` launches {g_int} CTAs on {sm_count} SMs "
+                    f"({fill_pct:.1f}% fill < 85.0% threshold = {thresh_ctas:.1f} CTAs) for "
+                    f"{share_pct:.1f}% share / {max(total_ms, crit_ms):.2f} ms -- "
+                    "add split-KV / split-K / wave-tiling to saturate all SMs."
+                ),
+            })
+        else:
+            k["sm_underfill"] = False
+
+    findings.sort(key=lambda x: (x["total_ms"], x["kernel_share_pct"]), reverse=True)
+    detector = {
+        "triggered": bool(findings),
+        "code": SM_UNDERFILL_CODE if findings else None,
+        "sm_count": int(sm_count),
+        "threshold_ratio": SM_UNDERFILL_RATIO,
+        "threshold_ctas": round(thresh_ctas, 1),
+        "min_share_pct": SM_UNDERFILL_MIN_SHARE_PCT,
+        "min_total_ms": SM_UNDERFILL_MIN_TOTAL_MS,
+        "finding_count": len(findings),
+        "findings": findings[:10],
+    }
+    return detector, findings[:10]
+
+
+def _build_drafter_audit(
+    kernels: Sequence[Mapping[str, Any]],
+    *,
+    phase_breakdown: Mapping[str, Any],
+    graph_drafter_phase: Mapping[str, Any] | None,
+    norm_arch: str,
+    denom_kernel_us: float,
+    drafter_regex: str | None = None,
+    drafter_bpw: float | None = None,
+    drafter_launches: int | None = None,
+) -> dict[str, Any]:
+    """Emit structured DRAFTER_AUDIT block flagging unfused (>50 launches) or oversized (>4 bpw / >=8% share) drafters."""
+    draft_pat = _compile_drafter_pattern(drafter_regex)
+    regex_matched_kernels: list[str] = []
+    regex_draft_calls = 0
+    regex_draft_us = 0.0
+    for k in kernels:
+        text = f"{k.get('short_name') or ''} {k.get('base_name') or ''} {k.get('kernel') or ''}"
+        if draft_pat.search(text):
+            regex_matched_kernels.append(str(k.get("short_name") or k.get("kernel") or ""))
+            regex_draft_calls += int(k.get("calls") or 0)
+            regex_draft_us += float(
+                k.get("critical_path_us")
+                if k.get("critical_path_us") is not None
+                else (k.get("exclusive_us") or k.get("total_us") or 0.0)
+            )
+
+    by_phase = phase_breakdown.get("by_phase") if isinstance(phase_breakdown.get("by_phase"), Mapping) else {}
+    draft_bucket = by_phase.get("Draft") if isinstance(by_phase.get("Draft"), Mapping) else {}
+    packed_detected = bool(isinstance(graph_drafter_phase, Mapping) and graph_drafter_phase.get("detected"))
+
+    if packed_detected and isinstance(graph_drafter_phase, Mapping):
+        attribution_method = "cuda_graph_phase_parse"
+        draft_time_ms = round(float(draft_bucket.get("time_ms") or (float(graph_drafter_phase.get("total_draft_us") or 0.0) / 1000.0)), 2)
+        measured_per_step = int(graph_drafter_phase.get("draft_launches_per_step") or 0)
+        draft_total_launches = int(graph_drafter_phase.get("total_draft_launches") or regex_draft_calls)
+        packed_graph_launches = int(graph_drafter_phase.get("packed_graph_launches") or 0)
+        marker_kernels = list(graph_drafter_phase.get("marker_kernels") or regex_matched_kernels[:8])
+    elif regex_matched_kernels:
+        attribution_method = "kernel_regex"
+        draft_time_ms = round(float(draft_bucket.get("time_ms") or (regex_draft_us / 1000.0)), 2)
+        measured_per_step = regex_draft_calls
+        draft_total_launches = regex_draft_calls
+        packed_graph_launches = 0
+        marker_kernels = regex_matched_kernels[:8]
+    elif drafter_bpw is not None or drafter_launches is not None or drafter_regex is not None:
+        attribution_method = "cli_override"
+        draft_time_ms = round(float(draft_bucket.get("time_ms") or 0.0), 2)
+        measured_per_step = 0
+        draft_total_launches = 0
+        packed_graph_launches = 0
+        marker_kernels = []
+    else:
+        attribution_method = "none"
+        draft_time_ms = 0.0
+        measured_per_step = 0
+        draft_total_launches = 0
+        packed_graph_launches = 0
+        marker_kernels = []
+
+    eff_draft_launches = int(drafter_launches) if drafter_launches is not None else int(measured_per_step)
+    denom_ms = denom_kernel_us / 1000.0 if denom_kernel_us > 0.0 else 0.0
+    draft_share_pct = round(
+        float(draft_bucket.get("share_pct"))
+        if draft_bucket.get("share_pct") is not None and float(draft_bucket.get("time_ms") or 0.0) > 0.0
+        else ((draft_time_ms / denom_ms * 100.0) if denom_ms > 0.0 else 0.0),
+        2,
+    )
+
+    unfused_drafter = bool(eff_draft_launches > DRAFTER_UNFUSED_LAUNCH_THRESHOLD)
+    oversized_bpw = bool(drafter_bpw is not None and float(drafter_bpw) > DRAFTER_OVERSIZED_BPW_THRESHOLD)
+    oversized_share = bool(draft_share_pct >= DRAFTER_OVERSIZED_SHARE_PCT)
+    oversized_drafter = bool(oversized_bpw or oversized_share)
+    detected = bool(
+        attribution_method != "none"
+        or unfused_drafter
+        or oversized_drafter
+    )
+
+    flags: list[str] = []
+    recommendations: list[str] = []
+    vault_arch = _normalize_vault_arch(norm_arch)
+
+    if unfused_drafter:
+        flags.append("UNFUSED_DRAFTER")
+        recommendations.append(
+            f"Unfused drafter ({eff_draft_launches} launches > {DRAFTER_UNFUSED_LAUNCH_THRESHOLD}): "
+            "fuse drafter layer ops into megakernels and cross-reference "
+            f"`cuda-xray vault match --arch {vault_arch} --ops speculative,dflash,megakernel,fusion --engine hyperflare`."
+        )
+    if oversized_drafter:
+        flags.append("OVERSIZED_DRAFTER")
+        size_reasons: list[str] = []
+        if oversized_bpw and drafter_bpw is not None:
+            size_reasons.append(f"drafter_bpw={float(drafter_bpw):.2f} > {DRAFTER_OVERSIZED_BPW_THRESHOLD:.1f}")
+        if oversized_share:
+            size_reasons.append(f"draft_share_pct={draft_share_pct:.1f}% >= {DRAFTER_OVERSIZED_SHARE_PCT:.1f}%")
+        recommendations.append(
+            f"Oversized drafter ({', '.join(size_reasons)}): test 3.0-4.0 bpw / FP4 drafter weights "
+            "and draft-only LM head shortlist M1 to cut drafter latency."
+        )
+
+    vault_matches: list[dict[str, Any]] = []
+    if detected:
+        try:
+            vm = match_vault(
+                arch=vault_arch,
+                ops=["speculative", "dflash", "suffix_drafter", "shortlist", "megakernel", "fusion"],
+                engine=None,
+                top_n=5,
+            )
+            for item in vm.get("matches") or []:
+                vault_matches.append({
+                    "id": item["id"],
+                    "title": item["title"],
+                    "source_kind": item["source_kind"],
+                    "engines": list(item.get("engines") or []),
+                    "donor_status": item["donor_status"],
+                    "arch_constraints": item["arch_constraints"],
+                    "measured_donor_gains": item.get("measured_donor_gains"),
+                    "score": item.get("score"),
+                })
+        except (FileNotFoundError, ValueError):
+            vault_matches = []
+
+    return {
+        "detected": detected,
+        "code": DRAFTER_AUDIT_CODE if detected else None,
+        "attribution_method": attribution_method,
+        "draft_time_ms": draft_time_ms,
+        "draft_share_pct": draft_share_pct,
+        "draft_launches": eff_draft_launches,
+        "draft_total_launches": draft_total_launches,
+        "packed_graph_launches": packed_graph_launches,
+        "drafter_bpw": float(drafter_bpw) if drafter_bpw is not None else None,
+        "drafter_regex": drafter_regex,
+        "marker_kernels": marker_kernels,
+        "unfused_drafter": unfused_drafter,
+        "oversized_drafter": oversized_drafter,
+        "flags": flags,
+        "recommendations": recommendations,
+        "vault_matches": vault_matches,
+    }
+
+
 def _apply_soft_roi_rotation(
     ranked: Sequence[dict[str, Any]],
     *,
@@ -1503,6 +2551,20 @@ def _apply_soft_roi_rotation(
         is_graduated = any(cid in graduated_set for cid in k_id_candidates if cid)
 
         amdahl_2x_e2e_pct = round(share_pct * 0.5, 2)
+        max_e2e_gain_2x_pct = round(compute_max_e2e_gain_2x_pct(share_pct), 4)
+        amdahl_skip_micro = bool(max_e2e_gain_2x_pct < AMDAHL_SKIP_MICRO_THRESHOLD_PCT)
+        amdahl_tag = AMDAHL_SKIP_MICRO_TAG if amdahl_skip_micro else None
+        amdahl_advice = (
+            (
+                f"{AMDAHL_SKIP_MICRO_TAG}: {share_pct:.2f}% share -> 2x kernel speedup yields "
+                f"<= +{max_e2e_gain_2x_pct:.2f}% E2E (< {AMDAHL_SKIP_MICRO_THRESHOLD_PCT:.1f}% gate). "
+                "Do not waste a GPU optimization run on this micro-kernel; pivot to structural levers "
+                "(megakernel fusion, PDL overlap, speculative tau / hybrid suffix drafter, or PCIe offload staging)."
+            )
+            if amdahl_skip_micro
+            else None
+        )
+
         if share_pct < 2.5:
             priority_tag = "PRIORITY: LOW_SHARE_ROTATE"
             headroom_w = 0.25
@@ -1523,6 +2585,17 @@ def _apply_soft_roi_rotation(
             headroom_w = 0.30
             roi_note = f"Already attempted ({att_count}x, status={att_status or ('graduated' if is_graduated else 'tried')}); softly rotated below fresh targets."
             angle_hint = "Revisit only with a fundamentally new structural or fusion angle."
+        elif amdahl_skip_micro:
+            priority_tag = AMDAHL_SKIP_MICRO_TAG
+            headroom_w = 0.28
+            roi_note = (
+                f"{share_pct:.2f}% share -> 2x speedup yields <= +{max_e2e_gain_2x_pct:.2f}% E2E "
+                f"(< {AMDAHL_SKIP_MICRO_THRESHOLD_PCT:.1f}% Amdahl E2E gate)"
+            )
+            angle_hint = (
+                "Skip standalone GPU micro-kernel optimization; pivot to megakernel fusion, "
+                "PDL overlap, speculative tau / hybrid suffix drafter, or PCIe offload staging."
+            )
         else:
             priority_tag = "PRIORITY: HIGH"
             if est_bw_pct is not None and est_bw_pct > 50.0:
@@ -1538,6 +2611,11 @@ def _apply_soft_roi_rotation(
         k["headroom_weight"] = headroom_w
         k["roi_score"] = roi_score
         k["amdahl_2x_e2e_pct"] = amdahl_2x_e2e_pct
+        k["max_e2e_gain_2x_pct"] = max_e2e_gain_2x_pct
+        k["amdahl_skip_micro"] = amdahl_skip_micro
+        k["amdahl_tag"] = amdahl_tag
+        if amdahl_advice:
+            k["amdahl_advice"] = amdahl_advice
         k["est_bw_pct"] = round(est_bw_pct, 1) if est_bw_pct is not None else None
         k["roi_note"] = roi_note
         if angle_hint:
@@ -1564,8 +2642,10 @@ def _build_coach_recommendation(
     dev_target: str,
     session_state: Mapping[str, Any],
     compare_info: Mapping[str, Any] | None = None,
+    tier0_fusion_pdl: bool = False,
+    mega_fusion_candidates: Sequence[Mapping[str, Any]] | None = None,
 ) -> dict[str, Any]:
-    """Emit a crisp stateful next-step command using the 4-verb agent surface (`check|race|ablate`)."""
+    """Emit a crisp stateful next-step command using the 4-verb agent surface (`vault|check|race|ablate`)."""
     entry_arg = str(target_kernel.get("base_name") or target_kernel.get("short_name") or "my_kernel")
     checked_map = session_state.get("checked_kernels") or {}
     already_checked = bool(
@@ -1574,7 +2654,25 @@ def _build_coach_recommendation(
     )
     rotated = str(target_kernel.get("short_name")) != str(top1_raw.get("short_name"))
 
-    if tier == TIER_3:
+    if tier == TIER_0 and tier0_fusion_pdl:
+        verb = "vault"
+        vault_arch = _normalize_vault_arch(norm_arch)
+        inferred_ops: list[str] = ["megakernel", "fusion", "pdl"]
+        if mega_fusion_candidates and isinstance(mega_fusion_candidates[0], Mapping):
+            c_ops = mega_fusion_candidates[0].get("inferred_ops")
+            if isinstance(c_ops, list) and c_ops:
+                inferred_ops = [str(x) for x in c_ops[:6]]
+        ops_csv = ",".join(inferred_ops)
+        cmd = (
+            f'CUDA_VISIBLE_DEVICES="" cuda-xray vault match --arch {vault_arch} '
+            f"--ops {ops_csv} --engine hyperflare --top 5 --json"
+        )
+        rationale = (
+            "Fragmented in-graph decode (TIER 0 LAUNCH / FUSION / PDL): pivot to megakernel fusion + "
+            "Blackwell PDL overlap (griddepcontrol) and query `cuda-xray vault match` for proven donors "
+            "instead of Tier 3 knob sweeps."
+        )
+    elif tier == TIER_3:
         verb = "ablate"
         cmd = (
             'CUDA_VISIBLE_DEVICES="" cuda-xray ablate plan '
@@ -1641,11 +2739,35 @@ def run_next(
     min_ts_ms: float | None = None,
     max_ts_ms: float | None = None,
     decode_only: bool = False,
+    prefill: bool = False,
+    all_phases: bool = False,
+    prefill_tokens: int | None = None,
+    active_params_b: float | None = None,
+    drafter_regex: str | None = None,
+    drafter_bpw: float | None = None,
+    drafter_launches: int | None = None,
     state_file: str | Path | None = None,
     active_bytes_gb: float | None = None,
     out_path: str | Path | None = None,
 ) -> dict[str, Any]:
-    """Run the hierarchical Amdahl priority engine (`cuda-xray next`)."""
+    """Run the hierarchical Amdahl priority engine (`cuda-xray next` / `cuda-xray inspect`)."""
+    if decode_only and (prefill or all_phases):
+        raise ValueError("Cannot combine --decode-only with --prefill or --all-phases.")
+    if prefill and all_phases:
+        raise ValueError("Cannot combine --prefill with --all-phases.")
+    if prefill_tokens is not None and int(prefill_tokens) <= 0:
+        raise ValueError(f"--prefill-tokens must be a positive integer, got {prefill_tokens!r}.")
+    if active_params_b is not None and float(active_params_b) <= 0.0:
+        raise ValueError(f"--active-params-b must be > 0, got {active_params_b!r}.")
+    if drafter_bpw is not None and float(drafter_bpw) <= 0.0:
+        raise ValueError(f"--drafter-bpw must be > 0, got {drafter_bpw!r}.")
+    if drafter_launches is not None and int(drafter_launches) < 0:
+        raise ValueError(f"--drafter-launches must be >= 0, got {drafter_launches!r}.")
+    drafter_pattern = _compile_drafter_pattern(drafter_regex)
+
+    eff_decode_only = bool(decode_only and not prefill and not all_phases)
+    inspect_mode = "prefill" if prefill else ("all_phases" if all_phases else ("decode_only" if eff_decode_only else "default"))
+
     tpath = Path(target_path)
     trace = _load_trace_summary(
         tpath,
@@ -1653,12 +2775,20 @@ def run_next(
         after_kernel=after_kernel,
         min_ts_ms=min_ts_ms,
         max_ts_ms=max_ts_ms,
-        decode_only=decode_only,
+        decode_only=eff_decode_only,
+        drafter_regex=drafter_regex,
     )
 
     eff_chip = chip or trace.get("chip")
     chip_prof = resolve_chip_profile(eff_chip) if eff_chip else None
     norm_arch = normalize_arch(chip_prof.arch) if chip_prof is not None else "sm_120a"
+    gpu_info = trace.get("gpu_info") if isinstance(trace.get("gpu_info"), Mapping) else {}
+    eff_sm_count = int(
+        chip_prof.sm_count
+        if (chip_prof is not None and chip_prof.sm_count is not None)
+        else (gpu_info.get("sm_count") or 188)
+    )
+    trace_clock_ghz = float(gpu_info["clock_ghz"]) if gpu_info.get("clock_ghz") else None
 
     grouped_kernels = _group_kernels_by_base_symbol(trace.get("kernels") or [])
     kernels = sorted(
@@ -1735,9 +2865,101 @@ def run_next(
         denom_kernel_us=denom_kernel_us,
     )
     roi_top1 = roi_ranked[0] if roi_ranked else top1
-    phase_breakdown = _build_phase_breakdown(kernels, trace)
+    graph_drafter_phase = trace.get("graph_drafter_phase") if isinstance(trace.get("graph_drafter_phase"), Mapping) else None
+    phase_breakdown = _build_phase_breakdown(
+        kernels,
+        trace,
+        drafter_pattern=drafter_pattern,
+        graph_drafter_phase=graph_drafter_phase,
+    )
+    # Sync kernel phase labels with custom --drafter-regex if supplied
+    if drafter_regex:
+        for k_item in ranked:
+            k_item["phase"] = _classify_kernel_phase(k_item, drafter_pattern=drafter_pattern)
 
-    tier_info = _classify_bottleneck_tier(trace, top1, top3_share_pct, chip_prof)
+    # Amdahl E2E Impact Gate summary across all ranked kernels
+    skipped_micro_kernels = [
+        {
+            "short_name": k["short_name"],
+            "kernel_share_pct": k["kernel_share_pct"],
+            "max_e2e_gain_2x_pct": k["max_e2e_gain_2x_pct"],
+            "priority_tag": AMDAHL_SKIP_MICRO_TAG,
+            "advice": k.get("amdahl_advice"),
+        }
+        for k in ranked
+        if k.get("amdahl_skip_micro")
+    ]
+    structural_levers = [dict(lv) for lv in ELEVATED_STRUCTURAL_LEVERS]
+    amdahl_gate = {
+        "threshold_max_e2e_gain_2x_pct": AMDAHL_SKIP_MICRO_THRESHOLD_PCT,
+        "threshold_share_pct": round((2.0 * (1.0 - 1.0 / (1.0 + AMDAHL_SKIP_MICRO_THRESHOLD_PCT / 100.0))) * 100.0, 4),
+        "tag": AMDAHL_SKIP_MICRO_TAG,
+        "skipped_micro_count": len(skipped_micro_kernels),
+        "skipped_micro_kernels": skipped_micro_kernels,
+        "elevated_structural_levers": structural_levers,
+    }
+
+    # Megakernel & Launch-Fusion Opportunity Detector cross-referenced against kernel vault
+    mega_fusion_detector, mega_fusion_candidates = _detect_mega_fusion_opportunities(
+        kernels,
+        trace,
+        norm_arch=norm_arch,
+        pdl_overlap_kernels_detected=len(pdl_flagged_kernels),
+        denom_kernel_us=denom_kernel_us,
+    )
+
+    # Fix 2: Prefill software-dequant-in-MMA-loop detector + tightened SM_UNDERFILL (<0.85 * sm_count)
+    prefill_dequant_once = _detect_prefill_dequant_cublas(
+        kernels,
+        denom_kernel_us=denom_kernel_us,
+        chip_prof=chip_prof,
+        norm_arch=norm_arch,
+        sm_count=eff_sm_count,
+        clock_ghz=trace_clock_ghz,
+        prefill_mode=bool(prefill),
+        prefill_tokens=prefill_tokens,
+        active_params_b=active_params_b,
+    )
+    sm_underfill_detector, sm_underfill_findings = _detect_sm_underfill(
+        kernels,
+        sm_count=eff_sm_count,
+        denom_kernel_us=denom_kernel_us,
+    )
+    underfill_names = {f["short_name"] for f in sm_underfill_findings}
+    for rk in ranked:
+        rk["sm_underfill"] = bool(rk["short_name"] in underfill_names)
+
+    # Fix 3: Packed-graph & regex drafter audit
+    drafter_audit = _build_drafter_audit(
+        kernels,
+        phase_breakdown=phase_breakdown,
+        graph_drafter_phase=graph_drafter_phase,
+        norm_arch=norm_arch,
+        denom_kernel_us=denom_kernel_us,
+        drafter_regex=drafter_regex,
+        drafter_bpw=drafter_bpw,
+        drafter_launches=drafter_launches,
+    )
+
+    # Determine whether PDL overlap was genuinely measured (SQLite / explicit PDL metadata)
+    measured_pdl_count: int | None = (
+        len(pdl_flagged_kernels)
+        if trace.get("input_kind") == "nsys_sqlite" or len(pdl_flagged_kernels) > 0
+        else None
+    )
+    tier_info = _classify_bottleneck_tier(
+        trace,
+        top1,
+        top3_share_pct,
+        chip_prof,
+        norm_arch=norm_arch,
+        launches_per_ms=mega_fusion_detector["launches_per_ms"],
+        pdl_overlap_kernels_detected=measured_pdl_count,
+        repeated_layer_blocks_detected=bool(mega_fusion_detector["repeated_layer_blocks_detected"]),
+        phase_breakdown=phase_breakdown,
+        top_kernels=ranked[:3],
+        sm_count_override=eff_sm_count,
+    )
 
     # Optional source mapping for exact `cuda-xray check` / `dev-check` command
     mapped_source: str | None = None
@@ -1770,7 +2992,8 @@ def run_next(
             after_kernel=after_kernel,
             min_ts_ms=min_ts_ms,
             max_ts_ms=max_ts_ms,
-            decode_only=decode_only,
+            decode_only=eff_decode_only,
+            drafter_regex=drafter_regex,
         )
         compare_info = _build_compare_summary(trace, base_trace)
         if base_trace.get("window") is not None:
@@ -1784,6 +3007,8 @@ def run_next(
         dev_target=dev_target,
         session_state=session_state,
         compare_info=compare_info,
+        tier0_fusion_pdl=bool(tier_info.get("tier0_fusion_pdl", False)),
+        mega_fusion_candidates=mega_fusion_candidates,
     )
     if state_file is not None:
         session_state["last_inspect"] = {
@@ -1802,6 +3027,8 @@ def run_next(
         "input_kind": trace["input_kind"],
         "chip": chip_prof.chip_id if chip_prof else None,
         "arch": norm_arch,
+        "sm_count": eff_sm_count,
+        "inspect_mode": inspect_mode,
         "window": trace.get("window"),
         "summary": {
             "wall_span_ms": round(wall_span_us / 1000.0, 2),
@@ -1824,6 +3051,7 @@ def run_next(
             "host_sync_ms": round(float(trace["host_sync_us"]) / 1000.0, 2),
             "distinct_streams": trace["distinct_streams"],
             "pdl_overlap_kernels_detected": len(pdl_flagged_kernels),
+            "launches_per_ms": mega_fusion_detector["launches_per_ms"],
             "top3_kernel_share_pct": top3_share_pct,
             "top3_max_theoretical_speedup": top3_amdahl,
         },
@@ -1844,6 +3072,9 @@ def run_next(
             "kernel_share_pct": top1["kernel_share_pct"],
             "wall_share_pct": top1["wall_share_pct"],
             "max_theoretical_speedup": top1["max_theoretical_speedup"],
+            "max_e2e_gain_2x_pct": top1.get("max_e2e_gain_2x_pct"),
+            "amdahl_skip_micro": bool(top1.get("amdahl_skip_micro", False)),
+            "amdahl_tag": top1.get("amdahl_tag"),
             "graph_calls": top1["graph_calls"],
             "eager_calls": top1["eager_calls"],
             "registers_per_thread": top1.get("registers_per_thread"),
@@ -1854,15 +3085,27 @@ def run_next(
         },
         "tier": tier_info["tier"],
         "secondary_tier": tier_info["secondary_tier"],
+        "tier0_fusion_pdl": bool(tier_info.get("tier0_fusion_pdl", False)),
         "diagnosis": tier_info["diagnosis"],
         "rewrite_hint": tier_info["rewrite_hint"],
         "roofline_stop": bool(tier_info.get("roofline_stop", False)),
+        "roofline_stop_overridden": bool(tier_info.get("roofline_stop_overridden", False)),
+        "roofline_stop_override_reasons": list(tier_info.get("roofline_stop_override_reasons") or []),
+        "roofline_stop_override_note": tier_info.get("roofline_stop_override_note"),
         "stop_sweeping_knobs": tier_info["stop_sweeping_knobs"],
         "stop_sweeping_reason": tier_info["stop_sweeping_reason"],
         "next_command": next_cmd,
         "recommended_next_command": coach["recommended_next_command"],
         "coach": coach,
         "phase_breakdown": phase_breakdown,
+        "amdahl_gate": amdahl_gate,
+        "structural_levers": structural_levers,
+        "mega_fusion_detector": mega_fusion_detector,
+        "mega_fusion_candidates": mega_fusion_candidates,
+        "prefill_dequant_once_cublas": prefill_dequant_once,
+        "sm_underfill_detector": sm_underfill_detector,
+        "sm_underfill_findings": sm_underfill_findings,
+        "drafter_audit": drafter_audit,
         "roi_ranked_kernels": roi_ranked[:top_n],
         "top_kernels": ranked[:top_n],
         "compare": compare_info,
@@ -1968,6 +3211,90 @@ def format_next_action_card(res: Mapping[str, Any]) -> str:
     coach = res.get("coach")
     if isinstance(coach, Mapping) and coach.get("rotated_from_raw_top1"):
         lines.append(f"ROI Rotation: {coach.get('rationale')}")
+    ag = res.get("amdahl_gate")
+    if isinstance(ag, Mapping) and int(ag.get("skipped_micro_count") or 0) > 0:
+        sk_list = ag.get("skipped_micro_kernels") or []
+        sk_preview = ", ".join(
+            f"{sk['short_name']} ({sk['kernel_share_pct']:.2f}% -> <=+{sk['max_e2e_gain_2x_pct']:.2f}% E2E)"
+            for sk in sk_list[:3]
+        )
+        lines.append(
+            f"Amdahl E2E Gate ({AMDAHL_SKIP_MICRO_TAG}, <3.0% 2x ceiling): {sk_preview} -- "
+            "skip GPU micro-runs; pivot to megakernel fusion, PDL overlap, speculative tau / hybrid suffix drafter, or PCIe offload staging."
+        )
+    mf_list = res.get("mega_fusion_candidates") or []
+    if mf_list:
+        mf0 = mf_list[0]
+        trig_s = ",".join(mf0.get("triggers") or [])
+        lines.append(
+            f"[{MEGA_FUSION_CODE}] launches/ms={mf0.get('launches_per_ms', 0.0):.1f}, "
+            f"pdl_overlap_kernels_detected={mf0.get('pdl_overlap_kernels_detected', 0)}, "
+            f"triggers={trig_s}"
+        )
+        vm_list = mf0.get("vault_matches") or []
+        if vm_list:
+            vm_preview = "; ".join(
+                f"{m['id']} [{m['donor_status']}]"
+                + (
+                    f" (+{m['measured_donor_gains']['gain_pct']}%)"
+                    if isinstance(m.get("measured_donor_gains"), Mapping)
+                    and m["measured_donor_gains"].get("gain_pct") is not None
+                    else (" (measured donor)" if m.get("measured_donor_gains") else " (unmeasured)")
+                )
+                for m in vm_list[:3]
+            )
+            lines.append(f"  Vault Cross-Ref: {vm_preview}")
+            top_ap = next(
+                (ap for m in vm_list for ap in (m.get("anti_patterns") or []) if ap),
+                None,
+            )
+            if top_ap:
+                lines.append(f"  Vault Anti-Pattern: {top_ap[:160]}")
+    if res.get("roofline_stop_overridden") and res.get("roofline_stop_override_note"):
+        lines.append(f"[ROOFLINE_STOP Non-Veto] {res['roofline_stop_override_note']}")
+    pdo = res.get("prefill_dequant_once_cublas")
+    if isinstance(pdo, Mapping) and pdo.get("triggered"):
+        fk_list = pdo.get("flagged_kernels") or []
+        fk_preview = ", ".join(
+            f"{fk['short_name']} ({fk['time_ms']:.1f}ms/{fk['share_pct']:.1f}%)"
+            for fk in fk_list[:3]
+        )
+        sol_part = (
+            f" | TC SOL={pdo['effective_tc_sol_pct']:.1f}% ({pdo['achieved_tflops']:.1f}/{pdo['peak_tc_tflops']:.1f} TFLOPS)"
+            if pdo.get("effective_tc_sol_pct") is not None
+            else ""
+        )
+        lines.append(
+            f"[{PREFILL_DEQUANT_ONCE_CODE}] {pdo.get('combined_ms', 0.0):.1f} ms "
+            f"({pdo.get('combined_share_pct', 0.0):.1f}% GPU time){sol_part}: {fk_preview}"
+        )
+        lines.append(
+            "  Prefill Action: Bulk dequant-once weights to BF16/FP8 + native cuBLASLt/CUTLASS TC GEMM."
+        )
+    smu = res.get("sm_underfill_findings") or []
+    if smu:
+        smu_preview = ", ".join(
+            f"{u['short_name']} ({u['grid_ctas']} < {u['sm_count']} SMs, {u['sm_fill_pct']:.1f}% fill, "
+            f"{u['kernel_share_pct']:.1f}% / {u['total_ms']:.1f}ms)"
+            for u in smu[:4]
+        )
+        lines.append(f"[{SM_UNDERFILL_CODE}] {smu_preview} -> add split-KV / split-K / wave-tiling.")
+    da = res.get("drafter_audit")
+    if isinstance(da, Mapping) and da.get("detected"):
+        bpw_s = f"{float(da['drafter_bpw']):.2f}" if da.get("drafter_bpw") is not None else "n/a"
+        fl_s = ",".join(da.get("flags") or []) or "OK"
+        lines.append(
+            f"[{DRAFTER_AUDIT_CODE}] draft={float(da.get('draft_time_ms') or 0.0):.2f} ms "
+            f"({float(da.get('draft_share_pct') or 0.0):.1f}% GPU time), "
+            f"launches={int(da.get('draft_launches') or 0)}, bpw={bpw_s}, "
+            f"method={da.get('attribution_method')}, flags={fl_s}"
+        )
+        for rec in (da.get("recommendations") or [])[:2]:
+            lines.append(f"  Drafter Action: {rec}")
+        d_vm = da.get("vault_matches") or []
+        if d_vm:
+            d_vm_preview = "; ".join(f"{m['id']} [{m['donor_status']}]" for m in d_vm[:3])
+            lines.append(f"  Drafter Vault Cross-Ref: {d_vm_preview}")
     lines.append(f"Kernel Rewrite Hint: {res['rewrite_hint']}")
     if res.get("recommended_next_command"):
         lines.append(f"RECOMMENDED_NEXT_COMMAND: {res['recommended_next_command']}")
@@ -1980,7 +3307,9 @@ def format_next_action_card(res: Mapping[str, Any]) -> str:
 # 2. `cuda-xray dev-check`: Fast Zero-Ceremony CPU Inner-Loop Check
 # ---------------------------------------------------------------------------
 
-_RE_PTX_PREDICATED_BAR_SYNC = re.compile(r"^\s*@!?\s*%?[A-Za-z_][A-Za-z0-9_]*\s+bar\.sync\b")
+_RE_PTX_PREDICATED_BAR_SYNC = re.compile(
+    r"@!?\s*%?[A-Za-z_$][A-Za-z0-9_$]*\s+(?:bar|barrier)(?:\.cta)?\.sync\b"
+)
 _RE_SRC_DIVERGENT_COND = re.compile(
     r"\b(?:active|valid|in_bounds|is_active|is_valid|has_work|row_valid|col_valid|n_valid|"
     r"threadIdx|lane|lane_id|laneId|tid|warp_id|warpId|tail|mask)\b"
@@ -2031,20 +3360,23 @@ def _strip_c_comments_preserve_lines(src: str) -> str:
 def _lint_predicated_bar_sync_ptx(ptx_text: str) -> list[dict[str, Any]]:
     """Detect predicated `@p bar.sync` / `@!p bar.sync` instructions in PTX."""
     blockers: list[dict[str, Any]] = []
-    for lineno, raw_line in enumerate(ptx_text.splitlines(), start=1):
-        code_part = raw_line.split("//", 1)[0]
-        if _RE_PTX_PREDICATED_BAR_SYNC.match(code_part):
-            blockers.append({
-                "code": "PREDICATED_BAR_SYNC",
-                "severity": "ERROR",
-                "line": lineno,
-                "location": f"line {lineno}",
-                "message": (
-                    f"Predicated PTX barrier `{code_part.strip()}` at line {lineno} can deadlock "
-                    "on odd-block/tail CTAs where not all threads/warps enter the predicate. "
-                    "Move `bar.sync` outside divergent predicates so all CTA threads arrive uniformly."
-                ),
-            })
+    code = ptx_lex.mask_ptx(ptx_text)
+    lineno = 1
+    prev = 0
+    for match in _RE_PTX_PREDICATED_BAR_SYNC.finditer(code):
+        lineno += code.count("\n", prev, match.start())
+        prev = match.start()
+        blockers.append({
+            "code": "PREDICATED_BAR_SYNC",
+            "severity": "ERROR",
+            "line": lineno,
+            "location": f"line {lineno}",
+            "message": (
+                f"Predicated PTX barrier `{match[0]}` at line {lineno} can deadlock "
+                "on odd-block/tail CTAs where not all threads/warps enter the predicate. "
+                "Move `bar.sync` outside divergent predicates so all CTA threads arrive uniformly."
+            ),
+        })
     return blockers
 
 
@@ -2307,6 +3639,33 @@ def _lint_blackwell_antipatterns(
     return blockers, warnings
 
 
+def _baseline_resources(data: Any, kernel: str) -> Mapping[str, Any]:
+    """Resolve the same instantiation even when resource pressure changes the row order."""
+    if not isinstance(data, Mapping):
+        raise ValueError("Expected a JSON object.")
+    rows = data.get("matched_entries") or data.get("kernels")
+    if rows is not None:
+        if not isinstance(rows, list) or not rows or not all(isinstance(row, Mapping) for row in rows):
+            raise ValueError("Expected a nonempty array of kernel records.")
+        matches = [row for row in rows if row.get("kernel") == kernel]
+        if len(matches) == 1:
+            metrics = matches[0]
+        elif len(rows) == 1:
+            metrics = rows[0]
+        else:
+            raise ValueError(f"No unique baseline row for {kernel!r}.")
+    else:
+        metrics = data.get("resources", data.get("kernel_metrics", data))
+    keys = ("registers", "local_mem_bytes", "spill_stores", "spill_loads")
+    if not isinstance(metrics, Mapping) or not any(k in metrics for k in keys):
+        raise ValueError("No baseline resource metrics.")
+    for key in keys:
+        value = metrics.get(key)
+        if value is not None and (type(value) is not int or value < 0):
+            raise ValueError(f"Invalid baseline {key}.")
+    return metrics
+
+
 def run_dev_check(
     target_path: str | Path,
     *,
@@ -2355,6 +3714,7 @@ def run_dev_check(
         }
 
     norm_arch = normalize_arch(arch or (resolve_chip_profile(chip).arch if chip else "sm_120a"))
+    ptx_slices: dict[str, str] = {}
     an = analyze_file(
         path,
         arch=norm_arch,
@@ -2369,6 +3729,7 @@ def run_dev_check(
         use_cache=use_cache,
         include_sass=include_sass,
         dev_mode=True,
+        ptx_slices=ptx_slices,
     )
     if not an.get("ok"):
         return {
@@ -2394,7 +3755,7 @@ def run_dev_check(
         sm = int(k.get("smem_bytes") or 0)
         return (sp, lm, st, rg, sm)
 
-    sorted_kernels = sorted(kernels, key=_kernel_pressure_key, reverse=True)
+    sorted_kernels = sorted(sorted(kernels, key=lambda k: k["kernel"]), key=_kernel_pressure_key, reverse=True)
     matched_entries: list[dict[str, Any]] = []
     for k in sorted_kernels:
         k_occ = k.get("occupancy") or {}
@@ -2421,35 +3782,9 @@ def run_dev_check(
 
     source_text = path.read_text(encoding="utf-8", errors="replace") if ext == ".cu" else None
 
-    # Obtain sliced PTX text for linting + gated verify-sync
-    raw_ptx: str | None = None
-    ptx_for_sync: Path | None = path if ext == ".ptx" else None
-    if ext == ".ptx":
-        raw_ptx = path.read_text(encoding="utf-8", errors="replace")
-    else:
-        # Look up cached PTX written by analyze_file
-        from .ptx_cache import compute_cu_cache_key, lookup_cached_ptx
-        nvcc_used = (an.get("tools_used") or {}).get("nvcc")
-        if nvcc_used:
-            pkey = compute_cu_cache_key(
-                path,
-                arch=norm_arch,
-                kind="ptx",
-                include_dirs=include_dirs,
-                defines=defines,
-                nvcc_flags=nvcc_flags,
-                nvcc_bin=nvcc_used,
-            )
-            hit = lookup_cached_ptx(pkey, cache_dir=cache_dir) if use_cache else None
-            if hit is not None:
-                raw_ptx = hit[0]
-
-    sliced_ptx: str | None = None
-    if raw_ptx:
-        sl = slice_ptx_entry(raw_ptx, entry=selected_k["kernel"], cache_dir=cache_dir if use_cache else "off")
-        if sl.get("ok"):
-            sliced_ptx = sl["ptx"]
-
+    # Lint and verify the same snapshot used for analysis, even with a
+    # disabled or unwritable cache. Do not recompile with different flags.
+    sliced_ptx = ptx_slices.get(selected_k["kernel"])
     blockers, warnings = _lint_blackwell_antipatterns(
         source_text=source_text,
         ptx_text=sliced_ptx,
@@ -2462,6 +3797,12 @@ def run_dev_check(
         for other_k in sorted_kernels:
             if other_k["kernel"] == selected_k["kernel"]:
                 continue
+            other_ptx = ptx_slices.get(other_k["kernel"])
+            if other_ptx:
+                other_blockers, _ = _lint_blackwell_antipatterns(
+                    source_text=None, ptx_text=other_ptx, arch=norm_arch, kernel_rec={}, allow_spills=True,
+                )
+                blockers.extend(dict(item, kernel=other_k["kernel"]) for item in other_blockers)
             o_lmem = int(other_k.get("local_mem_bytes") or 0)
             o_st = int(other_k.get("spill_stores") or 0)
             o_ld = int(other_k.get("spill_loads") or 0)
@@ -2491,45 +3832,25 @@ def run_dev_check(
                 "error": f"Baseline file not found: {bp}",
                 "exit_code": 1,
             }
-        if bp.suffix.lower() == ".json":
-            b_obj = json.loads(bp.read_text(encoding="utf-8"))
-            b_k: dict[str, Any] = {}
-            if isinstance(b_obj.get("matched_entries"), list) and b_obj["matched_entries"]:
-                matched_b = b_obj["matched_entries"]
-                if entry:
-                    for me in matched_b:
-                        if isinstance(me, Mapping) and (
-                            me.get("kernel") == entry or me.get("short_name") == entry or entry in str(me.get("kernel") or "")
-                        ):
-                            b_k = dict(me)
-                            break
-                if not b_k and isinstance(matched_b[0], Mapping):
-                    b_k = dict(matched_b[0])
-            elif isinstance(b_obj.get("resources"), Mapping):
-                b_k = dict(b_obj["resources"])
-            elif isinstance(b_obj.get("kernels"), list) and b_obj["kernels"]:
-                b_k = dict(b_obj["kernels"][0])
-            elif isinstance(b_obj.get("kernel_metrics"), Mapping):
-                b_k = dict(b_obj["kernel_metrics"])
-            elif isinstance(b_obj, Mapping):
-                b_k = dict(b_obj)
-        else:
-            b_an = analyze_file(
-                bp,
-                arch=norm_arch,
-                chip=chip,
-                block_threads=block_threads,
-                dynamic_smem_bytes=dynamic_smem_bytes,
-                kernel_filter=re.escape(entry) if entry else None,
-                include_dirs=include_dirs,
-                defines=defines,
-                extra_nvcc_flags=nvcc_flags,
-                cache_dir=cache_dir,
-                use_cache=use_cache,
-                include_sass=False,
-                dev_mode=True,
-            )
-            b_k = (b_an.get("kernels") or [{}])[0] if b_an.get("ok") else {}
+        try:
+            if bp.suffix.lower() == ".json":
+                baseline = json.loads(bp.read_text(encoding="utf-8"))
+            else:
+                baseline = analyze_file(
+                    bp, arch=norm_arch, chip=chip, block_threads=block_threads,
+                    dynamic_smem_bytes=dynamic_smem_bytes,
+                    kernel_filter=re.escape(entry) if entry else None,
+                    include_dirs=include_dirs, defines=defines, extra_nvcc_flags=nvcc_flags,
+                    cache_dir=cache_dir, use_cache=use_cache, include_sass=False, dev_mode=True,
+                )
+                if not baseline.get("ok"):
+                    raise ValueError(baseline.get("error") or "Analysis failed.")
+            b_k = _baseline_resources(baseline, selected_k["kernel"])
+        except (OSError, ValueError, RecursionError) as exc:
+            return {
+                "schema": DEV_CHECK_SCHEMA, "ok": False, "verdict": "INVALID_INPUT",
+                "error": f"Invalid baseline {bp}: {exc}", "exit_code": 1,
+            }
 
         b_regs = b_k.get("registers")
         if bp.suffix.lower() == ".ptx" and b_regs is None:
@@ -2578,81 +3899,61 @@ def run_dev_check(
                 "message": f"Register count increased by +{reg_delta} vs baseline ({b_regs} -> {c_regs} regs/thread).",
             })
 
-    # Auto-gated verify-sync (runs only when sync primitives are detected)
-    vsg = selected_k.get("verify_sync_gate") or {}
-    sync_applicable = bool(vsg.get("applicable"))
-    sync_block: dict[str, Any]
-    if not sync_applicable:
-        sync_block = {
-            "ran": False,
-            "status": "SKIPPED_PURE_ALU",
-            "reason": vsg.get("reason") or "Pure ALU/register kernel; verify-sync skipped.",
-        }
-    else:
+    # Verify each applicable match. A high-pressure ALU-only variant must
+    # not suppress the sync check on another matched instantiation.
+    sync_results = {}
+    for kernel in sorted_kernels:
+        vsg = kernel.get("verify_sync_gate") or {}
+        name = kernel["kernel"]
+        if not vsg.get("applicable"):
+            sync_results[name] = {
+                "ran": False, "status": "SKIPPED_PURE_ALU",
+                "reason": vsg.get("reason") or "Pure ALU/register kernel; verify-sync skipped.",
+            }
+            continue
         resolved_evtchk, _ = discover_evtchk(explicit=evtchk_bin, env=env)
         if not resolved_evtchk:
-            sync_block = {
-                "ran": False,
-                "status": "EVTCHK_NOT_FOUND",
+            sync_results[name] = {
+                "ran": False, "status": "EVTCHK_NOT_FOUND",
                 "reason": "Sync primitives detected, but Lachesis evtchk binary not found on host.",
             }
-            warnings.append({
-                "code": "EVTCHK_NOT_FOUND",
-                "severity": "WARNING",
-                "message": "Sync primitives detected, but evtchk was not found; install via patches/build-lachesis-evtchk.sh.",
+            required = bool(evtchk_bin or strict_bra_uni or (env if env is not None else os.environ).get("CUDA_XRAY_EVTCHK"))
+            (blockers if required else warnings).append({
+                "code": "EVTCHK_NOT_FOUND", "severity": "ERROR" if required else "WARNING",
+                "message": f"Sync primitives detected in {name}, but evtchk was not found.",
             })
-        else:
-            if ptx_for_sync is not None:
-                vs = verify_sync_from_ptx(
-                    ptx_path=ptx_for_sync,
-                    entry=selected_k["kernel"],
-                    allow_blackwell_shims=allow_blackwell_shims,
-                    strict_bra_uni=strict_bra_uni,
-                    timeout_s=timeout_s,
-                    check_s=check_s,
-                    evtchk_bin=resolved_evtchk,
-                    env=env,
-                    run_fn=run_fn,
-                )
-            else:
-                vs = verify_sync_from_ptx(
-                    cu_path=path,
-                    arch=norm_arch,
-                    entry=selected_k["kernel"],
-                    allow_blackwell_shims=allow_blackwell_shims,
-                    strict_bra_uni=strict_bra_uni,
-                    timeout_s=timeout_s,
-                    check_s=check_s,
-                    evtchk_bin=resolved_evtchk,
-                    include_dirs=include_dirs,
-                    defines=defines,
-                    nvcc_flags=nvcc_flags,
-                    env=env,
-                    run_fn=run_fn,
-                )
-            vstat = vs.get("verification_status") or ("VERIFIED_LITMUS_CLEAN" if vs.get("ok") else "BLOCKED_UNSUPPORTED_OP")
-            mode_a = vs.get("mode_a") if isinstance(vs.get("mode_a"), Mapping) else {}
-            sync_block = {
-                "ran": True,
-                "ok": bool(vs.get("ok")),
-                "status": vstat,
-                "code": vs.get("code"),
-                "decode_mode": mode_a.get("decode_mode"),
-                "normalized_ops": mode_a.get("normalized_ops") or [],
-                "matched_templates": vs.get("matched_templates") or [],
-                "failed_templates": (vs.get("mode_b") or {}).get("failed_templates") or [],
-                "refusal_reason": mode_a.get("refusal_reason"),
-                "elapsed_ms": vs.get("elapsed_ms"),
-            }
-            if not vs.get("ok"):
-                blockers.append({
-                    "code": f"VERIFY_SYNC_{vstat}",
-                    "severity": "ERROR",
-                    "message": (
-                        f"verify-sync failed ({vstat}, code={vs.get('code')}): "
-                        f"{sync_block['refusal_reason'] or sync_block['failed_templates']}"
-                    ),
-                })
+            continue
+        if name not in ptx_slices:
+            sync_results[name] = {"ran": False, "status": "PTX_UNAVAILABLE"}
+            blockers.append({"code": "PTX_UNAVAILABLE", "severity": "ERROR",
+                             "message": f"Cannot verify sync without the analyzed PTX for {name}."})
+            continue
+        with tempfile.TemporaryDirectory(prefix="cuda_xray_check_") as tmp:
+            snapshot = Path(tmp) / "kernel.ptx"
+            snapshot.write_text(ptx_slices[name], encoding="utf-8")
+            vs = verify_sync_from_ptx(
+                ptx_path=snapshot, entry=name, allow_blackwell_shims=allow_blackwell_shims,
+                cache_dir=cache_dir if use_cache else "off",
+                strict_bra_uni=strict_bra_uni, timeout_s=timeout_s, check_s=check_s,
+                evtchk_bin=resolved_evtchk, env=env, run_fn=run_fn,
+            )
+        vstat = vs.get("verification_status") or "BLOCKED_UNSUPPORTED_OP"
+        mode_a = vs.get("mode_a") or {}
+        sync_results[name] = {
+            "ran": True, "ok": bool(vs.get("ok")), "status": vstat, "code": vs.get("code"),
+            "decode_mode": mode_a.get("decode_mode"), "normalized_ops": mode_a.get("normalized_ops") or [],
+            "matched_templates": vs.get("matched_templates") or [],
+            "failed_templates": (vs.get("mode_b") or {}).get("failed_templates") or [],
+            "refusal_reason": mode_a.get("refusal_reason") or mode_a.get("error") or vs.get("error"),
+            "elapsed_ms": vs.get("elapsed_ms"),
+        }
+        if not vs.get("ok"):
+            detail = sync_results[name]["refusal_reason"] or sync_results[name]["failed_templates"]
+            blockers.append({
+                "code": f"VERIFY_SYNC_{vstat}", "severity": "ERROR",
+                "message": f"verify-sync failed for {name} ({vstat}, code={vs.get('code')}): {detail}",
+            })
+    sync_block = sync_results[selected_k["kernel"]]
 
     verdict = "GO_TO_GPU" if not blockers else "FIX_BEFORE_GPU"
     occ = selected_k.get("occupancy") or {}
@@ -2684,6 +3985,7 @@ def run_dev_check(
         "cache_hits": an.get("cache_hits") or {},
         "baseline_diff": baseline_diff,
         "verify_sync": sync_block,
+        "verify_sync_by_kernel": sync_results,
         "blockers": blockers,
         "warnings": warnings,
         "elapsed_ms": elapsed_ms,
