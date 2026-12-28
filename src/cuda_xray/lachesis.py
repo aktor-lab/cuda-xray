@@ -1856,7 +1856,7 @@ def _gen_cta_barsync(params: Mapping[str, Any]) -> tuple[str, dict[str, Any]]:
     text = (
         f"name cta-barsync (barrier={barrier}, placement={eff_placement}, id={barrier_id}, threads={threads})\n"
         "status PTX\n"
-        "note Cross-warp CTA shared-memory reduction handoff (modeled after basalt-lab/row_norm.cu).\n"
+        "note Cross-warp CTA shared-memory reduction handoff (__syncthreads between shared store/load).\n"
         "expect forbidden\n"
         "program clean\n"
         f"block {threads}\n"
@@ -1907,7 +1907,7 @@ def _gen_cpasync_ring(params: Mapping[str, Any]) -> tuple[str, dict[str, Any]]:
     text = (
         f"name cpasync-ring (stages={stages}, wait_group={wait_group}, warp_sync={warp_sync}, commit_stage0={commit_stage0})\n"
         "status PTX\n"
-        "note Multi-stage cp.async producer/consumer ring (modeled after tensorfold-lab/drama3_staged_gemv.cu).\n"
+        "note Multi-stage cp.async producer/consumer ring (kStages ring + wait_group + bar.warp.sync).\n"
         "expect forbidden\n"
         "program clean\n"
         "block 2\n"
@@ -2040,7 +2040,7 @@ def _gen_splitkv_cross_cta(params: Mapping[str, Any]) -> tuple[str, dict[str, An
         f"name splitkv-cross-cta (fence_scope={fence_scope}, consumer_fence_scope={consumer_fence_scope}, "
         f"reset_order={reset_order})\n"
         "status PTX\n"
-        "note Cross-CTA split-KV publish/arrival counter handoff (modeled after basalt-lab/mla.cu).\n"
+        "note Cross-CTA split-KV publish/arrival counter handoff (membar.gl + atom.global.add).\n"
         "expect forbidden\n"
         "program clean\n"
         "grid 2\n"
@@ -2156,7 +2156,7 @@ def _gen_atomic_global_reduce(params: Mapping[str, Any]) -> tuple[str, dict[str,
 LITMUS_TEMPLATES: dict[str, dict[str, Any]] = {
     "cta-barsync": {
         "description": "CTA shared-memory warp reduction with configurable bar.sync presence and placement.",
-        "source_pattern": "basalt-lab/row_norm.cu (__syncthreads between cross-warp shared store/load)",
+        "source_pattern": "Cross-warp CTA shared-memory reduction (__syncthreads between shared store/load)",
         "generator": _gen_cta_barsync,
         "parameters": {
             "barrier": {"type": "bool", "default": True, "bug_example": False},
@@ -2172,7 +2172,7 @@ LITMUS_TEMPLATES: dict[str, dict[str, Any]] = {
     },
     "cpasync-ring": {
         "description": "Multi-stage cp.async producer/consumer ring with configurable stages and wait_group depth.",
-        "source_pattern": "tensorfold-lab/drama3_staged_gemv.cu (kStages ring + cp.async.wait_group + bar.warp.sync)",
+        "source_pattern": "Multi-stage cp.async staged GEMV/GEMM (kStages ring + cp.async.wait_group + bar.warp.sync)",
         "generator": _gen_cpasync_ring,
         "parameters": {
             "stages": {"type": "int", "default": 2, "range": [2, 3]},
@@ -2196,7 +2196,7 @@ LITMUS_TEMPLATES: dict[str, dict[str, Any]] = {
     },
     "splitkv-cross-cta": {
         "description": "Cross-CTA split-KV publish/arrival handoff with configurable fence scope (gl/gpu/sys/cta/none) and counter reset order.",
-        "source_pattern": "basalt-lab/mla.cu (membar.gl + atom.global.add + counter reset ordering)",
+        "source_pattern": "Cross-CTA split-KV attention merge (membar.gl + atom.global.add + counter reset ordering)",
         "generator": _gen_splitkv_cross_cta,
         "parameters": {
             "fence_scope": {

@@ -18,7 +18,12 @@ from unittest.mock import patch
 from cuda_xray import analyzer, cli, lean_proof
 
 
-LACHESIS_SM120_ROOT = Path("/scratch/lachesis-sm120-patch/Lachesis")
+_DISCOVERED_LACHESIS = lean_proof.discover_lachesis_toolchain()
+LACHESIS_SM120_ROOT = (
+    Path(_DISCOVERED_LACHESIS["lachesis_root"])
+    if _DISCOVERED_LACHESIS.get("ok") and _DISCOVERED_LACHESIS.get("lachesis_root")
+    else Path("/scratch/lachesis-sm120-patch/Lachesis")
+)
 LACHESIS_KERNELS_DIR = Path("/scratch/lachesis-sm120-patch/kernels")
 EVAL_PTX_DIR = Path("/scratch/lachesis-eval/ptx")
 

@@ -215,13 +215,23 @@ def _resolve_home_dir(env: Mapping[str, str] | None = None) -> Path | None:
         return None
 
 
-def _detect_elan_home_from_bin(bin_dir: Path, existing: str | None) -> str | None:
+def _detect_elan_home_from_bin(
+    bin_dir: Path,
+    existing: str | None,
+    *,
+    bin_path: Path | None = None,
+) -> str | None:
     if existing and (Path(existing) / "toolchains").is_dir():
         return existing
-    for cand in (bin_dir.parent, bin_dir.resolve().parent):
-        if (cand / "toolchains").is_dir() or cand.name in (".elan", "elan"):
-            if (cand / "toolchains").is_dir():
-                return str(cand)
+    cands = [bin_dir.parent, bin_dir.resolve().parent]
+    if bin_path is not None:
+        try:
+            cands.append(bin_path.resolve().parent.parent)
+        except OSError:
+            pass
+    for cand in cands:
+        if (cand / "toolchains").is_dir():
+            return str(cand)
     return existing
 
 
@@ -237,7 +247,9 @@ def _discover_lake_and_lean(
     path_lake = shutil.which("lake", path=e.get("PATH"))
     path_lean = shutil.which("lean", path=e.get("PATH"))
     if path_lake and path_lean and _is_exec(Path(path_lake)) and _is_exec(Path(path_lean)):
-        elan_home = _detect_elan_home_from_bin(Path(path_lake).parent, e.get("ELAN_HOME"))
+        elan_home = _detect_elan_home_from_bin(
+            Path(path_lake).parent, e.get("ELAN_HOME"), bin_path=Path(path_lake)
+        )
         if not elan_home and home_dir is not None:
             for cand_eh in (home_dir / ".local" / "opt" / "elan", home_dir / ".elan"):
                 if (cand_eh / "toolchains").is_dir():
@@ -269,7 +281,7 @@ def _discover_lake_and_lean(
         lk = bdir / "lake"
         ln = bdir / "lean"
         if _is_exec(lk) and _is_exec(ln):
-            elan_home = _detect_elan_home_from_bin(bdir, e.get("ELAN_HOME"))
+            elan_home = _detect_elan_home_from_bin(bdir, e.get("ELAN_HOME"), bin_path=lk)
             if not elan_home and home_dir is not None:
                 for cand_eh in (home_dir / ".local" / "opt" / "elan", home_dir / ".elan"):
                     if (cand_eh / "toolchains").is_dir():
@@ -1643,7 +1655,11 @@ def _strip_lean_comments_and_strings(text: str) -> str:
 def detect_proof_linkage(lean_text: str) -> tuple[str, str]:
     """Classify whether a Lean 4 proof links to PTX/Lachesis execution semantics or is abstract-model-only."""
     stripped = _strip_lean_comments_and_strings(lean_text)
-    if _RE_PTX_LINKAGE_MARKERS.search(stripped):
+    body_lines = [
+        ln for ln in stripped.splitlines()
+        if not re.match(r"^\s*(?:import|open)\b", ln)
+    ]
+    if _RE_PTX_LINKAGE_MARKERS.search("\n".join(body_lines)):
         return PROOF_LINKAGE_PTX, PTX_LINKAGE_NOTE
     return PROOF_LINKAGE_ABSTRACT, ABSTRACT_LINKAGE_NOTE
 

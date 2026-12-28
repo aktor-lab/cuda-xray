@@ -146,9 +146,9 @@ Discovery order:
 1. `--evtchk-bin <path>`
 2. `CUDA_XRAY_EVTCHK` environment variable
 3. `evtchk` on `PATH`
-4. Default local build paths (`/scratch/lachesis-sm120-patch/Lachesis/.lake/build/bin/evtchk`,
-   `/scratch/lachesis-eval/Lachesis/Lachesis/.lake/build/bin/evtchk`,
-   `/scratch/lachesis-eval/.lake/build/bin/evtchk`)
+4. Portable user-local paths (`~/.local/bin/evtchk`, `~/.local/opt/lachesis/bin/evtchk`,
+   `~/.local/opt/lachesis/Lachesis/.lake/build/bin/evtchk`,
+   `~/.local/share/cuda-xray/lachesis-sm120/Lachesis/.lake/build/bin/evtchk`) and legacy local build paths
 
 | Exit Code | Meaning |
 |---:|---|
