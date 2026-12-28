@@ -169,7 +169,7 @@ diff --git a/Lachesis/Front/Memory.lean b/Lachesis/Front/Memory.lean
 index 28ebd5e..0f35b95 100644
 --- a/Lachesis/Front/Memory.lean
 +++ b/Lachesis/Front/Memory.lean
-@@ -104,6 +104,10 @@ def ld : Form := do
+@@ -104,6 +104,11 @@ def ld : Form := do
    if semS.all (· == "weak") then  -- only a weak load names one (S:17779-17800; ptxas rejects .acquire with .cg)
      ignore (if nc then ["ca", "cg", "cs"] else ["ca", "cg", "cs", "lu", "cv"])
        "a cache operator, a performance hint that does not change the memory consistency behavior (S:16856-16858)"
@@ -181,7 +181,7 @@ index 28ebd5e..0f35b95 100644
    if nc && (semS.isSome || w != .sp .global) then throw "ld.nc is ld.global.nc without .sem"
    let xs ← vecOf n (← next)
    if xs.any (· matches .sink) then
-@@ -136,6 +140,10 @@ def st : Form := do
+@@ -136,6 +141,11 @@ def st : Form := do
    let (semS, s, w, n, t) ← access Wr.relaxed ("release", .release) spaceWins
    if semS.all (· == "weak") then
      ignore ["wb", "cg", "cs", "wt"] "a cache operator (S:16856-16858)"
@@ -193,7 +193,7 @@ index 28ebd5e..0f35b95 100644
    let aO ← next
    let xs ← vecOf n (← next)
    let rw ← regWidth t xs
-@@ -243,9 +251,26 @@ def membar : Form := do
+@@ -243,9 +253,26 @@ def membar : Form := do
  an omitted count read as 0 (`Env.barCount`). An immediate id or count that no step takes is refused, as ptxas rejects
  it (S:26691–26696). `.aligned` is dropped: every warp meeting is at one line (D-WARP). -/
  def barrier (named : Bool) : Form := do

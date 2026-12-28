@@ -53,6 +53,8 @@ from .comm_analyzer import (
     analyze_comm,
 )
 from .diff_tester import run_diff_test
+from .doctor import run_doctor
+from .methodology import CLI_PARITY_MODES, DEFAULT_MAX_KL, DEFAULT_PARITY_MODE
 from .dossier import (
     ALLOWED_HYPOTHESIS_CLASSES,
     STRICT_MAX_DOSSIER_BYTES,
@@ -741,6 +743,8 @@ def _cmd_graduate(args: argparse.Namespace) -> int:
             lean_receipt=args.lean_receipt,
             min_gain_pct=args.min_gain_pct,
             max_kl=args.max_kl,
+            parity_mode=str(getattr(args, "parity_mode", DEFAULT_PARITY_MODE) or DEFAULT_PARITY_MODE),
+            state_file=getattr(args, "state_file", None),
             require_clean_git=args.require_clean_git,
             baseline_kind=str(getattr(args, "baseline_kind", "autotuned") or "autotuned"),
             breaks_fusion=bool(getattr(args, "breaks_fusion", False)),
@@ -842,6 +846,8 @@ def _cmd_bench_kernel(args: argparse.Namespace) -> int:
                 l2_flush_mib=args.l2_flush_mib,
                 atol=args.atol,
                 rtol=args.rtol,
+                parity_mode=str(getattr(args, "parity_mode", DEFAULT_PARITY_MODE) or DEFAULT_PARITY_MODE),
+                max_kl=float(getattr(args, "max_kl", DEFAULT_MAX_KL)),
                 min_gain_pct=float(args.min_gain_pct if args.min_gain_pct > 0.0 else 3.0),
                 max_clock_drift_pct=getattr(args, "max_clock_drift_pct", None),
                 baseline_kind=str(getattr(args, "baseline_kind", "autotuned") or "autotuned"),
@@ -876,6 +882,8 @@ def _cmd_bench_kernel(args: argparse.Namespace) -> int:
                 nvcc_flags=args.nvcc_flag or [],
                 atol=args.atol,
                 rtol=args.rtol,
+                parity_mode=str(getattr(args, "parity_mode", DEFAULT_PARITY_MODE) or DEFAULT_PARITY_MODE),
+                max_kl=float(getattr(args, "max_kl", DEFAULT_MAX_KL)),
                 min_gain_pct=args.min_gain_pct,
                 warmup=args.warmup,
                 iters=args.iters,
@@ -902,6 +910,8 @@ def _cmd_bench_kernel(args: argparse.Namespace) -> int:
                 nvcc_flags=args.nvcc_flag or [],
                 atol=args.atol,
                 rtol=args.rtol,
+                parity_mode=str(getattr(args, "parity_mode", DEFAULT_PARITY_MODE) or DEFAULT_PARITY_MODE),
+                max_kl=float(getattr(args, "max_kl", DEFAULT_MAX_KL)),
                 min_gain_pct=args.min_gain_pct,
                 warmup=args.warmup,
                 iters=args.iters,
@@ -1051,6 +1061,8 @@ def _cmd_ablate(args: argparse.Namespace) -> int:
                 nsys_csv=getattr(args, "nsys_csv", None),
                 nsys_summary=getattr(args, "nsys_summary", None),
                 decode_only=bool(getattr(args, "decode_only", False)),
+                parity_mode=str(getattr(args, "parity_mode", DEFAULT_PARITY_MODE) or DEFAULT_PARITY_MODE),
+                max_kl=float(getattr(args, "max_kl", DEFAULT_MAX_KL)),
                 out_path=args.out,
             )
         elif subcmd == "analyze":
@@ -1061,6 +1073,8 @@ def _cmd_ablate(args: argparse.Namespace) -> int:
                 gap_threshold_pct=float(args.gap_threshold_pct),
                 ptx_path=getattr(args, "ptx", None),
                 tau_cv_warn_pct=float(getattr(args, "tau_cv_warn_pct", 2.5)),
+                parity_mode=str(getattr(args, "parity_mode", DEFAULT_PARITY_MODE) or DEFAULT_PARITY_MODE),
+                max_kl=float(getattr(args, "max_kl", DEFAULT_MAX_KL)),
                 assert_active=getattr(args, "assert_active", None) or [],
                 nsys_sqlite=getattr(args, "nsys_sqlite", None),
                 nsys_csv=getattr(args, "nsys_csv", None),
@@ -1470,9 +1484,23 @@ def _cmd_diff_test(args: argparse.Namespace) -> int:
         expected_host_isa=args.expected_host_isa,
         expected_chip=args.expected_chip,
         cuobjdump_path=getattr(args, "cuobjdump", None),
+        parity_mode=getattr(args, "parity_mode", None),
+        max_kl=getattr(args, "max_kl", None),
     )
     _emit_json(_summarize_for_out("diff-test", res, args.out) if args.out else res)
     return 0 if res["ok"] else 2
+
+
+def _cmd_doctor(args: argparse.Namespace) -> int:
+    res = run_doctor(
+        repo_dir=getattr(args, "repo_dir", None),
+        out_path=getattr(args, "out", None),
+    )
+    if getattr(args, "as_json", False):
+        _emit_json(res)
+    else:
+        print(res.get("summary_text") or json.dumps(res, indent=2))
+    return int(res.get("exit_code", 0 if res.get("ok") else 2))
 
 
 def _cmd_pick(args: argparse.Namespace) -> int:
@@ -2876,6 +2904,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_dt.add_argument("--expected-host-isa", default=None, help="Optional expected host ISA binding (x86_64/aarch64)")
     p_dt.add_argument("--expected-chip", default=None, help="Optional expected curated chip SKU binding")
     p_dt.add_argument("--cuobjdump", default=None, help="Optional explicit path to cuobjdump binary")
+    p_dt.add_argument("--parity-mode", default=None, choices=CLI_PARITY_MODES, help="Parity gate mode: kl_tol (default for FP inference) or bit_exact (strict integer/layout)")
+    p_dt.add_argument("--max-kl", type=float, default=None, help=f"Maximum allowed KL divergence in kl_tol mode (default: {DEFAULT_MAX_KL})")
     p_dt.add_argument("--out", default=None, help="Write diff-test integrity receipt JSON (unkeyed SHA-256 manifest checksum)")
     p_dt.set_defaults(func=_cmd_diff_test)
 
@@ -3298,7 +3328,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_gr.add_argument("--binary", default=None, help="Optional compiled binary path to pin SHA-256")
     p_gr.add_argument("--lean-receipt", default=None, help="Optional PROVED lean-proof check receipt JSON")
     p_gr.add_argument("--min-gain-pct", type=float, default=3.0, help="Minimum measured speedup percentage to graduate (default: 3.0)")
-    p_gr.add_argument("--max-kl", type=float, default=0.0, help="Maximum allowed KL divergence (default: 0.0)")
+    p_gr.add_argument("--parity-mode", default=DEFAULT_PARITY_MODE, choices=CLI_PARITY_MODES, help="Parity mode: kl_tol (default for FP16/BF16/TC inference) or bit_exact")
+    p_gr.add_argument("--max-kl", type=float, default=DEFAULT_MAX_KL, help=f"Maximum allowed KL divergence in kl_tol mode (default: {DEFAULT_MAX_KL})")
+    p_gr.add_argument("--state-file", default=None, help="Optional stateful coach session JSON to record graduation/salvage/variance verdict")
     p_gr.add_argument("--require-clean-git", action="store_true", help="Fail graduation if git working tree has uncommitted changes")
     p_gr.add_argument("--baseline-kind", default="autotuned", choices=("autotuned", "untuned", "eager"), help="Baseline quality class (default: autotuned; untuned/eager emit PROVISIONAL_MICRO_ONLY)")
     p_gr.add_argument("--require-clean-eviction", action="store_true", help="Require read-only eviction on every timed graduation slot")
@@ -3332,6 +3364,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_bk.add_argument("--nvcc-flag", action="append", default=[], help="Extra nvcc flag for .cu compilation")
     p_bk.add_argument("--atol", type=float, default=1e-4, help="Absolute parity tolerance (default: 1e-4)")
     p_bk.add_argument("--rtol", type=float, default=1e-4, help="Relative parity tolerance (default: 1e-4)")
+    p_bk.add_argument("--parity-mode", default=DEFAULT_PARITY_MODE, choices=CLI_PARITY_MODES, help="Parity mode: kl_tol (default) or bit_exact")
+    p_bk.add_argument("--max-kl", type=float, default=DEFAULT_MAX_KL, help=f"Maximum allowed KL divergence in kl_tol mode (default: {DEFAULT_MAX_KL})")
     p_bk.add_argument("--min-gain-pct", type=float, default=0.0, help="Minimum standalone speedup percent to KEEP (default: 0.0)")
     p_bk.add_argument("--warmup", type=int, default=5, help="Warmup iterations (default: 5)")
     p_bk.add_argument("--iters", type=int, default=30, help="Measured timing iterations (default: 30)")
@@ -3606,6 +3640,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_ab_run.add_argument("--nsys-csv", default=None, help="Path to captured nsys .csv trace for --assert-active verification")
     p_ab_run.add_argument("--nsys-summary", default=None, help="Path to captured nsys summary JSON or text stats for --assert-active verification")
     p_ab_run.add_argument("--decode-only", action="store_true", help="Restrict --assert-active sqlite inspection to steady-state decode window")
+    p_ab_run.add_argument("--parity-mode", default=DEFAULT_PARITY_MODE, choices=CLI_PARITY_MODES, help="Parity mode for ablation receipts: kl_tol (default) or bit_exact")
+    p_ab_run.add_argument("--max-kl", type=float, default=DEFAULT_MAX_KL, help=f"Maximum allowed KL divergence in kl_tol mode (default: {DEFAULT_MAX_KL})")
     p_ab_run.add_argument("--out", default=None, help="Write results JSON to file")
     p_ab_run.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON to stdout")
 
@@ -3621,6 +3657,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_ab_an.add_argument("--nsys-csv", default=None, help="Path to captured nsys .csv trace for --assert-active verification")
     p_ab_an.add_argument("--nsys-summary", default=None, help="Path to captured nsys summary JSON or text stats for --assert-active verification")
     p_ab_an.add_argument("--decode-only", action="store_true", help="Restrict --assert-active sqlite inspection to steady-state decode window")
+    p_ab_an.add_argument("--parity-mode", default=DEFAULT_PARITY_MODE, choices=CLI_PARITY_MODES, help="Parity mode for ablation parity/KL checks: kl_tol (default) or bit_exact")
+    p_ab_an.add_argument("--max-kl", type=float, default=DEFAULT_MAX_KL, help=f"Maximum allowed KL divergence in kl_tol mode (default: {DEFAULT_MAX_KL})")
     p_ab_an.add_argument("--out", default=None, help="Write analysis JSON to file")
     p_ab_an.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON to stdout")
 
@@ -3738,6 +3776,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_rc.add_argument("--nvcc-flag", action="append", default=[], help="Extra nvcc flag for .cu compilation")
     p_rc.add_argument("--atol", type=float, default=1e-4, help="Absolute parity tolerance (default: 1e-4)")
     p_rc.add_argument("--rtol", type=float, default=1e-4, help="Relative parity tolerance (default: 1e-4)")
+    p_rc.add_argument("--parity-mode", default=DEFAULT_PARITY_MODE, choices=CLI_PARITY_MODES, help="Parity mode: kl_tol (default) or bit_exact")
+    p_rc.add_argument("--max-kl", type=float, default=DEFAULT_MAX_KL, help=f"Maximum allowed KL divergence in kl_tol mode (default: {DEFAULT_MAX_KL})")
     p_rc.add_argument("--min-gain-pct", type=float, default=0.0, help="Minimum speedup percent to KEEP (or GRADUATE with --graduate)")
     p_rc.add_argument("--warmup", type=int, default=5, help="Warmup iterations (default: 5)")
     p_rc.add_argument("--iters", type=int, default=30, help="Measured timing iterations (default: 30)")
@@ -3767,6 +3807,16 @@ def build_parser() -> argparse.ArgumentParser:
     p_rc.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON to stdout")
     p_rc.add_argument("--audit-eviction", help="Audit a pick or paired dirty/clean screen JSON offline")
     p_rc.set_defaults(func=_cmd_bench_kernel)
+
+    # doctor (live install parity, 4 skill roots, Lean 4 + Lachesis evtchk health)
+    p_doc = sub.add_parser(
+        "doctor",
+        help="Verify live install parity vs repo HEAD, all 4 skill roots, and Lean 4 + Lachesis evtchk toolchain health",
+    )
+    p_doc.add_argument("--repo-dir", default=None, help="Path to cuda-xray git repository to compare against live install")
+    p_doc.add_argument("--out", default=None, help="Write full JSON doctor report to file")
+    p_doc.add_argument("--json", action="store_true", dest="as_json", help="Emit structured JSON output")
+    p_doc.set_defaults(func=_cmd_doctor)
 
     return ap
 

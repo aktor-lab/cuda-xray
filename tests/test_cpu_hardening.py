@@ -39,7 +39,8 @@ class TestCpuHardening(unittest.TestCase):
         info = lachesis.extract_litmus_params_from_ptx(INLINE)
         assert info["primitive_counts"] == {"bar.sync": 1}
         assert info["extracted_params"]["cta-barsync"]["params"]["barrier_id"] == 3
-        result = workflow.run_dev_check(path, evtchk_bin=self.root / "missing")
+        with patch.object(analyzer, "discover_cuda_tool", return_value=None):
+            result = workflow.run_dev_check(path, evtchk_bin=self.root / "missing")
         assert result["exit_code"] == 2
         assert [(b["code"], b["line"]) for b in result["blockers"] if "line" in b] == [("PREDICATED_BAR_SYNC", 6)]
 
@@ -50,7 +51,8 @@ class TestCpuHardening(unittest.TestCase):
         assert lachesis.slice_ptx_entry(text)["included_funcs"] == []
         path = self.root / "compact.ptx"
         path.write_text(text)
-        result = workflow.run_dev_check(path, evtchk_bin=self.root / "missing")
+        with patch.object(analyzer, "discover_cuda_tool", return_value=None):
+            result = workflow.run_dev_check(path, evtchk_bin=self.root / "missing")
         assert "UNGUARDED_SMEM_HAZARD" in {b["code"] for b in result["blockers"]}
 
     def test_multiline_predicate_and_nested_scopes(self):
@@ -252,8 +254,9 @@ class TestCpuHardening(unittest.TestCase):
         env = patch.dict("os.environ", {cache.CACHE_DIR_ENV: str(root)})
         env.start()
         self.addCleanup(env.stop)
-        result = workflow.run_dev_check(path, use_cache=False, evtchk_bin=sys.executable,
-                                        run_fn=completed("DECODED\tk.ptx\t-"))
+        with patch.object(analyzer, "discover_cuda_tool", return_value=None):
+            result = workflow.run_dev_check(path, use_cache=False, evtchk_bin=sys.executable,
+                                            run_fn=completed("DECODED\tk.ptx\t-"))
         assert result["ok"] and result["verify_sync"]["status"] == "DECODED_NO_LITMUS_MATCH"
         assert not root.exists()
 

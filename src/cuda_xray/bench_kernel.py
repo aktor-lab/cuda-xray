@@ -31,6 +31,15 @@ from typing import Any, Callable, Mapping, Sequence
 
 from .agent_workflow import run_dev_check
 from .chip_profiles import normalize_arch
+from .methodology import (
+    DEFAULT_MAX_KL,
+    DEFAULT_PARITY_MODE,
+    DEFAULT_SALVAGE_E2E_PCT,
+    DEFAULT_SALVAGE_STANDALONE_PCT,
+    compute_softmax_kl_delta,
+    evaluate_salvage_candidate,
+    normalize_parity_mode,
+)
 from .ptx_cache import CACHE_DIR_ENV, compute_cu_cache_key, get_cache_dir
 from .toolchain import discover_cuda_tool, nvcc_arch_flags
 
@@ -731,23 +740,35 @@ def compute_numeric_parity(
     *,
     atol: float = 1e-4,
     rtol: float = 1e-4,
+    parity_mode: str = DEFAULT_PARITY_MODE,
+    max_kl: float = DEFAULT_MAX_KL,
 ) -> dict[str, Any]:
-    """Compute `max_abs`, `max_rel`, `rel_l2`, cosine similarity, and elementwise tolerance pass."""
+    """Compute `max_abs`, `max_rel`, `rel_l2`, cosine similarity, softmax KL, and mode-aware parity pass."""
+    eff_mode = normalize_parity_mode(parity_mode, allow_legacy_tolerance=True)
+    eff_atol = 0.0 if eff_mode == "bit_exact" else float(atol)
+    eff_rtol = 0.0 if eff_mode == "bit_exact" else float(rtol)
+    eff_max_kl = 0.0 if eff_mode == "bit_exact" else float(max_kl)
+
     n_b = len(baseline_vals)
     n_c = len(candidate_vals)
     if n_b != n_c or n_b == 0:
         return {
             "ok": False,
+            "parity_mode": eff_mode,
             "elements": min(n_b, n_c),
             "length_mismatch": n_b != n_c,
             "nonfinite_count": 0,
             "mismatched_elements": abs(n_b - n_c),
+            "bitwise_match": False,
             "max_abs": float("inf"),
             "max_rel": float("inf"),
             "rel_l2": float("inf"),
             "cos": 0.0,
-            "atol": float(atol),
-            "rtol": float(rtol),
+            "kl_delta": float("inf"),
+            "max_kl": eff_max_kl,
+            "top1_match": False,
+            "atol": eff_atol,
+            "rtol": eff_rtol,
         }
 
     max_abs = 0.0
@@ -758,6 +779,7 @@ def compute_numeric_parity(
     dot = 0.0
     nonfinite = 0
     mismatched = 0
+    bitwise_match = True
 
     for a, b in zip(baseline_vals, candidate_vals):
         fa = float(a)
@@ -765,14 +787,17 @@ def compute_numeric_parity(
         if not (math.isfinite(fa) and math.isfinite(fb)):
             nonfinite += 1
             mismatched += 1
+            bitwise_match = False
             continue
+        if fa != fb:
+            bitwise_match = False
         diff = abs(fa - fb)
         if diff > max_abs:
             max_abs = diff
         rel = diff / max(abs(fa), 1e-12)
         if rel > max_rel:
             max_rel = rel
-        if diff > float(atol) + float(rtol) * abs(fa):
+        if diff > eff_atol + eff_rtol * abs(fa):
             mismatched += 1
         diff_sq += diff * diff
         base_sq += fa * fa
@@ -790,19 +815,35 @@ def compute_numeric_parity(
         cos = dot / max(base_norm * cand_norm, 1e-30)
         cos = max(-1.0, min(1.0, cos))
 
-    ok = (nonfinite == 0) and (mismatched == 0)
+    if nonfinite == 0:
+        kl_delta, top1_match = compute_softmax_kl_delta(baseline_vals, candidate_vals)
+    else:
+        kl_delta, top1_match = float("inf"), False
+
+    if eff_mode == "bit_exact":
+        ok = (nonfinite == 0) and bitwise_match and (max_abs == 0.0)
+    elif eff_mode == "kl_tol":
+        ok = (nonfinite == 0) and (mismatched == 0) and math.isfinite(kl_delta) and (kl_delta <= eff_max_kl)
+    else:
+        ok = (nonfinite == 0) and (mismatched == 0)
+
     return {
         "ok": ok,
+        "parity_mode": eff_mode,
         "elements": n_b,
         "length_mismatch": False,
         "nonfinite_count": nonfinite,
         "mismatched_elements": mismatched,
+        "bitwise_match": bitwise_match,
         "max_abs": max_abs,
         "max_rel": max_rel,
         "rel_l2": rel_l2,
         "cos": cos,
-        "atol": float(atol),
-        "rtol": float(rtol),
+        "kl_delta": kl_delta,
+        "max_kl": eff_max_kl,
+        "top1_match": top1_match,
+        "atol": eff_atol,
+        "rtol": eff_rtol,
     }
 
 
@@ -1079,6 +1120,10 @@ def run_bench_kernel(
     nvcc_flags: Sequence[str] = (),
     atol: float = 1e-4,
     rtol: float = 1e-4,
+    parity_mode: str = DEFAULT_PARITY_MODE,
+    max_kl: float = DEFAULT_MAX_KL,
+    salvage_standalone_pct: float = DEFAULT_SALVAGE_STANDALONE_PCT,
+    salvage_e2e_pct: float = DEFAULT_SALVAGE_E2E_PCT,
     min_gain_pct: float = 0.0,
     warmup: int = 5,
     iters: int = 30,
@@ -1279,11 +1324,18 @@ def run_bench_kernel(
             compile_cache_hits["candidate"] = c_hit
 
     # Step 3: Execute shapes, collect warm median timings & numeric parity
+    eff_parity_mode = normalize_parity_mode(parity_mode, allow_legacy_tolerance=True)
+    eff_atol = 0.0 if eff_parity_mode == "bit_exact" else float(atol)
+    eff_rtol = 0.0 if eff_parity_mode == "bit_exact" else float(rtol)
+    eff_max_kl = 0.0 if eff_parity_mode == "bit_exact" else float(max_kl)
+
     per_shape: list[dict[str, Any]] = []
     ratios: list[float] = []
     worst_max_abs = 0.0
     worst_rel_l2 = 0.0
     worst_cos = 1.0
+    worst_kl = 0.0
+    all_bitwise_match = True
     all_parity_ok = True
     any_parity_checked = False
 
@@ -1323,8 +1375,10 @@ def run_bench_kernel(
                     p_info = compute_numeric_parity(
                         b_arm["output_values"],
                         c_arm["output_values"],
-                        atol=float(atol),
-                        rtol=float(rtol),
+                        atol=eff_atol,
+                        rtol=eff_rtol,
+                        parity_mode=eff_parity_mode,
+                        max_kl=eff_max_kl,
                     )
                     any_parity_checked = True
                 elif c_arm["reported_parity"]:
@@ -1332,43 +1386,73 @@ def run_bench_kernel(
                     ma = float(rp.get("max_abs", 0.0))
                     rl = float(rp.get("rel_l2", 0.0))
                     cs = float(rp.get("cos", 1.0))
-                    rp_ok = bool(
-                        rp.get("parity_ok", True)
-                        and math.isfinite(ma)
-                        and ma <= float(atol)
-                        and math.isfinite(rl)
+                    raw_kl = rp.get("kl_delta", rp.get("kl_divergence"))
+                    rp_kl = float(raw_kl) if raw_kl is not None else 0.0
+                    rp_bit_flag = not any(
+                        rp.get(k) is False for k in ("bitwise_match", "all_bitwise_equal", "bit_exact")
                     )
+                    rp_bitwise = bool(rp_bit_flag and math.isfinite(ma) and ma == 0.0)
+                    if eff_parity_mode == "bit_exact":
+                        rp_ok = bool(rp.get("parity_ok", True) and rp_bitwise and math.isfinite(rl))
+                    elif eff_parity_mode == "kl_tol":
+                        rp_ok = bool(
+                            rp.get("parity_ok", True)
+                            and math.isfinite(ma)
+                            and ma <= eff_atol
+                            and math.isfinite(rl)
+                            and math.isfinite(rp_kl)
+                            and rp_kl <= eff_max_kl
+                        )
+                    else:
+                        rp_ok = bool(
+                            rp.get("parity_ok", True)
+                            and math.isfinite(ma)
+                            and ma <= eff_atol
+                            and math.isfinite(rl)
+                        )
                     p_info = {
                         "ok": rp_ok,
+                        "parity_mode": eff_parity_mode,
                         "elements": None,
                         "nonfinite_count": 0,
                         "mismatched_elements": 0 if rp_ok else 1,
+                        "bitwise_match": rp_bitwise,
                         "max_abs": ma,
                         "rel_l2": rl,
                         "cos": cs,
-                        "atol": float(atol),
-                        "rtol": float(rtol),
+                        "kl_delta": rp_kl,
+                        "max_kl": eff_max_kl,
+                        "atol": eff_atol,
+                        "rtol": eff_rtol,
                     }
                     any_parity_checked = True
                 else:
                     p_info = {
                         "ok": False,
+                        "parity_mode": eff_parity_mode,
                         "error": "No output buffer or parity metrics emitted by baseline/candidate.",
+                        "bitwise_match": False,
                         "max_abs": float("inf"),
                         "rel_l2": float("inf"),
                         "cos": 0.0,
-                        "atol": float(atol),
-                        "rtol": float(rtol),
+                        "kl_delta": float("inf"),
+                        "max_kl": eff_max_kl,
+                        "atol": eff_atol,
+                        "rtol": eff_rtol,
                     }
 
                 if not p_info["ok"]:
                     all_parity_ok = False
+                if p_info.get("bitwise_match") is False:
+                    all_bitwise_match = False
                 if isinstance(p_info.get("max_abs"), (int, float)):
                     worst_max_abs = max(worst_max_abs, float(p_info["max_abs"]))
                 if isinstance(p_info.get("rel_l2"), (int, float)):
                     worst_rel_l2 = max(worst_rel_l2, float(p_info["rel_l2"]))
                 if isinstance(p_info.get("cos"), (int, float)):
                     worst_cos = min(worst_cos, float(p_info["cos"]))
+                if isinstance(p_info.get("kl_delta"), (int, float)):
+                    worst_kl = max(worst_kl, float(p_info["kl_delta"]))
 
                 per_shape.append({
                     "shape": shp,
@@ -1410,11 +1494,15 @@ def run_bench_kernel(
 
     parity_summary = {
         "ok": bool(all_parity_ok and any_parity_checked),
+        "parity_mode": eff_parity_mode,
+        "bitwise_match": all_bitwise_match,
+        "kl_delta": worst_kl,
+        "max_kl": eff_max_kl,
         "max_abs": worst_max_abs,
         "rel_l2": worst_rel_l2,
         "cos": worst_cos,
-        "atol": float(atol),
-        "rtol": float(rtol),
+        "atol": eff_atol,
+        "rtol": eff_rtol,
     }
     timing_summary = {
         "baseline_median_us": round(agg_base_us, 4),
@@ -1424,10 +1512,29 @@ def run_bench_kernel(
         "min_gain_pct": float(min_gain_pct),
     }
 
+    salvage = evaluate_salvage_candidate(
+        speedup_pct=agg_speedup_pct,
+        parity_ok=bool(parity_summary["ok"]),
+        kl_ok=True,
+        bug_category="PARITY_FAIL" if not parity_summary["ok"] else "NONE",
+        failure_summary=f"Standalone race parity check failed (max_abs={worst_max_abs:.3e}, parity_mode={eff_parity_mode})",
+        standalone_threshold_pct=salvage_standalone_pct,
+        e2e_threshold_pct=salvage_e2e_pct,
+        candidate_label=str(cand_p.name) if cand_p else None,
+    )
+
     if not parity_summary["ok"]:
-        verdict = "REVERT"
-        detail = f"REVERT ({agg_speedup_pct:+.1f}% / PARITY_FAIL, max_abs={worst_max_abs:.3e})"
-        exit_code = 2
+        if salvage["is_salvage_candidate"]:
+            verdict = "SALVAGE_CANDIDATE"
+            detail = (
+                f"SALVAGE_CANDIDATE ({agg_speedup_pct:+.1f}% standalone / PARITY_FAIL, "
+                f"max_abs={worst_max_abs:.3e} -- preserve branch & isolate first-diff bug before revert)"
+            )
+            exit_code = 2
+        else:
+            verdict = "REVERT"
+            detail = f"REVERT ({agg_speedup_pct:+.1f}% / PARITY_FAIL, max_abs={worst_max_abs:.3e})"
+            exit_code = 2
     elif agg_speedup_pct > float(min_gain_pct):
         verdict = "KEEP"
         detail = f"KEEP ({agg_speedup_pct:+.1f}% standalone, max_abs={worst_max_abs:.3e})"
@@ -1443,6 +1550,7 @@ def run_bench_kernel(
         "ok": verdict == "KEEP",
         "verdict": verdict,
         "verdict_detail": detail,
+        "parity_mode": eff_parity_mode,
         "aborted_before_gpu": False,
         "arch": norm_arch,
         "baseline": str(base_p) if base_p else None,
@@ -1460,6 +1568,10 @@ def run_bench_kernel(
         "elapsed_s": elapsed_s,
         "exit_code": exit_code,
     }
+    if salvage["is_salvage_candidate"]:
+        res["preserve_branch"] = True
+        res["branch_metadata"] = salvage["branch_metadata"]
+        res["salvage_guidance"] = salvage["salvage_guidance"]
     res["summary_text"] = format_bench_kernel_verdict(res)
     if out_path is not None:
         op = Path(out_path)
@@ -1763,6 +1875,8 @@ def _build_ephemeral_diff_spec(
     l2_flush_mib: int,
     atol: float,
     rtol: float,
+    parity_mode: str | None = None,
+    max_kl: float = DEFAULT_MAX_KL,
     dtype: str = "f32",
     chip: str | None = None,
     nvcc_flags: Sequence[str] = (),
@@ -1801,7 +1915,7 @@ def _build_ephemeral_diff_spec(
 
     shape_tmpl = ",".join(f"{k}={{{k}}}" for k in base_shape.keys()) if base_shape else f"N={int(output_elements)}"
     tc_obj = _build_ephemeral_toolchain(norm_arch, nvcc_flags=nvcc_flags)
-    parity_mode = "tolerance" if (float(atol) > 0.0 or float(rtol) > 0.0) else "bit_exact"
+    eff_parity_mode = normalize_parity_mode(parity_mode, dtype=dtype, allow_legacy_tolerance=True)
 
     def _variant_rec(label: str, bin_p: Path, bsha: str) -> dict[str, Any]:
         diff_cmd = [
@@ -1852,10 +1966,11 @@ def _build_ephemeral_diff_spec(
         "device": device_obj,
         "toolchain": dict(tc_obj),
         "output_dtype": dtype,
-        "parity_mode": parity_mode,
+        "parity_mode": eff_parity_mode,
         "atol": float(atol),
         "rtol": float(rtol),
-        "tolerance": {"atol": float(atol), "rtol": float(rtol)},
+        "max_kl": float(max_kl),
+        "tolerance": {"atol": float(atol), "rtol": float(rtol), "max_kl": float(max_kl)},
         "canary_bytes": max(32, int(canary_bytes)),
         "seed": int(seed),
         "base_shape": dict(base_shape),
@@ -1892,6 +2007,10 @@ def run_bench_kernel_graduate(
     l2_flush_mib: int = 192,
     atol: float = 1e-4,
     rtol: float = 1e-4,
+    parity_mode: str = DEFAULT_PARITY_MODE,
+    max_kl: float = DEFAULT_MAX_KL,
+    salvage_standalone_pct: float = DEFAULT_SALVAGE_STANDALONE_PCT,
+    salvage_e2e_pct: float = DEFAULT_SALVAGE_E2E_PCT,
     min_gain_pct: float = 3.0,
     max_clock_drift_pct: float | None = None,
     baseline_kind: str = "autotuned",
@@ -2022,6 +2141,8 @@ def run_bench_kernel_graduate(
             l2_flush_mib=l2_flush_mib,
             atol=atol,
             rtol=rtol,
+            parity_mode=parity_mode,
+            max_kl=max_kl,
             dtype=eff_dtype,
             chip=chip,
             nvcc_flags=nvcc_flags,
@@ -2168,6 +2289,8 @@ def run_bench_kernel_graduate(
             l2_flush_mib=l2_flush_mib,
             atol=atol,
             rtol=rtol,
+            parity_mode=parity_mode,
+            max_kl=max_kl,
             dtype=eff_dtype,
             chip=chip,
             nvcc_flags=nvcc_flags,
@@ -2193,17 +2316,27 @@ def run_bench_kernel_graduate(
         if not diff_receipt_path.is_file() and isinstance(diff_res, Mapping):
             diff_receipt_path.write_text(json.dumps(dict(diff_res), indent=2) + "\n", encoding="utf-8")
         if not isinstance(diff_res, Mapping) or not diff_res.get("ok"):
+            fail_verdict = (
+                "SALVAGE_CANDIDATE"
+                if isinstance(diff_res, Mapping) and diff_res.get("verdict") == "SALVAGE_CANDIDATE"
+                else "BLOCKED_FROM_GRADUATION"
+            )
             res_fail: dict[str, Any] = {
                 "schema": BENCH_GRADUATE_SCHEMA,
                 "ok": False,
-                "verdict": "BLOCKED_FROM_GRADUATION",
+                "verdict": fail_verdict,
+                "parity_mode": normalize_parity_mode(parity_mode, allow_legacy_tolerance=True),
                 "failed_stage": "diff_test",
                 "resolved_entry": resolved_entry,
                 "diff_receipt": dict(diff_res) if isinstance(diff_res, Mapping) else None,
                 "elapsed_s": round(time.perf_counter() - t0, 3),
                 "exit_code": 2,
             }
-            res_fail["summary_text"] = f"bench-kernel --graduate BLOCKED at diff-test for `{resolved_entry}`."
+            if fail_verdict == "SALVAGE_CANDIDATE" and isinstance(diff_res, Mapping):
+                res_fail["preserve_branch"] = True
+                res_fail["branch_metadata"] = diff_res.get("branch_metadata")
+                res_fail["salvage_guidance"] = diff_res.get("salvage_guidance")
+            res_fail["summary_text"] = f"bench-kernel --graduate {fail_verdict} at diff-test for `{resolved_entry}`."
             if out_path is not None:
                 op = Path(out_path)
                 op.parent.mkdir(parents=True, exist_ok=True)
@@ -2343,6 +2476,10 @@ def run_bench_kernel_graduate(
                 diff_receipt=diff_receipt_path,
                 binary_path=cand_bin if cand_bin.is_file() else None,
                 min_gain_pct=float(min_gain_pct),
+                max_kl=float(max_kl),
+                parity_mode=normalize_parity_mode(parity_mode, allow_legacy_tolerance=False),
+                salvage_standalone_pct=float(salvage_standalone_pct),
+                salvage_e2e_pct=float(salvage_e2e_pct),
                 include_dirs=include_dirs,
                 defines=defines,
                 nvcc_flags=nvcc_flags,

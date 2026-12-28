@@ -38,6 +38,7 @@ except ImportError:
 
 from .arch_check import binding_errors, memory_pressure_error, normalize_host_isa
 from .chip_profiles import ChipProfile, base_arch, normalize_arch, required_l2_flush_mib, resolve_chip_profile
+from .methodology import evaluate_control_variance
 from .diff_tester import (
     TENSOR_HASH_KEYS,
     _canonical_digest,
@@ -2451,6 +2452,32 @@ def run_pick(
     paired_summary = summarize_paired_metrics(raw_samples, base_label=base_label)
     pick_warnings: list[dict[str, Any]] = list(paired_summary.get("warnings") or [])
 
+    base_round_samples = per_round_variant_us.get(base_label) or []
+    cand_round_samples: list[float] | None = None
+    for lbl in labels:
+        if lbl != base_label and per_round_variant_us.get(lbl):
+            cand_round_samples = per_round_variant_us[lbl]
+            break
+    control_variance = evaluate_control_variance(
+        base_round_samples,
+        candidate_samples=cand_round_samples,
+        metric_name="baseline_round_us",
+    )
+    if control_variance.get("detected"):
+        cstats = control_variance["control_stats"]
+        pick_warnings.append({
+            "code": "CONTROL_VARIANCE_DETECTED",
+            "severity": "WARNING",
+            "message": (
+                f"Baseline control rounds varied significantly across repeats "
+                f"(min={cstats['min']}, max={cstats['max']}, mean={cstats['mean']}, "
+                f"std={cstats['std']}, cv={cstats['cv_pct']}%). "
+                "Prefer fixed-depth / replicated ABBA comparison before rejecting candidates."
+            ),
+            "control_stats": cstats,
+            "recommendations": control_variance["recommendations"],
+        })
+
     # Explicit NO_WINNER on tied, near-tied, or inconclusive evidence: NEVER default to baseline and NEVER write/overwrite cache!
     if winner_label is None or winner_stats is None:
         return _finalize({
@@ -2485,6 +2512,7 @@ def run_pick(
             "raw_samples": raw_samples,
             "telemetry_defaults_profile": telem_cfg["profile"],
             "drift": drift,
+            "control_variance": control_variance,
             "per_round_variant_us": {k: [round(x, 4) for x in v] for k, v in per_round_variant_us.items()},
             "comparisons": comparisons,
             "winner_label": None,
@@ -2580,6 +2608,7 @@ def run_pick(
         "raw_samples": raw_samples,
         "telemetry_defaults_profile": telem_cfg["profile"],
         "drift": drift,
+        "control_variance": control_variance,
         "per_round_variant_us": {k: [round(x, 4) for x in v] for k, v in per_round_variant_us.items()},
         "comparisons": comparisons,
         "tie_policy": "first_in_spec_order_among_significant_winners",

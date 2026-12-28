@@ -45,6 +45,15 @@ from .arch_check import (
     normalize_host_isa,
 )
 from .chip_profiles import base_arch, normalize_arch, resolve_chip_profile
+from .methodology import (
+    DEFAULT_MAX_KL,
+    DEFAULT_SALVAGE_E2E_PCT,
+    DEFAULT_SALVAGE_STANDALONE_PCT,
+    compute_softmax_kl_delta,
+    evaluate_salvage_candidate,
+    normalize_parity_mode,
+    resolve_kl_tol_bounds,
+)
 
 SCHEMA = "cuda-xray-diff-receipt/3"
 _RE_CUDA_UUID = re.compile(
@@ -425,6 +434,15 @@ def _validate_tolerances(atol: float, rtol: float) -> tuple[float, float]:
     return a, r
 
 
+def _validate_max_kl(max_kl: float) -> float:
+    if isinstance(max_kl, bool):
+        raise ValueError("max_kl must be a finite nonnegative number")
+    val = float(max_kl)
+    if not math.isfinite(val) or val < 0.0:
+        raise ValueError(f"max_kl must be finite and >= 0, got {max_kl!r}")
+    return val
+
+
 def compare_outputs(
     base_payload: bytes,
     cand_payload: bytes,
@@ -432,16 +450,27 @@ def compare_outputs(
     dtype: str,
     atol: float = 0.0,
     rtol: float = 0.0,
+    parity_mode: str | None = None,
+    max_kl: float = DEFAULT_MAX_KL,
     allow_nonfinite: bool = False,
     check_poison: bool = True,
     poison_mask_indices: set[int] | None = None,
 ) -> dict[str, Any]:
-    """Compare baseline and candidate output payloads for poison, NaN/Inf, bitwise, and max abs/rel error.
+    """Compare baseline and candidate output payloads for poison, NaN/Inf, KL/tolerance, and bitwise telemetry.
 
-    Enforces finite nonnegative tolerances and strict non-finite matching even in diagnostic mode
-    (finite vs Inf or finite vs NaN ALWAYS fails).
+    Default `kl_tol` mode for floating-point outputs validates finite/non-poison outputs,
+    forward softmax `kl_delta <= max_kl`, and dtype-appropriate tolerance while reporting
+    `bitwise_match`, `max_abs_diff`, `max_rel_diff`, `kl_delta`, and `top1_match` as
+    informative telemetry (never hard-rejecting on `BITWISE_MISMATCH`).
+    Strict `bit_exact` mode enforces `atol=0, rtol=0` and rejects any bitwise delta.
     """
+    eff_mode = normalize_parity_mode(parity_mode, dtype=dtype, allow_legacy_tolerance=True)
     eff_atol, eff_rtol = _validate_tolerances(atol, rtol)
+    eff_max_kl = _validate_max_kl(max_kl)
+    if eff_mode == "bit_exact":
+        eff_atol, eff_rtol = 0.0, 0.0
+    elif eff_mode == "kl_tol":
+        eff_atol, eff_rtol = resolve_kl_tol_bounds(dtype, eff_atol, eff_rtol)
     if len(base_payload) == 0 or len(cand_payload) == 0:
         return {
             "ok": False,
@@ -537,6 +566,16 @@ def compare_outputs(
                     first_mismatch = {"index": idx, "baseline": int(bv), "candidate": int(cv), "abs_err": diff}
 
     bitwise_equal = base_payload == cand_payload
+    if is_float and nan_base == 0 and nan_cand == 0 and inf_base == 0 and inf_cand == 0:
+        kl_delta, top1_match = compute_softmax_kl_delta(base_vals, cand_vals)  # type: ignore[arg-type]
+    elif not is_float:
+        kl_delta = 0.0 if bitwise_equal else float("inf")
+        b_idx = max(range(n_elems), key=lambda i: int(base_vals[i])) if n_elems > 0 else 0
+        c_idx = max(range(n_elems), key=lambda i: int(cand_vals[i])) if n_elems > 0 else 0
+        top1_match = b_idx == c_idx
+    else:
+        kl_delta = float("inf")
+        top1_match = False
 
     error_code = "NONE"
     ok = True
@@ -556,23 +595,36 @@ def compare_outputs(
             f"Non-finite values rejected: base(nan={nan_base}, inf={inf_base}), "
             f"cand(nan={nan_cand}, inf={inf_cand}), mismatched={nonfinite_mismatch}."
         )
-    elif eff_atol == 0.0 and eff_rtol == 0.0 and not bitwise_equal:
+    elif eff_mode == "bit_exact" and not bitwise_equal:
         ok = False
         error_code = "BITWISE_MISMATCH"
-        message = f"Strict bitwise check (atol=0, rtol=0) failed: max_abs={max_abs:g}, mismatches={mismatches}."
+        message = f"Strict bitwise check (parity_mode=bit_exact) failed: max_abs={max_abs:g}, mismatches={mismatches}."
+    elif eff_mode == "kl_tol" and is_float and math.isfinite(kl_delta) and kl_delta > eff_max_kl:
+        ok = False
+        error_code = "KL_TOLERANCE_EXCEEDED"
+        message = (
+            f"KL divergence {kl_delta:.6g} exceeded max_kl={eff_max_kl:g} "
+            f"(max_abs={max_abs:g}, max_rel={max_rel:g}, top1_match={top1_match})."
+        )
     elif mismatches > 0:
         ok = False
         error_code = "VALUE_OR_LAYOUT_MISMATCH"
         message = f"{mismatches}/{n_elems} elements exceeded tolerance (atol={eff_atol}, rtol={eff_rtol}); max_abs={max_abs:g}, max_rel={max_rel:g}."
 
+    max_abs_out: float | str = round(max_abs, 10) if math.isfinite(max_abs) else "inf"
+    max_rel_out: float | str = round(max_rel, 10) if math.isfinite(max_rel) else "inf"
+    kl_out: float | str = round(kl_delta, 10) if math.isfinite(kl_delta) else "inf"
+
     return {
         "ok": ok,
+        "parity_mode": eff_mode,
         "error_code": error_code,
         "message": message,
         "elements": n_elems,
         "output_bytes": len(base_payload),
         "dtype": dtype,
         "bitwise_equal": bitwise_equal,
+        "bitwise_match": bitwise_equal,
         "baseline_output_sha256": _sha256_bytes(base_payload),
         "candidate_output_sha256": _sha256_bytes(cand_payload),
         "poison_untouched_baseline": poison_base_count,
@@ -581,8 +633,13 @@ def compare_outputs(
         "nan_count_candidate": nan_cand,
         "inf_count_baseline": inf_base,
         "inf_count_candidate": inf_cand,
-        "max_abs_err": round(max_abs, 10) if math.isfinite(max_abs) else "inf",
-        "max_rel_err": round(max_rel, 10) if math.isfinite(max_rel) else "inf",
+        "max_abs_err": max_abs_out,
+        "max_abs_diff": max_abs_out,
+        "max_rel_err": max_rel_out,
+        "max_rel_diff": max_rel_out,
+        "kl_delta": kl_out,
+        "max_kl": eff_max_kl if eff_mode == "kl_tol" else 0.0,
+        "top1_match": top1_match,
         "mismatched_elements": mismatches,
         "first_mismatch": first_mismatch,
     }
@@ -854,10 +911,12 @@ def build_canonical_spec_manifest(
         raise ValueError(f"Unsupported output dtype {dtype!r}")
     atol, rtol = _validate_tolerances(spec.get("atol", 0.0), spec.get("rtol", 0.0))
     allow_nonfinite = bool(spec.get("allow_nonfinite", False))
-    # Default parity_mode is ALWAYS "bit_exact"; a positive tolerance alone never downgrades bit-exact selection!
-    parity_mode = str(spec.get("parity_mode") or "bit_exact").lower()
-    if parity_mode not in ("bit_exact", "tolerance"):
-        raise ValueError(f"Invalid parity_mode {parity_mode!r}; expected 'bit_exact' or 'tolerance'")
+    # Default parity_mode is `kl_tol` for floating-point inference kernels and `bit_exact` for integer dtypes.
+    parity_mode = normalize_parity_mode(spec.get("parity_mode"), dtype=dtype, allow_legacy_tolerance=True)
+    raw_max_kl = spec.get("max_kl")
+    if raw_max_kl is None and isinstance(spec.get("tolerance"), dict):
+        raw_max_kl = spec["tolerance"].get("max_kl")
+    max_kl = _validate_max_kl(DEFAULT_MAX_KL if raw_max_kl is None else raw_max_kl) if (parity_mode == "kl_tol" or raw_max_kl is not None) else None
     canary_bytes = int(spec.get("canary_bytes", DEFAULT_CANARY_BYTES))
     if canary_bytes < 32 or canary_bytes % 16 != 0:
         raise ValueError(f"canary_bytes must be >= 32 and 16-byte aligned, got {canary_bytes}")
@@ -941,6 +1000,9 @@ def build_canonical_spec_manifest(
         })
 
     base_output_elements = _eval_element_expr(output_elements, base_shape)
+    tol_block: dict[str, Any] = {"atol": atol, "rtol": rtol, "allow_nonfinite": allow_nonfinite}
+    if max_kl is not None:
+        tol_block["max_kl"] = max_kl
     manifest = {
         "spec_id": str(spec.get("id") or "").strip() or "unnamed-spec",
         "device": dev,
@@ -949,7 +1011,7 @@ def build_canonical_spec_manifest(
         "output_elements": output_elements,
         "base_output_elements": base_output_elements,
         "parity_mode": parity_mode,
-        "tolerance": {"atol": atol, "rtol": rtol, "allow_nonfinite": allow_nonfinite},
+        "tolerance": tol_block,
         "canary_bytes": canary_bytes,
         "seed": seed,
         "base_shape": base_shape,
@@ -1748,18 +1810,30 @@ def run_diff_test(
     expected_host_isa: str | None = None,
     expected_chip: str | None = None,
     cuobjdump_path: Path | str | None = None,
+    parity_mode: str | None = None,
+    max_kl: float | None = None,
+    speedup_pct: float | None = None,
+    e2e_speedup_pct: float | None = None,
+    salvage_standalone_pct: float = DEFAULT_SALVAGE_STANDALONE_PCT,
+    salvage_e2e_pct: float = DEFAULT_SALVAGE_E2E_PCT,
 ) -> dict[str, Any]:
     """Run mandatory deployment + aligned + odd-tail differential tests with dual-side output poison canaries."""
-    manifest = build_canonical_spec_manifest(spec)
+    eff_spec = dict(spec)
+    if parity_mode is not None:
+        eff_spec["parity_mode"] = parity_mode
+    if max_kl is not None:
+        eff_spec["max_kl"] = float(max_kl)
+    manifest = build_canonical_spec_manifest(eff_spec)
     manifest_sha256 = _canonical_digest(manifest)
 
-    variants = list(spec["variants"])
+    variants = list(eff_spec["variants"])
     baseline = variants[0]
     candidates = variants[1:]
     dtype = manifest["output_dtype"]
     esize, _ = DTYPE_INFO[dtype]
     atol = manifest["tolerance"]["atol"]
     rtol = manifest["tolerance"]["rtol"]
+    eff_max_kl = float(manifest["tolerance"].get("max_kl", DEFAULT_MAX_KL))
     allow_nonfinite = manifest["tolerance"]["allow_nonfinite"]
     parity_mode = manifest["parity_mode"]
     canary_bytes = manifest["canary_bytes"]
@@ -2096,6 +2170,8 @@ def run_diff_test(
                             dtype=dtype,
                             atol=eff_atol,
                             rtol=eff_rtol,
+                            parity_mode=parity_mode,
+                            max_kl=eff_max_kl,
                             allow_nonfinite=allow_nonfinite,
                             poison_mask_indices=poison_mask,
                         )
@@ -2150,7 +2226,7 @@ def run_diff_test(
                 case_rec["tensor_hashes"] = case_tensor_hashes
             case_results.append(case_rec)
 
-        if aligned_ok and not odd_ok and cand_bug in ("VALUE_OR_LAYOUT_MISMATCH", "BITWISE_MISMATCH", "UNWRITTEN_OUTPUT_POISON"):
+        if aligned_ok and not odd_ok and cand_bug in ("VALUE_OR_LAYOUT_MISMATCH", "BITWISE_MISMATCH", "KL_TOLERANCE_EXCEEDED", "UNWRITTEN_OUTPUT_POISON"):
             cand_bug = "TAIL_BOUNDS_MASK_BUG"
         if not cand_ok:
             overall_ok = False
@@ -2238,8 +2314,62 @@ def run_diff_test(
     if binding_issues:
         overall_ok = False
 
-    # Pre-pick eligibility: STRICTLY requires bitwise equality, zero non-finites, and complete validated device identity!
-    eligible_for_pick = bool(overall_ok and (not allow_nonfinite) and all_bitwise and has_complete_device_id)
+    # Pre-pick eligibility:
+    # - `bit_exact`: requires bitwise equality, zero non-finites, and complete validated device identity.
+    # - `kl_tol`: requires passing KL + finite tolerance parity, zero non-finites, and complete validated device identity
+    #   (bitwise_equal is informative telemetry, NOT a hard reject).
+    # - legacy `tolerance`: preserves historical behavior (ineligible unless bitwise_equal or allow_tolerance_parity=True).
+    eligible_for_pick = bool(
+        overall_ok
+        and (not allow_nonfinite)
+        and has_complete_device_id
+        and (all_bitwise or parity_mode == "kl_tol")
+    )
+
+    # Aggregate informative numerical telemetry across executed cases
+    max_abs_telemetry: float = 0.0
+    max_rel_telemetry: float = 0.0
+    max_kl_telemetry: float = 0.0
+    any_nonfinite_telemetry = False
+    all_top1_match = True
+    for vr in variant_reports:
+        for crep in vr.get("cases") or []:
+            cobj = crep.get("comparison") if isinstance(crep, dict) else None
+            if not isinstance(cobj, dict):
+                continue
+            for key, acc_name in (("max_abs_err", "abs"), ("max_rel_err", "rel"), ("kl_delta", "kl")):
+                v = cobj.get(key)
+                if v == "inf":
+                    any_nonfinite_telemetry = True
+                elif isinstance(v, (int, float)) and math.isfinite(float(v)):
+                    if acc_name == "abs":
+                        max_abs_telemetry = max(max_abs_telemetry, float(v))
+                    elif acc_name == "rel":
+                        max_rel_telemetry = max(max_rel_telemetry, float(v))
+                    else:
+                        max_kl_telemetry = max(max_kl_telemetry, float(v))
+            if cobj.get("top1_match") is False:
+                all_top1_match = False
+
+    eff_speedup_pct = speedup_pct if speedup_pct is not None else eff_spec.get("speedup_pct")
+    eff_e2e_speedup_pct = e2e_speedup_pct if e2e_speedup_pct is not None else eff_spec.get("e2e_speedup_pct")
+    salvage = evaluate_salvage_candidate(
+        speedup_pct=float(eff_speedup_pct) if eff_speedup_pct is not None else None,
+        e2e_speedup_pct=float(eff_e2e_speedup_pct) if eff_e2e_speedup_pct is not None else None,
+        parity_ok=overall_ok,
+        kl_ok=(top_bug_category != "KL_TOLERANCE_EXCEEDED"),
+        bug_category=top_bug_category,
+        failure_summary=f"diff-test failed ({top_bug_category}) under parity_mode={parity_mode}",
+        standalone_threshold_pct=salvage_standalone_pct,
+        e2e_threshold_pct=salvage_e2e_pct,
+        candidate_label=str(candidates[0]["label"]) if candidates else None,
+    )
+    if overall_ok:
+        diff_verdict = "PASS"
+    elif salvage["is_salvage_candidate"]:
+        diff_verdict = "SALVAGE_CANDIDATE"
+    else:
+        diff_verdict = "FAIL"
 
     binaries_map = {
         v["label"]: {
@@ -2257,10 +2387,16 @@ def run_diff_test(
         "spec_id": manifest["spec_id"],
         "verified_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
         "ok": overall_ok,
+        "verdict": diff_verdict,
         "parity_passed": overall_ok,
         "eligible_for_pick": eligible_for_pick,
         "parity_mode": parity_mode,
         "all_bitwise_equal": all_bitwise,
+        "bitwise_match": all_bitwise,
+        "kl_delta": "inf" if any_nonfinite_telemetry else round(max_kl_telemetry, 10),
+        "max_abs_diff": "inf" if any_nonfinite_telemetry else round(max_abs_telemetry, 10),
+        "max_rel_diff": "inf" if any_nonfinite_telemetry else round(max_rel_telemetry, 10),
+        "top1_match": all_top1_match,
         "bug_category": top_bug_category,
         "cases_attempted": cases_attempted,
         "cases_executed": cases_executed,
@@ -2277,6 +2413,10 @@ def run_diff_test(
         "shapes_digest": _canonical_digest(manifest["cases"]),
         "cases_tested": manifest["cases"],
     }
+    if salvage["is_salvage_candidate"]:
+        receipt["preserve_branch"] = True
+        receipt["branch_metadata"] = salvage["branch_metadata"]
+        receipt["salvage_guidance"] = salvage["salvage_guidance"]
     receipt["observed_host_isa"] = host
     if chip is not None:
         receipt["observed_chip"] = chip
@@ -2346,6 +2486,13 @@ def verify_diff_receipt(
         and float(rec_rtol) >= 0.0
         and (float(rec_atol) > 0.0 or float(rec_rtol) > 0.0)
     )
+    kl_tol_authorized = bool(
+        receipt.get("parity_mode") == "kl_tol"
+        and receipt.get("ok") is True
+        and receipt.get("parity_passed") is True
+        and receipt.get("eligible_for_pick") is True
+        and not bool(rec_tol.get("allow_nonfinite", False))
+    )
     tol_authorized = bool(
         allow_tolerance_parity
         and receipt.get("parity_mode") == "tolerance"
@@ -2354,8 +2501,8 @@ def verify_diff_receipt(
         and has_explicit_tol_bounds
         and not bool(rec_tol.get("allow_nonfinite", False))
     )
-    if require_pick_eligible and not tol_authorized and (receipt.get("eligible_for_pick") is not True or receipt.get("all_bitwise_equal") is not True):
-        errors.append("diff receipt is not eligible_for_pick (requires bitwise equality and zero non-finite outputs; pass --allow-tolerance-parity for explicit tolerance-mode receipts)")
+    if require_pick_eligible and not kl_tol_authorized and not tol_authorized and (receipt.get("eligible_for_pick") is not True or receipt.get("all_bitwise_equal") is not True):
+        errors.append("diff receipt is not eligible_for_pick (requires kl_tol parity pass or bitwise equality with zero non-finite outputs; pass --allow-tolerance-parity for legacy tolerance-mode receipts)")
     if not receipt.get("has_aligned_case") or not receipt.get("has_odd_tail_case"):
         errors.append("diff receipt missing required aligned and/or odd-tail cases")
 

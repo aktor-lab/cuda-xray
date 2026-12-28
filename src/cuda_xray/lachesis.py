@@ -199,6 +199,34 @@ def _cpu_only_env(env: Mapping[str, str] | None = None) -> dict[str, str]:
     return merged
 
 
+def _portable_evtchk_candidates(env: Mapping[str, str] | None = None) -> list[Path]:
+    """Return portable user-local evtchk candidate paths followed by legacy defaults."""
+    cands: list[Path] = []
+    # Honor tests that explicitly clear DEFAULT_EVTCHK_CANDIDATES and strip PATH/HOME
+    if not DEFAULT_EVTCHK_CANDIDATES and env is not None and not str(env.get("PATH") or "").strip() and "HOME" not in env:
+        return cands
+    home: Path | None = None
+    if env is not None and "HOME" in env:
+        raw_home = str(env.get("HOME") or "").strip()
+        if raw_home:
+            home = Path(raw_home)
+    else:
+        try:
+            home = Path.home()
+        except RuntimeError:
+            home = None
+    if home is not None:
+        cands.extend([
+            home / ".local" / "bin" / "evtchk",
+            home / ".local" / "opt" / "lachesis" / "bin" / "evtchk",
+            home / ".local" / "opt" / "lachesis" / "Lachesis" / ".lake" / "build" / "bin" / "evtchk",
+            home / ".local" / "share" / "cuda-xray" / "lachesis-sm120" / "Lachesis" / ".lake" / "build" / "bin" / "evtchk",
+        ])
+    if not (env is not None and "HOME" in env and not str(env.get("PATH") or "").strip()):
+        cands.extend(DEFAULT_EVTCHK_CANDIDATES)
+    return cands
+
+
 def discover_evtchk(
     *,
     explicit: str | Path | None = None,
@@ -211,7 +239,7 @@ def discover_evtchk(
       1. explicit `--evtchk-bin`
       2. `CUDA_XRAY_EVTCHK` environment variable
       3. `evtchk` on `PATH`
-      4. `extra_candidates` and standard local build paths
+      4. `extra_candidates` and portable `Path.home()` / local build paths
     Returns `(binary_path, source_label)` or `(None, None)`.
     """
     if explicit:
@@ -230,7 +258,7 @@ def discover_evtchk(
     if on_path and _is_executable(Path(on_path)):
         return str(Path(on_path).absolute()), "PATH"
 
-    for cand in list(extra_candidates) + list(DEFAULT_EVTCHK_CANDIDATES):
+    for cand in list(extra_candidates) + _portable_evtchk_candidates(env):
         p = Path(cand)
         if _is_executable(p):
             return str(p.absolute()), "default_search"

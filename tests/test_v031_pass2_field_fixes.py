@@ -200,9 +200,9 @@ class TestDiffTestPreExecAndCounts(unittest.TestCase):
             call_n["i"] += 1
             ok, out_buf, post_in, err_s = _good_exec(variant, shape, inputs, guarded_out, canary_bytes, out_bytes)
             if variant["label"] == "vec4" and call_n["i"] == 2:
-                # Flip interior payload bytes so both sides execute and comparison fails on this case
+                # Flip interior float sign/exponent byte so both sides execute and comparison fails on this case
                 mut = bytearray(out_buf)
-                mut[canary_bytes] ^= 0xFF
+                mut[canary_bytes + 3] ^= 0x40
                 return True, bytes(mut), post_in, err_s
             return ok, out_buf, post_in, err_s
 

@@ -34,6 +34,15 @@ from typing import Any, Callable, Mapping, Sequence
 import urllib.error
 import urllib.request
 
+from .methodology import (
+    DEFAULT_MAX_KL,
+    DEFAULT_PARITY_MODE,
+    DEFAULT_SALVAGE_E2E_PCT,
+    evaluate_control_variance,
+    evaluate_salvage_candidate,
+    normalize_parity_mode,
+)
+
 ABLATE_PLAN_SCHEMA = "cuda-xray-ablate-plan/1"
 ABLATE_RESULTS_SCHEMA = "cuda-xray-ablate-results/1"
 ABLATE_ANALYSIS_SCHEMA = "cuda-xray-ablate-analysis/1"
@@ -701,6 +710,8 @@ def run_ablation(
     nsys_csv: str | Path | None = None,
     nsys_summary: str | Path | None = None,
     decode_only: bool = False,
+    parity_mode: str = DEFAULT_PARITY_MODE,
+    max_kl: float = DEFAULT_MAX_KL,
     run_fn: Callable[..., Any] | None = None,
     popen_fn: Callable[..., Any] | None = None,
     url_check_fn: Callable[[str], bool] | None = None,
@@ -856,10 +867,14 @@ def run_ablation(
         verdict = "NOT_ACTIVE"
     elif assert_report is not None and ok:
         verdict = "ACTIVE"
+    eff_run_parity_mode = normalize_parity_mode(parity_mode, allow_legacy_tolerance=True)
+    eff_run_max_kl = 0.0 if eff_run_parity_mode == "bit_exact" else float(max_kl)
     result: dict[str, Any] = {
         "schema": ABLATE_RESULTS_SCHEMA,
         "ok": ok,
         **({"verdict": verdict} if verdict is not None else {}),
+        "parity_mode": eff_run_parity_mode,
+        "max_kl": eff_run_max_kl,
         "toggles": list(plan_obj["toggles"]),
         "k": int(plan_obj["k"]),
         "design": str(plan_obj["design"]),
@@ -1138,7 +1153,7 @@ def _is_beneficial(effect: float, direction: str) -> bool:
 
 
 def format_ablate_analysis_summary(res: Mapping[str, Any]) -> str:
-    if not res.get("ok") and res.get("verdict") != "NOT_ACTIVE":
+    if not res.get("ok") and res.get("verdict") not in ("NOT_ACTIVE", "CONTROL_VARIANCE_DETECTED", "SALVAGE_CANDIDATE"):
         return f"=== CUDA X-Ray ABLATE ANALYZE Error ===\n{res.get('error')}\n"
     gap = res["additivity"]
     rec = res["recommendation"]
@@ -1340,6 +1355,10 @@ def analyze_ablation(
     ptx_path: str | Path | None = None,
     ptx_text: str | None = None,
     tau_cv_warn_pct: float = 2.5,
+    parity_mode: str = DEFAULT_PARITY_MODE,
+    max_kl: float = DEFAULT_MAX_KL,
+    salvage_e2e_pct: float = DEFAULT_SALVAGE_E2E_PCT,
+    control_samples: Sequence[float] | None = None,
     assert_active: Sequence[str] | str | None = None,
     nsys_sqlite: str | Path | None = None,
     nsys_csv: str | Path | None = None,
@@ -1705,10 +1724,95 @@ def analyze_ablation(
             decode_only=decode_only,
         )
 
+    eff_parity_mode = normalize_parity_mode(parity_mode, allow_legacy_tolerance=True)
+    eff_max_kl = 0.0 if eff_parity_mode == "bit_exact" else float(max_kl)
+
+    # Control baseline self-variance check across anchor_off replicates or explicit control_samples
+    ctrl_samps: list[float] = []
+    if control_samples:
+        ctrl_samps = [float(x) for x in control_samples]
+    elif isinstance(data.get("control_samples"), list) and len(data["control_samples"]) >= 2:
+        ctrl_samps = [float(x) for x in data["control_samples"]]
+    else:
+        for r_off in off_runs:
+            ctrl_samps.extend(float(v) for v in (r_off.get("samples") or [r_off["metric"]]))
+    control_variance = evaluate_control_variance(
+        ctrl_samps,
+        candidate_value=y_all,
+        metric_name=str(data.get("metric_name") or "anchor_off_metric"),
+    )
+    if control_variance.get("detected"):
+        cstats = control_variance["control_stats"]
+        paired_warnings.append({
+            "code": "CONTROL_VARIANCE_DETECTED",
+            "severity": "WARNING",
+            "message": (
+                f"Baseline control repeats varied significantly "
+                f"(min={cstats['min']}, max={cstats['max']}, mean={cstats['mean']}, "
+                f"std={cstats['std']}, cv={cstats['cv_pct']}%). "
+                "Use fixed-depth / replicated ABBA comparison and separate ms_per_round from tau."
+            ),
+            "control_stats": cstats,
+            "recommendations": control_variance["recommendations"],
+        })
+
+    # Optional parity/KL + SALVAGE_CANDIDATE check when ablation results include parity/kl metadata
+    e2e_gain_pct: float | None = None
+    if y_0 is not None and y_all is not None and abs(y_0) > 1e-12:
+        if dir_norm == "lower" and y_all > 0.0:
+            e2e_gain_pct = ((y_0 / y_all) - 1.0) * 100.0
+        elif dir_norm == "higher":
+            e2e_gain_pct = ((y_all / y_0) - 1.0) * 100.0
+
+    raw_parity_ok = data.get("parity_passed")
+    raw_kl = data.get("kl_delta", data.get("kl_divergence"))
+    kl_ok = True
+    if raw_kl is not None:
+        try:
+            kl_f = float(raw_kl)
+            kl_ok = math.isfinite(kl_f) and (kl_f <= eff_max_kl)
+        except (TypeError, ValueError):
+            kl_ok = False
+    bit_exact_failed = bool(
+        eff_parity_mode == "bit_exact"
+        and any(data.get(k) is False for k in ("bitwise_match", "all_bitwise_equal", "bit_exact"))
+    )
+    parity_ok = (raw_parity_ok is not False) and kl_ok and (not bit_exact_failed)
+    bug_cat = (
+        "BITWISE_MISMATCH"
+        if bit_exact_failed
+        else ("KL_TOLERANCE_EXCEEDED" if not kl_ok else ("PARITY_FAIL" if raw_parity_ok is False else "NONE"))
+    )
+    salvage = evaluate_salvage_candidate(
+        e2e_speedup_pct=e2e_gain_pct,
+        parity_ok=(raw_parity_ok is not False) and (not bit_exact_failed),
+        kl_ok=kl_ok,
+        bug_category=bug_cat,
+        failure_summary=(
+            f"Ablation parity/KL failed (parity_passed={raw_parity_ok}, bit_exact_failed={bit_exact_failed}, "
+            f"kl={raw_kl}, max_kl={eff_max_kl}, mode={eff_parity_mode})"
+        ),
+        e2e_threshold_pct=salvage_e2e_pct,
+    )
+
+    ablate_verdict: str | None = None
+    if assert_report is not None and not assert_ok:
+        ablate_verdict = "NOT_ACTIVE"
+    elif salvage["is_salvage_candidate"]:
+        ablate_verdict = "SALVAGE_CANDIDATE"
+    elif control_variance.get("detected") and not _is_beneficial(observed_delta, dir_norm):
+        ablate_verdict = "CONTROL_VARIANCE_DETECTED"
+    elif assert_report is not None:
+        ablate_verdict = "ACTIVE"
+
+    overall_ok = bool(assert_ok and parity_ok and ablate_verdict != "CONTROL_VARIANCE_DETECTED")
     result: dict[str, Any] = {
         "schema": ABLATE_ANALYSIS_SCHEMA,
-        "ok": assert_ok,
-        **({"verdict": "ACTIVE" if assert_ok else "NOT_ACTIVE"} if assert_report is not None else {}),
+        "ok": overall_ok,
+        **({"verdict": ablate_verdict} if ablate_verdict is not None else {}),
+        "parity_mode": eff_parity_mode,
+        "max_kl": eff_max_kl,
+        "control_variance": control_variance,
         "toggles": toggles,
         "k": k,
         "design": des,
@@ -1745,16 +1849,17 @@ def analyze_ablation(
             "best_observed_run_id": best_obs_run["run_id"],
             "best_observed_toggles": best_obs_run["toggles_on"],
             "best_observed_metric": round(best_obs_run["metric"], 9),
-            "safe_to_ship_without_stage2": bool(not stage2_needed and assert_ok),
+            "safe_to_ship_without_stage2": bool(not stage2_needed and overall_ok and not control_variance.get("detected")),
         },
         **({"paired_metrics": paired_block} if paired_block is not None else {}),
         **({"warnings": paired_warnings} if paired_warnings else {}),
         **({"assert_active": assert_report} if assert_report is not None else {}),
+        **({"preserve_branch": True, "branch_metadata": salvage["branch_metadata"], "salvage_guidance": salvage["salvage_guidance"]} if salvage["is_salvage_candidate"] else {}),
         "stage2_needed": stage2_needed,
         "stage2_recommended_command": stage2_recommended_command,
         "stage2_plan": stage2_plan,
         "stage2_targeted_factorial": stage2_targeted_factorial,
-        "exit_code": 0 if assert_ok else 2,
+        "exit_code": 0 if overall_ok else 2,
     }
     result["summary_text"] = format_ablate_analysis_summary(result)
 

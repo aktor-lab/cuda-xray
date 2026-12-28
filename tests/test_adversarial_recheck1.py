@@ -441,15 +441,15 @@ class TestRecheck1_P1_1_BitwiseDefaultAndDualPoisonValidation(unittest.TestCase)
             tmp = Path(td)
             runner = _write_affirmative_runner(tmp / "runner.py")
             spec = _make_recheck_spec(tmp, runner)
-            spec["atol"] = 0.001  # Positive tolerance alone MUST NOT downgrade bit_exact selection!
+            spec["atol"] = 0.001  # Positive tolerance alone MUST NOT downgrade explicit bit_exact selection!
             old_bad = os.environ.get("BAD_MODE")
             try:
                 os.environ["BAD_MODE"] = "near"
-                rc_default = run_diff_test(spec)
-                self.assertFalse(rc_default["ok"])
-                self.assertFalse(rc_default["eligible_for_pick"])
+                rc_bit = run_diff_test(dict(spec, parity_mode="bit_exact"))
+                self.assertFalse(rc_bit["ok"])
+                self.assertFalse(rc_bit["eligible_for_pick"])
 
-                # Even with explicit parity_mode="tolerance", unequal outputs remain ineligible for pick!
+                # Even with explicit legacy parity_mode="tolerance", unequal outputs remain ineligible for pick without allow_tolerance_parity!
                 spec_tol = dict(spec, parity_mode="tolerance")
                 rc_tol = run_diff_test(spec_tol)
                 self.assertTrue(rc_tol["ok"])

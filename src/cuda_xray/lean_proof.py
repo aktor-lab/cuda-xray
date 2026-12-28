@@ -205,37 +205,60 @@ def _list_cached_olean_modules(lachesis_root: Path) -> tuple[Path, list[str]]:
     return lean_lib, modules
 
 
+def _resolve_home_dir(env: Mapping[str, str] | None = None) -> Path | None:
+    if env is not None and "HOME" in env:
+        raw = str(env.get("HOME") or "").strip()
+        return Path(raw) if raw else None
+    try:
+        return Path.home()
+    except RuntimeError:
+        return None
+
+
+def _detect_elan_home_from_bin(bin_dir: Path, existing: str | None) -> str | None:
+    if existing and (Path(existing) / "toolchains").is_dir():
+        return existing
+    for cand in (bin_dir.parent, bin_dir.resolve().parent):
+        if (cand / "toolchains").is_dir() or cand.name in (".elan", "elan"):
+            if (cand / "toolchains").is_dir():
+                return str(cand)
+    return existing
+
+
 def _discover_lake_and_lean(
     lachesis_root: Path | None,
     env: Mapping[str, str] | None = None,
 ) -> tuple[str | None, str | None, str | None, str | None]:
     """Find `lake` and `lean` binaries + matching `ELAN_HOME` without mutating external dirs."""
     e = os.environ if env is None else env
+    home_dir = _resolve_home_dir(env)
 
     # 1. PATH
     path_lake = shutil.which("lake", path=e.get("PATH"))
     path_lean = shutil.which("lean", path=e.get("PATH"))
     if path_lake and path_lean and _is_exec(Path(path_lake)) and _is_exec(Path(path_lean)):
-        elan_home = e.get("ELAN_HOME")
-        if not elan_home:
-            parent = Path(path_lake).parent
-            if parent.name == "bin" and parent.parent.name == ".elan":
-                elan_home = str(parent.parent)
+        elan_home = _detect_elan_home_from_bin(Path(path_lake).parent, e.get("ELAN_HOME"))
+        if not elan_home and home_dir is not None:
+            for cand_eh in (home_dir / ".local" / "opt" / "elan", home_dir / ".elan"):
+                if (cand_eh / "toolchains").is_dir():
+                    elan_home = str(cand_eh)
+                    break
         return path_lake, path_lean, elan_home, "PATH"
 
-    # 2. Candidate elan bin directories (ELAN_HOME, ~/.elan/bin, sibling to lachesis_root, defaults)
+    # 2. Portable user-local elan/bin directories (ELAN_HOME, ~/.local/bin, ~/.local/opt/elan/bin, ~/.elan/bin)
     bin_dirs: list[tuple[Path, str]] = []
     if e.get("ELAN_HOME"):
         bin_dirs.append((Path(e["ELAN_HOME"]) / "bin", "env_ELAN_HOME"))
-    try:
-        bin_dirs.append((Path.home() / ".elan" / "bin", "home_elan"))
-    except RuntimeError:
-        pass
+    if home_dir is not None:
+        bin_dirs.append((home_dir / ".local" / "bin", "home_local_bin"))
+        bin_dirs.append((home_dir / ".local" / "opt" / "elan" / "bin", "home_local_opt_elan"))
+        bin_dirs.append((home_dir / ".elan" / "bin", "home_elan"))
     if lachesis_root is not None:
         for ancestor in list(lachesis_root.parents)[:3]:
             bin_dirs.append((ancestor / ".elan" / "bin", "lachesis_sibling_elan"))
-    for cand in DEFAULT_ELAN_BIN_CANDIDATES:
-        bin_dirs.append((cand, "default_elan"))
+    if not (env is not None and "HOME" in env and not str(env.get("PATH") or "").strip()):
+        for cand in DEFAULT_ELAN_BIN_CANDIDATES:
+            bin_dirs.append((cand, "default_elan"))
 
     seen: set[str] = set()
     for bdir, src in bin_dirs:
@@ -246,10 +269,12 @@ def _discover_lake_and_lean(
         lk = bdir / "lake"
         ln = bdir / "lean"
         if _is_exec(lk) and _is_exec(ln):
-            elan_home = e.get("ELAN_HOME")
-            if not elan_home or not (Path(elan_home) / "toolchains").is_dir():
-                if bdir.name == "bin" and bdir.parent.name == ".elan":
-                    elan_home = str(bdir.parent)
+            elan_home = _detect_elan_home_from_bin(bdir, e.get("ELAN_HOME"))
+            if not elan_home and home_dir is not None:
+                for cand_eh in (home_dir / ".local" / "opt" / "elan", home_dir / ".elan"):
+                    if (cand_eh / "toolchains").is_dir():
+                        elan_home = str(cand_eh)
+                        break
             return str(lk), str(ln), elan_home, src
 
     return None, None, None, None
@@ -266,6 +291,7 @@ def discover_lachesis_toolchain(
     Read-only: never modifies any Lachesis or elan directory.
     """
     e = os.environ if env is None else env
+    home_dir = _resolve_home_dir(env)
     resolved_root: Path | None = None
     root_source: str | None = None
 
@@ -276,7 +302,18 @@ def discover_lachesis_toolchain(
         resolved_root = _normalize_lachesis_root_candidate(Path(e["CUDA_XRAY_LACHESIS_ROOT"]))
         root_source = "env_CUDA_XRAY_LACHESIS_ROOT" if resolved_root else None
     else:
-        for cand in list(extra_root_candidates) + list(DEFAULT_LACHESIS_ROOT_CANDIDATES):
+        portable_roots: list[Path] = []
+        if home_dir is not None:
+            portable_roots.extend([
+                home_dir / ".local" / "opt" / "lachesis",
+                home_dir / ".local" / "share" / "cuda-xray" / "lachesis-sm120",
+            ])
+        legacy_roots = (
+            []
+            if (env is not None and "HOME" in env and not str(env.get("PATH") or "").strip())
+            else list(DEFAULT_LACHESIS_ROOT_CANDIDATES)
+        )
+        for cand in list(extra_root_candidates) + portable_roots + legacy_roots:
             found = _normalize_lachesis_root_candidate(Path(cand))
             if found is not None:
                 resolved_root = found
@@ -302,12 +339,18 @@ def discover_lachesis_toolchain(
     elif not olean_ready:
         reasons.append(f"Pre-built Lachesis .olean cache missing under {olean_dir}")
     if not lake_bin or not lean_bin:
-        reasons.append("Lean 4 toolchain (`lake` / `lean`) not found on PATH or elan directories")
+        reasons.append("Lean 4 toolchain (`lake` / `lean`) not found on PATH or portable elan directories")
 
     ok = bool(resolved_root is not None and olean_ready and lake_bin and lean_bin)
+    install_remediation = (
+        "Install Lean 4 (`elan`) into ~/.local/opt/elan and build Lachesis into ~/.local/opt/lachesis "
+        "via `CUDA_VISIBLE_DEVICES=\"\" ./scripts/install_lachesis_arm64.sh ~/.local/opt/lachesis` "
+        "(or `cuda-xray verify-sync --install-hint`)."
+    )
     return {
         "ok": ok,
         "code": "OK" if ok else "LEAN_TOOLCHAIN_NOT_FOUND",
+        "warning_code": None if ok else "LEAN_TOOLCHAIN_MISSING",
         "lachesis_root": str(resolved_root) if resolved_root is not None else None,
         "lachesis_root_source": root_source,
         "olean_cache_dir": str(olean_dir) if olean_dir is not None else None,
@@ -318,6 +361,7 @@ def discover_lachesis_toolchain(
         "lean_bin": lean_bin,
         "elan_home": elan_home,
         "toolchain_source": tool_source,
+        "install_remediation": None if ok else install_remediation,
         "error": "; ".join(reasons) if reasons else None,
     }
 
@@ -654,6 +698,111 @@ def classify_kernel_for_lean_proof(
         "recommended_kind": None,
         "evidence": {},
         "reason": "PTX/source/SASS unavailable; cannot classify kernel for Lean 4 graduation proof.",
+    }
+
+
+def assess_lean_proof_pre_gpu_gate(
+    sliced_ptx: str | None,
+    *,
+    kernel_name: str,
+    arch: str,
+    input_path: str,
+    input_kind: str = "cu",
+    source_text: str | None = None,
+    lachesis_root: str | Path | None = None,
+    env: Mapping[str, str] | None = None,
+) -> dict[str, Any]:
+    """Assess pre-GPU Lean 4 proof eligibility for `check` and stateful coach.
+
+    - Triggers pre-GPU `lean-proof` scaffolding/checking on provable sync/OOB/indexing/exactness
+      kernels (`complex_sync_oob`, `discrete_exact`).
+    - Auto-skips cleanly with circuit-breaker code `LEAN_AUTO_SKIPPED_UNPROVABLE_FP` on
+      unprovable floating-point approximation kernels (`fused_fp_bound`, MMA/approx FP ops)
+      so the optimization loop never stalls.
+    - Emits loud `LEAN_TOOLCHAIN_MISSING` metadata whenever `lean`/`lake`/Lachesis cache is absent.
+    """
+    cls = classify_kernel_for_lean_proof(sliced_ptx, source_text=source_text)
+    matched = list(cls.get("matched_classes") or [])
+    provable = [c for c in matched if c in ("complex_sync_oob", "discrete_exact")]
+
+    # Detect unprovable floating-point approximation kernels (circuit breaker)
+    code_scan = _strip_ptx_comments(sliced_ptx) if sliced_ptx else ""
+    has_unprovable_fp_ops = bool(
+        "fused_fp_bound" in matched
+        or (
+            code_scan
+            and (
+                _RE_PTX_EX2_LG2.search(code_scan)
+                or _RE_PTX_RSQRT.search(code_scan)
+                or _RE_PTX_SIN_COS.search(code_scan)
+                or _RE_PTX_MMA_ANY.search(code_scan)
+            )
+        )
+    )
+
+    tc = discover_lachesis_toolchain(lachesis_root=lachesis_root, env=env)
+    flag_in = f"--ptx {input_path}" if input_kind == "ptx" else f"--cu {input_path} --arch {arch}"
+
+    if provable:
+        primary = provable[0]
+        kind = _CLASS_TO_KIND.get(primary, "sync_safety")
+        safe_name = re.sub(r"[^A-Za-z0-9_]+", "_", kernel_name or "kernel").strip("_") or "kernel"
+        out_lean = f"proofs/{safe_name}_{kind}.lean"
+        rec_cmds = [
+            f'CUDA_VISIBLE_DEVICES="" cuda-xray lean-proof gate {flag_in} --entry {kernel_name} --graduation --json',
+            f'CUDA_VISIBLE_DEVICES="" cuda-xray lean-proof scaffold {flag_in} --entry {kernel_name} --kind {kind} --out {out_lean}',
+            f'CUDA_VISIBLE_DEVICES="" cuda-xray lean-proof check --lean {out_lean} --state {out_lean}.state.json --json',
+        ]
+        return {
+            "eligible": True,
+            "status": "ELIGIBLE_PRE_GPU",
+            "auto_skipped": False,
+            "kernel_class": primary,
+            "matched_classes": provable,
+            "recommended_kind": kind,
+            "toolchain_ready": bool(tc.get("ok")),
+            "toolchain_code": tc.get("code"),
+            "warning_code": None if tc.get("ok") else "LEAN_TOOLCHAIN_MISSING",
+            "install_remediation": tc.get("install_remediation"),
+            "recommended_commands": rec_cmds,
+            "reason": (
+                f"Provable {primary} kernel detected ({'; '.join((cls.get('evidence') or {}).get(primary) or [])}); "
+                "run `cuda-xray lean-proof` pre-GPU gate before batched GPU runs."
+            ),
+        }
+
+    if has_unprovable_fp_ops:
+        return {
+            "eligible": False,
+            "status": "LEAN_AUTO_SKIPPED_UNPROVABLE_FP",
+            "auto_skipped": True,
+            "kernel_class": "fused_fp_bound" if "fused_fp_bound" in matched else "fp_approx",
+            "matched_classes": matched,
+            "recommended_kind": None,
+            "toolchain_ready": bool(tc.get("ok")),
+            "toolchain_code": tc.get("code"),
+            "warning_code": None,
+            "install_remediation": None,
+            "recommended_commands": [],
+            "reason": (
+                "LEAN_AUTO_SKIPPED_UNPROVABLE_FP: floating-point approximation / MMA kernel "
+                "auto-skipped by circuit breaker; verify with `diff-test --parity-mode kl_tol` instead."
+            ),
+        }
+
+    return {
+        "eligible": False,
+        "status": "SKIP_LOW_PAYOFF_KERNEL",
+        "auto_skipped": False,
+        "kernel_class": None,
+        "matched_classes": [],
+        "recommended_kind": None,
+        "toolchain_ready": bool(tc.get("ok")),
+        "toolchain_code": tc.get("code"),
+        "warning_code": None,
+        "install_remediation": None,
+        "recommended_commands": [],
+        "reason": str(cls.get("reason") or "Pure elementwise ALU kernel; Lean 4 pre-GPU proof not required."),
     }
 
 

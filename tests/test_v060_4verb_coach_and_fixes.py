@@ -178,9 +178,10 @@ class TestV060FourVerbSurfaceCoachAndRoiRotation(unittest.TestCase):
             self.assertEqual(res["bottleneck"]["short_name"], "decode_gemv_kern")
             self.assertNotIn("prefill_gemm_big_k", [k["short_name"] for k in res["top_kernels"]])
 
-            # Stateful coach + RECOMMENDED_NEXT_COMMAND
+            # Stateful coach + RECOMMENDED_NEXT_COMMAND (multi-bottleneck trace -> batched screening)
             self.assertIn("RECOMMENDED_NEXT_COMMAND:", res["action_card"])
-            self.assertIn("cuda-xray check ", res["recommended_next_command"])
+            self.assertTrue(res["coach"]["batched_screening"])
+            self.assertIn("cuda-xray ablate plan ", res["recommended_next_command"])
             self.assertTrue(state_f.is_file())
             st = json.loads(state_f.read_text(encoding="utf-8"))
             self.assertEqual(st["last_inspect"]["top1_kernel"], "decode_gemv_kern")
@@ -204,7 +205,7 @@ class TestV060FourVerbSurfaceCoachAndRoiRotation(unittest.TestCase):
             trace_json = root / "trace.json"
             state_f = root / "state.json"
             # #1 kernel is 45% share at 92% BW (ROOF_PRESSURE_ROTATE -> roi=45*0.35=15.75)
-            # #2 kernel is 35% share at 40% BW (HIGH -> roi=35*1.0=35.0) -> promoted to ROI #1!
+            # #2 kernel is 53.6% share at 40% BW (HIGH -> roi=53.6*1.0=53.6) -> single high-ROI target promoted to ROI #1!
             # #3 kernel is 1.4% share (LOW_SHARE_ROTATE -> Amdahl 2x <= +0.7% E2E)
             payload = {
                 "chip": "rtx_pro_6000_blackwell_workstation",
@@ -215,25 +216,17 @@ class TestV060FourVerbSurfaceCoachAndRoiRotation(unittest.TestCase):
                         "kernel": "saturated_gemv",
                         "short_name": "saturated_gemv",
                         "calls": 100,
-                        "total_us": 4500.0,
-                        "exclusive_us": 4500.0,
+                        "total_us": 5500.0,
+                        "exclusive_us": 5500.0,
                         "sol_bw_pct": 92.0,
                     },
                     {
                         "kernel": "headroom_attention",
                         "short_name": "headroom_attention",
                         "calls": 100,
-                        "total_us": 3500.0,
-                        "exclusive_us": 3500.0,
+                        "total_us": 4360.0,
+                        "exclusive_us": 4360.0,
                         "sol_bw_pct": 40.0,
-                    },
-                    {
-                        "kernel": "other_kernel",
-                        "short_name": "other_kernel",
-                        "calls": 100,
-                        "total_us": 1860.0,
-                        "exclusive_us": 1860.0,
-                        "sol_bw_pct": 45.0,
                     },
                     {
                         "kernel": "tiny_router_topk",

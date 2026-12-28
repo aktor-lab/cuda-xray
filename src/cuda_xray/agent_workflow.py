@@ -19,6 +19,7 @@ from pathlib import Path
 import re
 import sqlite3
 import subprocess
+import sys
 import tempfile
 import time
 from typing import Any, Callable, Mapping, Sequence
@@ -45,8 +46,19 @@ from .lachesis import (
 from .lean_proof import (
     DEFAULT_MAX_ATTEMPTS,
     DEFAULT_MAX_WALL_SECONDS,
+    assess_lean_proof_pre_gpu_gate,
     check_lean_proof,
+    discover_lachesis_toolchain,
     evaluate_lean_proof_gate,
+)
+from .methodology import (
+    DEFAULT_MAX_KL,
+    DEFAULT_PARITY_MODE,
+    DEFAULT_SALVAGE_E2E_PCT,
+    DEFAULT_SALVAGE_STANDALONE_PCT,
+    evaluate_control_variance,
+    evaluate_salvage_candidate,
+    normalize_parity_mode,
 )
 from .profiler import (
     parse_ncu_csv,
@@ -1975,6 +1987,8 @@ def _load_session_state(state_file: str | Path | None) -> dict[str, Any]:
         "attempted_toggles": [],
         "graduated_kernels": [],
         "checked_kernels": {},
+        "salvage_candidates": [],
+        "control_variance_events": [],
     }
     if state_file is None:
         return default_state
@@ -1994,6 +2008,10 @@ def _load_session_state(state_file: str | Path | None) -> dict[str, Any]:
                 out["graduated_kernels"] = []
             if not isinstance(out.get("checked_kernels"), dict):
                 out["checked_kernels"] = {}
+            if not isinstance(out.get("salvage_candidates"), list):
+                out["salvage_candidates"] = []
+            if not isinstance(out.get("control_variance_events"), list):
+                out["control_variance_events"] = []
             return out
     except (OSError, ValueError):
         pass
@@ -2633,6 +2651,31 @@ def _apply_soft_roi_rotation(
     return roi_sorted
 
 
+_RE_LEAN_ELIGIBLE_KERNEL_NAME = re.compile(
+    r"(?:split[_-]?kv|tma|mbarrier|top[_-]?k|router|argmax|ballot|cp[_-]?async|"
+    r"sync|reduce|moe|mla|gather|scatter|index|pack|unpack|radix|sort)",
+    re.IGNORECASE,
+)
+
+
+def _sanitize_toggle_name(name: str, fallback: str) -> str:
+    clean = re.sub(r"[^A-Za-z0-9_]+", "_", str(name or "").strip()).strip("_").lower()
+    if not clean:
+        clean = fallback
+    if clean[0].isdigit():
+        clean = f"opt_{clean}"
+    return clean[:32]
+
+
+def _choose_batch_screening_design(num_factors: int) -> str:
+    """Auto-choose batched warm-server design: factorial (2-3), pb (4-5), pb-foldover (>=6)."""
+    if num_factors <= 3:
+        return "factorial"
+    if num_factors <= 5:
+        return "pb"
+    return "pb-foldover"
+
+
 def _build_coach_recommendation(
     *,
     target_kernel: Mapping[str, Any],
@@ -2644,8 +2687,13 @@ def _build_coach_recommendation(
     compare_info: Mapping[str, Any] | None = None,
     tier0_fusion_pdl: bool = False,
     mega_fusion_candidates: Sequence[Mapping[str, Any]] | None = None,
+    roi_ranked: Sequence[Mapping[str, Any]] | None = None,
+    trace_path: str | None = None,
+    prefill_dequant_once: Mapping[str, Any] | None = None,
+    sm_underfill_findings: Sequence[Mapping[str, Any]] | None = None,
+    drafter_audit: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Emit a crisp stateful next-step command using the 4-verb agent surface (`vault|check|race|ablate`)."""
+    """Emit a crisp stateful next-step command restoring batched multi-change screening across ALL tiers."""
     entry_arg = str(target_kernel.get("base_name") or target_kernel.get("short_name") or "my_kernel")
     checked_map = session_state.get("checked_kernels") or {}
     already_checked = bool(
@@ -2653,6 +2701,146 @@ def _build_coach_recommendation(
         or checked_map.get(str(target_kernel.get("short_name") or "")) == "GO_TO_GPU"
     )
     rotated = str(target_kernel.get("short_name")) != str(top1_raw.get("short_name"))
+
+    # Identify high-ROI bottlenecks and orthogonal candidate optimizations across ANY tier
+    ranked_list = list(roi_ranked or [])
+    high_roi_bottlenecks: list[Mapping[str, Any]] = [
+        k for k in ranked_list
+        if str(k.get("priority") or "") == "PRIORITY: HIGH"
+    ]
+    orthogonal_names: list[str] = []
+    seen_orth: set[str] = set()
+    for k in ranked_list:
+        prio = str(k.get("priority") or "")
+        if prio in ("PRIORITY: LOW_SHARE_ROTATE", "PRIORITY: ATTEMPTED_ROTATE", "PRIORITY: ROOF_PRESSURE_ROTATE"):
+            continue
+        if k.get("amdahl_skip_micro"):
+            continue
+        kname = str(k.get("base_name") or k.get("short_name") or "")
+        if kname and kname not in seen_orth:
+            seen_orth.add(kname)
+            orthogonal_names.append(kname)
+
+    structural_toggles: list[str] = []
+    if isinstance(prefill_dequant_once, Mapping) and prefill_dequant_once.get("detected"):
+        structural_toggles.append("prefill_dequant_cublas")
+    if sm_underfill_findings:
+        structural_toggles.append("split_kv_sm_fill")
+    if isinstance(drafter_audit, Mapping) and (
+        drafter_audit.get("unfused_drafter") or drafter_audit.get("oversized_drafter")
+    ):
+        structural_toggles.append("drafter_fusion_or_shortlist")
+    if mega_fusion_candidates and tier0_fusion_pdl:
+        structural_toggles.append("megakernel_pdl_fusion")
+
+    total_orthogonal_count = len(orthogonal_names) + len(structural_toggles)
+    batched_screening = bool(
+        len(high_roi_bottlenecks) >= 2
+        or total_orthogonal_count >= 3
+        or tier == TIER_3
+    )
+
+    # Build toggle list and Lean-eligible pre-GPU targets for batched multi-change workflow
+    batch_toggles: list[str] = []
+    seen_t: set[str] = set()
+    for idx, kname in enumerate(orthogonal_names[:6], start=1):
+        t = _sanitize_toggle_name(kname, f"opt_{idx}")
+        if t not in seen_t:
+            seen_t.add(t)
+            batch_toggles.append(t)
+    for st in structural_toggles:
+        if len(batch_toggles) >= 8:
+            break
+        t = _sanitize_toggle_name(st, "opt_struct")
+        if t not in seen_t:
+            seen_t.add(t)
+            batch_toggles.append(t)
+    if len(batch_toggles) < 2:
+        batch_toggles = ["opt_a", "opt_b", "opt_c"]
+
+    screening_design = _choose_batch_screening_design(len(batch_toggles))
+    toggles_csv = ",".join(batch_toggles)
+    edited_csv = ",".join(orthogonal_names[:4]) if orthogonal_names else entry_arg
+    trace_arg = str(trace_path or "baseline.sqlite")
+
+    lean_eligible_targets = [
+        kname for kname in (orthogonal_names[:6] or [entry_arg])
+        if _RE_LEAN_ELIGIBLE_KERNEL_NAME.search(kname)
+    ]
+    lean_primary = lean_eligible_targets[0] if lean_eligible_targets else None
+    lean_cmd = (
+        f'CUDA_VISIBLE_DEVICES="" cuda-xray lean-proof gate --cu {dev_target} '
+        f"--arch {norm_arch} --entry {lean_primary} --graduation --json"
+        if lean_primary
+        else None
+    )
+
+    split_plan_cmd = (
+        f'CUDA_VISIBLE_DEVICES="" cuda-xray split-plan --trace {trace_arg} '
+        f"--max-workers {min(len(batch_toggles), 4)} --json"
+    )
+    emit_toggle_cmd = (
+        f'CUDA_VISIBLE_DEVICES="" cuda-xray ablate emit-toggle-header '
+        f"--lang cpp --toggles {toggles_csv} --out xray_exp_toggles.h"
+    )
+    cpu_check_cmd = f'CUDA_VISIBLE_DEVICES="" cuda-xray check {dev_target} --arch {norm_arch} --entry {entry_arg}'
+    ablate_plan_cmd = (
+        f'CUDA_VISIBLE_DEVICES="" cuda-xray ablate plan '
+        f"--toggles {toggles_csv} --design {screening_design} --out ablate_plan.json --json"
+    )
+    attribute_nsys_cmd = (
+        f'CUDA_VISIBLE_DEVICES="" cuda-xray inspect --baseline {trace_arg} '
+        f"--merged merged.sqlite --edited-kernels {edited_csv} --json"
+    )
+
+    batch_workflow: dict[str, Any] | None = None
+    if batched_screening:
+        batch_workflow = {
+            "enabled": True,
+            "reason": (
+                f"{len(high_roi_bottlenecks)} high-ROI bottlenecks and {total_orthogonal_count} orthogonal "
+                f"candidates detected on {tier}; bundle behind runtime toggles and screen together instead of serial 1-by-1 GPU loops."
+            ),
+            "high_roi_bottleneck_count": len(high_roi_bottlenecks),
+            "orthogonal_candidate_count": total_orthogonal_count,
+            "toggles": batch_toggles,
+            "screening_design": screening_design,
+            "verification_design": "loo",
+            "lean_proof_targets": lean_eligible_targets,
+            "steps": [
+                {
+                    "step": 1,
+                    "name": "bundle_behind_runtime_toggles",
+                    "commands": [split_plan_cmd, emit_toggle_cmd],
+                },
+                {
+                    "step": 2,
+                    "name": "cpu_pregate_check_and_lean_proof",
+                    "commands": [c for c in (cpu_check_cmd, lean_cmd) if c],
+                },
+                {
+                    "step": 3,
+                    "name": "warm_server_ablate_and_1pass_attribute_nsys",
+                    "commands": [ablate_plan_cmd, attribute_nsys_cmd],
+                },
+            ],
+        }
+
+    # Surface active salvage or control-variance alerts from stateful session state
+    salvage_items = [s for s in (session_state.get("salvage_candidates") or []) if isinstance(s, Mapping)]
+    variance_items = [v for v in (session_state.get("control_variance_events") or []) if isinstance(v, Mapping)]
+    salvage_note = (
+        f"Active SALVAGE_CANDIDATE `{salvage_items[-1].get('entry') or salvage_items[-1].get('candidate')}` "
+        f"(+{salvage_items[-1].get('speedup_pct')}% speedup with fixable parity defect): preserve branch and isolate first-diff bug before any revert."
+        if salvage_items
+        else None
+    )
+    control_variance_note = (
+        f"Prior CONTROL_VARIANCE_DETECTED ({variance_items[-1].get('metric_name') or 'control'}): "
+        "pin speculative depth / fixed seed and run replicated interleaved ABBA before discarding candidates."
+        if variance_items
+        else None
+    )
 
     if tier == TIER_0 and tier0_fusion_pdl:
         verb = "vault"
@@ -2670,16 +2858,21 @@ def _build_coach_recommendation(
         rationale = (
             "Fragmented in-graph decode (TIER 0 LAUNCH / FUSION / PDL): pivot to megakernel fusion + "
             "Blackwell PDL overlap (griddepcontrol) and query `cuda-xray vault match` for proven donors "
-            "instead of Tier 3 knob sweeps."
+            "(bundle orthogonal fusion/PDL edits behind toggles for batched screening)."
         )
-    elif tier == TIER_3:
+    elif batched_screening:
         verb = "ablate"
-        cmd = (
-            'CUDA_VISIBLE_DEVICES="" cuda-xray ablate plan '
-            "--toggles opt_a,opt_b,opt_c --design auto --out ablate_plan.json --json"
+        cmd = ablate_plan_cmd
+        lean_tail = (
+            f" Run `cuda-xray lean-proof` pre-GPU on eligible sync/index target `{lean_primary}`."
+            if lean_primary
+            else ""
         )
         rationale = (
-            "No single kernel dominates (Tier 3); use warm-server `cuda-xray ablate` instead of manual E2E knob sweeps."
+            f"Multi-bottleneck trace ({len(high_roi_bottlenecks)} high-ROI bottlenecks, {total_orthogonal_count} orthogonal "
+            f"candidates on {tier}): bundle orthogonal edits behind runtime toggles (`split-plan` + `emit-toggle-header`), "
+            f"run CPU pre-gate (`check`), then screen together via warm-server `ablate --design {screening_design}` "
+            f"+ 1-pass `attribute-nsys` (`inspect --baseline ... --merged ...`) instead of serial 1-by-1 GPU loops.{lean_tail}"
         )
     elif already_checked:
         verb = "race"
@@ -2688,15 +2881,16 @@ def _build_coach_recommendation(
             f"--arch {norm_arch} --entry {entry_arg}"
         )
         rationale = (
-            f"Session state shows `{entry_arg}` passed `check`; race variants directly in standalone `cuda-xray race`."
+            f"Single-bottleneck trace and session state shows `{entry_arg}` passed `check`; "
+            "race variants directly in standalone `cuda-xray race`."
         )
     else:
         verb = "check"
-        cmd = f'CUDA_VISIBLE_DEVICES="" cuda-xray check {dev_target} --arch {norm_arch} --entry {entry_arg}'
+        cmd = cpu_check_cmd
         if rotated:
             rationale = (
                 f"Soft-rotated from `#1 {top1_raw['short_name']}` ({top1_raw.get('priority')}) "
-                f"to higher-headroom target `{entry_arg}` ({target_kernel.get('kernel_share_pct', 0.0):.1f}% share)."
+                f"to single high-headroom target `{entry_arg}` ({target_kernel.get('kernel_share_pct', 0.0):.1f}% share)."
             )
         elif target_kernel.get("priority") == "PRIORITY: ROOF_PRESSURE_ROTATE":
             rationale = (
@@ -2705,7 +2899,7 @@ def _build_coach_recommendation(
             )
         else:
             rationale = (
-                f"Validate `{entry_arg}` spills/regs/sync on CPU in <0.5s with `cuda-xray check`, "
+                f"Single-bottleneck trace: validate `{entry_arg}` spills/regs/sync on CPU in <0.5s with `cuda-xray check`, "
                 "then race structural variants with `cuda-xray race`."
             )
 
@@ -2719,10 +2913,18 @@ def _build_coach_recommendation(
     return {
         "recommended_verb": verb,
         "recommended_next_command": cmd,
+        "workflow_mode": "batched_multi_change" if batched_screening else "single_kernel",
+        "batched_screening": batched_screening,
+        "screening_design": screening_design if batched_screening else None,
+        "batch_workflow": batch_workflow,
+        "lean_proof_targets": lean_eligible_targets,
+        "lean_proof_recommended_command": lean_cmd,
         "target_kernel": entry_arg,
         "target_priority": target_kernel.get("priority"),
         "rotated_from_raw_top1": rotated,
         "rationale": rationale,
+        "salvage_note": salvage_note,
+        "control_variance_note": control_variance_note,
         "regression_note": regression_note,
     }
 
@@ -3009,6 +3211,11 @@ def run_next(
         compare_info=compare_info,
         tier0_fusion_pdl=bool(tier_info.get("tier0_fusion_pdl", False)),
         mega_fusion_candidates=mega_fusion_candidates,
+        roi_ranked=roi_ranked,
+        trace_path=str(tpath),
+        prefill_dequant_once=prefill_dequant_once,
+        sm_underfill_findings=sm_underfill_findings,
+        drafter_audit=drafter_audit,
     )
     if state_file is not None:
         session_state["last_inspect"] = {
@@ -3913,15 +4120,27 @@ def run_dev_check(
             continue
         resolved_evtchk, _ = discover_evtchk(explicit=evtchk_bin, env=env)
         if not resolved_evtchk:
+            remediation = (
+                "Install Lean 4 + Lachesis evtchk into ~/.local/opt/{elan,lachesis} via "
+                '`CUDA_VISIBLE_DEVICES="" ./scripts/install_lachesis_arm64.sh ~/.local/opt/lachesis` '
+                "or run `cuda-xray verify-sync --install-hint`."
+            )
             sync_results[name] = {
                 "ran": False, "status": "EVTCHK_NOT_FOUND",
                 "reason": "Sync primitives detected, but Lachesis evtchk binary not found on host.",
+                "install_remediation": remediation,
             }
             required = bool(evtchk_bin or strict_bra_uni or (env if env is not None else os.environ).get("CUDA_XRAY_EVTCHK"))
+            msg = (
+                f"EVTCHK_NOT_FOUND: Sync primitives detected in {name}, but Lachesis evtchk was not found "
+                f"on PATH or portable ~/.local/opt/lachesis fallbacks. {remediation}"
+            )
             (blockers if required else warnings).append({
                 "code": "EVTCHK_NOT_FOUND", "severity": "ERROR" if required else "WARNING",
-                "message": f"Sync primitives detected in {name}, but evtchk was not found.",
+                "message": msg,
+                "install_remediation": remediation,
             })
+            print(f"[cuda-xray WARNING] {msg}", file=sys.stderr)
             continue
         if name not in ptx_slices:
             sync_results[name] = {"ran": False, "status": "PTX_UNAVAILABLE"}
@@ -3955,6 +4174,31 @@ def run_dev_check(
             })
     sync_block = sync_results[selected_k["kernel"]]
 
+    # Pre-GPU Lean 4 formal proof eligibility (surfaces provable sync/OOB/indexing/exactness
+    # kernels before batched GPU runs; auto-skips unprovable FP approx kernels cleanly).
+    lean_pre_gate = assess_lean_proof_pre_gpu_gate(
+        sliced_ptx,
+        kernel_name=selected_k["kernel"],
+        arch=norm_arch,
+        input_path=str(path),
+        input_kind="ptx" if ext == ".ptx" else "cu",
+        source_text=source_text,
+        env=env,
+    )
+    if lean_pre_gate.get("warning_code") == "LEAN_TOOLCHAIN_MISSING":
+        lean_msg = (
+            f"LEAN_TOOLCHAIN_MISSING: Kernel `{selected_k['kernel']}` is eligible for pre-GPU Lean 4 "
+            f"verification ({lean_pre_gate.get('kernel_class')}), but Lean 4 (`lean`/`lake`) or Lachesis "
+            f".olean cache was not found. {lean_pre_gate.get('install_remediation') or ''}"
+        ).strip()
+        warnings.append({
+            "code": "LEAN_TOOLCHAIN_MISSING",
+            "severity": "WARNING",
+            "message": lean_msg,
+            "install_remediation": lean_pre_gate.get("install_remediation"),
+        })
+        print(f"[cuda-xray WARNING] {lean_msg}", file=sys.stderr)
+
     verdict = "GO_TO_GPU" if not blockers else "FIX_BEFORE_GPU"
     occ = selected_k.get("occupancy") or {}
     elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
@@ -3986,6 +4230,7 @@ def run_dev_check(
         "baseline_diff": baseline_diff,
         "verify_sync": sync_block,
         "verify_sync_by_kernel": sync_results,
+        "lean_proof": lean_pre_gate,
         "blockers": blockers,
         "warnings": warnings,
         "elapsed_ms": elapsed_ms,
@@ -4209,11 +4454,67 @@ def _extract_speedup_pct(pick_obj: Mapping[str, Any]) -> float | None:
 
 
 def _extract_kl_divergence(diff_obj: Mapping[str, Any]) -> float | None:
-    for key in ("kl_divergence", "kl", "max_kl", "kl_vs_bf16"):
+    for key in (
+        "kl_delta",
+        "kl_divergence",
+        "mean_kl_delta_f64",
+        "mean_kl_delta",
+        "kl",
+        "max_kl",
+        "kl_vs_bf16",
+    ):
         val = diff_obj.get(key)
+        if isinstance(val, bool) or val is None:
+            continue
+        if isinstance(val, (int, float)):
+            return float(val)
+        if isinstance(val, str):
+            s = val.strip().lower()
+            if s in ("inf", "+inf", "infinity", "+infinity"):
+                return float("inf")
+            if s in ("-inf", "-infinity"):
+                return float("-inf")
+            if s == "nan":
+                return float("nan")
+            try:
+                return float(s)
+            except ValueError:
+                continue
+    return None
+
+
+def _extract_e2e_speedup_pct(pick_obj: Mapping[str, Any]) -> float | None:
+    for key in ("e2e_speedup_pct", "e2e_gain_pct", "prefill_speedup_pct", "throughput_gain_pct"):
+        val = pick_obj.get(key)
         if isinstance(val, (int, float)) and not isinstance(val, bool):
             return float(val)
     return None
+
+
+def _extract_control_samples_from_pick(
+    pick_obj: Mapping[str, Any] | None,
+    explicit_samples: Sequence[float] | None = None,
+) -> tuple[list[float], float | None, str]:
+    if explicit_samples:
+        return [float(x) for x in explicit_samples], None, "control_samples"
+    if not isinstance(pick_obj, Mapping):
+        return [], None, "control_samples"
+    for key in ("control_samples", "control_rounds", "baseline_control_samples"):
+        raw = pick_obj.get(key)
+        if isinstance(raw, list) and len(raw) >= 2:
+            cand_v = pick_obj.get("candidate_rounds", pick_obj.get("candidate_metric"))
+            return (
+                [float(x) for x in raw if isinstance(x, (int, float)) and not isinstance(x, bool)],
+                float(cand_v) if isinstance(cand_v, (int, float)) and not isinstance(cand_v, bool) else None,
+                key,
+            )
+    pr = pick_obj.get("per_round_variant_us")
+    base_lbl = pick_obj.get("baseline_label")
+    if isinstance(pr, Mapping) and isinstance(base_lbl, str) and isinstance(pr.get(base_lbl), list):
+        vals = [float(x) for x in pr[base_lbl] if isinstance(x, (int, float)) and not isinstance(x, bool)]
+        if len(vals) >= 2:
+            return vals, None, "baseline_round_us"
+    return [], None, "control_samples"
 
 
 def run_graduate(
@@ -4227,7 +4528,12 @@ def run_graduate(
     binary_path: str | Path | None = None,
     lean_receipt: str | Path | None = None,
     min_gain_pct: float = 3.0,
-    max_kl: float = 0.0,
+    max_kl: float = DEFAULT_MAX_KL,
+    parity_mode: str = DEFAULT_PARITY_MODE,
+    salvage_standalone_pct: float = DEFAULT_SALVAGE_STANDALONE_PCT,
+    salvage_e2e_pct: float = DEFAULT_SALVAGE_E2E_PCT,
+    control_samples: Sequence[float] | None = None,
+    state_file: str | Path | None = None,
     require_clean_git: bool = False,
     baseline_kind: str = "autotuned",
     breaks_fusion: bool = False,
@@ -4245,7 +4551,18 @@ def run_graduate(
     env: Mapping[str, str] | None = None,
     run_fn: Callable[..., Any] | None = None,
 ) -> dict[str, Any]:
-    """Strict ship gate (`cuda-xray graduate`) ONLY for winning candidates (>= +3%)."""
+    """Strict ship gate (`cuda-xray graduate`) with `kl_tol` default, `SALVAGE_CANDIDATE`, and `CONTROL_VARIANCE_DETECTED`."""
+    try:
+        eff_parity_mode = normalize_parity_mode(parity_mode, allow_legacy_tolerance=False)
+    except ValueError as exc:
+        return {
+            "schema": GRADUATE_SCHEMA,
+            "ok": False,
+            "verdict": "INVALID_INPUT",
+            "error": str(exc),
+            "exit_code": 1,
+        }
+    eff_max_kl = 0.0 if eff_parity_mode == "bit_exact" else float(max_kl)
     if bool(ptx_path) == bool(cu_path):
         return {
             "schema": GRADUATE_SCHEMA,
@@ -4292,6 +4609,9 @@ def run_graduate(
 
     # 2. ABBA Timing Receipt (`--pick-json`)
     pick_check: dict[str, Any] = {"ok": False}
+    pick_obj: dict[str, Any] | None = None
+    gain_pct: float | None = None
+    e2e_gain_pct: float | None = None
     if pick_json is None:
         failed_gates.append({
             "gate": "abba_timing",
@@ -4316,6 +4636,7 @@ def run_graduate(
             or (pick_ok and bool(pick_obj.get("winner_label")))
         )
         gain_pct = _extract_speedup_pct(pick_obj)
+        e2e_gain_pct = _extract_e2e_speedup_pct(pick_obj)
         drift_obj = pick_obj.get("drift") if isinstance(pick_obj.get("drift"), Mapping) else {}
         drift_ok = drift_obj.get("ok") is not False
         rounds = pick_obj.get("rounds")
@@ -4346,6 +4667,7 @@ def run_graduate(
             "require_clean_eviction": require_clean_eviction,
             "winner_label": pick_obj.get("winner_label"),
             "speedup_pct": gain_pct,
+            "e2e_speedup_pct": e2e_gain_pct,
             "min_gain_pct": float(min_gain_pct),
             "rounds": rounds,
             "drift_ok": drift_ok,
@@ -4354,12 +4676,27 @@ def run_graduate(
         if issues:
             failed_gates.append({"gate": "abba_timing", "reason": "; ".join(issues)})
 
-    # 3. Parity / KL=0.0 Receipt (`--diff-receipt`)
-    diff_check: dict[str, Any] = {"ok": False}
+    ctrl_samps, ctrl_cand_v, ctrl_metric_name = _extract_control_samples_from_pick(pick_obj, control_samples)
+    control_variance = evaluate_control_variance(
+        ctrl_samps,
+        candidate_value=ctrl_cand_v,
+        metric_name=ctrl_metric_name,
+    )
+    if control_variance.get("detected"):
+        cstats = control_variance["control_stats"]
+        warnings.append(
+            f"CONTROL_VARIANCE_DETECTED ({ctrl_metric_name}: min={cstats['min']}, max={cstats['max']}, "
+            f"mean={cstats['mean']}, std={cstats['std']}, cv={cstats['cv_pct']}%): "
+            "pin speculative depth / fixed seed and run replicated interleaved ABBA before discarding candidate."
+        )
+
+    # 3. Parity / KL Receipt (`--diff-receipt`) under `kl_tol` (default) or `bit_exact`
+    diff_check: dict[str, Any] = {"ok": False, "parity_mode": eff_parity_mode, "max_kl": eff_max_kl}
+    diff_obj: dict[str, Any] | None = None
     if diff_receipt is None:
         failed_gates.append({
             "gate": "parity_kl",
-            "reason": "Missing --diff-receipt parity/KL=0.0 receipt.",
+            "reason": f"Missing --diff-receipt parity receipt (parity_mode={eff_parity_mode}, max_kl={eff_max_kl}).",
         })
         diff_check["reason"] = "missing --diff-receipt"
     else:
@@ -4378,25 +4715,42 @@ def run_graduate(
         bug_cat = diff_obj.get("bug_category")
         bug_ok = bug_cat in (None, "NONE")
         kl_val = _extract_kl_divergence(diff_obj)
-        kl_ok = (kl_val is None) or (kl_val <= float(max_kl))
+        kl_ok = (kl_val is None) or (not (kl_val != kl_val) and kl_val != float("inf") and kl_val != float("-inf") and kl_val <= eff_max_kl)
+        raw_bit_exact = diff_obj.get("all_bitwise_equal", diff_obj.get("bitwise_match", diff_obj.get("bit_exact")))
 
         issues = []
-        if not d_ok:
-            issues.append(f"diff-receipt ok={diff_obj.get('ok')!r}")
-        if not p_ok:
-            issues.append("parity_passed=false")
-        if not bug_ok:
-            issues.append(f"bug_category={bug_cat!r}")
-        if not kl_ok:
-            issues.append(f"KL divergence {kl_val} exceeds max_kl={max_kl}")
+        if eff_parity_mode == "bit_exact":
+            if not d_ok:
+                issues.append(f"diff-receipt ok={diff_obj.get('ok')!r}")
+            if not p_ok:
+                issues.append("parity_passed=false")
+            if not bug_ok:
+                issues.append(f"bug_category={bug_cat!r}")
+            if raw_bit_exact is False:
+                issues.append("bit_exact=false rejected under --parity-mode bit_exact")
+            if not kl_ok:
+                issues.append(f"KL divergence {kl_val} exceeds max_kl={eff_max_kl} (bit_exact)")
+        else:
+            # kl_tol mode: bitwise_match is informative telemetry, NEVER an automatic hard reject
+            if not d_ok and not (bug_cat == "BITWISE_MISMATCH" and kl_ok and p_ok):
+                issues.append(f"diff-receipt ok={diff_obj.get('ok')!r}")
+            if not p_ok:
+                issues.append("parity_passed=false")
+            if not bug_ok and not (bug_cat == "BITWISE_MISMATCH" and kl_ok):
+                issues.append(f"bug_category={bug_cat!r}")
+            if not kl_ok:
+                issues.append(f"KL divergence {kl_val} exceeds max_kl={eff_max_kl}")
 
         diff_check = {
             "ok": not issues,
             "path": str(dp),
+            "parity_mode": eff_parity_mode,
             "parity_passed": diff_obj.get("parity_passed", True),
+            "bitwise_match": raw_bit_exact,
             "bug_category": bug_cat,
             "kl_divergence": kl_val,
-            "max_kl": float(max_kl),
+            "kl_delta": kl_val,
+            "max_kl": eff_max_kl,
             "issues": issues,
         }
         if issues:
@@ -4549,8 +4903,26 @@ def run_graduate(
             ),
         })
 
+    salvage = evaluate_salvage_candidate(
+        speedup_pct=gain_pct,
+        e2e_speedup_pct=e2e_gain_pct,
+        parity_ok=bool(diff_check.get("ok")),
+        kl_ok=True,
+        bug_category=diff_check.get("bug_category"),
+        failure_summary="; ".join(diff_check.get("issues") or []) or None,
+        standalone_threshold_pct=salvage_standalone_pct,
+        e2e_threshold_pct=salvage_e2e_pct,
+        branch_ref=git_info.get("commit_sha"),
+        candidate_label=str(pick_check.get("winner_label") or resolved_entry or entry or src_file.name),
+    )
+
+    failed_gate_names = {fg.get("gate") for fg in failed_gates}
     if not failed_gates:
         verdict = "GRADUATED"
+    elif salvage["is_salvage_candidate"] and "parity_kl" in failed_gate_names:
+        verdict = "SALVAGE_CANDIDATE"
+    elif control_variance.get("detected") and failed_gate_names == {"abba_timing"} and bool(diff_check.get("ok")):
+        verdict = "CONTROL_VARIANCE_DETECTED"
     elif provisional_only and all(fg.get("gate") == "production_baseline_fusion_guard" for fg in failed_gates):
         verdict = "PROVISIONAL_MICRO_ONLY"
     else:
@@ -4561,12 +4933,15 @@ def run_graduate(
         "ok": verdict == "GRADUATED",
         "mode": "graduate",
         "verdict": verdict,
+        "parity_mode": eff_parity_mode,
+        "max_kl": eff_max_kl,
         "input": str(src_file),
         "entry": resolved_entry or lp_gate.get("entry"),
         "arch": norm_arch,
         "baseline_kind": norm_baseline_kind,
         "breaks_fusion": bool(breaks_fusion),
         "graduation_guard": graduation_guard,
+        "control_variance": control_variance,
         "provenance": {
             "git_commit_sha": git_info.get("commit_sha"),
             "git_dirty": git_info.get("dirty"),
@@ -4587,7 +4962,33 @@ def run_graduate(
         "runtime_verified": False,
         "exit_code": 0 if verdict == "GRADUATED" else 2,
     }
+    if salvage["is_salvage_candidate"]:
+        result["preserve_branch"] = True
+        result["branch_metadata"] = salvage["branch_metadata"]
+        result["salvage_guidance"] = salvage["salvage_guidance"]
     result["summary_text"] = format_graduate_summary(result)
+
+    if state_file is not None:
+        st = _load_session_state(state_file)
+        ent_name = str(result.get("entry") or src_file.stem)
+        if verdict == "GRADUATED":
+            if ent_name not in st["graduated_kernels"]:
+                st["graduated_kernels"].append(ent_name)
+        elif verdict == "SALVAGE_CANDIDATE":
+            st["salvage_candidates"].append({
+                "entry": ent_name,
+                "speedup_pct": gain_pct if gain_pct is not None else e2e_gain_pct,
+                "bug_category": diff_check.get("bug_category"),
+                "preserve_branch": True,
+                "commit_sha": git_info.get("commit_sha"),
+            })
+        elif verdict == "CONTROL_VARIANCE_DETECTED":
+            st["control_variance_events"].append({
+                "entry": ent_name,
+                "metric_name": control_variance.get("metric_name"),
+                "control_stats": control_variance.get("control_stats"),
+            })
+        _save_session_state(state_file, st)
 
     if out_path is not None:
         op = Path(out_path)

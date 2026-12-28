@@ -518,7 +518,7 @@ class TestBenchKernel(unittest.TestCase):
             self.assertIn("KEEP (+20.0% standalone", res_keep["summary_text"])
             self.assertEqual(len(res_keep["summary_text"].splitlines()), 5)
 
-            # Now test PARITY_FAIL -> REVERT even when faster
+            # Fast-but-buggy (+40% standalone) PARITY_FAIL -> SALVAGE_CANDIDATE (preserve branch instead of flat revert)
             def _fake_runner_bad_parity(cmd, **_kw):
                 dump_idx = cmd.index("--dump-out") + 1
                 is_base = "base.bin" in cmd[0]
@@ -528,13 +528,37 @@ class TestBenchKernel(unittest.TestCase):
                 payload = json.dumps({"ok": True, "median_us": med, "raw_samples_us": [med] * 5})
                 return subprocess.CompletedProcess(cmd, 0, payload + "\n", "")
 
-            res_fail = bench_kernel.run_bench_kernel(
+            res_salvage = bench_kernel.run_bench_kernel(
                 baseline=base_bin,
                 candidate=cand_bin,
                 shapes=["N=4"],
                 atol=1e-4,
                 rtol=1e-4,
                 run_fn=_fake_runner_bad_parity,
+            )
+            self.assertFalse(res_salvage["ok"])
+            self.assertEqual(res_salvage["verdict"], "SALVAGE_CANDIDATE")
+            self.assertTrue(res_salvage["preserve_branch"])
+            self.assertIn("PARITY_FAIL", res_salvage["verdict_detail"])
+            self.assertEqual(res_salvage["exit_code"], 2)
+
+            # Slow/marginal (+4% standalone) PARITY_FAIL -> REVERT
+            def _fake_runner_slow_bad_parity(cmd, **_kw):
+                dump_idx = cmd.index("--dump-out") + 1
+                is_base = "base.bin" in cmd[0]
+                vals = [1.0, 2.0, 3.0, 4.0] if is_base else [1.0, 9.9, 3.0, 4.0]
+                Path(cmd[dump_idx]).write_bytes(array.array("d", vals).tobytes())
+                med = 50.0 if is_base else 48.0
+                payload = json.dumps({"ok": True, "median_us": med, "raw_samples_us": [med] * 5})
+                return subprocess.CompletedProcess(cmd, 0, payload + "\n", "")
+
+            res_fail = bench_kernel.run_bench_kernel(
+                baseline=base_bin,
+                candidate=cand_bin,
+                shapes=["N=4"],
+                atol=1e-4,
+                rtol=1e-4,
+                run_fn=_fake_runner_slow_bad_parity,
             )
             self.assertFalse(res_fail["ok"])
             self.assertEqual(res_fail["verdict"], "REVERT")

@@ -32,6 +32,7 @@ from .bench_kernel import (
     parse_shapes_spec,
 )
 from .chip_profiles import normalize_arch
+from .methodology import DEFAULT_MAX_KL, DEFAULT_PARITY_MODE, normalize_parity_mode
 
 TOURNAMENT_SCHEMA = "cuda-xray-bench-tournament/1"
 TOURNAMENT_SCAFFOLD_SCHEMA = "cuda-xray-bench-tournament-scaffold/1"
@@ -766,6 +767,8 @@ def run_bench_tournament(
     nvcc_flags: Sequence[str] = (),
     atol: float = 1e-4,
     rtol: float = 1e-4,
+    parity_mode: str = "kl_tol",
+    max_kl: float = 0.001,
     min_gain_pct: float = 0.0,
     warmup: int = 5,
     iters: int = 30,
@@ -783,6 +786,10 @@ def run_bench_tournament(
 ) -> dict[str, Any]:
     """Run CPU pre-gating + unified single-binary tournament harness generation/race."""
     t0 = time.perf_counter()
+    eff_parity_mode = normalize_parity_mode(parity_mode, allow_legacy_tolerance=True)
+    eff_atol = 0.0 if eff_parity_mode == "bit_exact" else float(atol)
+    eff_rtol = 0.0 if eff_parity_mode == "bit_exact" else float(rtol)
+    eff_max_kl = 0.0 if eff_parity_mode == "bit_exact" else float(max_kl)
     norm_arch = normalize_arch(arch or "sm_120a")
     eff_shapes = parse_shapes_spec(shapes)
 
@@ -1121,32 +1128,60 @@ def run_bench_tournament(
                     p_info = compute_numeric_parity(
                         base_arm["output_values"],
                         v_arm["output_values"],
-                        atol=float(atol),
-                        rtol=float(rtol),
+                        atol=eff_atol,
+                        rtol=eff_rtol,
+                        parity_mode=eff_parity_mode,
+                        max_kl=eff_max_kl,
                     )
                 elif v_arm["reported_parity"]:
                     rp = v_arm["reported_parity"]
                     ma = float(rp.get("max_abs", 0.0))
                     rl = float(rp.get("rel_l2", 0.0))
                     cs = float(rp.get("cos", 1.0))
-                    rp_ok = bool(rp.get("parity_ok", True) and math.isfinite(ma) and ma <= float(atol))
+                    raw_kl = rp.get("kl_delta", rp.get("kl_divergence"))
+                    rp_kl = float(raw_kl) if raw_kl is not None else 0.0
+                    rp_bit_flag = not any(
+                        rp.get(k) is False for k in ("bitwise_match", "all_bitwise_equal", "bit_exact")
+                    )
+                    rp_bitwise = bool(rp_bit_flag and math.isfinite(ma) and ma == 0.0)
+                    if eff_parity_mode == "bit_exact":
+                        rp_ok = bool(rp.get("parity_ok", True) and rp_bitwise and math.isfinite(rl))
+                    elif eff_parity_mode == "kl_tol":
+                        rp_ok = bool(
+                            rp.get("parity_ok", True)
+                            and math.isfinite(ma)
+                            and ma <= eff_atol
+                            and math.isfinite(rl)
+                            and math.isfinite(rp_kl)
+                            and rp_kl <= eff_max_kl
+                        )
+                    else:
+                        rp_ok = bool(rp.get("parity_ok", True) and math.isfinite(ma) and ma <= eff_atol)
                     p_info = {
                         "ok": rp_ok,
+                        "parity_mode": eff_parity_mode,
+                        "bitwise_match": rp_bitwise,
                         "max_abs": ma,
                         "rel_l2": rl,
                         "cos": cs,
-                        "atol": float(atol),
-                        "rtol": float(rtol),
+                        "kl_delta": rp_kl,
+                        "max_kl": eff_max_kl,
+                        "atol": eff_atol,
+                        "rtol": eff_rtol,
                     }
                 else:
                     p_info = {
                         "ok": False,
+                        "parity_mode": eff_parity_mode,
                         "error": "No output buffer or parity metrics emitted.",
+                        "bitwise_match": False,
                         "max_abs": float("inf"),
                         "rel_l2": float("inf"),
                         "cos": 0.0,
-                        "atol": float(atol),
-                        "rtol": float(rtol),
+                        "kl_delta": float("inf"),
+                        "max_kl": eff_max_kl,
+                        "atol": eff_atol,
+                        "rtol": eff_rtol,
                     }
                 per_arm_parity[vname].append(p_info)
 
@@ -1180,6 +1215,8 @@ def run_bench_tournament(
         worst_ma = max((float(p.get("max_abs", 0.0)) for p in p_list), default=0.0)
         worst_rl = max((float(p.get("rel_l2", 0.0)) for p in p_list), default=0.0)
         worst_cos = min((float(p.get("cos", 1.0)) for p in p_list), default=1.0)
+        worst_kl = max((float(p.get("kl_delta", 0.0)) for p in p_list), default=0.0)
+        all_bw = all(p.get("bitwise_match", True) is not False for p in p_list)
         row = {
             "rank": None,
             "variant": vname,
@@ -1191,13 +1228,21 @@ def run_bench_tournament(
             "parity_pass": p_ok,
             "parity": {
                 "ok": p_ok,
+                "parity_mode": eff_parity_mode,
+                "bitwise_match": all_bw,
+                "kl_delta": worst_kl,
+                "max_kl": eff_max_kl,
                 "max_abs": worst_ma,
                 "rel_l2": worst_rl,
                 "cos": worst_cos,
-                "atol": float(atol),
-                "rtol": float(rtol),
+                "atol": eff_atol,
+                "rtol": eff_rtol,
             },
-            "rejection_reason": None if p_ok else f"PARITY_FAIL (max_abs={worst_ma:.3e} > atol={atol:.3e})",
+            "rejection_reason": (
+                None
+                if p_ok
+                else f"PARITY_FAIL (mode={eff_parity_mode}, max_abs={worst_ma:.3e}, kl_delta={worst_kl:.3e}, max_kl={eff_max_kl:.3e})"
+            ),
         }
         if p_ok:
             passing_rows.append(row)
@@ -1252,6 +1297,8 @@ def run_bench_tournament(
         "schema": TOURNAMENT_SCHEMA,
         "ok": winner != "baseline" and winner is not None,
         "mode": "executed",
+        "parity_mode": eff_parity_mode,
+        "max_kl": eff_max_kl,
         "arch": norm_arch,
         "baseline": str(base_p) if base_p else None,
         "baseline_median_us": base_agg_us,

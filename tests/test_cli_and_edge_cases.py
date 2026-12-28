@@ -60,7 +60,7 @@ class TestAdditionalNegativePaths(unittest.TestCase):
                 rec = run_diff_test(spec, exec_fn=lambda *a, _d=dt: _copy_exec(*a, dtype=_d))
                 self.assertTrue(rec["ok"], rec)
 
-            # Bitwise mismatch (tiny 1-ULP delta when atol=0, rtol=0)
+            # Bitwise mismatch (tiny 1-ULP delta rejected in explicit bit_exact mode, accepted as telemetry in kl_tol default)
             spec_f32 = _make_simple_spec(tmp, dtype="f32", atol=0.0, rtol=0.0)
 
             def ulp_diff(variant, shape, inputs, guarded_out, cbytes, obytes):
@@ -72,7 +72,12 @@ class TestAdditionalNegativePaths(unittest.TestCase):
                     out = guarded_out[:cbytes] + payload + guarded_out[cbytes + obytes :]
                 return ok, out, ina, err
 
-            r_bit = run_diff_test(spec_f32, exec_fn=ulp_diff)
+            r_kl = run_diff_test(spec_f32, exec_fn=ulp_diff)
+            self.assertTrue(r_kl["ok"])
+            self.assertEqual(r_kl["parity_mode"], "kl_tol")
+            self.assertFalse(r_kl["bitwise_match"])
+
+            r_bit = run_diff_test(spec_f32, exec_fn=ulp_diff, parity_mode="bit_exact")
             self.assertFalse(r_bit["ok"])
             self.assertEqual(r_bit["bug_category"], "BITWISE_MISMATCH")
 
