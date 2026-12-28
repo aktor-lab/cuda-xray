@@ -66,8 +66,8 @@ from .profiler import (
     parse_nsys_timeline,
     read_text_maybe_gz,
 )
+from .klib_hook import format_external_library_hits_line, query_external_library
 from .trace_analyzer import _find_source_matches, _index_source_root
-from .vault import match_vault, normalize_ops_csv
 
 NEXT_SCHEMA = "cuda-xray-next/1"
 DEV_CHECK_SCHEMA = "cuda-xray-dev-check/1"
@@ -99,7 +99,7 @@ ELEVATED_STRUCTURAL_LEVERS: tuple[dict[str, Any], ...] = (
             "Fuse consecutive short memory-bound kernels (sandwich / iHC / RMSNorm+RoPE+epilogue) "
             "into register-resident or single-CTA megakernels to cut launch overhead and DRAM traffic."
         ),
-        "vault_ops": ["megakernel", "fusion", "sandwich", "ihc", "rmsnorm"],
+        "ops": ["megakernel", "fusion", "sandwich", "ihc", "rmsnorm"],
     },
     {
         "id": "pdl_overlap",
@@ -108,7 +108,7 @@ ELEVATED_STRUCTURAL_LEVERS: tuple[dict[str, Any], ...] = (
             "Use Blackwell Programmatic Dependent Launch (deferred final-tile griddepcontrol.launch_dependents "
             "+ prologue-hiding griddepcontrol.wait) across repeated layer chains."
         ),
-        "vault_ops": ["pdl", "moe", "gemv"],
+        "ops": ["pdl", "moe", "gemv"],
     },
     {
         "id": "speculative_tau_hybrid_suffix_drafter",
@@ -117,7 +117,7 @@ ELEVATED_STRUCTURAL_LEVERS: tuple[dict[str, Any], ...] = (
             "Raise accepted tokens per round (tau) via hybrid suffix drafter with online E(t)/cost_ms(t) "
             "DraftPolicy, DFlash-2 grouped projections, or two-stage LM shortlist."
         ),
-        "vault_ops": ["speculative", "suffix_drafter", "dflash", "shortlist"],
+        "ops": ["speculative", "suffix_drafter", "dflash", "shortlist"],
     },
     {
         "id": "pcie_offload_staging",
@@ -126,7 +126,7 @@ ELEVATED_STRUCTURAL_LEVERS: tuple[dict[str, Any], ...] = (
             "Optimize PCIe/UMA expert offload staging (coalesced vec4 UVA, prefault DMA pack, "
             "double-buffered cp.async, FP8 Engram tables, and NVMe APST / VmSwap hygiene)."
         ),
-        "vault_ops": ["pcie_offload", "uva", "uma", "engram", "storage_hygiene"],
+        "ops": ["pcie_offload", "uva", "uma", "engram", "storage_hygiene"],
     },
 )
 
@@ -1587,9 +1587,8 @@ def _classify_bottleneck_tier(
         if tier0_fusion_pdl:
             hint = (
                 "Fragmented in-graph decode / launch-wall (TIER 0 LAUNCH / FUSION / PDL): "
-                "apply megakernel fusion to repeated micro-kernels (sandwich / iHC / RMSNorm / epilogue), "
-                "enable Blackwell PDL overlap (`griddepcontrol.launch_dependents` / `pdl_wait`), "
-                "and run `cuda-xray vault match` for proven fusion/PDL donors."
+                "apply megakernel fusion to repeated micro-kernels (sandwich / iHC / RMSNorm / epilogue) "
+                "and enable Blackwell PDL overlap (`griddepcontrol.launch_dependents` / `pdl_wait`)."
             )
             if roofline_stop_override_note:
                 hint += f" {roofline_stop_override_note}"
@@ -1867,12 +1866,6 @@ _RE_PHASE_MOE_LIN = re.compile(
 )
 
 
-def _normalize_vault_arch(norm_arch: str) -> str:
-    if norm_arch in ("sm_120", "sm_121"):
-        return f"{norm_arch}a"
-    if norm_arch.startswith(("sm_120", "sm_121")):
-        return norm_arch
-    return "sm_120a"
 _RE_SW_DEQUANT_PREFILL_KERNEL = re.compile(
     r"(?:exl3_trellis_prefill"
     r"|(?:trellis|exl3|gptq|awq|gguf|q[2-8]_[0km]|q4|q6|dequant|unpack)[a-z0-9_]*prefill"
@@ -2040,7 +2033,18 @@ def compute_max_e2e_gain_2x_pct(kernel_share_pct: float) -> float:
     return 100.0 * (1.0 / (1.0 - 0.5 * share) - 1.0)
 
 
-def _infer_vault_ops_from_kernels(
+def _dedupe_op_tags(ops: Sequence[str]) -> list[str]:
+    seen: set[str] = set()
+    out: list[str] = []
+    for raw in ops:
+        tok = str(raw or "").strip().lower()
+        if tok and tok not in seen:
+            seen.add(tok)
+            out.append(tok)
+    return out
+
+
+def _infer_structural_ops_from_kernels(
     kernels: Sequence[Mapping[str, Any]],
     *,
     include_pdl: bool = False,
@@ -2074,7 +2078,7 @@ def _infer_vault_ops_from_kernels(
     for tag, needles in checks:
         if any(n in blob for n in needles):
             ops.append(tag)
-    return normalize_ops_csv(ops)
+    return _dedupe_op_tags(ops)
 
 
 def _detect_mega_fusion_opportunities(
@@ -2112,30 +2116,11 @@ def _detect_mega_fusion_opportunities(
     candidates: list[dict[str, Any]] = []
     if triggers:
         ref_kernels = repeated_kernels or list(kernels)
-        inferred_ops = _infer_vault_ops_from_kernels(
+        inferred_ops = _infer_structural_ops_from_kernels(
             ref_kernels,
             include_pdl=zero_pdl_repeated_layers,
             include_cuda_graph=high_launch_density,
         )
-        vault_arch = _normalize_vault_arch(norm_arch)
-        vault_matches: list[dict[str, Any]] = []
-        try:
-            vm = match_vault(arch=vault_arch, ops=inferred_ops, engine=None, top_n=5)
-            for item in vm.get("matches") or []:
-                vault_matches.append({
-                    "id": item["id"],
-                    "title": item["title"],
-                    "source_kind": item["source_kind"],
-                    "engines": list(item.get("engines") or []),
-                    "donor_status": item["donor_status"],
-                    "arch_constraints": item["arch_constraints"],
-                    "anti_patterns": list(item.get("anti_patterns") or []),
-                    "measured_donor_gains": item.get("measured_donor_gains"),
-                    "patch_or_source_path": item.get("patch_or_source_path"),
-                    "score": item.get("score"),
-                })
-        except (FileNotFoundError, ValueError):
-            vault_matches = []
 
         reason_bits: list[str] = []
         if high_launch_density:
@@ -2150,7 +2135,7 @@ def _detect_mega_fusion_opportunities(
             f"{MEGA_FUSION_CODE}: " + " and ".join(reason_bits) + ". "
             "Fuse consecutive short layer ops into megakernels (sandwich / iHC / norm+epilogue) "
             "or enable Blackwell PDL overlap (`griddepcontrol.launch_dependents` / `pdl_wait`) "
-            "using matched vault donors before micro-tuning individual kernels."
+            "before micro-tuning individual kernels."
         )
         candidates.append({
             "code": MEGA_FUSION_CODE,
@@ -2161,7 +2146,6 @@ def _detect_mega_fusion_opportunities(
             "repeated_layer_kernels": [str(k.get("short_name") or k.get("kernel") or "") for k in repeated_kernels[:8]],
             "inferred_ops": inferred_ops,
             "recommendation": rec_text,
-            "vault_matches": vault_matches,
         })
 
     detector = {
@@ -2452,14 +2436,12 @@ def _build_drafter_audit(
 
     flags: list[str] = []
     recommendations: list[str] = []
-    vault_arch = _normalize_vault_arch(norm_arch)
 
     if unfused_drafter:
         flags.append("UNFUSED_DRAFTER")
         recommendations.append(
             f"Unfused drafter ({eff_draft_launches} launches > {DRAFTER_UNFUSED_LAUNCH_THRESHOLD}): "
-            "fuse drafter layer ops into megakernels and cross-reference "
-            f"`cuda-xray vault match --arch {vault_arch} --ops speculative,dflash,megakernel,fusion --engine hyperflare`."
+            "fuse drafter layer ops into megakernels and bundle repeated short kernels into fewer CUDA launches."
         )
     if oversized_drafter:
         flags.append("OVERSIZED_DRAFTER")
@@ -2472,29 +2454,6 @@ def _build_drafter_audit(
             f"Oversized drafter ({', '.join(size_reasons)}): test 3.0-4.0 bpw / FP4 drafter weights "
             "and draft-only LM head shortlist M1 to cut drafter latency."
         )
-
-    vault_matches: list[dict[str, Any]] = []
-    if detected:
-        try:
-            vm = match_vault(
-                arch=vault_arch,
-                ops=["speculative", "dflash", "suffix_drafter", "shortlist", "megakernel", "fusion"],
-                engine=None,
-                top_n=5,
-            )
-            for item in vm.get("matches") or []:
-                vault_matches.append({
-                    "id": item["id"],
-                    "title": item["title"],
-                    "source_kind": item["source_kind"],
-                    "engines": list(item.get("engines") or []),
-                    "donor_status": item["donor_status"],
-                    "arch_constraints": item["arch_constraints"],
-                    "measured_donor_gains": item.get("measured_donor_gains"),
-                    "score": item.get("score"),
-                })
-        except (FileNotFoundError, ValueError):
-            vault_matches = []
 
     return {
         "detected": detected,
@@ -2512,7 +2471,6 @@ def _build_drafter_audit(
         "oversized_drafter": oversized_drafter,
         "flags": flags,
         "recommendations": recommendations,
-        "vault_matches": vault_matches,
     }
 
 
@@ -2843,23 +2801,21 @@ def _build_coach_recommendation(
     )
 
     if tier == TIER_0 and tier0_fusion_pdl:
-        verb = "vault"
-        vault_arch = _normalize_vault_arch(norm_arch)
-        inferred_ops: list[str] = ["megakernel", "fusion", "pdl"]
-        if mega_fusion_candidates and isinstance(mega_fusion_candidates[0], Mapping):
-            c_ops = mega_fusion_candidates[0].get("inferred_ops")
-            if isinstance(c_ops, list) and c_ops:
-                inferred_ops = [str(x) for x in c_ops[:6]]
-        ops_csv = ",".join(inferred_ops)
-        cmd = (
-            f'CUDA_VISIBLE_DEVICES="" cuda-xray vault match --arch {vault_arch} '
-            f"--ops {ops_csv} --engine hyperflare --top 5 --json"
-        )
-        rationale = (
-            "Fragmented in-graph decode (TIER 0 LAUNCH / FUSION / PDL): pivot to megakernel fusion + "
-            "Blackwell PDL overlap (griddepcontrol) and query `cuda-xray vault match` for proven donors "
-            "(bundle orthogonal fusion/PDL edits behind toggles for batched screening)."
-        )
+        if batched_screening:
+            verb = "ablate"
+            cmd = ablate_plan_cmd
+            rationale = (
+                "Fragmented in-graph decode (TIER 0 LAUNCH / FUSION / PDL): pivot to megakernel fusion + "
+                "Blackwell PDL overlap (griddepcontrol) and bundle orthogonal fusion/PDL edits behind "
+                f"toggles for batched warm-server screening (`ablate --design {screening_design}`)."
+            )
+        else:
+            verb = "check"
+            cmd = cpu_check_cmd
+            rationale = (
+                "Fragmented in-graph decode (TIER 0 LAUNCH / FUSION / PDL): fuse repeated micro-kernels "
+                "or enable Blackwell PDL overlap (griddepcontrol), then validate spills/sync on CPU with `cuda-xray check`."
+            )
     elif batched_screening:
         verb = "ablate"
         cmd = ablate_plan_cmd
@@ -3101,7 +3057,7 @@ def run_next(
         "elevated_structural_levers": structural_levers,
     }
 
-    # Megakernel & Launch-Fusion Opportunity Detector cross-referenced against kernel vault
+    # Megakernel & Launch-Fusion Opportunity Detector
     mega_fusion_detector, mega_fusion_candidates = _detect_mega_fusion_opportunities(
         kernels,
         trace,
@@ -3318,6 +3274,16 @@ def run_next(
         "compare": compare_info,
         "exit_code": 0,
     }
+    ext_hits = query_external_library(
+        arch=norm_arch,
+        bottleneck=coach_target,
+        tier=tier_info["tier"],
+        roofline_stop=bool(tier_info.get("roofline_stop", False)),
+        tier0_fusion_pdl=bool(tier_info.get("tier0_fusion_pdl", False)),
+        mega_fusion_candidates=mega_fusion_candidates,
+    )
+    if ext_hits:
+        result["external_library_hits"] = ext_hits
     result["action_card"] = format_next_action_card(result)
 
     if out_path is not None:
@@ -3438,25 +3404,6 @@ def format_next_action_card(res: Mapping[str, Any]) -> str:
             f"pdl_overlap_kernels_detected={mf0.get('pdl_overlap_kernels_detected', 0)}, "
             f"triggers={trig_s}"
         )
-        vm_list = mf0.get("vault_matches") or []
-        if vm_list:
-            vm_preview = "; ".join(
-                f"{m['id']} [{m['donor_status']}]"
-                + (
-                    f" (+{m['measured_donor_gains']['gain_pct']}%)"
-                    if isinstance(m.get("measured_donor_gains"), Mapping)
-                    and m["measured_donor_gains"].get("gain_pct") is not None
-                    else (" (measured donor)" if m.get("measured_donor_gains") else " (unmeasured)")
-                )
-                for m in vm_list[:3]
-            )
-            lines.append(f"  Vault Cross-Ref: {vm_preview}")
-            top_ap = next(
-                (ap for m in vm_list for ap in (m.get("anti_patterns") or []) if ap),
-                None,
-            )
-            if top_ap:
-                lines.append(f"  Vault Anti-Pattern: {top_ap[:160]}")
     if res.get("roofline_stop_overridden") and res.get("roofline_stop_override_note"):
         lines.append(f"[ROOFLINE_STOP Non-Veto] {res['roofline_stop_override_note']}")
     pdo = res.get("prefill_dequant_once_cublas")
@@ -3498,10 +3445,9 @@ def format_next_action_card(res: Mapping[str, Any]) -> str:
         )
         for rec in (da.get("recommendations") or [])[:2]:
             lines.append(f"  Drafter Action: {rec}")
-        d_vm = da.get("vault_matches") or []
-        if d_vm:
-            d_vm_preview = "; ".join(f"{m['id']} [{m['donor_status']}]" for m in d_vm[:3])
-            lines.append(f"  Drafter Vault Cross-Ref: {d_vm_preview}")
+    ext_line = format_external_library_hits_line(res.get("external_library_hits"))
+    if ext_line:
+        lines.append(ext_line)
     lines.append(f"Kernel Rewrite Hint: {res['rewrite_hint']}")
     if res.get("recommended_next_command"):
         lines.append(f"RECOMMENDED_NEXT_COMMAND: {res['recommended_next_command']}")

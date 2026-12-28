@@ -75,7 +75,7 @@ def _create_sqlite_trace(
 
 
 class TestFix1Tier0AndRooflineNonVeto(unittest.TestCase):
-    def test_high_launch_density_classifies_tier0_never_tier3_with_vault_coach(self) -> None:
+    def test_high_launch_density_classifies_tier0_never_tier3(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             db = Path(td) / "dense_decode.sqlite"
             # 12 distinct balanced kernels x 50 launches = 600 launches in ~6.0 ms -> ~100 launches/ms > 50
@@ -92,9 +92,8 @@ class TestFix1Tier0AndRooflineNonVeto(unittest.TestCase):
             self.assertIn("LAUNCH / FUSION / PDL", res["tier"])
             self.assertNotEqual(res["tier"], agent_workflow.TIER_3)
             self.assertTrue(res["tier0_fusion_pdl"])
-            self.assertEqual(res["coach"]["recommended_verb"], "vault")
-            self.assertIn("cuda-xray vault match", res["recommended_next_command"])
-            self.assertNotIn("ablate plan", res["recommended_next_command"])
+            self.assertIn(res["coach"]["recommended_verb"], ("ablate", "check"))
+            self.assertNotIn("vault", res["recommended_next_command"].lower())
             self.assertIn("megakernel fusion", res["rewrite_hint"].lower())
             self.assertIn("pdl", res["rewrite_hint"].lower())
 
@@ -116,7 +115,7 @@ class TestFix1Tier0AndRooflineNonVeto(unittest.TestCase):
             self.assertGreaterEqual(res["summary"]["total_launches"], 500)
             self.assertEqual(res["tier"], agent_workflow.TIER_0)
             self.assertIn("zero Blackwell PDL overlap", res["diagnosis"])
-            self.assertIn("cuda-xray vault match", res["recommended_next_command"])
+            self.assertNotIn("vault", res["recommended_next_command"].lower())
 
     def test_other_glue_10pct_500_calls_classifies_tier0_even_with_pdl_and_non_blackwell(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -158,7 +157,7 @@ class TestFix1Tier0AndRooflineNonVeto(unittest.TestCase):
             res = agent_workflow.run_next(trace_json)
             self.assertEqual(res["tier"], agent_workflow.TIER_0)
             self.assertIn("unfused Other glue share", res["diagnosis"])
-            self.assertIn("cuda-xray vault match", res["recommended_next_command"])
+            self.assertNotIn("vault", res["recommended_next_command"].lower())
 
     def test_roofline_stop_non_veto_guard_surfaces_in_json_and_action_card(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -212,7 +211,7 @@ class TestFix1Tier0AndRooflineNonVeto(unittest.TestCase):
             self.assertIn("do NOT veto", res["roofline_stop_override_note"])
             self.assertEqual(res["tier"], agent_workflow.TIER_0)
             self.assertIn("[ROOFLINE_STOP Non-Veto]", res["action_card"])
-            self.assertIn("cuda-xray vault match", res["recommended_next_command"])
+            self.assertNotIn("vault", res["recommended_next_command"].lower())
 
 
 class TestFix2PrefillDequantAndSmUnderfill(unittest.TestCase):
@@ -350,11 +349,11 @@ class TestFix3DrafterAuditAndPackedGraphParsing(unittest.TestCase):
             self.assertTrue(da["oversized_drafter"])
             self.assertIn("UNFUSED_DRAFTER", da["flags"])
             self.assertIn("OVERSIZED_DRAFTER", da["flags"])
-            self.assertTrue(any("vault match" in r for r in da["recommendations"]))
+            self.assertTrue(any("megakernels" in r for r in da["recommendations"]))
             self.assertTrue(any("M1" in r and "3.0-4.0 bpw" in r for r in da["recommendations"]))
-            self.assertGreater(len(da["vault_matches"]), 0)
+            self.assertNotIn("vault_matches", da)
             self.assertIn("[DRAFTER_AUDIT]", res["action_card"])
-            self.assertIn("Drafter Vault Cross-Ref:", res["action_card"])
+            self.assertNotIn("Drafter Vault Cross-Ref:", res["action_card"])
 
     def test_drafter_cli_regex_bpw_and_launches_overrides(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -390,7 +389,7 @@ class TestFix3DrafterAuditAndPackedGraphParsing(unittest.TestCase):
 
 
 class TestPreservationAndSkillBudget(unittest.TestCase):
-    def test_494f54ac_ablate_comparators_and_68696f29_vault_preserved(self) -> None:
+    def test_494f54ac_ablate_comparators_preserved_and_vault_removed(self) -> None:
         parser = cli.build_parser()
         # 494f54ac additions
         ns_dec = parser.parse_args(["ablate", "compare-decode", "--receipts", "/tmp/r", "--capped-abba", "/tmp/p.json"])
@@ -410,12 +409,8 @@ class TestPreservationAndSkillBudget(unittest.TestCase):
         self.assertEqual(ns_con.cache_mode, "warm")
         self.assertTrue(ns_con.timing_refresh_sensitivity)
 
-        # 68696f29 vault CLI preserved
-        rc_v, out_v, err_v = _run_cli(["vault", "list", "--json"])
-        self.assertEqual(rc_v, 0, err_v)
-        v_obj = json.loads(out_v)
-        self.assertTrue(v_obj["ok"])
-        self.assertGreaterEqual(v_obj["count"], 50)
+        # vault CLI removed from public cuda-xray
+        self.assertNotIn("vault", parser.format_help().lower())
 
     def test_skill_md_strictly_under_12000_bytes_and_documents_new_surface(self) -> None:
         skill_path = REPO_ROOT / "skills" / "cuda-xray" / "SKILL.md"

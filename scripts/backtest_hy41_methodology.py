@@ -475,7 +475,7 @@ def run_backtest(receipts_dir: Path | None = None) -> dict[str, Any]:
         )
         c4_ok = bool(
             coach4.get("batched_screening") is True
-            and coach4.get("recommended_verb") in ("ablate", "vault")
+            and coach4.get("recommended_verb") == "ablate"
             and coach4.get("recommended_verb") not in ("race", "check")
             and coach4.get("screening_design") in ("factorial", "pb", "pb-foldover")
             and "split-plan" in step_cmds

@@ -437,16 +437,17 @@ class TestMethodologyRegressionSuite(unittest.TestCase):
         self.assertTrue(math.isinf(agent_workflow._extract_kl_divergence({"kl_delta": "inf"})))
         self.assertTrue(math.isnan(agent_workflow._extract_kl_divergence({"kl_delta": "nan"})))
 
-    def test_p0_1_vault_public_hygiene_contract(self) -> None:
+    def test_p0_1_public_hygiene_contract(self) -> None:
         host_tokens = ("think" + "station", "sp" + "ark1", "sp" + "ark2", "site-" + "a")
         path_tokens = ("~/" + "Work/", "~/" + "orca/", "/" + "home/[A-Za-z0-9._-]+/")
         forbidden_hosts = re.compile("(" + "|".join(host_tokens) + ")", re.IGNORECASE)
         forbidden_paths = re.compile("(" + "|".join(path_tokens) + ")")
         forbidden_jobs = re.compile(r"\bjob-[0-9a-f]{6,}\b", re.IGNORECASE)
         targets = (
-            REPO_ROOT / "src" / "cuda_xray" / "vault.py",
-            REPO_ROOT / "src" / "cuda_xray" / "vault_index.json",
-            REPO_ROOT / "tests" / "test_vault_amdahl_megafusion.py",
+            REPO_ROOT / "src" / "cuda_xray" / "klib_hook.py",
+            REPO_ROOT / "skills" / "cuda-xray" / "SKILL.md",
+            REPO_ROOT / "tests" / "test_amdahl_megafusion.py",
+            REPO_ROOT / "tests" / "test_klib_hook_and_cleanup.py",
         )
         for path in targets:
             text = path.read_text(encoding="utf-8")

@@ -148,18 +148,6 @@ from .toolchain import (
 from .topo import probe_topology
 from .tournament import generate_tournament_scaffold, run_bench_tournament
 from .trace_analyzer import analyze_trace
-from .vault import (
-    VALID_ENGINES as VAULT_VALID_ENGINES,
-    VALID_STATUSES as VAULT_VALID_STATUSES,
-    format_vault_list_text,
-    format_vault_match_text,
-    format_vault_show_text,
-    format_vault_sync_text,
-    list_vault,
-    match_vault,
-    show_vault,
-    sync_vault_index,
-)
 
 
 def _emit_json(obj: Any, *, compact: bool = False) -> None:
@@ -2528,63 +2516,6 @@ def _cmd_experience(args: argparse.Namespace) -> int:
     return 1
 
 
-def _cmd_vault(args: argparse.Namespace) -> int:
-    subcmd = args.vault_cmd
-    try:
-        if subcmd == "list":
-            res = list_vault(
-                arch=args.arch,
-                engine=args.engine,
-                status=args.status,
-                index_path=args.index,
-            )
-            if args.as_json:
-                _emit_json(res)
-            else:
-                print(format_vault_list_text(res))
-            return int(res.get("exit_code", 0))
-        if subcmd == "match":
-            res = match_vault(
-                arch=args.arch,
-                ops=args.ops,
-                engine=args.engine,
-                top_n=int(args.top),
-                index_path=args.index,
-            )
-            if args.as_json:
-                _emit_json(res)
-            else:
-                print(format_vault_match_text(res))
-            return int(res.get("exit_code", 0))
-        if subcmd == "show":
-            res = show_vault(
-                args.id,
-                index_path=args.index,
-            )
-            if args.as_json:
-                _emit_json(res)
-            else:
-                print(format_vault_show_text(res))
-            return int(res.get("exit_code", 0 if res.get("ok") else 1))
-        if subcmd == "sync-index":
-            res = sync_vault_index(
-                experience_path=args.experience,
-                rosetta_dir=args.rosetta_dir,
-                evo_dir=args.evo_dir,
-                output_path=args.output,
-            )
-            if args.as_json:
-                _emit_json(res)
-            else:
-                print(format_vault_sync_text(res))
-            return int(res.get("exit_code", 0))
-    except (FileNotFoundError, ValueError) as exc:
-        _emit_error(str(exc))
-        return 1
-    _emit_error(f"Unknown vault subcommand: {subcmd!r}")
-    return 1
-
-
 def _cmd_surrogate(args: argparse.Namespace) -> int:
     subcmd = args.surrogate_cmd
     if subcmd == "score":
@@ -3463,42 +3394,6 @@ def build_parser() -> argparse.ArgumentParser:
     p_exp_add.add_argument("--json", action="store_true", dest="as_json", help="Emit structured JSON output")
 
     p_exp.set_defaults(func=_cmd_experience)
-
-    # vault (offline proven kernel / megakernel / Rosetta / Evo vault)
-    p_v = sub.add_parser(
-        "vault",
-        help="Offline Kernel Vault CLI: list, match, show, and sync-index across experience.jsonl, Rosetta Stone, and Evo Factory manifests",
-    )
-    v_sub = p_v.add_subparsers(dest="vault_cmd", required=True)
-
-    p_v_list = v_sub.add_parser("list", help="List vault entries filtered by arch, engine, and donor_status")
-    p_v_list.add_argument("--arch", default=None, choices=("sm_120a", "sm_121a", "sm_120", "sm_121"), help="Filter by target SM architecture (sm_120a or sm_121a)")
-    p_v_list.add_argument("--engine", default=None, choices=VAULT_VALID_ENGINES, help="Filter by inference engine (hyperflare, basalt, tensorfold)")
-    p_v_list.add_argument("--status", default=None, choices=VAULT_VALID_STATUSES, help="Filter by donor status (measured_gpu or cpu_verified_only)")
-    p_v_list.add_argument("--index", default=None, help="Optional path to custom vault index JSON")
-    p_v_list.add_argument("--json", action="store_true", dest="as_json", help="Emit structured JSON output")
-
-    p_v_match = v_sub.add_parser("match", help="Rank matching vault kernels/megakernels by arch, ops, engine, and measured_gpu priority")
-    p_v_match.add_argument("--arch", required=True, choices=("sm_120a", "sm_121a", "sm_120", "sm_121"), help="Target SM architecture (sm_120a or sm_121a)")
-    p_v_match.add_argument("--ops", required=True, help="Comma-separated operator tags (e.g. moe,exl3,gemm or rmsnorm,megakernel,pdl)")
-    p_v_match.add_argument("--engine", required=True, choices=VAULT_VALID_ENGINES, help="Target inference engine (hyperflare, basalt, tensorfold)")
-    p_v_match.add_argument("--top", type=int, default=5, help="Maximum ranked entries to return (default: 5)")
-    p_v_match.add_argument("--index", default=None, help="Optional path to custom vault index JSON")
-    p_v_match.add_argument("--json", action="store_true", dest="as_json", help="Emit structured JSON output")
-
-    p_v_show = v_sub.add_parser("show", help="Show full structured metadata, preconditions, and anti-patterns for a vault entry ID")
-    p_v_show.add_argument("id", help="Exact vault entry ID")
-    p_v_show.add_argument("--index", default=None, help="Optional path to custom vault index JSON")
-    p_v_show.add_argument("--json", action="store_true", dest="as_json", help="Emit structured JSON output")
-
-    p_v_sync = v_sub.add_parser("sync-index", help="Read-only deterministic rebuild of the offline vault index JSON from all 3 seed sources")
-    p_v_sync.add_argument("--experience", default=None, help="Read-only path to experience.jsonl")
-    p_v_sync.add_argument("--rosetta-dir", default=None, help="Read-only path to Kernel Rosetta Stone run directory")
-    p_v_sync.add_argument("--evo-dir", default=None, help="Read-only path to CUDA Evo Factory top15_gpu_race_manifests directory")
-    p_v_sync.add_argument("--output", default=None, help="Output vault index JSON path (default: package vault_index.json)")
-    p_v_sync.add_argument("--json", action="store_true", dest="as_json", help="Emit structured JSON output")
-
-    p_v.set_defaults(func=_cmd_vault)
 
     # surrogate (static PTX roofline surrogate & uGraph CTA fusion hints)
     p_sur = sub.add_parser(
