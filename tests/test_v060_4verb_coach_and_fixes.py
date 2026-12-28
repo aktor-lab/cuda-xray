@@ -24,6 +24,7 @@ from __future__ import annotations
 import contextlib
 import io
 import json
+import os
 from pathlib import Path
 import sqlite3
 import subprocess
@@ -33,6 +34,19 @@ import unittest
 from unittest.mock import patch
 
 import cuda_xray
+
+_KLIB_WB_PATCHER = None
+
+
+def setUpModule() -> None:
+    global _KLIB_WB_PATCHER
+    _KLIB_WB_PATCHER = patch.dict(os.environ, {"CUDA_XRAY_KLIB_WRITEBACK": "0"})
+    _KLIB_WB_PATCHER.start()
+
+
+def tearDownModule() -> None:
+    if _KLIB_WB_PATCHER is not None:
+        _KLIB_WB_PATCHER.stop()
 from cuda_xray import (
     ablate,
     agent_workflow,

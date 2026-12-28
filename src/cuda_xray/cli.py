@@ -113,7 +113,12 @@ from .fleet import (
     run_fleet_topo,
 )
 from .gpu_guard import check_gpu_status
-from .klib_hook import run_library_command, run_library_status
+from .klib_hook import (
+    format_library_json_stdout,
+    run_library_command,
+    run_library_status,
+    writeback_external_graduate,
+)
 from .lachesis import (
     DEFAULT_CHECK_S,
     DEFAULT_TIMEOUT_S,
@@ -720,6 +725,7 @@ def _cmd_check(args: argparse.Namespace) -> int:
 
 
 def _cmd_graduate(args: argparse.Namespace) -> int:
+    donor_id = getattr(args, "donor_id", None)
     try:
         res = run_graduate(
             ptx_path=args.ptx,
@@ -747,11 +753,26 @@ def _cmd_graduate(args: argparse.Namespace) -> int:
             defines=args.define or [],
             nvcc_flags=args.nvcc_flag or [],
             cache_dir=args.cache_dir,
+            donor_id=donor_id,
             out_path=args.out,
         )
     except (FileNotFoundError, ValueError) as exc:
         _emit_error(str(exc))
         return 1
+    if donor_id and res.get("verdict") == "GRADUATED":
+        wb = writeback_external_graduate(
+            {
+                "verdict": res.get("verdict"),
+                "arch": res.get("arch"),
+                "pick_result": (res.get("gates") or {}).get("abba_timing"),
+            },
+            donor_id=donor_id,
+            arch=res.get("arch"),
+        )
+        if wb is not None:
+            res["external_library_writeback"] = wb
+            if args.out:
+                Path(args.out).write_text(json.dumps(res, indent=2) + "\n", encoding="utf-8")
     if args.as_json:
         _emit_json(res)
     else:
@@ -1193,11 +1214,15 @@ def _cmd_library(args: argparse.Namespace) -> int:
         else:
             print(res["error"], file=sys.stderr)
         return int(res.get("exit_code", 2))
-    if res.get("stdout"):
-        print(res["stdout"], end="")
+    rc = int(res.get("exit_code", 0 if res.get("ok") else 2))
+    raw_stdout = str(res.get("stdout") or "")
+    if getattr(args, "as_json", False) and rc == 0:
+        print(format_library_json_stdout(raw_stdout), end="")
+    elif raw_stdout:
+        print(raw_stdout, end="")
     if res.get("stderr"):
         print(res["stderr"], end="", file=sys.stderr)
-    return int(res.get("exit_code", 0 if res.get("ok") else 2))
+    return rc
 
 
 def _cmd_build_fast(args: argparse.Namespace) -> int:
@@ -3384,6 +3409,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_gr.add_argument("-D", "--define", action="append", default=[], help="Preprocessor macro for --cu compilation")
     p_gr.add_argument("--nvcc-flag", action="append", default=[], help="Extra nvcc flag for --cu compilation")
     p_gr.add_argument("--cache-dir", default=None, help="Override PTX cache directory")
+    p_gr.add_argument("--donor-id", default=None, help="Optional external library ID for opt-in write-back on GRADUATED")
     p_gr.add_argument("--out", default=None, help="Write full JSON graduation receipt to file")
     p_gr.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON to stdout instead of compact summary")
     p_gr.set_defaults(func=_cmd_graduate)

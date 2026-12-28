@@ -73,7 +73,7 @@ cuda-xray race --graduate --baseline bench_base.cu --candidate bench_cand.cu --e
 Screen multiple edits together on one warm server: `factorial` (2-3 factors), `pb` (4-5), `pb-foldover` (6+), or `loo` (verification). Tracks paired latency, acceptance rate (`tau`), throughput, `CONTROL_VARIANCE_DETECTED` (pin seed/depth and run replicated ABBA rather than discarding), and paired comparators (`compare-prefill`, `compare-decode`, `compare-concurrency`, `compare-mixed-prefill`).
 
 ```bash
-CUDA_VISIBLE_DEVICES="" cuda-xray split-plan --trace base.sqlite --max-workers 4 --json
+CUDA_VISIBLE_DEVICES="" cuda-xray split-plan --sqlite base.sqlite --max-slices 4 --json
 CUDA_VISIBLE_DEVICES="" cuda-xray ablate emit-toggle-header --lang cpp --toggles a,b,c,d --out xray_exp_toggles.h
 CUDA_VISIBLE_DEVICES="" cuda-xray ablate plan --toggles a,b,c,d --design pb --out plan.json --json
 cuda-xray ablate run --plan plan.json --server-cmd './engine --serve --port 8080' \

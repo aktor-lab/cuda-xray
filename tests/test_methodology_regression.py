@@ -19,6 +19,19 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
+_KLIB_WB_PATCHER = None
+
+
+def setUpModule() -> None:
+    global _KLIB_WB_PATCHER
+    _KLIB_WB_PATCHER = patch.dict(os.environ, {"CUDA_XRAY_KLIB_WRITEBACK": "0"})
+    _KLIB_WB_PATCHER.start()
+
+
+def tearDownModule() -> None:
+    if _KLIB_WB_PATCHER is not None:
+        _KLIB_WB_PATCHER.stop()
+
 REPO_ROOT = Path(__file__).resolve().parents[1]
 SCRIPTS_DIR = REPO_ROOT / "scripts"
 if str(SCRIPTS_DIR) not in sys.path:

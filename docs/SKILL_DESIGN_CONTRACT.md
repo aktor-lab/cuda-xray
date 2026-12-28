@@ -31,7 +31,7 @@ Maintainer rules that keep `skills/cuda-xray/SKILL.md` readable as a clean progr
    ```bash
    CUDA_VISIBLE_DEVICES="" python3 -m unittest tests/test_skill_clarity_guard.py
    ```
-   Enforces plain ASCII, byte cap (`<= 14,336` B; keep `<= 11,776` B for legacy test budgets), line cap (`<= 195` lines), pre-Stage-1 bullet cap (`<= 5`), distinct `ALL_CAPS_UNDERSCORE` cap (`<= 10`, excluding `CUDA_VISIBLE_DEVICES`), ordered 4-stage headings, branch rule, external library section, verified reference links, public hygiene, and `eval_skill_routing.py --dry-run`.
+   Enforces plain ASCII, byte cap (`<= 12,288` B), line cap (`<= 195` lines), pre-Stage-1 bullet cap (`<= 5`), distinct `ALL_CAPS_UNDERSCORE` cap (`<= 10`, excluding `CUDA_VISIBLE_DEVICES`), ordered 4-stage headings, branch rule, external library section, verified reference links, CLI example argparse validity, public hygiene, and `eval_skill_routing.py --dry-run` (positives, bads, and adversarial negatives).
 
 2. **Methodology backtest:**
    ```bash

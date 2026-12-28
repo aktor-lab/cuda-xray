@@ -2,9 +2,23 @@ from contextlib import redirect_stdout
 import io
 import json
 from pathlib import Path
+import os
 import tempfile
 import unittest
 from unittest.mock import Mock, patch
+
+_KLIB_WB_PATCHER = None
+
+
+def setUpModule() -> None:
+    global _KLIB_WB_PATCHER
+    _KLIB_WB_PATCHER = patch.dict(os.environ, {"CUDA_XRAY_KLIB_WRITEBACK": "0"})
+    _KLIB_WB_PATCHER.start()
+
+
+def tearDownModule() -> None:
+    if _KLIB_WB_PATCHER is not None:
+        _KLIB_WB_PATCHER.stop()
 
 from cuda_xray.bench_kernel import _probe_harness_output_elements, run_bench_kernel_graduate
 

@@ -506,24 +506,29 @@ def run_backtest(receipts_dir: Path | None = None) -> dict[str, Any]:
         verdicts_text = verdicts_path.read_text(encoding="utf-8")
         combined_text = skill_text + "\n" + verdicts_text
         skill_ok = bool(
-            len(skill_raw) <= 14336
+            len(skill_raw) <= 12288
             and "\u2014" not in skill_text
             and "\u2013" not in skill_text
             and "\u2014" not in verdicts_text
             and "\u2013" not in verdicts_text
             and all(
-                tok in combined_text
+                tok in skill_text
                 for tok in (
                     "kl_tol",
                     "bit_exact",
-                    "SALVAGE_CANDIDATE",
-                    "CONTROL_VARIANCE_DETECTED",
                     "split-plan",
                     "emit-toggle-header",
                     "ablate",
                     "lean-proof",
-                    "LEAN_AUTO_SKIPPED_UNPROVABLE_FP",
                     "doctor",
+                )
+            )
+            and all(
+                tok in combined_text
+                for tok in (
+                    "SALVAGE_CANDIDATE",
+                    "CONTROL_VARIANCE_DETECTED",
+                    "LEAN_AUTO_SKIPPED_UNPROVABLE_FP",
                 )
             )
         )

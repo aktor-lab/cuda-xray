@@ -590,6 +590,19 @@ def unconfigured_library_error() -> str:
     )
 
 
+def format_library_json_stdout(raw_stdout: str) -> str:
+    """Guarantee valid JSON output for successful `cuda-xray library ... --json` calls."""
+    text = str(raw_stdout or "")
+    stripped = text.strip()
+    if stripped:
+        try:
+            json.loads(stripped)
+            return text if text.endswith("\n") else text + "\n"
+        except ValueError:
+            pass
+    return json.dumps({"ok": True, "output": stripped}, indent=2) + "\n"
+
+
 def run_library_command(
     plugin_args: Sequence[str],
     *,
@@ -648,7 +661,7 @@ def run_library_command(
         "command": cmd,
         "stdout": str(getattr(proc, "stdout", "") or ""),
         "stderr": str(getattr(proc, "stderr", "") or ""),
-        "error": None if rc == 0 else None,
+        "error": None,
     }
 
 

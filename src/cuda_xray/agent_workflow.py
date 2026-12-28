@@ -2739,8 +2739,8 @@ def _build_coach_recommendation(
     )
 
     split_plan_cmd = (
-        f'CUDA_VISIBLE_DEVICES="" cuda-xray split-plan --trace {trace_arg} '
-        f"--max-workers {min(len(batch_toggles), 4)} --json"
+        f'CUDA_VISIBLE_DEVICES="" cuda-xray split-plan --sqlite {trace_arg} '
+        f"--max-slices {min(len(batch_toggles), 4)} --json"
     )
     emit_toggle_cmd = (
         f'CUDA_VISIBLE_DEVICES="" cuda-xray ablate emit-toggle-header '

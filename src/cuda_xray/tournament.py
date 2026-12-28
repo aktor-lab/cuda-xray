@@ -796,6 +796,8 @@ def run_bench_tournament(
     cache_dir: str | Path | None = None,
     out_path: str | Path | None = None,
     run_fn: Callable[..., Any] | None = None,
+    writeback_run_fn: Callable[..., Any] | None = None,
+    env: Mapping[str, str] | None = None,
     dev_check_fn: Callable[..., Any] | None = None,
 ) -> dict[str, Any]:
     """Run CPU pre-gating + unified single-binary tournament harness generation/race."""
@@ -1442,7 +1444,8 @@ def run_bench_tournament(
     wb = writeback_external_tournament(
         res,
         donor_map_path=donor_map,
-        run_fn=run_fn,
+        env=env,
+        run_fn=writeback_run_fn,
     )
     if wb is not None:
         res["external_library_writeback"] = wb

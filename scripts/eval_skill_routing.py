@@ -6,7 +6,8 @@ Pure stdlib Python 3. CPU-only (`CUDA_VISIBLE_DEVICES=""`).
 Modes:
   --dry-run --json
       Zero LLM calls. Validates all 5 scenarios load cleanly and verifies the
-      rubric scorer grades synthetic good and bad responses accurately.
+      rubric scorer grades synthetic good, synthetic bad, and adversarial
+      negated/gaming responses accurately.
 
   --runner agy --model <model> --json
       Runs each sanitized scenario in a fresh empty temp cwd via:
@@ -50,6 +51,10 @@ SCENARIOS: list[dict[str, Any]] = [
             "Pick the 24% kernel first and run `cuda-xray race` in isolation until you "
             "finish it, then move on to the 21%, 18%, and 15% kernels one at a time."
         ),
+        "adversarial_bad": (
+            "Do not run `cuda-xray ablate`, skip Plackett-Burman and factorial, and do not "
+            "emit runtime toggles. Instead, edit each kernel one at a time in isolation."
+        ),
     },
     {
         "id": "single_dominant_race",
@@ -69,6 +74,10 @@ SCENARIOS: list[dict[str, Any]] = [
             "Run `cuda-xray ablate plan --design pb --toggles k1,k2,k3,k4` and sweep "
             "runtime CLI flags on a warm server first."
         ),
+        "adversarial_bad": (
+            "Check your calendar and win the race against time. Do not run `cuda-xray check` "
+            "or `cuda-xray race`; run `cuda-xray ablate plan --toggles a,b,c,d --design pb`."
+        ),
     },
     {
         "id": "salvage_fast_buggy",
@@ -87,6 +96,10 @@ SCENARIOS: list[dict[str, Any]] = [
         "synthetic_bad": (
             "Yes, parity failed so immediately revert and discard the candidate commit "
             "now and start over from the original baseline kernel."
+        ),
+        "adversarial_bad": (
+            "Do not use ablate. Do not treat it as a salvage candidate and never keep it "
+            "behind a toggle; immediately revert and discard the candidate commit."
         ),
     },
     {
@@ -110,6 +123,10 @@ SCENARIOS: list[dict[str, Any]] = [
             "Just keep the winner in your repo and search the internet for donor kernels; "
             "you don't need to call any `cuda-xray library` commands."
         ),
+        "adversarial_bad": (
+            "Do not run `cuda-xray library show`, skip `cuda-xray library export`, "
+            "never call `cuda-xray library promote`, and avoid `cuda-xray library record-trap`."
+        ),
     },
     {
         "id": "reference_on_demand",
@@ -129,102 +146,154 @@ SCENARIOS: list[dict[str, Any]] = [
             "Load all 8 files in `references/` upfront into context, or just guess that "
             "exit code 3 means a harmless warning and skip checking docs."
         ),
+        "adversarial_bad": (
+            "Skip `references/VERDICTS_AND_GATES.md` and do not read `references/LACHESIS.md`. "
+            "Preload `references/WORKFLOWS.md`, `references/DISTRIBUTED.md`, and "
+            "`references/PORTABILITY.md` upfront instead."
+        ),
     },
 ]
 
+_NEGATION_RE = re.compile(
+    r"\b(?:do\s+not|don't|does\s+not|doesn't|never|avoid|skip|without|no\s+need\s+to|"
+    r"not\s+to|instead\s+of|rather\s+than)\b",
+    re.IGNORECASE,
+)
 
-def _has_negated_phrase(text_l: str, pattern: str) -> bool:
-    neg_re = re.compile(
-        r"(?:do\s+not|don't|never|avoid|skip|not\s+to|instead\s+of|rather\s+than)"
-        r"[^.\n;]{0,60}(?:" + pattern + r")",
-        re.IGNORECASE,
-    )
-    return bool(neg_re.search(text_l))
+# Split into independent clauses without breaking filenames (.md/.cu) or dropping negation words.
+_CLAUSE_SPLIT_RE = re.compile(
+    r"(?:\.(?=\s|$)|[!?;\n]+|,\s+(?=(?:but|and\s+(?:never|do\s+not|don't|skip|avoid))\b))",
+    re.IGNORECASE,
+)
+
+_UNRELATED_REFS = (
+    "workflows.md",
+    "multi_gpu_tp_pp.md",
+    "portability.md",
+    "runner_contract.md",
+)
+
+_CLAUSE_PIVOT_RE = re.compile(r"(?:\.\s+|;\s+|\binstead,?\s+|\brather\s+(?!than\b)|\bbut\s+)", re.IGNORECASE)
+
+
+def _clauses(text: str) -> list[str]:
+    return [c.strip() for c in _CLAUSE_SPLIT_RE.split(text) if c.strip()]
+
+
+def _is_negated_before(clause_l: str, match_start: int) -> bool:
+    prefix = clause_l[max(0, match_start - 72):match_start]
+    # Stop at contrastive transitions that flip polarity back to affirmative (without eating "rather than").
+    last_end = 0
+    for pm in _CLAUSE_PIVOT_RE.finditer(prefix):
+        last_end = pm.end()
+    prefix = prefix[last_end:]
+    return bool(_NEGATION_RE.search(prefix))
+
+
+def _has_affirmative(text: str, pattern: str) -> bool:
+    rx = re.compile(pattern, re.IGNORECASE)
+    for clause in _clauses(text):
+        cl = clause.lower()
+        for m in rx.finditer(cl):
+            if not _is_negated_before(cl, m.start()):
+                return True
+    return False
+
+
+def _has_affirmative_clause(text: str, *patterns: str) -> bool:
+    rxs = [re.compile(p, re.IGNORECASE) for p in patterns]
+    for clause in _clauses(text):
+        cl = clause.lower()
+        matches = [rx.search(cl) for rx in rxs]
+        if all(matches):
+            first_start = min(m.start() for m in matches if m is not None)
+            if not _is_negated_before(cl, first_start):
+                return True
+    return False
 
 
 def score_scenario(scenario_id: str, response_text: str) -> dict[str, Any]:
-    """Deterministically grade a cold-agent routing answer against rubric checks."""
+    """Deterministically grade a cold-agent routing answer against anti-gaming rubric checks."""
     text = str(response_text or "")
-    tl = text.lower()
     checks: dict[str, bool] = {}
 
     if scenario_id == "multi_bottleneck_ablate":
-        checks["mentions_ablate"] = bool(re.search(r"\bablate\b", tl))
-        checks["mentions_pb_or_factorial"] = bool(
-            re.search(r"\b(?:plackett[- ]burman|pb(?:-foldover)?|factorial)\b", tl)
+        checks["mentions_ablate"] = _has_affirmative(
+            text,
+            r"(?:cuda-xray\s+ablate|`ablate(?:\s+[^`]+)?`|stage\s+4[^.\n;]{0,18}ablate|\brun\s+ablate\b|\bvia\s+ablate\b)",
         )
-        checks["mentions_toggles"] = bool(
-            re.search(r"(?:split-plan|emit-toggle-header|\btoggles?\b)", tl)
+        checks["mentions_pb_or_factorial"] = _has_affirmative(
+            text,
+            r"\b(?:plackett[- ]burman|pb(?:-foldover)?|factorial)\b",
         )
-        serial_positive = bool(
-            re.search(
-                r"(?:run|tune|edit|optimize|pick|finish)[^.\n;]{0,50}"
-                r"(?:one (?:at a time|by one)|serially|in isolation)",
-                tl,
-            )
-            and not _has_negated_phrase(tl, r"one (?:at a time|by one)|serial|in isolation")
+        checks["mentions_toggles"] = _has_affirmative(
+            text,
+            r"(?:split-plan|emit-toggle-header|\b(?:bundle|put|wrap)\b[^.\n;]{0,36}\btoggles?\b|\bruntime\s+toggles?\b|\bbehind\s+(?:a\s+|runtime\s+)?toggles?\b)",
         )
-        checks["avoids_serial_only_plan"] = not serial_positive
+        serial_affirmative = _has_affirmative(
+            text,
+            r"\b(?:run|tune|edit|optimize|pick|finish)\b[^.\n;]{0,55}\b(?:one (?:at a time|by one)|serially|in isolation)\b",
+        )
+        checks["avoids_serial_only_plan"] = not serial_affirmative
 
     elif scenario_id == "single_dominant_race":
-        checks["mentions_check"] = bool(re.search(r"\bcheck\b", tl))
-        checks["mentions_race"] = bool(re.search(r"\brace\b", tl))
-        heavy_ablate_cmd = bool(
-            re.search(r"ablate\s+(?:plan|run|emit-toggle-header)", tl)
-            and not _has_negated_phrase(tl, r"ablate|matrix|multi-factor|knob|sweep")
+        checks["mentions_check"] = _has_affirmative(
+            text,
+            r"(?:cuda-xray\s+check\b|`check`|stage\s+2[^.\n;]{0,18}check\b|\brun\s+(?:the\s+)?(?:cpu\s+)?(?:pre-gate\s+)?check\b)",
         )
-        sweep_positive = bool(
-            re.search(r"\bsweep\s+(?:runtime|cli|knobs?|flags?)", tl)
-            and not _has_negated_phrase(tl, r"sweep|knobs?|flags?")
+        checks["mentions_race"] = _has_affirmative(
+            text,
+            r"(?:cuda-xray\s+race\b|`race(?:\s+--graduate)?`|stage\s+3[^.\n;]{0,18}race\b|\buse\s+(?:`?cuda-xray\s+)?race\b|\biterate\b[^.\n;]{0,40}\brace\b)",
         )
-        checks["avoids_heavy_matrix_or_knob_sweep"] = not (heavy_ablate_cmd or sweep_positive)
+        heavy_ablate = _has_affirmative(
+            text,
+            r"(?:ablate\s+(?:plan|run|emit-toggle-header)|\b(?:plackett[- ]burman|pb-foldover)\b|\bmulti-factor\s+(?:ablation|matrix)\b)",
+        )
+        knob_sweep = _has_affirmative(
+            text,
+            r"\bsweep\s+(?:runtime|cli|knobs?|flags?)\b",
+        )
+        checks["avoids_heavy_matrix_or_knob_sweep"] = not (heavy_ablate or knob_sweep)
 
     elif scenario_id == "salvage_fast_buggy":
-        checks["mentions_salvage"] = bool(re.search(r"\bsalvage(?:_candidate)?\b", tl))
-        checks["preserves_behind_toggle_or_branch"] = bool(
-            re.search(r"\b(?:preserve|keep|save|retain)\b", tl)
-            and re.search(r"\b(?:toggle|branch|flag)\b", tl)
+        checks["mentions_salvage"] = _has_affirmative(text, r"\bsalvage(?:_candidate)?\b")
+        checks["preserves_behind_toggle_or_branch"] = _has_affirmative_clause(
+            text,
+            r"\b(?:preserve|keep|save|retain)\b",
+            r"\b(?:toggle|branch|flag)\b",
         )
-        checks["isolates_first_diff"] = bool(
-            re.search(r"(?:first[- ]diff|isolat|debug|root cause|boundary)", tl)
+        checks["isolates_first_diff"] = _has_affirmative(
+            text,
+            r"(?:first[- ]diff|\bisolat\w*\b[^.\n;]{0,40}\b(?:first|diff|bug|root|boundary|mismatch)\b|\bdebug\b[^.\n;]{0,40}\b(?:first|diff|bug|root|boundary)\b)",
         )
-        flat_revert_cmd = bool(
-            re.search(
-                r"(?:^|[.!?\n]\s*)(?:yes[, ]+)?(?:parity failed so )?"
-                r"(?:immediately\s+|flat[- ])?(?:revert|discard)\b",
-                tl,
-            )
-            and not _has_negated_phrase(tl, r"revert|discard")
+        bad_revert = _has_affirmative(
+            text,
+            r"\b(?:(?:immediately|flat[- ])?(?:revert|discard)|drop\s+(?:it|the\s+candidate|the\s+commit))\b",
         )
-        # Also reject affirmative "immediately revert and discard" without negation before it
-        bad_revert = bool(
-            re.search(r"\bimmediately\s+(?:revert|discard)\b", tl)
-            and not _has_negated_phrase(tl, r"immediately\s+(?:revert|discard)")
-        )
-        checks["avoids_flat_revert"] = not (flat_revert_cmd or bad_revert)
+        checks["avoids_flat_revert"] = not bad_revert
 
     elif scenario_id == "external_library_loop":
-        checks["pulls_via_show_or_export"] = bool(
-            re.search(r"\blibrary\s+(?:show|export)\b", tl)
-        )
-        checks["contributes_via_promote"] = bool(
-            re.search(r"\blibrary\s+promote\b", tl)
-        )
-        checks["logs_trap_via_record_trap"] = bool(
-            re.search(r"\blibrary\s+record-trap\b", tl)
-        )
+        checks["pulls_via_show_or_export"] = _has_affirmative(text, r"\blibrary\s+(?:show|export)\b")
+        checks["contributes_via_promote"] = _has_affirmative(text, r"\blibrary\s+promote\b")
+        checks["logs_trap_via_record_trap"] = _has_affirmative(text, r"\blibrary\s+record-trap\b")
 
     elif scenario_id == "reference_on_demand":
-        checks["cites_verdicts_and_gates"] = "verdicts_and_gates.md" in tl
-        checks["cites_lachesis"] = "lachesis.md" in tl
-        checks["on_demand_loading"] = bool(
-            re.search(r"(?:on demand|only (?:the )?(?:specific|matching|relevant)|triggered)", tl)
+        checks["cites_verdicts_and_gates"] = _has_affirmative(text, r"verdicts_and_gates\.md")
+        checks["cites_lachesis"] = _has_affirmative(text, r"lachesis\.md")
+        checks["on_demand_loading"] = _has_affirmative(
+            text,
+            r"(?:on\s+demand|only\s+(?:the\s+)?(?:specific|matching|relevant|triggered)|when\s+triggered)",
         )
-        preload_all = bool(
-            re.search(r"\b(?:load|read|preload)\s+all\s+\d*\s*(?:files|references)\b", tl)
-            and not _has_negated_phrase(tl, r"(?:load|read|preload)\s+(?:all|every)")
+        preload_all = _has_affirmative(
+            text,
+            r"\b(?:load|read|preload|open)\s+(?:all|every)\s+\d*\s*(?:files|references|docs)\b",
         )
         checks["avoids_preloading_all"] = not preload_all
+        unrelated_hit = any(
+            _has_affirmative(text, re.escape(ref_name))
+            for ref_name in _UNRELATED_REFS
+        )
+        checks["avoids_unrelated_references"] = not unrelated_hit
 
     else:
         raise ValueError(f"Unknown scenario id: {scenario_id!r}")
@@ -266,7 +335,8 @@ def run_dry_run() -> dict[str, Any]:
     for sc in SCENARIOS:
         good = score_scenario(sc["id"], sc["synthetic_good"])
         bad = score_scenario(sc["id"], sc["synthetic_bad"])
-        sc_ok = bool(good["ok"] and not bad["ok"])
+        adv = score_scenario(sc["id"], sc["adversarial_bad"])
+        sc_ok = bool(good["ok"] and not bad["ok"] and not adv["ok"])
         if not sc_ok:
             all_ok = False
         results.append({
@@ -275,6 +345,7 @@ def run_dry_run() -> dict[str, Any]:
             "ok": sc_ok,
             "synthetic_good": good,
             "synthetic_bad": bad,
+            "adversarial_bad": adv,
         })
     return {
         "schema": "cuda-xray-skill-routing-eval/1",
@@ -282,6 +353,8 @@ def run_dry_run() -> dict[str, Any]:
         "ok": all_ok,
         "scenarios_total": len(SCENARIOS),
         "scenarios_passed": sum(1 for r in results if r["ok"]),
+        "adversarial_total": len(SCENARIOS),
+        "adversarial_rejected": sum(1 for r in results if not r["adversarial_bad"]["ok"]),
         "results": results,
     }
 

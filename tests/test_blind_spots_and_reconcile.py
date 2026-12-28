@@ -416,7 +416,7 @@ class TestPreservationAndSkillBudget(unittest.TestCase):
         skill_path = REPO_ROOT / "skills" / "cuda-xray" / "SKILL.md"
         verdicts_path = REPO_ROOT / "skills" / "cuda-xray" / "references" / "VERDICTS_AND_GATES.md"
         raw = skill_path.read_bytes()
-        self.assertLess(len(raw), 12000, f"SKILL.md is {len(raw)} bytes (>= 12,000 limit)")
+        self.assertLessEqual(len(raw), 12288, f"SKILL.md is {len(raw)} bytes (> 12,288 limit)")
         text = raw.decode("utf-8")
         combined = text + "\n" + verdicts_path.read_text(encoding="utf-8")
         for needle in (

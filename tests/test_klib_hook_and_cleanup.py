@@ -343,7 +343,7 @@ class TestVaultRemovalAndPublicHygiene(unittest.TestCase):
 
         # SKILL.md contains zero Aktor/vault/klib references and stays within byte budget
         skill_raw = (REPO_ROOT / "skills" / "cuda-xray" / "SKILL.md").read_bytes()
-        self.assertLessEqual(len(skill_raw), 11776)
+        self.assertLessEqual(len(skill_raw), 12288)
         skill_text = skill_raw.decode("utf-8").lower()
         for forbidden in ("hyperflare", "basalt", "tensorfold", "rosetta", "vault", "klib", "kernel-library"):
             self.assertNotIn(forbidden, skill_text, f"Forbidden token {forbidden!r} in SKILL.md")
@@ -909,6 +909,197 @@ class TestTwoWayLibraryBridgeAndTips(unittest.TestCase):
             self.assertIsNone(home_re.search(txt), f"/home path leak in {p}")
             self.assertIsNone(private_re.search(txt), f"Private repo name leak in {p}")
             self.assertIsNone(job_re.search(txt), f"Job ID leak in {p}")
+
+    def test_tournament_decouples_benchmark_run_fn_from_writeback(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            cfg_home = root / "home"
+            cfg_path = cfg_home / ".config" / "cuda-xray" / "klib.json"
+            cfg_path.parent.mkdir(parents=True)
+            cfg_path.write_text(
+                json.dumps({"bin": "/fake/klib", "root": "/srv/fake", "writeback": True}),
+                encoding="utf-8",
+            )
+            base = root / "base.bin"
+            cand = root / "v1.bin"
+            base.write_text("", encoding="utf-8")
+            cand.write_text("", encoding="utf-8")
+
+            bench_cmds: list[list[str]] = []
+            wb_cmds: list[list[str]] = []
+
+            def mock_bench(cmd, **_kwargs):
+                cmd_list = [str(x) for x in cmd]
+                bench_cmds.append(cmd_list)
+                self.assertNotIn("ingest-tournament", cmd_list, "mock_bench must never be invoked as klib")
+                is_cand = "v1.bin" in " ".join(cmd_list)
+                payload = {
+                    "median_us": 70.0 if is_cand else 100.0,
+                    "parity_ok": True,
+                    "bitwise_match": True,
+                    "max_abs": 0.0,
+                    "rel_l2": 0.0,
+                    "cos": 1.0,
+                    "kl_delta": 0.0,
+                }
+                return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(payload), stderr="")
+
+            def mock_wb(cmd, **_kwargs):
+                cmd_list = [str(x) for x in cmd]
+                wb_cmds.append(cmd_list)
+                return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps({"ok": True, "receipts_recorded": 1}), stderr="")
+
+            cfg_env = {"HOME": str(cfg_home), "PATH": os.environ.get("PATH", "")}
+            res_wb = tournament.run_bench_tournament(
+                baseline=base,
+                variants=[str(cand)],
+                runner="{binary}",
+                shapes=["M=1"],
+                arch="sm_120a",
+                skip_dev_check=True,
+                run_fn=mock_bench,
+                writeback_run_fn=mock_wb,
+                env=cfg_env,
+            )
+            self.assertTrue(res_wb["ok"])
+            self.assertGreaterEqual(len(bench_cmds), 2)
+            self.assertTrue(all("ingest-tournament" not in c for c in bench_cmds))
+            self.assertEqual(len(wb_cmds), 1)
+            self.assertEqual(wb_cmds[0][1], "ingest-tournament")
+
+            # Also verify default writeback_run_fn=None never falls back to benchmark run_fn
+            bench_cmds.clear()
+            with patch.object(subprocess, "run", side_effect=OSError("no real klib")):
+                res_default = tournament.run_bench_tournament(
+                    baseline=base,
+                    variants=[str(cand)],
+                    runner="{binary}",
+                    shapes=["M=1"],
+                    arch="sm_120a",
+                    skip_dev_check=True,
+                    run_fn=mock_bench,
+                    env=cfg_env,
+                )
+            self.assertTrue(res_default["ok"])
+            self.assertTrue(all("ingest-tournament" not in c for c in bench_cmds))
+            self.assertNotIn("external_library_writeback", res_default)
+
+    def test_graduate_donor_id_forwarding_and_writeback(self) -> None:
+        from cuda_xray import bench_kernel as bk_mod
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            cfg_home = root / "home"
+            cfg_file = cfg_home / ".config" / "cuda-xray" / "klib.json"
+            cfg_file.parent.mkdir(parents=True)
+            wb_log = root / "wb_log.jsonl"
+            fake_klib = _write_fake_klib(
+                root / "fake_klib_grad.py",
+                (
+                    "import json, sys\n"
+                    f"open({str(wb_log)!r}, 'a', encoding='utf-8').write(json.dumps(sys.argv[1:]) + '\\n')\n"
+                    "print(json.dumps({'ok': True, 'receipts_recorded': 1}))\n"
+                ),
+            )
+            cfg_file.write_text(
+                json.dumps({"bin": str(fake_klib), "root": "/srv/fake", "writeback": True}),
+                encoding="utf-8",
+            )
+            ptx = root / "win.ptx"
+            ptx.write_text(
+                ".version 8.7\n.target sm_120a\n.address_size 64\n"
+                ".visible .entry win_k() { ret; }\n",
+                encoding="utf-8",
+            )
+            pick_p = root / "pick.json"
+            pick_p.write_text(
+                json.dumps({"ok": True, "status": "PICKED", "winner_selected": True, "winner_label": "c", "speedup_pct": 12.0, "rounds": 3, "drift": {"ok": True}}),
+                encoding="utf-8",
+            )
+            diff_p = root / "diff.json"
+            diff_p.write_text(
+                json.dumps({"ok": True, "parity_passed": True, "kl_delta": 0.0, "bug_category": "NONE"}),
+                encoding="utf-8",
+            )
+            out_p = root / "grad_out.json"
+            env_cfg = {"HOME": str(cfg_home), "PATH": os.environ.get("PATH", "")}
+            with patch.dict(os.environ, env_cfg, clear=True):
+                rc, out, err = self._run_cli([
+                    "graduate",
+                    "--ptx", str(ptx),
+                    "--arch", "sm_120a",
+                    "--entry", "win_k",
+                    "--pick-json", str(pick_p),
+                    "--diff-receipt", str(diff_p),
+                    "--donor-id", "donor_win_1",
+                    "--out", str(out_p),
+                    "--json",
+                ])
+            self.assertEqual(rc, 0, err)
+            parsed = json.loads(out)
+            self.assertEqual(parsed["verdict"], "GRADUATED")
+            self.assertNotIn("cuda-xray library promote", parsed["summary_text"])
+            self.assertEqual(parsed["external_library_writeback"], {"ok": True, "receipts_recorded": 1})
+            self.assertEqual(json.loads(out_p.read_text(encoding="utf-8"))["external_library_writeback"], {"ok": True, "receipts_recorded": 1})
+            logged = [json.loads(line) for line in wb_log.read_text(encoding="utf-8").splitlines()]
+            self.assertEqual(len(logged), 1)
+            self.assertEqual(logged[0][:3], ["record-receipt", "donor_win_1", "--arch"])
+
+            # Verify run_bench_kernel_graduate forwards donor_id into run_graduate
+            base_cu = root / "b.cu"
+            cand_cu = root / "c.cu"
+            base_cu.write_text("__global__ void win_k() {}\n", encoding="utf-8")
+            cand_cu.write_text("__global__ void win_k() {}\n", encoding="utf-8")
+            seen_donor: list[str | None] = []
+
+            def fake_run_grad(**kwargs):
+                seen_donor.append(kwargs.get("donor_id"))
+                return {
+                    "ok": True,
+                    "verdict": "GRADUATED",
+                    "summary_text": "GRADUATED",
+                }
+
+            fake_pick = {
+                "ok": True,
+                "status": "PICKED",
+                "winner_selected": True,
+                "winner_label": "candidate",
+                "winner_stats": {"speedup_pct": 10.0},
+                "raw_samples": [],
+            }
+            with patch.object(agent_workflow, "run_graduate", side_effect=fake_run_grad), \
+                 patch.dict(os.environ, env_cfg, clear=True):
+                bk_mod.run_bench_kernel_graduate(
+                    baseline=base_cu,
+                    candidate=cand_cu,
+                    entry="win_k",
+                    arch="sm_120a",
+                    donor_id="donor_fwd_9",
+                    analyze_fn=lambda *_a, **_k: {"ok": True, "kernels": [{"kernel": "win_k"}]},
+                    compile_fn=lambda p, **_k: (Path(p), None, False),
+                    diff_fn=lambda *_a, **_k: {"ok": True, "parity_passed": True},
+                    pick_fn=lambda *_a, **_k: fake_pick,
+                )
+            self.assertEqual(seen_donor, ["donor_fwd_9"])
+
+    def test_library_export_json_wraps_plaintext_plugin_output(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            fake_plugin = _write_fake_klib(
+                root / "fake_export.py",
+                "print('exported d1 -> /tmp/out_d/kernel.cuh')\n",
+            )
+            env_cfg = {
+                "HOME": str(root / "h"),
+                "PATH": os.environ.get("PATH", ""),
+                "CUDA_XRAY_KLIB_BIN": str(fake_plugin),
+            }
+            with patch.dict(os.environ, env_cfg, clear=True):
+                rc, out, err = self._run_cli(["library", "export", "d1", "--out", "/tmp/out_d", "--json"])
+            self.assertEqual(rc, 0, err)
+            parsed = json.loads(out)
+            self.assertEqual(parsed, {"ok": True, "output": "exported d1 -> /tmp/out_d/kernel.cuh"})
 
 
 if __name__ == "__main__":

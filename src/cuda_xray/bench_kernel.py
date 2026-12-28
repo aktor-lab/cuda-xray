@@ -2537,6 +2537,7 @@ def run_bench_kernel_graduate(
                 baseline_kind=norm_baseline_kind,
                 breaks_fusion=bool(breaks_fusion),
                 require_clean_eviction=require_clean_eviction,
+                donor_id=donor_id,
                 out_path=None,
             )
 
