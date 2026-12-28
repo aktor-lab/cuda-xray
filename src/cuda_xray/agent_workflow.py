@@ -17,6 +17,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shlex
 import sqlite3
 import subprocess
 import sys
@@ -2652,6 +2653,7 @@ def _build_coach_recommendation(
     mega_fusion_candidates: Sequence[Mapping[str, Any]] | None = None,
     roi_ranked: Sequence[Mapping[str, Any]] | None = None,
     trace_path: str | None = None,
+    report_path: str | Path | None = None,
     prefill_dequant_once: Mapping[str, Any] | None = None,
     sm_underfill_findings: Sequence[Mapping[str, Any]] | None = None,
     drafter_audit: Mapping[str, Any] | None = None,
@@ -2724,7 +2726,18 @@ def _build_coach_recommendation(
     screening_design = _choose_batch_screening_design(len(batch_toggles))
     toggles_csv = ",".join(batch_toggles)
     edited_csv = ",".join(orthogonal_names[:4]) if orthogonal_names else entry_arg
-    trace_arg = str(trace_path or "baseline.sqlite")
+    trace = Path(trace_path or "baseline.sqlite")
+    trace_arg = shlex.quote(str(trace))
+    is_sqlite = trace.suffix.lower() in (".sqlite", ".db", ".sqlite3")
+    prepare: list[str] = []
+    if is_sqlite:
+        split_input = f"--sqlite {trace_arg}"
+    else:
+        # split-plan needs ranked kernels, not the raw CSV or profile JSON.
+        report = shlex.quote(str(report_path or trace.with_name(trace.name + ".next.json")))
+        if not report_path:
+            prepare.append(f'CUDA_VISIBLE_DEVICES="" cuda-xray inspect {trace_arg} --out {report}')
+        split_input = f"--next-json {report}"
 
     lean_eligible_targets = [
         kname for kname in (orthogonal_names[:6] or [entry_arg])
@@ -2739,7 +2752,7 @@ def _build_coach_recommendation(
     )
 
     split_plan_cmd = (
-        f'CUDA_VISIBLE_DEVICES="" cuda-xray split-plan --sqlite {trace_arg} '
+        f'CUDA_VISIBLE_DEVICES="" cuda-xray split-plan {split_input} '
         f"--max-slices {min(len(batch_toggles), 4)} --json"
     )
     emit_toggle_cmd = (
@@ -2753,7 +2766,7 @@ def _build_coach_recommendation(
     )
     attribute_nsys_cmd = (
         f'CUDA_VISIBLE_DEVICES="" cuda-xray inspect --baseline {trace_arg} '
-        f"--merged merged.sqlite --edited-kernels {edited_csv} --json"
+        f"--merged merged.sqlite --edited-kernels {shlex.quote(edited_csv)} --json"
     )
 
     batch_workflow: dict[str, Any] | None = None
@@ -2774,7 +2787,7 @@ def _build_coach_recommendation(
                 {
                     "step": 1,
                     "name": "bundle_behind_runtime_toggles",
-                    "commands": [split_plan_cmd, emit_toggle_cmd],
+                    "commands": [*prepare, split_plan_cmd, emit_toggle_cmd],
                 },
                 {
                     "step": 2,
@@ -2784,7 +2797,7 @@ def _build_coach_recommendation(
                 {
                     "step": 3,
                     "name": "warm_server_ablate_and_1pass_attribute_nsys",
-                    "commands": [ablate_plan_cmd, attribute_nsys_cmd],
+                    "commands": [ablate_plan_cmd, attribute_nsys_cmd] if is_sqlite else [ablate_plan_cmd],
                 },
             ],
         }
@@ -3174,6 +3187,7 @@ def run_next(
         mega_fusion_candidates=mega_fusion_candidates,
         roi_ranked=roi_ranked,
         trace_path=str(tpath),
+        report_path=out_path,
         prefill_dequant_once=prefill_dequant_once,
         sm_underfill_findings=sm_underfill_findings,
         drafter_audit=drafter_audit,
