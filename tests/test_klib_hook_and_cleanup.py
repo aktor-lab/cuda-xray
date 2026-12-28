@@ -641,6 +641,13 @@ class TestKlibPrecisionAndParallelTournament(unittest.TestCase):
             self.assertTrue(sc["salvage"]["is_salvage_candidate"])
             self.assertIn("SALVAGE_CANDIDATE", res["summary_text"])
 
+    def test_race_cli_accepts_donor_map_and_donor_id(self) -> None:
+        args = cli.build_parser().parse_args(
+            ["race", "--tournament", "--donor-map", "dm.json", "--donor-id", "k1"]
+        )
+        self.assertEqual(args.donor_map, "dm.json")
+        self.assertEqual(args.donor_id, "k1")
+
 
 if __name__ == "__main__":
     unittest.main()

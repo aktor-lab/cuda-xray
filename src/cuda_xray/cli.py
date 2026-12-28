@@ -3699,6 +3699,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_rc.add_argument("--variants-dir", default=None, help="Directory of candidate variant files for --tournament")
     p_rc.add_argument("--seed", type=int, default=42, help="Deterministic PRNG seed for tournament schedule (default: 42)")
     p_rc.add_argument("--harness-out", default=None, help="Optional output path for generated unified tournament .cu harness")
+    p_rc.add_argument("--donor-map", default=None, help="Optional JSON map of variant names to external library IDs for opt-in write-back")
+    p_rc.add_argument("--donor-id", default=None, help="Optional external library ID for opt-in write-back on --graduate")
     p_rc.add_argument("--allow-spills", action="store_true", help="Downgrade non-zero spills to warning in CPU pre-gate")
     p_rc.add_argument("--skip-dev-check", action="store_true", help="Skip CPU pre-gate (for precompiled binaries)")
     p_rc.add_argument("--scaffold", default=None, help="Emit a standalone .cu benchmark harness supporting --grad-mode")
