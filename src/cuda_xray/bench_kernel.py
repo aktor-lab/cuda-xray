@@ -1016,7 +1016,16 @@ def _invoke_bench_arm(
         },
         "reported_parity": {
             k: obj[k]
-            for k in ("max_abs", "rel_l2", "cos", "parity_ok")
+            for k in (
+                "max_abs",
+                "rel_l2",
+                "cos",
+                "parity_ok",
+                "kl_delta",
+                "kl_divergence",
+                "bitwise_match",
+                "nonfinite_count",
+            )
             if k in obj and obj[k] is not None
         },
     }

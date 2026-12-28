@@ -588,6 +588,59 @@ class TestKlibPrecisionAndParallelTournament(unittest.TestCase):
             with patch.dict(os.environ, {"HOME": str(home), "PATH": ""}, clear=True):
                 self.assertIsNone(klib_hook.writeback_external_tournament(sample_tour, run_fn=fake_fail))
 
+    def test_tournament_marks_fast_parity_fail_as_salvage_candidate(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            base = root / "base.bin"
+            cand = root / "v_fast_ulp.bin"
+            base.write_text("", encoding="utf-8")
+            cand.write_text("", encoding="utf-8")
+
+            def fake_run(cmd, **_kwargs):
+                cmd_s = " ".join(str(x) for x in cmd)
+                if "v_fast_ulp.bin" in cmd_s:
+                    payload = {
+                        "median_us": 86.12,
+                        "parity_ok": False,
+                        "bitwise_match": False,
+                        "max_abs": 2.0,
+                        "rel_l2": 0.00304,
+                        "cos": 0.999995,
+                        "kl_delta": 0.0,
+                    }
+                else:
+                    payload = {
+                        "median_us": 100.0,
+                        "parity_ok": True,
+                        "bitwise_match": True,
+                        "max_abs": 0.0,
+                        "rel_l2": 0.0,
+                        "cos": 1.0,
+                        "kl_delta": 0.0,
+                    }
+                return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(payload), stderr="")
+
+            with patch.dict(os.environ, {"HOME": str(root)}):
+                res = tournament.run_bench_tournament(
+                    baseline=base,
+                    variants=[str(cand)],
+                    runner="{binary} --shape {shape} --warmup {warmup} --iters {iters}",
+                    shapes=["M=128"],
+                    arch="sm_120a",
+                    parity_mode="kl_tol",
+                    max_kl=0.001,
+                    skip_dev_check=True,
+                    run_fn=fake_run,
+                )
+            self.assertEqual(res["winner"], "baseline")
+            self.assertFalse(res["ok"])
+            self.assertEqual(len(res["salvage_candidates"]), 1)
+            sc = res["salvage_candidates"][0]
+            self.assertEqual(sc["variant"], "v_fast_ulp")
+            self.assertEqual(sc["status"], "SALVAGE_CANDIDATE")
+            self.assertTrue(sc["salvage"]["is_salvage_candidate"])
+            self.assertIn("SALVAGE_CANDIDATE", res["summary_text"])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -34,7 +34,12 @@ from .bench_kernel import (
     parse_shapes_spec,
 )
 from .chip_profiles import normalize_arch
-from .methodology import DEFAULT_MAX_KL, DEFAULT_PARITY_MODE, normalize_parity_mode
+from .methodology import (
+    DEFAULT_MAX_KL,
+    DEFAULT_PARITY_MODE,
+    evaluate_salvage_candidate,
+    normalize_parity_mode,
+)
 
 TOURNAMENT_SCHEMA = "cuda-xray-bench-tournament/1"
 TOURNAMENT_SCAFFOLD_SCHEMA = "cuda-xray-bench-tournament-scaffold/1"
@@ -752,6 +757,12 @@ def format_tournament_summary(res: Mapping[str, Any]) -> str:
         else:
             reason = row.get("rejection_reason") or "pending GPU"
             lines.append(f"  -  {row['variant']:20s} [{status:16s}]  {reason}")
+    salvage_cands = res.get("salvage_candidates") or []
+    if salvage_cands:
+        names = ", ".join(str(r.get("variant")) for r in salvage_cands)
+        lines.append(
+            f"SALVAGE_CANDIDATE (preserve branch & isolate first-diff bug before revert): {names}"
+        )
     return "\n".join(lines)
 
 
@@ -1248,6 +1259,7 @@ def run_bench_tournament(
     base_agg_us = round(statistics.median(per_arm_medians["baseline"]), 4)
     passing_rows: list[dict[str, Any]] = []
     failing_rows: list[dict[str, Any]] = []
+    salvage_rows: list[dict[str, Any]] = []
 
     for s in survivors:
         vname = s["variant"]
@@ -1275,12 +1287,55 @@ def run_bench_tournament(
         worst_rl = max((float(p.get("rel_l2", 0.0)) for p in p_list), default=0.0)
         worst_cos = min((float(p.get("cos", 1.0)) for p in p_list), default=1.0)
         worst_kl = max((float(p.get("kl_delta", 0.0)) for p in p_list), default=0.0)
+        worst_nonfinite = sum(int(p.get("nonfinite_count", 0) or 0) for p in p_list)
         all_bw = all(p.get("bitwise_match", True) is not False for p in p_list)
-        row = {
+        salvage: dict[str, Any] | None = None
+        row_status = "PASSED" if p_ok else "PARITY_FAIL"
+        rejection_reason: str | None = None
+        if not p_ok:
+            kl_ok_flag = (
+                bool(math.isfinite(worst_kl) and worst_kl <= eff_max_kl)
+                if eff_parity_mode == "kl_tol"
+                else True
+            )
+            salvage_eval = evaluate_salvage_candidate(
+                speedup_pct=sp_pct,
+                parity_ok=False,
+                kl_ok=kl_ok_flag,
+                bug_category="NONFINITE" if worst_nonfinite > 0 else "PARITY_FAIL",
+                failure_summary=(
+                    f"Tournament parity check failed (mode={eff_parity_mode}, "
+                    f"max_abs={worst_ma:.3e}, rel_l2={worst_rl:.3e}, cos={worst_cos:.6f}, "
+                    f"kl_delta={worst_kl:.3e}, max_kl={eff_max_kl:.3e})"
+                ),
+                candidate_label=vname,
+            )
+            near_kl_finite = (
+                worst_nonfinite == 0
+                and math.isfinite(worst_cos)
+                and worst_cos >= 0.999
+                and math.isfinite(worst_kl)
+                and worst_kl <= eff_max_kl
+            )
+            if salvage_eval.get("is_salvage_candidate") and near_kl_finite:
+                row_status = "SALVAGE_CANDIDATE"
+                salvage = salvage_eval
+                rejection_reason = (
+                    f"SALVAGE_CANDIDATE ({sp_pct:+.2f}% standalone / PARITY_FAIL, "
+                    f"mode={eff_parity_mode}, max_abs={worst_ma:.3e}, cos={worst_cos:.6f}, "
+                    f"kl_delta={worst_kl:.3e}, max_kl={eff_max_kl:.3e} -- "
+                    f"preserve branch & isolate first-diff bug before revert)"
+                )
+            else:
+                rejection_reason = (
+                    f"PARITY_FAIL (mode={eff_parity_mode}, max_abs={worst_ma:.3e}, "
+                    f"kl_delta={worst_kl:.3e}, max_kl={eff_max_kl:.3e})"
+                )
+        row: dict[str, Any] = {
             "rank": None,
             "variant": vname,
             "path": s["path_str"],
-            "status": "PASSED" if p_ok else "PARITY_FAIL",
+            "status": row_status,
             "median_us": med_u,
             "speedup_vs_base_pct": round(sp_pct, 2),
             "speedup_vs_base_x": round(geom_x, 4),
@@ -1289,6 +1344,7 @@ def run_bench_tournament(
                 "ok": p_ok,
                 "parity_mode": eff_parity_mode,
                 "bitwise_match": all_bw,
+                "nonfinite_count": worst_nonfinite,
                 "kl_delta": worst_kl,
                 "max_kl": eff_max_kl,
                 "max_abs": worst_ma,
@@ -1297,15 +1353,15 @@ def run_bench_tournament(
                 "atol": eff_atol,
                 "rtol": eff_rtol,
             },
-            "rejection_reason": (
-                None
-                if p_ok
-                else f"PARITY_FAIL (mode={eff_parity_mode}, max_abs={worst_ma:.3e}, kl_delta={worst_kl:.3e}, max_kl={eff_max_kl:.3e})"
-            ),
+            "rejection_reason": rejection_reason,
         }
+        if salvage is not None:
+            row["salvage"] = salvage
         if p_ok:
             passing_rows.append(row)
         else:
+            if row_status == "SALVAGE_CANDIDATE":
+                salvage_rows.append(row)
             failing_rows.append(row)
 
     passing_rows.sort(key=lambda r: float(r["median_us"]))
@@ -1373,6 +1429,7 @@ def run_bench_tournament(
         "winner": winner,
         "winner_stats": winner_row,
         "leaderboard": leaderboard,
+        "salvage_candidates": salvage_rows,
         "executed_interleaved_orders": executed_orders,
         "eviction_slots": eviction_slots,
         "harness_path": written_harness,
