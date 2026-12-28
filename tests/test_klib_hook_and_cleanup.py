@@ -649,5 +649,267 @@ class TestKlibPrecisionAndParallelTournament(unittest.TestCase):
         self.assertEqual(args.donor_id, "k1")
 
 
+class TestTwoWayLibraryBridgeAndTips(unittest.TestCase):
+    def _run_cli(self, argv: list[str]) -> tuple[int, str, str]:
+        buf_out, buf_err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(buf_out), contextlib.redirect_stderr(buf_err):
+            rc = cli.main(argv)
+        return rc, buf_out.getvalue(), buf_err.getvalue()
+
+    def test_silent_unconfigured_and_explicit_library_errors(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            empty_home = root / "home"
+            empty_home.mkdir()
+            clean_env = {"HOME": str(empty_home), "PATH": os.environ.get("PATH", "")}
+
+            # Simple PTX for check
+            ptx = root / "k.ptx"
+            ptx.write_text(
+                ".version 8.7\n.target sm_120a\n.address_size 64\n"
+                ".visible .entry k_ok() { ret; }\n",
+                encoding="utf-8",
+            )
+            trace = _write_trace(
+                root / "t.json",
+                [{"kernel": "moe_stage1", "short_name": "moe_stage1", "calls": 10, "graph_calls": 10, "total_us": 5000.0, "exclusive_us": 5000.0}],
+            )
+            with patch.dict(os.environ, clean_env, clear=True):
+                rc_st, out_st, _ = self._run_cli(["library", "status", "--json"])
+                self.assertEqual(rc_st, 0)
+                st_obj = json.loads(out_st)
+                self.assertFalse(st_obj["configured"])
+
+                rc_m, out_m, err_m = self._run_cli(["library", "match", "--arch", "sm_120a", "--json"])
+                self.assertEqual(rc_m, 2)
+                m_obj = json.loads(err_m)
+                self.assertFalse(m_obj["ok"])
+                self.assertIn("CUDA_XRAY_KLIB_BIN", m_obj["error"])
+                self.assertEqual(out_m, "")
+
+                rc_m_txt, _, err_m_txt = self._run_cli(["library", "match", "--arch", "sm_120a"])
+                self.assertEqual(rc_m_txt, 2)
+                self.assertIn("CUDA_XRAY_KLIB_BIN", err_m_txt)
+                self.assertIn("klib.json", err_m_txt)
+
+                # Silent across inspect / check / race / ablate
+                r_insp = agent_workflow.run_next(trace)
+                self.assertNotIn("External Library", r_insp["action_card"])
+                r_chk = agent_workflow.run_check(ptx, arch="sm_120a", env=clean_env)
+                self.assertNotIn("External Library", r_chk["summary_text"])
+                from cuda_xray import ablate as ab_mod
+                r_ab = ab_mod.plan_ablation(["a", "b"], design="factorial")
+                self.assertNotIn("External Library", r_ab["summary_text"])
+
+                # Race dry-run silent too
+                from cuda_xray import bench_kernel as bk_mod
+                r_rc = bk_mod.run_bench_kernel(baseline=ptx, candidate=ptx, arch="sm_120a", no_gpu=True)
+                self.assertNotIn("External Library", r_rc["summary_text"])
+
+    def test_all_six_library_subcommands_forward_exact_argv_and_root(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            log_file = root / "argv_log.jsonl"
+            fake_plugin = _write_fake_klib(
+                root / "fake_plugin.py",
+                (
+                    "import json, os, sys\n"
+                    f"with open({str(log_file)!r}, 'a', encoding='utf-8') as fh:\n"
+                    "    fh.write(json.dumps({'argv': sys.argv[1:], 'cuda_vis': os.environ.get('CUDA_VISIBLE_DEVICES')}) + '\\n')\n"
+                    "print(json.dumps({'ok': True, 'cmd': sys.argv[1], 'args': sys.argv[2:]}))\n"
+                ),
+            )
+            env_cfg = {
+                "HOME": str(root / "h"),
+                "PATH": os.environ.get("PATH", ""),
+                "CUDA_XRAY_KLIB_BIN": str(fake_plugin),
+                "CUDA_XRAY_KLIB_ROOT": "/srv/mock-root",
+            }
+            with patch.dict(os.environ, env_cfg, clear=True):
+                rc0, out0, _ = self._run_cli(["library", "status", "--json"])
+                self.assertEqual(rc0, 0)
+                st = json.loads(out0)
+                self.assertTrue(st["configured"])
+                self.assertEqual(st["bin"], str(fake_plugin))
+                self.assertEqual(st["root"], "/srv/mock-root")
+                self.assertFalse(st["writeback"])
+
+                cases = [
+                    (
+                        [
+                            "library", "match", "--backend", "cuda", "--arch", "sm_121a",
+                            "--op", "moe", "--quant", "exl3", "--m", "1",
+                            "--phase", "decode", "--query", "fused", "--public-safe",
+                            "--top", "2", "--json",
+                        ],
+                        [
+                            "match", "--backend", "cuda", "--arch", "sm_121a",
+                            "--op", "moe", "--quant", "exl3", "--m", "1",
+                            "--phase", "decode", "--query", "fused", "--public-safe",
+                            "--top", "2", "--json", "--root", "/srv/mock-root",
+                        ],
+                    ),
+                    (
+                        ["library", "show", "donor_01", "--json"],
+                        ["show", "donor_01", "--json", "--root", "/srv/mock-root"],
+                    ),
+                    (
+                        ["library", "export", "donor_01", "--out", "/tmp/out_d", "--with-bench", "--public-safe", "--json"],
+                        ["export", "donor_01", "--out", "/tmp/out_d", "--with-bench", "--public-safe", "--json", "--root", "/srv/mock-root"],
+                    ),
+                    (
+                        [
+                            "library", "promote", "win_01", "--source", "win.cu",
+                            "--arch", "sm_120a", "--op-family", "moe",
+                            "--bench-file", "bench.cu", "--abi", "void k()", "--regs", "48", "--json",
+                        ],
+                        [
+                            "promote-winner", "win_01", "--source", "win.cu",
+                            "--arch", "sm_120a", "--op-family", "moe",
+                            "--bench-file", "bench.cu", "--abi", "void k()", "--regs", "48",
+                            "--json", "--root", "/srv/mock-root",
+                        ],
+                    ),
+                    (
+                        [
+                            "library", "record-trap", "trap_01", "--arch", "sm_121a",
+                            "--op", "moe", "--symptom", "spill on 13.1",
+                            "--why", "hidden lmem", "--related", "donor_01", "--json",
+                        ],
+                        [
+                            "record-trap", "trap_01", "--arch", "sm_121a",
+                            "--op", "moe", "--symptom", "spill on 13.1",
+                            "--why", "hidden lmem", "--related", "donor_01",
+                            "--json", "--root", "/srv/mock-root",
+                        ],
+                    ),
+                ]
+                for argv, expected_forwarded in cases:
+                    rc, out, err = self._run_cli(argv)
+                    self.assertEqual(rc, 0, f"{argv} failed: {err}")
+                    parsed = json.loads(out)
+                    self.assertTrue(parsed["ok"])
+                    self.assertEqual(parsed["cmd"], expected_forwarded[0])
+
+            recorded = [json.loads(line) for line in log_file.read_text(encoding="utf-8").splitlines()]
+            self.assertEqual(len(recorded), 5)
+            for rec, (_argv, expected_forwarded) in zip(recorded, cases):
+                self.assertEqual(rec["argv"], expected_forwarded)
+                self.assertEqual(rec["cuda_vis"], "")
+
+    def test_three_guidance_tips_only_when_configured(self) -> None:
+        from cuda_xray import bench_kernel as bk_mod
+
+        hits = [{"id": "d_top", "matched_op": "moe", "arch_status": "verified_gpu"}]
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            empty_home = root / "empty"
+            empty_home.mkdir()
+            unconfigured = {"HOME": str(empty_home), "PATH": os.environ.get("PATH", "")}
+            configured = {
+                "HOME": str(empty_home),
+                "PATH": os.environ.get("PATH", ""),
+                "CUDA_XRAY_KLIB_BIN": "/fake/plugin",
+            }
+
+            # Tip 1: Pull hint in format_external_library_hits_line
+            with patch.dict(os.environ, unconfigured, clear=True):
+                line_off = klib_hook.format_external_library_hits_line(hits)
+            with patch.dict(os.environ, configured, clear=True):
+                line_on = klib_hook.format_external_library_hits_line(hits)
+            assert line_off is not None and line_on is not None
+            self.assertNotIn("cuda-xray library show", line_off)
+            self.assertIn("cuda-xray library show d_top", line_on)
+            self.assertIn("cuda-xray library export d_top", line_on)
+
+            # Tip 2: Promote hint on GRADUATED without --donor-id
+            ptx = root / "alu.ptx"
+            ptx.write_text(
+                ".version 8.7\n.target sm_120a\n.address_size 64\n"
+                ".visible .entry my_win() { ret; }\n",
+                encoding="utf-8",
+            )
+            pick_p = root / "pick.json"
+            pick_p.write_text(json.dumps({"ok": True, "status": "PICKED", "winner_selected": True, "winner_label": "c", "speedup_pct": 15.0, "rounds": 3, "drift": {"ok": True}}), encoding="utf-8")
+            diff_p = root / "diff.json"
+            diff_p.write_text(json.dumps({"ok": True, "parity_passed": True, "kl_delta": 0.0, "bug_category": "NONE"}), encoding="utf-8")
+            g_off = agent_workflow.run_graduate(ptx_path=ptx, arch="sm_120a", entry="my_win", pick_json=pick_p, diff_receipt=diff_p, env=unconfigured)
+            g_on = agent_workflow.run_graduate(ptx_path=ptx, arch="sm_120a", entry="my_win", pick_json=pick_p, diff_receipt=diff_p, env=configured)
+            g_donor = agent_workflow.run_graduate(ptx_path=ptx, arch="sm_120a", entry="my_win", pick_json=pick_p, diff_receipt=diff_p, donor_id="d1", env=configured)
+            self.assertEqual(g_off["verdict"], "GRADUATED")
+            self.assertEqual(g_on["verdict"], "GRADUATED")
+            self.assertNotIn("cuda-xray library promote", g_off["summary_text"])
+            self.assertIn("cuda-xray library promote my_win", g_on["summary_text"])
+            self.assertNotIn("cuda-xray library promote", g_donor["summary_text"])
+
+            # Tip 3a: Trap hint on FIX_BEFORE_GPU in check (predicated bar.sync blocker)
+            bad_ptx = root / "bad.ptx"
+            bad_ptx.write_text(
+                ".version 8.7\n.target sm_120a\n.address_size 64\n"
+                ".visible .entry bad_k() {\n"
+                "  .reg .pred %p<2>;\n"
+                "  setp.eq.u32 %p1, 1, 1;\n"
+                "  @%p1 bar.sync 0;\n"
+                "  ret;\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            c_off = agent_workflow.run_check(bad_ptx, arch="sm_120a", entry="bad_k", env=unconfigured)
+            c_on = agent_workflow.run_check(bad_ptx, arch="sm_120a", entry="bad_k", env=configured)
+            self.assertEqual(c_off["verdict"], "FIX_BEFORE_GPU")
+            self.assertNotIn("cuda-xray library record-trap", c_off["summary_text"])
+            self.assertIn("cuda-xray library record-trap", c_on["summary_text"])
+
+            # Tip 3b: Trap hint on SALVAGE_CANDIDATE in race
+            b_bin = root / "b.bin"
+            c_bin = root / "c.bin"
+            b_bin.write_text("", encoding="utf-8")
+            c_bin.write_text("", encoding="utf-8")
+
+            def _fake_race_run(cmd, **_kwargs):
+                is_cand = "c.bin" in " ".join(str(x) for x in cmd)
+                out = (
+                    {"median_us": 50.0, "parity_ok": False, "max_abs": 1.0, "rel_l2": 0.1, "cos": 0.9}
+                    if is_cand
+                    else {"median_us": 100.0, "parity_ok": True, "max_abs": 0.0, "rel_l2": 0.0, "cos": 1.0}
+                )
+                return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(out), stderr="")
+
+            with patch.dict(os.environ, unconfigured, clear=True):
+                r_off = bk_mod.run_bench_kernel(
+                    baseline=b_bin, candidate=c_bin, runner="{binary}",
+                    arch="sm_120a", skip_dev_check=True, run_fn=_fake_race_run,
+                )
+            with patch.dict(os.environ, configured, clear=True):
+                r_on = bk_mod.run_bench_kernel(
+                    baseline=b_bin, candidate=c_bin, runner="{binary}",
+                    arch="sm_120a", skip_dev_check=True, run_fn=_fake_race_run,
+                )
+            self.assertEqual(r_off["verdict"], "SALVAGE_CANDIDATE")
+            self.assertNotIn("cuda-xray library record-trap", r_off["summary_text"])
+            self.assertIn("cuda-xray library record-trap", r_on["summary_text"])
+
+    def test_public_hygiene_across_new_and_edited_files(self) -> None:
+        host_re = re.compile(r"(think" + r"station|sp" + r"ark1|sp" + r"ark2|site-" + r"[ab])", re.IGNORECASE)
+        home_re = re.compile(r"/" + r"home/[A-Za-z0-9._-]+/")
+        private_re = re.compile(r"aktor-" + r"kernel-library", re.IGNORECASE)
+        job_re = re.compile(r"\bjob-[0-9a-f]{6,}\b", re.IGNORECASE)
+        files = (
+            REPO_ROOT / "src" / "cuda_xray" / "klib_hook.py",
+            REPO_ROOT / "src" / "cuda_xray" / "cli.py",
+            REPO_ROOT / "src" / "cuda_xray" / "agent_workflow.py",
+            REPO_ROOT / "src" / "cuda_xray" / "bench_kernel.py",
+            REPO_ROOT / "skills" / "cuda-xray" / "SKILL.md",
+            REPO_ROOT / "skills" / "cuda-xray" / "references" / "VERDICTS_AND_GATES.md",
+            REPO_ROOT / "tests" / "test_klib_hook_and_cleanup.py",
+        )
+        for p in files:
+            txt = p.read_text(encoding="utf-8")
+            self.assertIsNone(host_re.search(txt), f"Hostname leak in {p}")
+            self.assertIsNone(home_re.search(txt), f"/home path leak in {p}")
+            self.assertIsNone(private_re.search(txt), f"Private repo name leak in {p}")
+            self.assertIsNone(job_re.search(txt), f"Job ID leak in {p}")
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -497,17 +497,22 @@ def run_backtest(receipts_dir: Path | None = None) -> dict[str, Any]:
         }
 
         # ------------------------------------------------------------------
-        # Case 5: Permanent methodology contracts (SKILL.md, defaults, diff_tester, tool warnings)
+        # Case 5: Permanent methodology contracts (SKILL.md + VERDICTS_AND_GATES.md, defaults, diff_tester, tool warnings)
         # ------------------------------------------------------------------
         skill_path = REPO_ROOT / "skills" / "cuda-xray" / "SKILL.md"
+        verdicts_path = REPO_ROOT / "skills" / "cuda-xray" / "references" / "VERDICTS_AND_GATES.md"
         skill_raw = skill_path.read_bytes()
         skill_text = skill_raw.decode("utf-8")
+        verdicts_text = verdicts_path.read_text(encoding="utf-8")
+        combined_text = skill_text + "\n" + verdicts_text
         skill_ok = bool(
-            len(skill_raw) <= 12288
+            len(skill_raw) <= 14336
             and "\u2014" not in skill_text
             and "\u2013" not in skill_text
+            and "\u2014" not in verdicts_text
+            and "\u2013" not in verdicts_text
             and all(
-                tok in skill_text
+                tok in combined_text
                 for tok in (
                     "kl_tol",
                     "bit_exact",

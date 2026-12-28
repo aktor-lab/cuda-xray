@@ -414,9 +414,11 @@ class TestPreservationAndSkillBudget(unittest.TestCase):
 
     def test_skill_md_strictly_under_12000_bytes_and_documents_new_surface(self) -> None:
         skill_path = REPO_ROOT / "skills" / "cuda-xray" / "SKILL.md"
+        verdicts_path = REPO_ROOT / "skills" / "cuda-xray" / "references" / "VERDICTS_AND_GATES.md"
         raw = skill_path.read_bytes()
         self.assertLess(len(raw), 12000, f"SKILL.md is {len(raw)} bytes (>= 12,000 limit)")
         text = raw.decode("utf-8")
+        combined = text + "\n" + verdicts_path.read_text(encoding="utf-8")
         for needle in (
             "compare-prefill",
             "compare-decode",
@@ -427,12 +429,15 @@ class TestPreservationAndSkillBudget(unittest.TestCase):
             "--drafter-regex",
             "--drafter-bpw",
             "--drafter-launches",
-            "PREFILL_DEQUANT_ONCE_CUBLAS_CANDIDATE",
-            "SM_UNDERFILL",
-            "DRAFTER_AUDIT",
             "TIER 0 (LAUNCH / FUSION / PDL)",
         ):
             self.assertIn(needle, text)
+        for ref_needle in (
+            "PREFILL_DEQUANT_ONCE_CUBLAS_CANDIDATE",
+            "SM_UNDERFILL",
+            "DRAFTER_AUDIT",
+        ):
+            self.assertIn(ref_needle, combined)
 
 
 if __name__ == "__main__":

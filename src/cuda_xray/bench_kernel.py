@@ -31,6 +31,7 @@ from typing import Any, Callable, Mapping, Sequence
 
 from .agent_workflow import run_dev_check
 from .chip_profiles import normalize_arch
+from .klib_hook import format_promote_winner_tip, format_record_trap_tip
 from .methodology import (
     DEFAULT_MAX_KL,
     DEFAULT_PARITY_MODE,
@@ -1227,6 +1228,26 @@ def run_bench_kernel(
                 "exit_code": 2,
             }
             res["summary_text"] = format_bench_kernel_verdict(res)
+            first_b = (dc_res.get("blockers") or [{}])[0]
+            trap_sym = (
+                str(first_b.get("code") or "FIX_BEFORE_GPU")
+                if isinstance(first_b, Mapping)
+                else "FIX_BEFORE_GPU"
+            )
+            trap_why = (
+                str(first_b.get("message") or "CPU pre-gate spill or sync failure")
+                if isinstance(first_b, Mapping)
+                else "CPU pre-gate spill or sync failure"
+            )
+            trap_tip = format_record_trap_tip(
+                trap_id=f"{entry or cand_p.stem}_{trap_sym.lower()}",
+                arch=norm_arch,
+                op="<op>",
+                symptom=trap_sym,
+                why=trap_why,
+            )
+            if trap_tip:
+                res["summary_text"] += f"\n  {trap_tip}"
             if out_path is not None:
                 op = Path(out_path)
                 op.parent.mkdir(parents=True, exist_ok=True)
@@ -1582,6 +1603,16 @@ def run_bench_kernel(
         res["branch_metadata"] = salvage["branch_metadata"]
         res["salvage_guidance"] = salvage["salvage_guidance"]
     res["summary_text"] = format_bench_kernel_verdict(res)
+    if not parity_summary["ok"]:
+        trap_tip = format_record_trap_tip(
+            trap_id=f"{entry or (cand_p.stem if cand_p else 'kernel')}_{verdict.lower()}",
+            arch=norm_arch,
+            op="<op>",
+            symptom=f"{verdict} ({agg_speedup_pct:+.1f}% parity fail)",
+            why=f"max_abs={worst_max_abs:.3e} in {eff_parity_mode}",
+        )
+        if trap_tip:
+            res["summary_text"] += f"\n  {trap_tip}"
     if out_path is not None:
         op = Path(out_path)
         op.parent.mkdir(parents=True, exist_ok=True)
@@ -2347,6 +2378,15 @@ def run_bench_kernel_graduate(
                 res_fail["branch_metadata"] = diff_res.get("branch_metadata")
                 res_fail["salvage_guidance"] = diff_res.get("salvage_guidance")
             res_fail["summary_text"] = f"bench-kernel --graduate {fail_verdict} at diff-test for `{resolved_entry}`."
+            trap_tip = format_record_trap_tip(
+                trap_id=f"{resolved_entry}_{fail_verdict.lower()}",
+                arch=norm_arch,
+                op="<op>",
+                symptom=f"{fail_verdict} at diff-test",
+                why="parity or KL failure during graduation",
+            )
+            if trap_tip:
+                res_fail["summary_text"] += f"\n  {trap_tip}"
             if out_path is not None:
                 op = Path(out_path)
                 op.parent.mkdir(parents=True, exist_ok=True)
@@ -2561,6 +2601,15 @@ def run_bench_kernel_graduate(
             )
             if wb is not None:
                 unified["external_library_writeback"] = wb
+        elif grad_ok and not donor_id:
+            promote_tip = format_promote_winner_tip(
+                kernel_id=str(resolved_entry or cand_p.stem),
+                source=str(cand_p),
+                arch=norm_arch,
+                op_family="<op>",
+            )
+            if promote_tip:
+                unified["summary_text"] += f"\n  {promote_tip}"
         if out_path is not None:
             op = Path(out_path)
             op.parent.mkdir(parents=True, exist_ok=True)

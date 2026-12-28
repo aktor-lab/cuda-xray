@@ -113,6 +113,7 @@ from .fleet import (
     run_fleet_topo,
 )
 from .gpu_guard import check_gpu_status
+from .klib_hook import run_library_command, run_library_status
 from .lachesis import (
     DEFAULT_CHECK_S,
     DEFAULT_TIMEOUT_S,
@@ -1091,6 +1092,111 @@ def _cmd_ablate(args: argparse.Namespace) -> int:
         _emit_json(res)
     else:
         print(res.get("summary_text") or json.dumps(res, indent=2))
+    return int(res.get("exit_code", 0 if res.get("ok") else 2))
+
+
+def _cmd_library(args: argparse.Namespace) -> int:
+    subcmd = str(args.library_cmd)
+    if subcmd == "status":
+        res = run_library_status()
+        if args.as_json:
+            _emit_json(res)
+        else:
+            if res["configured"]:
+                root_s = res["root"] or "none"
+                print(
+                    f"External kernel library: configured (source={res['source']}, "
+                    f"bin={res['bin']}, root={root_s}, writeback={res['writeback']})"
+                )
+            else:
+                print("External kernel library: unconfigured")
+        return 0
+
+    plugin_args: list[str]
+    if subcmd == "match":
+        plugin_args = ["match"]
+        if args.backend:
+            plugin_args.extend(["--backend", str(args.backend)])
+        if args.arch:
+            plugin_args.extend(["--arch", str(args.arch)])
+        if args.op:
+            plugin_args.extend(["--op", str(args.op)])
+        if args.quant:
+            plugin_args.extend(["--quant", str(args.quant)])
+        if args.m is not None:
+            plugin_args.extend(["--m", str(args.m)])
+        if args.phase:
+            plugin_args.extend(["--phase", str(args.phase)])
+        if args.query:
+            plugin_args.extend(["--query", str(args.query)])
+        if args.public_safe:
+            plugin_args.append("--public-safe")
+        if args.top is not None:
+            plugin_args.extend(["--top", str(args.top)])
+    elif subcmd == "show":
+        plugin_args = ["show", str(args.kernel_id)]
+    elif subcmd == "export":
+        plugin_args = ["export", str(args.kernel_id), "--out", str(args.out)]
+        if args.with_bench:
+            plugin_args.append("--with-bench")
+        if args.public_safe:
+            plugin_args.append("--public-safe")
+    elif subcmd == "promote":
+        plugin_args = [
+            "promote-winner",
+            str(args.new_id),
+            "--source",
+            str(args.source),
+            "--arch",
+            str(args.arch),
+            "--op-family",
+            str(args.op_family),
+        ]
+        if args.bench_file:
+            plugin_args.extend(["--bench-file", str(args.bench_file)])
+        if args.abi:
+            plugin_args.extend(["--abi", str(args.abi)])
+        if args.regs is not None:
+            plugin_args.extend(["--regs", str(args.regs)])
+    elif subcmd == "record-trap":
+        plugin_args = [
+            "record-trap",
+            str(args.trap_id),
+            "--arch",
+            str(args.arch),
+            "--op",
+            str(args.op),
+            "--symptom",
+            str(args.symptom),
+            "--why",
+            str(args.why),
+        ]
+        if args.related:
+            plugin_args.extend(["--related", str(args.related)])
+    else:
+        _emit_error(f"Unknown library subcommand: {subcmd!r}")
+        return 1
+
+    if getattr(args, "as_json", False):
+        plugin_args.append("--json")
+
+    res = run_library_command(plugin_args)
+    if res.get("error"):
+        if getattr(args, "as_json", False):
+            print(
+                json.dumps(
+                    {"ok": False, "configured": res.get("configured", False), "error": res["error"]},
+                    indent=2,
+                ),
+                file=sys.stderr,
+            )
+        else:
+            print(res["error"], file=sys.stderr)
+        return int(res.get("exit_code", 2))
+    if res.get("stdout"):
+        print(res["stdout"], end="")
+    if res.get("stderr"):
+        print(res["stderr"], end="", file=sys.stderr)
     return int(res.get("exit_code", 0 if res.get("ok") else 2))
 
 
@@ -3720,6 +3826,60 @@ def build_parser() -> argparse.ArgumentParser:
     p_doc.add_argument("--out", default=None, help="Write full JSON doctor report to file")
     p_doc.add_argument("--json", action="store_true", dest="as_json", help="Emit structured JSON output")
     p_doc.set_defaults(func=_cmd_doctor)
+
+    # library (optional external kernel library plugin bridge)
+    p_lib = sub.add_parser(
+        "library",
+        help="Optional external kernel library plugin bridge (status, match, show, export, promote, record-trap)",
+    )
+    lib_sub = p_lib.add_subparsers(dest="library_cmd", required=True)
+
+    p_lib_st = lib_sub.add_parser("status", help="Report whether an external kernel library plugin is configured (always exit 0)")
+    p_lib_st.add_argument("--json", action="store_true", dest="as_json", help="Emit structured JSON output")
+
+    p_lib_m = lib_sub.add_parser("match", help="Search the configured external kernel library for matching donors")
+    p_lib_m.add_argument("--backend", default=None, help="Backend filter (e.g. cuda, metal, rocm)")
+    p_lib_m.add_argument("--arch", default=None, help="Target SM architecture filter (e.g. sm_120a, sm_121a)")
+    p_lib_m.add_argument("--op", default=None, help="Operator family filter (e.g. moe, gemv, attention)")
+    p_lib_m.add_argument("--quant", default=None, help="Quantization format filter (e.g. exl3, nvfp4, fp8)")
+    p_lib_m.add_argument("--m", type=int, default=None, help="Batch/token M dimension filter")
+    p_lib_m.add_argument("--phase", default=None, help="Phase filter (e.g. decode, prefill)")
+    p_lib_m.add_argument("--query", default=None, help="Free-text search query")
+    p_lib_m.add_argument("--public-safe", action="store_true", help="Restrict results to public-exportable entries")
+    p_lib_m.add_argument("--top", type=int, default=None, help="Maximum number of matches to return")
+    p_lib_m.add_argument("--json", action="store_true", dest="as_json", help="Emit structured JSON output")
+
+    p_lib_sh = lib_sub.add_parser("show", help="Show compact metadata card for one kernel ID")
+    p_lib_sh.add_argument("kernel_id", help="Donor kernel identifier")
+    p_lib_sh.add_argument("--json", action="store_true", dest="as_json", help="Emit structured JSON output")
+
+    p_lib_ex = lib_sub.add_parser("export", help="Export donor kernel source (and optional benchmark harness) to --out DIR")
+    p_lib_ex.add_argument("kernel_id", help="Donor kernel identifier")
+    p_lib_ex.add_argument("--out", required=True, help="Destination directory")
+    p_lib_ex.add_argument("--with-bench", action="store_true", help="Include benchmark harness file when available")
+    p_lib_ex.add_argument("--public-safe", action="store_true", help="Refuse export of non-public-safe entries")
+    p_lib_ex.add_argument("--json", action="store_true", dest="as_json", help="Emit structured JSON output")
+
+    p_lib_pr = lib_sub.add_parser("promote", help="Promote a brand-new graduated kernel winner via plugin promote-winner")
+    p_lib_pr.add_argument("new_id", help="New kernel identifier")
+    p_lib_pr.add_argument("--source", required=True, help="Path to winning kernel source file")
+    p_lib_pr.add_argument("--arch", required=True, help="Target SM architecture (e.g. sm_120a)")
+    p_lib_pr.add_argument("--op-family", required=True, help="Operator family (e.g. moe, gemm, attention)")
+    p_lib_pr.add_argument("--bench-file", default=None, help="Optional standalone benchmark harness path")
+    p_lib_pr.add_argument("--abi", default=None, help="Optional ABI signature text")
+    p_lib_pr.add_argument("--regs", type=int, default=None, help="Optional register count per thread")
+    p_lib_pr.add_argument("--json", action="store_true", dest="as_json", help="Emit structured JSON output")
+
+    p_lib_tr = lib_sub.add_parser("record-trap", help="Record a reusable spill, sync, compiler, or parity trap")
+    p_lib_tr.add_argument("trap_id", help="Trap identifier")
+    p_lib_tr.add_argument("--arch", required=True, help="Affected SM architecture (e.g. sm_121a)")
+    p_lib_tr.add_argument("--op", required=True, help="Affected operator family")
+    p_lib_tr.add_argument("--symptom", required=True, help="Observed symptom summary")
+    p_lib_tr.add_argument("--why", required=True, help="Root cause explanation")
+    p_lib_tr.add_argument("--related", default=None, help="Optional related kernel ID")
+    p_lib_tr.add_argument("--json", action="store_true", dest="as_json", help="Emit structured JSON output")
+
+    p_lib.set_defaults(func=_cmd_library)
 
     return ap
 

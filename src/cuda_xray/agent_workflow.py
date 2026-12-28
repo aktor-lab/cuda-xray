@@ -66,7 +66,12 @@ from .profiler import (
     parse_nsys_timeline,
     read_text_maybe_gz,
 )
-from .klib_hook import format_external_library_hits_line, query_external_library
+from .klib_hook import (
+    format_external_library_hits_line,
+    format_promote_winner_tip,
+    format_record_trap_tip,
+    query_external_library,
+)
 from .trace_analyzer import _find_source_matches, _index_source_root
 
 NEXT_SCHEMA = "cuda-xray-next/1"
@@ -4351,6 +4356,28 @@ def run_check(
         )
     if res.get("recommended_next_command"):
         res["summary_text"] += f"\nRECOMMENDED_NEXT_COMMAND: {res['recommended_next_command']}"
+    if res.get("verdict") == "FIX_BEFORE_GPU":
+        first_blocker = (res.get("blockers") or [{}])[0]
+        trap_sym = (
+            str(first_blocker.get("code") or "FIX_BEFORE_GPU")
+            if isinstance(first_blocker, Mapping)
+            else "FIX_BEFORE_GPU"
+        )
+        trap_why = (
+            str(first_blocker.get("message") or "CPU pre-gate blocker")
+            if isinstance(first_blocker, Mapping)
+            else "CPU pre-gate blocker"
+        )
+        trap_tip = format_record_trap_tip(
+            trap_id=f"{res.get('short_name') or 'kernel'}_{trap_sym.lower()}",
+            arch=str(res.get("arch") or arch or "sm_120a"),
+            op="<op>",
+            symptom=trap_sym,
+            why=trap_why,
+            env=env,
+        )
+        if trap_tip:
+            res["summary_text"] += f"\n  {trap_tip}"
 
     if out_path is not None:
         op = Path(out_path)
@@ -4497,6 +4524,7 @@ def run_graduate(
     nvcc_flags: Sequence[str] = (),
     cache_dir: str | Path | None = None,
     out_path: str | Path | None = None,
+    donor_id: str | None = None,
     env: Mapping[str, str] | None = None,
     run_fn: Callable[..., Any] | None = None,
 ) -> dict[str, Any]:
@@ -4916,6 +4944,16 @@ def run_graduate(
         result["branch_metadata"] = salvage["branch_metadata"]
         result["salvage_guidance"] = salvage["salvage_guidance"]
     result["summary_text"] = format_graduate_summary(result)
+    if verdict == "GRADUATED" and not donor_id:
+        promote_tip = format_promote_winner_tip(
+            kernel_id=str(result.get("entry") or src_file.stem),
+            source=str(src_file),
+            arch=norm_arch,
+            op_family="<op>",
+            env=env,
+        )
+        if promote_tip:
+            result["summary_text"] += f"\n  {promote_tip}"
 
     if state_file is not None:
         st = _load_session_state(state_file)

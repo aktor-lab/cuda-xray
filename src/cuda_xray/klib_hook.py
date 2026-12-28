@@ -459,15 +459,22 @@ def query_external_library(
     return collected if collected else None
 
 
-def format_external_library_hits_line(hits: Sequence[Mapping[str, Any]] | None) -> str | None:
-    """Format a concise summary of external library hits (plus optional tournament tip)."""
+def format_external_library_hits_line(
+    hits: Sequence[Mapping[str, Any]] | None,
+    *,
+    env: Mapping[str, str] | None = None,
+) -> str | None:
+    """Format a concise summary of external library hits (plus optional pull/tournament tips)."""
     if not hits:
         return None
     parts: list[str] = []
+    top_id: str | None = None
     for h in hits[:6]:
         label = str(h.get("id") or h.get("title") or h.get("name") or "").strip()
         if not label:
             continue
+        if top_id is None:
+            top_id = label
         meta_bits: list[str] = []
         m_op = str(h.get("matched_op") or "").strip()
         m_quant = str(h.get("matched_quant") or "").strip()
@@ -487,12 +494,162 @@ def format_external_library_hits_line(hits: Sequence[Mapping[str, Any]] | None) 
     if not parts:
         return None
     line = f"External Library Hits: {'; '.join(parts)}"
+    if top_id and resolve_klib_config(env=env) is not None:
+        line += (
+            f"\n  External Library Pull Tip: inspect or export via "
+            f"`cuda-xray library show {top_id}` or "
+            f"`cuda-xray library export {top_id} --out ./donors --public-safe`"
+        )
     if len(hits) >= 2:
         line += (
             "\n  External Library Race Tip: inspect top donors and batch-race via "
             "`cuda-xray race --tournament --variants <v1.cu,v2.cu,...>`"
         )
     return line
+
+
+def format_promote_winner_tip(
+    *,
+    kernel_id: str,
+    source: str,
+    arch: str,
+    op_family: str = "<op>",
+    env: Mapping[str, str] | None = None,
+) -> str | None:
+    """Return a 1-line promote tip strictly when an external library plugin is configured."""
+    if resolve_klib_config(env=env) is None:
+        return None
+    kid = str(kernel_id or "<id>").strip() or "<id>"
+    src = str(source or "<file>").strip() or "<file>"
+    arch_s = str(arch or "sm_120a").strip() or "sm_120a"
+    op_s = str(op_family or "<op>").strip() or "<op>"
+    return (
+        f"External Library Promote Tip: contribute this new win via "
+        f"`cuda-xray library promote {kid} --source {src} --arch {arch_s} --op-family {op_s}`"
+    )
+
+
+def format_record_trap_tip(
+    *,
+    trap_id: str,
+    arch: str,
+    op: str = "<op>",
+    symptom: str = "<symptom>",
+    why: str = "<why>",
+    env: Mapping[str, str] | None = None,
+) -> str | None:
+    """Return a 1-line trap-logging tip strictly when an external library plugin is configured."""
+    if resolve_klib_config(env=env) is None:
+        return None
+    tid = str(trap_id or "<trap_id>").strip() or "<trap_id>"
+    arch_s = str(arch or "sm_120a").strip() or "sm_120a"
+    op_s = str(op or "<op>").strip() or "<op>"
+    sym_s = str(symptom or "<symptom>").replace('"', "'").strip()
+    why_s = str(why or "<why>").replace('"', "'").strip()
+    if len(sym_s) > 72:
+        sym_s = sym_s[:69] + "..."
+    if len(why_s) > 72:
+        why_s = why_s[:69] + "..."
+    return (
+        f"External Library Trap Tip: log reusable troubles via "
+        f'`cuda-xray library record-trap {tid} --arch {arch_s} --op {op_s} '
+        f'--symptom "{sym_s}" --why "{why_s}"`'
+    )
+
+
+def run_library_status(*, env: Mapping[str, str] | None = None) -> dict[str, Any]:
+    """Report optional external kernel library plugin configuration status (always exit 0)."""
+    cfg = resolve_klib_config(env=env)
+    if cfg is None:
+        return {
+            "ok": True,
+            "configured": False,
+            "bin": None,
+            "root": None,
+            "writeback": False,
+            "source": None,
+            "exit_code": 0,
+        }
+    return {
+        "ok": True,
+        "configured": True,
+        "bin": cfg.get("bin"),
+        "root": cfg.get("root"),
+        "writeback": bool(cfg.get("writeback")),
+        "source": cfg.get("source"),
+        "exit_code": 0,
+    }
+
+
+def unconfigured_library_error() -> str:
+    """Return generic user-facing message when an external library action is run unconfigured."""
+    return (
+        "No external kernel library plugin is configured. "
+        "Set CUDA_XRAY_KLIB_BIN or create ~/.config/cuda-xray/klib.json "
+        '({"bin": "/path/to/plugin", "root": "/path/to/root", "writeback": false}).'
+    )
+
+
+def run_library_command(
+    plugin_args: Sequence[str],
+    *,
+    timeout_s: float = 30.0,
+    env: Mapping[str, str] | None = None,
+    run_fn: Callable[..., subprocess.CompletedProcess[str]] | None = None,
+) -> dict[str, Any]:
+    """Forward a `cuda-xray library` subcommand to the configured plugin binary.
+
+    Injects `--root <cfg['root']>` when configured and strips GPU visibility via
+    `CUDA_VISIBLE_DEVICES=""`. Returns exit code 2 with a clean error when unconfigured.
+    """
+    cfg = resolve_klib_config(env=env)
+    if cfg is None:
+        return {
+            "ok": False,
+            "configured": False,
+            "exit_code": 2,
+            "stdout": "",
+            "stderr": "",
+            "error": unconfigured_library_error(),
+        }
+
+    cmd = [str(cfg["bin"]), *[str(a) for a in plugin_args]]
+    if cfg.get("root") and "--root" not in cmd[1:]:
+        cmd.extend(["--root", str(cfg["root"])])
+
+    sub_env = dict(os.environ if env is None else env)
+    sub_env["CUDA_VISIBLE_DEVICES"] = ""
+    runner = subprocess.run if run_fn is None else run_fn
+    try:
+        proc = runner(
+            cmd,
+            capture_output=True,
+            text=True,
+            timeout=max(0.5, float(timeout_s)),
+            check=False,
+            env=sub_env,
+        )
+    except (OSError, subprocess.SubprocessError, ValueError, TypeError) as exc:
+        return {
+            "ok": False,
+            "configured": True,
+            "exit_code": 2,
+            "command": cmd,
+            "stdout": "",
+            "stderr": "",
+            "error": f"External kernel library plugin failed: {exc}",
+        }
+
+    rc = int(getattr(proc, "returncode", 1))
+    return {
+        "ok": rc == 0,
+        "configured": True,
+        "exit_code": rc,
+        "command": cmd,
+        "stdout": str(getattr(proc, "stdout", "") or ""),
+        "stderr": str(getattr(proc, "stderr", "") or ""),
+        "error": None if rc == 0 else None,
+    }
 
 
 def _invoke_writeback(
