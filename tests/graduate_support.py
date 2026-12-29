@@ -1,13 +1,14 @@
 """Produce linked receipts through the real CPU-injectable diff and pick APIs."""
 import json
 import os
+import struct
 import time
 
 from cuda_xray.diff_tester import run_diff_test
 from cuda_xray.pick import run_pick
 
 
-def linked_receipts(binary, entry, pick_path, diff_path):
+def linked_receipts(binary, entry, pick_path, diff_path, *, faster=False, perturb=False):
     base = binary.with_name("baseline.bin")
     base.write_bytes(b"reference")
     device = {"name": "NVIDIA GeForce RTX 5090", "sm_arch": "sm_120a", "l2_cache_mib": 96.0,
@@ -22,11 +23,21 @@ def linked_receipts(binary, entry, pick_path, diff_path):
                      for name, path in (("base", base), ("cand", binary))],
     }
 
+    if faster:
+        fast = binary.with_name("fast.bin")
+        fast.write_bytes(b"fastest")
+        spec["variants"].append({"label": "fast", "binary": str(fast), "function_name": entry})
+    if perturb:
+        spec["tolerance"] = {"atol": 1e-4, "rtol": 1e-5}
+
     def identity(variant, shape, inputs, guarded, canary, size):
-        return True, guarded[:canary] + inputs["x"] + guarded[canary + size:], dict(inputs), ""
+        values = bytearray(inputs["x"])
+        if perturb and variant["label"] == "cand":
+            struct.pack_into("<f", values, 0, struct.unpack_from("<f", values)[0] + 1e-6)
+        return True, guarded[:canary] + bytes(values) + guarded[canary + size:], dict(inputs), ""
 
     def measure(variant, slot, is_warmup, flush_mib):
-        us = 100.0 if variant["label"] == "base" else 94.0
+        us = {"base": 100.0, "cand": 94.0, "fast": 80.0}[variant["label"]]
         start = time.time()
         time.sleep(0.001)
         end = time.time()

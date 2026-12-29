@@ -4503,13 +4503,78 @@ def _extract_control_samples_from_pick(
     return [], None, "control_samples"
 
 
+def _replay_pick_errors(pick: dict[str, Any], labels: list[str], hashes: dict[str, str]) -> list[str]:
+    """Replay pick/3 using raw iteration samples, never the rounded round summaries."""
+    import statistics
+    from .pick import _select_winner, build_palindromic_schedule, evaluate_telemetry_drift
+
+    samples, rounds = pick["raw_samples"], pick["rounds"]
+    width = 2 * len(labels)
+    if type(rounds) is not int or rounds < 2 or rounds * width != len(samples):
+        return ["missing or incomplete ABBA rounds"]
+    schedule = build_palindromic_schedule(labels, rounds, rotate=pick["rotate_schedule"])
+    device = (pick["observed_device_name"], pick["observed_device_index"], pick["observed_device_uuid"])
+    per_round = {label: [] for label in labels}
+    base_slots = []
+    within = 0.0
+    for i, order in enumerate(schedule):
+        values = {label: [] for label in labels}
+        for j, label in enumerate(order):
+            row = samples[i * width + j]
+            if (row["round"] != i or row["slot"] != f"r{i}_s{j}_{label}" or row["variant"] != label
+                    or row.get("binary_sha256", hashes[label]) != hashes[label]
+                    or (row["device"], row["device_index"], row["device_uuid"]) != device
+                    or row["telemetry_device_uuid"] != device[2]):
+                return ["ABBA slot identity disagrees with the schedule, artifact or device"]
+            raw = row["runner_raw_samples_us"]
+            if (not isinstance(raw, list) or not raw or type(row["iters"]) is not int
+                    or len(raw) != row["iters"]
+                    or any(type(x) not in (float, int) or not 0 < x < math.inf for x in raw)):
+                return ["invalid ABBA iteration samples"]
+            us = statistics.median(raw)
+            reported = row.get("reported_median_us")
+            if (us != row["median_us"] or us != row["recomputed_median_us"]
+                    or (reported is not None and not math.isclose(reported, us, rel_tol=1e-4, abs_tol=1e-6))):
+                return ["ABBA median differs from the raw iterations"]
+            values[label].append(us)
+        for label, pair in values.items():
+            per_round[label].append(sum(pair) / len(pair))
+        first, last = values[labels[0]]
+        base_slots.extend((first, last))
+        within = max(within, abs(last - first) / first * 100.0)
+
+    across = (max(base_slots) - min(base_slots)) / statistics.median(base_slots) * 100.0
+    limits = pick["drift"]["thresholds"]
+    keys = ("max_clock_drift_pct", "max_power_drift_pct", "max_temp_drift_c", "max_temp_c", "max_timing_drift_pct")
+    if any(type(limits[k]) not in (int, float) or not 0 <= limits[k] < math.inf for k in keys):
+        return ["invalid drift thresholds"]
+    drift = evaluate_telemetry_drift(
+        samples, within_round_timing_drift_pct=within, across_round_timing_drift_pct=across,
+        require_hardware_telemetry=True, explicit_clock_drift_limit=pick.get("explicit_clock_drift_limit", False),
+        **{k: limits[k] for k in keys},
+    )
+    if not drift["ok"] or drift["timing_drift_pct"] != pick["drift"]["timing_drift_pct"]:
+        return ["slot measurements do not reproduce a clean drift check"]
+
+    # Older pick/3 reports only stored the per-candidate Bonferroni alpha.
+    alpha = pick.get("family_alpha", pick["winner_stats"]["alpha"] * (len(labels) - 1))
+    if type(alpha) not in (float, int) or not 0 < alpha < 1:
+        return ["invalid significance level"]
+    winner, stats, comparisons, _ = _select_winner(
+        labels, per_round, alpha=alpha, drift_pct=drift["timing_drift_pct"], min_speedup_pct=0.0,
+    )
+    if winner != pick["winner_label"] or not stats or comparisons != pick["comparisons"]:
+        return ["winner or statistics disagree with the ABBA trials"]
+    return []
+
+
 def _graduation_binding_errors(
     pick: dict[str, Any], diff: dict[str, Any], *, binary_sha: str | None,
     arch: str, entry: str | None, parity_mode: str,
 ) -> list[str]:
     """Link pick/3 to its tested cases and the caller-supplied winner artifact."""
     from .diff_tester import _verify_diff_evidence
-    from .pick import PICK_SCHEMA, build_palindromic_schedule
+    from .pick import PICK_SCHEMA
 
     if binary_sha is None:
         return ["Provide --binary to verify the winning artifact."]
@@ -4549,28 +4614,10 @@ def _graduation_binding_errors(
                 or stats["multiplicity_adjusted_significant"] is not True
                 or stats != pick["comparisons"][winner]):
             issues.append("winner statistics, drift or timing evidence do not confirm a win")
-        samples = pick["raw_samples"]
-        rounds = pick["rounds"]
-        width = 2 * len(labels)
-        if type(rounds) is not int or rounds < 2 or rounds * width != len(samples):
-            return ["missing or incomplete ABBA rounds"]
-        schedule = build_palindromic_schedule(labels, rounds, rotate=pick["rotate_schedule"])
-        log_ratios = []
-        for i, order in enumerate(schedule):
-            rows = samples[i * width:(i + 1) * width]
-            if [r["variant"] for r in rows] != order:
-                return ["unexpected ABBA sample order"]
-            times = {labels[0]: 0.0, winner: 0.0}
-            for row in rows:
-                us = row["median_us"]
-                if type(us) not in (float, int) or not 0 < us < math.inf:
-                    return ["invalid ABBA sample duration"]
-                if row["variant"] in times:
-                    times[row["variant"]] += us
-            log_ratios.append(math.log(times[labels[0]] / times[winner]))
-        measured = 100.0 * math.expm1(sum(log_ratios) / rounds)
-        if not math.isclose(measured, stats["geom_speedup_pct_exact"], rel_tol=1e-10, abs_tol=1e-10):
-            issues.append("winner gain differs from the measured ABBA samples")
+        hashes = {v["label"]: v["binary_sha256"] for v in manifest["variants"]}
+        if hashes != pick["variant_hashes"]:
+            issues.append("pick artifact hashes differ from the tested manifest")
+        issues.extend(_replay_pick_errors(pick, labels, hashes))
         return issues
     except (KeyError, TypeError, ValueError, IndexError, AttributeError, ArithmeticError) as exc:
         return [f"Incomplete or malformed receipt evidence: {exc}"]

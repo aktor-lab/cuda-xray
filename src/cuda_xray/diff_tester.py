@@ -2658,6 +2658,7 @@ def _verify_diff_evidence(
     rec_variants = receipt.get("variants")
     derived_overall_ok = False
     derived_all_bitwise = True
+    derived_max_kl = 0.0
     derived_any_nonfinite = False
     inputs_canon_json = json.dumps(current_manifest["inputs"], sort_keys=True, separators=(",", ":"))
     manifest_seed = int(current_manifest["seed"])
@@ -2813,6 +2814,17 @@ def _verify_diff_evidence(
                         if not hashes_eq:
                             derived_all_bitwise = False
 
+                    if kl_tol_authorized:
+                        delta = comp.get("kl_delta")
+                        limit = current_manifest["tolerance"].get("max_kl")
+                        if (comp.get("parity_mode") != "kl_tol" or comp.get("max_kl") != limit
+                                or type(limit) not in (int, float) or not 0 <= limit < math.inf
+                                or type(delta) not in (int, float) or not 0 <= delta <= limit):
+                            errors.append(f"diff receipt {ctag} invalid KL telemetry or cap")
+                            c_ok = False
+                        else:
+                            derived_max_kl = max(derived_max_kl, delta)
+
                     # Require finite nonnegative error maxima, and exact 0.0 for bit-exact comparisons!
                     for err_k in ("max_abs_err", "max_rel_err"):
                         ev = comp.get(err_k)
@@ -2867,6 +2879,8 @@ def _verify_diff_evidence(
 
     if receipt.get("bug_category") != "NONE":
         errors.append(f"diff receipt bug_category={receipt.get('bug_category')!r} must be 'NONE'")
+    if kl_tol_authorized and receipt.get("kl_delta") != derived_max_kl:
+        errors.append("diff receipt aggregate KL does not match cases")
     if receipt.get("all_bitwise_equal") is not derived_all_bitwise:
         errors.append(
             f"diff receipt all_bitwise_equal={receipt.get('all_bitwise_equal')!r} conflicts with case evidence (derived={derived_all_bitwise})"
@@ -2884,7 +2898,7 @@ def _verify_diff_evidence(
             and has_complete_device_id
         )
         derived_tol_eligible = bool(
-            tol_authorized
+            (tol_authorized or kl_tol_authorized)
             and derived_overall_ok
             and (not manifest_allow_nonfinite)
             and (not derived_any_nonfinite)
