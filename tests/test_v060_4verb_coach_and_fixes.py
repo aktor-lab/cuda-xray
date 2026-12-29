@@ -220,7 +220,7 @@ class TestV060FourVerbSurfaceCoachAndRoiRotation(unittest.TestCase):
             state_f = root / "state.json"
             # #1 kernel is 45% share at 92% BW (ROOF_PRESSURE_ROTATE -> roi=45*0.35=15.75)
             # #2 kernel is 53.6% share at 40% BW (HIGH -> roi=53.6*1.0=53.6) -> single high-ROI target promoted to ROI #1!
-            # #3 kernel is 1.4% share (LOW_SHARE_ROTATE -> Amdahl 2x <= +0.7% E2E)
+            # #3 kernel is 1.4% share (LOW_SHARE_ROTATE -> Amdahl 2x <= +0.7% GPU kernel time)
             payload = {
                 "chip": "rtx_pro_6000_blackwell_workstation",
                 "wall_span_us": 10000.0,
@@ -263,7 +263,7 @@ class TestV060FourVerbSurfaceCoachAndRoiRotation(unittest.TestCase):
             self.assertIn("algorithmic/fusion/L2-retention/weight-repack", by_name["saturated_gemv"]["rotation_advice"])
             self.assertEqual(by_name["headroom_attention"]["priority"], "PRIORITY: HIGH")
             self.assertEqual(by_name["tiny_router_topk"]["priority"], "PRIORITY: LOW_SHARE_ROTATE")
-            self.assertIn("<= +0.7% E2E", by_name["tiny_router_topk"]["roi_note"])
+            self.assertIn("<= +0.7% GPU kernel time", by_name["tiny_router_topk"]["roi_note"])
 
             # Soft ROI rotation promotes `headroom_attention` above `saturated_gemv`
             self.assertEqual(res["roi_ranked_kernels"][0]["short_name"], "headroom_attention")
