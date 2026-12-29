@@ -4503,6 +4503,54 @@ def _extract_control_samples_from_pick(
     return [], None, "control_samples"
 
 
+def _slot_evidence_errors(pick: dict[str, Any]) -> list[str]:
+    """Reconcile the recorded measurement windows before replaying the winner."""
+    from .pick import CLOCK_PRECISION_TOLERANCE_S, validate_slot_telemetry
+
+    nonce = pick["run_nonce"]
+    flush_mib = pick["l2_flush_mib"]
+    cache = pick["actual_l2_bytes_observed"]
+    if not isinstance(nonce, str) or not nonce:
+        return ["missing pick run nonce"]
+    if type(flush_mib) is not int or flush_mib <= 0 or type(cache) is not int or cache <= 0:
+        return ["invalid L2 accounting"]
+    required = max(128 * 1024**2 + 1, flush_mib * 1024**2, cache + 1)
+    previous_end = 0.0
+    for row in pick["raw_samples"]:
+        slot = row["slot"]
+        prefix = f"{nonce}:{slot}:"
+        slot_nonce = row["run_nonce"]
+        if not isinstance(slot_nonce, str) or not slot_nonce.startswith(prefix) or len(slot_nonce) == len(prefix):
+            return [f"{slot}: measurement nonce does not belong to this slot"]
+        lo, hi = row["controller_start_s"], row["controller_end_s"]
+        start, end = row["measurement_start_s"], row["measurement_end_s"]
+        tol = CLOCK_PRECISION_TOLERANCE_S
+        if (any(type(t) not in (int, float) or not 0 < t < math.inf for t in (lo, hi, start, end))
+                or lo > hi or start < previous_end or not lo - tol <= start < end <= hi + tol):
+            return [f"{slot}: invalid or overlapping measurement window"]
+        previous_end = end
+        want = row["warmup_requested"]
+        if (type(want) is not int or want < 1
+                or any(type(row[k]) is not int or row[k] < want for k in ("warmup", "warmup_executed"))):
+            return [f"{slot}: incomplete warmup"]
+        if (type(row["l2_cache_bytes"]) is not int or row["l2_cache_bytes"] != cache
+                or type(row["l2_flushed_bytes"]) is not int or row["l2_flushed_bytes"] < required):
+            return [f"{slot}: insufficient or inconsistent L2 flush"]
+        # pick/3 stores an empty list when the adapter supplied intervals only.
+        sample = dict(row)
+        if sample.get("telemetry_samples") == []:
+            del sample["telemetry_samples"]
+        errors, verified, _ = validate_slot_telemetry(
+            sample, slot=slot, expected_device_uuid=pick["observed_device_uuid"],
+            measurement_start_s=start, measurement_end_s=end,
+            invocation_start_s=lo, invocation_end_s=hi,
+        )
+        if (errors or not verified or row["telemetry_provenance_ok"] is not True
+                or row["telemetry_sample_count"] != len(row["telemetry_sample_intervals_s"])):
+            return errors or [f"{slot}: inconsistent telemetry evidence"]
+    return []
+
+
 def _replay_pick_errors(pick: dict[str, Any], labels: list[str], hashes: dict[str, str]) -> list[str]:
     """Replay pick/3 using raw iteration samples, never the rounded round summaries."""
     import statistics
@@ -4512,7 +4560,12 @@ def _replay_pick_errors(pick: dict[str, Any], labels: list[str], hashes: dict[st
     width = 2 * len(labels)
     if type(rounds) is not int or rounds < 2 or rounds * width != len(samples):
         return ["missing or incomplete ABBA rounds"]
+    errors = _slot_evidence_errors(pick)
+    if errors:
+        return errors
     schedule = build_palindromic_schedule(labels, rounds, rotate=pick["rotate_schedule"])
+    if pick["execution_order"] != [label for order in schedule for label in order]:
+        return ["execution order differs from the paired schedule"]
     device = (pick["observed_device_name"], pick["observed_device_index"], pick["observed_device_uuid"])
     per_round = {label: [] for label in labels}
     base_slots = []
@@ -4543,6 +4596,8 @@ def _replay_pick_errors(pick: dict[str, Any], labels: list[str], hashes: dict[st
         base_slots.extend((first, last))
         within = max(within, abs(last - first) / first * 100.0)
 
+    if pick["per_round_variant_us"] != {k: [round(x, 4) for x in v] for k, v in per_round.items()}:
+        return ["reported round averages differ from the ABBA trials"]
     across = (max(base_slots) - min(base_slots)) / statistics.median(base_slots) * 100.0
     limits = pick["drift"]["thresholds"]
     keys = ("max_clock_drift_pct", "max_power_drift_pct", "max_temp_drift_c", "max_temp_c", "max_timing_drift_pct")
@@ -4592,6 +4647,16 @@ def _graduation_binding_errors(
                       "observed_device_uuid", "observed_device_name", "observed_device_index", "parity_mode"):
             if pick[field] != diff[field]:
                 issues.append(f"pick/diff mismatch: {field}")
+        for field in ("base_shape", "tolerance"):
+            if pick[field] != manifest[field]:
+                issues.append(f"timed {field} differs from the tested manifest")
+        cases = [case for variant in diff["variants"] for case in variant["cases"]]
+        if not cases or any(case.get("comparison_executed") is not True or case.get("ok") is not True
+                            for case in cases):
+            issues.append("every tested case must have a completed, passing comparison")
+        for field in ("cases_total", "cases_executed", "cases_passed"):
+            if type(diff[field]) is not int or diff[field] != len(cases):
+                issues.append(f"{field} differs from the number of tested cases")
         if arch != pick["sm_arch"] or arch != manifest["device"]["sm_arch"]:
             issues.append("target architecture differs from the measured device")
         if parity_mode != diff["parity_mode"] or parity_mode != manifest["parity_mode"]:

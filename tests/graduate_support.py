@@ -8,7 +8,7 @@ from cuda_xray.diff_tester import run_diff_test
 from cuda_xray.pick import run_pick
 
 
-def linked_receipts(binary, entry, pick_path, diff_path, *, faster=False, perturb=False):
+def linked_receipts(binary, entry, pick_path, diff_path, *, faster=False, perturb=False, mode="kl_tol"):
     base = binary.with_name("baseline.bin")
     base.write_bytes(b"reference")
     device = {"name": "NVIDIA GeForce RTX 5090", "sm_arch": "sm_120a", "l2_cache_mib": 96.0,
@@ -16,7 +16,7 @@ def linked_receipts(binary, entry, pick_path, diff_path, *, faster=False, pertur
     spec = {
         "id": "graduation", "output_elements": "N", "base_shape": {"N": 128},
         "inputs": [{"name": "x", "elements": "N", "dtype": "f32"}],
-        "device": device, "parity_mode": "kl_tol",
+        "device": device, "parity_mode": mode,
         "toolchain": {"cuda_version": "13.0", "sm_arch": device["sm_arch"], "cxx_id": "GNU",
                       "cxx_version": "14.2.0", "flags": ["-O3"]},
         "variants": [{"label": name, "binary": str(path), "function_name": entry}
