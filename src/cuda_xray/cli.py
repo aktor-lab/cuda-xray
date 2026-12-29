@@ -782,6 +782,10 @@ def _cmd_graduate(args: argparse.Namespace) -> int:
 
 def _cmd_bench_kernel(args: argparse.Namespace) -> int:
     try:
+        if args.dry_run_plan and not args.graduate:
+            raise ValueError("--dry-run-plan requires --graduate")
+        if args.dry_run_plan and args.scaffold:
+            raise ValueError("--dry-run-plan cannot be combined with --scaffold")
         if getattr(args, "audit_eviction", None):
             from .eviction import audit_pick, audit_screen
             if args.graduate or args.scaffold or args.tournament or args.require_clean_eviction:
