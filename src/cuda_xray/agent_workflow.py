@@ -1106,14 +1106,18 @@ def _load_trace_summary(
                     ncu_by_name[str(krec["kernel"])] = krec
                     ncu_by_name[demangle_short_name(str(krec["kernel"]))] = krec
 
+        # Only apply process timing to kernels from that same profiler timeline.
+        wall_source = None
         raw_rows: list[dict[str, Any]] = []
         if tl and isinstance(tl.get("top_kernels"), list) and tl["top_kernels"]:
+            wall_source = tl
             raw_rows = [r for r in tl["top_kernels"] if isinstance(r, dict)]
         elif km and isinstance(km.get("kernels"), list) and km["kernels"]:
             raw_rows = [r for r in km["kernels"] if isinstance(r, dict)]
         elif isinstance(obj.get("kernels"), list):
             raw_rows = [r for r in obj["kernels"] if isinstance(r, dict)]
         elif isinstance(obj.get("top_kernels"), list):
+            wall_source = obj
             raw_rows = [r for r in obj["top_kernels"] if isinstance(r, dict)]
 
         kernels = []
@@ -1168,7 +1172,20 @@ def _load_trace_summary(
         idle_pct = (tl.get("gpu_idle_pct") if isinstance(tl, dict) else None)
         if idle_pct is None and wall_us > 0:
             idle_pct = round(max(0.0, (wall_us - busy_us) / wall_us * 100.0), 2)
+        metadata = wall_source or {}
+        app_wall = metadata.get("app_wall_us")
+        source = metadata.get("app_e2e_denominator")
+        if not (
+            metadata.get("whole_application_e2e_established") is True
+            and source in ("same_run_process_wall_us", "verified_external_process_wall_receipt_us")
+            and type(app_wall) in (float, int)
+            and 0 < app_wall < float("inf")
+            and app_wall >= max(wall_us, busy_us)
+        ):
+            app_wall = None
         return {
+            "app_wall_us": app_wall,
+            "app_e2e_denominator": source if app_wall is not None else None,
             "input_kind": "profile_json",
             "input_path": str(target_path),
             "chip": chip_id,
@@ -2490,7 +2507,7 @@ def _apply_soft_roi_rotation(
     """Apply soft diminishing-returns ROI priority rotation (NO hard 85% BW stop veto!).
 
     Ranks kernels by `expected_roi = share_pct * headroom_weight`:
-      - `<2.5%` share -> `PRIORITY: LOW_SHARE_ROTATE` (with explicit Amdahl 2x E2E bound)
+      - `<2.5%` share -> `PRIORITY: LOW_SHARE_ROTATE` (using the available Amdahl denominator)
       - `>=85%` estimated chip memory BW -> `PRIORITY: ROOF_PRESSURE_ROTATE` (demoted below
         higher-headroom kernels, NEVER hard-blocked; advises algorithmic/fusion/L2/repack angles)
       - Already attempted >=2 times or graduated in session state -> `PRIORITY: ATTEMPTED_ROTATE`
@@ -2509,7 +2526,9 @@ def _apply_soft_roi_rotation(
 
     roi_items: list[dict[str, Any]] = []
     for k in ranked:
-        share_pct = float(k.get("kernel_share_pct") or 0.0)
+        app_share = k.get("app_e2e_share_pct")
+        share_pct = app_share if app_share is not None else float(k.get("kernel_share_pct") or 0.0)
+        scope = "E2E" if app_share is not None else "GPU kernel time"
         ncu = k.get("ncu") if isinstance(k.get("ncu"), Mapping) else {}
         est_bw_pct: float | None = None
         if ncu.get("sol_bw_pct") is not None:
@@ -2531,14 +2550,14 @@ def _apply_soft_roi_rotation(
         att_status = str(att_info.get("status") or "") if isinstance(att_info, Mapping) else ""
         is_graduated = any(cid in graduated_set for cid in k_id_candidates if cid)
 
-        amdahl_2x_e2e_pct = round(share_pct * 0.5, 2)
-        max_e2e_gain_2x_pct = round(compute_max_e2e_gain_2x_pct(share_pct), 4)
-        amdahl_skip_micro = bool(max_e2e_gain_2x_pct < AMDAHL_SKIP_MICRO_THRESHOLD_PCT)
+        gain = (round(compute_max_e2e_gain_2x_pct(share_pct), 4) if app_share is not None
+                else k["max_kernel_gain_2x_pct"])
+        amdahl_skip_micro = gain < AMDAHL_SKIP_MICRO_THRESHOLD_PCT
         amdahl_tag = AMDAHL_SKIP_MICRO_TAG if amdahl_skip_micro else None
         amdahl_advice = (
             (
                 f"{AMDAHL_SKIP_MICRO_TAG}: {share_pct:.2f}% share -> 2x kernel speedup yields "
-                f"<= +{max_e2e_gain_2x_pct:.2f}% E2E (< {AMDAHL_SKIP_MICRO_THRESHOLD_PCT:.1f}% gate). "
+                f"<= +{gain:.2f}% {scope} (< {AMDAHL_SKIP_MICRO_THRESHOLD_PCT:.1f}% gate). "
                 "Do not waste a GPU optimization run on this micro-kernel; pivot to structural levers "
                 "(megakernel fusion, PDL overlap, speculative tau / hybrid suffix drafter, or PCIe offload staging)."
             )
@@ -2549,7 +2568,7 @@ def _apply_soft_roi_rotation(
         if share_pct < 2.5:
             priority_tag = "PRIORITY: LOW_SHARE_ROTATE"
             headroom_w = 0.25
-            roi_note = f"{share_pct:.1f}% share -> 2x speedup yields <= +{amdahl_2x_e2e_pct:.1f}% E2E"
+            roi_note = f"{share_pct:.1f}% share -> 2x speedup yields <= +{gain:.1f}% {scope}"
             angle_hint = "Rotate to higher-share kernels first unless fusing into an adjacent heavy op."
         elif est_bw_pct is not None and est_bw_pct >= 85.0:
             priority_tag = "PRIORITY: ROOF_PRESSURE_ROTATE"
@@ -2570,8 +2589,8 @@ def _apply_soft_roi_rotation(
             priority_tag = AMDAHL_SKIP_MICRO_TAG
             headroom_w = 0.28
             roi_note = (
-                f"{share_pct:.2f}% share -> 2x speedup yields <= +{max_e2e_gain_2x_pct:.2f}% E2E "
-                f"(< {AMDAHL_SKIP_MICRO_THRESHOLD_PCT:.1f}% Amdahl E2E gate)"
+                f"{share_pct:.2f}% share -> 2x speedup yields <= +{gain:.2f}% {scope} "
+                f"(< {AMDAHL_SKIP_MICRO_THRESHOLD_PCT:.1f}% Amdahl {scope} gate)"
             )
             angle_hint = (
                 "Skip standalone GPU micro-kernel optimization; pivot to megakernel fusion, "
@@ -2584,15 +2603,15 @@ def _apply_soft_roi_rotation(
                 headroom_w = round(max(0.65, 1.0 - 0.35 * ((est_bw_pct - 50.0) / 35.0)), 3)
             else:
                 headroom_w = 1.0
-            roi_note = f"{share_pct:.1f}% share (2x speedup yields <= +{amdahl_2x_e2e_pct:.1f}% E2E)"
+            roi_note = f"{share_pct:.1f}% share (2x speedup yields <= +{gain:.1f}% {scope})"
             angle_hint = None
 
         roi_score = round(share_pct * headroom_w, 3)
         k["priority"] = priority_tag
         k["headroom_weight"] = headroom_w
         k["roi_score"] = roi_score
-        k["amdahl_2x_e2e_pct"] = amdahl_2x_e2e_pct
-        k["max_e2e_gain_2x_pct"] = max_e2e_gain_2x_pct
+        k["amdahl_2x_e2e_pct"] = round(app_share * 0.5, 2) if app_share is not None else None
+        k["max_e2e_gain_2x_pct"] = gain if app_share is not None else None
         k["amdahl_skip_micro"] = amdahl_skip_micro
         k["amdahl_tag"] = amdahl_tag
         if amdahl_advice:
@@ -2995,6 +3014,7 @@ def run_next(
         if k.get("pdl_overlap_detected")
     ]
 
+    app_wall = trace.get("app_wall_us")
     ranked: list[dict[str, Any]] = []
     for idx, k in enumerate(kernels[: max(top_n, 10)], start=1):
         crit = float(k.get("critical_path_us") if k.get("critical_path_us") is not None else (k.get("exclusive_us") or 0.0))
@@ -3009,6 +3029,8 @@ def run_next(
             "critical_path_ms": round(crit / 1000.0, 2),
             "pdl_wait_ms": round(float(k.get("pdl_wait_us") or 0.0) / 1000.0, 2),
             "kernel_share_pct": round(k_share, 2),
+            "app_e2e_share_pct": 100.0 * crit / app_wall if app_wall else None,
+            "max_kernel_gain_2x_pct": round(compute_max_e2e_gain_2x_pct(k_share), 4),
             "gpu_busy_share_pct": round(b_share, 2),
             "wall_share_pct": round(w_share, 2),
             "max_theoretical_speedup": round(amdahl_max, 2),
@@ -3040,11 +3062,13 @@ def run_next(
         for k_item in ranked:
             k_item["phase"] = _classify_kernel_phase(k_item, drafter_pattern=drafter_pattern)
 
-    # Amdahl E2E Impact Gate summary across all ranked kernels
+    # Label the gate with the denominator that was actually available.
     skipped_micro_kernels = [
         {
             "short_name": k["short_name"],
             "kernel_share_pct": k["kernel_share_pct"],
+            "max_kernel_gain_2x_pct": k["max_kernel_gain_2x_pct"],
+            "app_e2e_share_pct": k["app_e2e_share_pct"],
             "max_e2e_gain_2x_pct": k["max_e2e_gain_2x_pct"],
             "priority_tag": AMDAHL_SKIP_MICRO_TAG,
             "advice": k.get("amdahl_advice"),
@@ -3054,7 +3078,9 @@ def run_next(
     ]
     structural_levers = [dict(lv) for lv in ELEVATED_STRUCTURAL_LEVERS]
     amdahl_gate = {
-        "threshold_max_e2e_gain_2x_pct": AMDAHL_SKIP_MICRO_THRESHOLD_PCT,
+        "basis": trace.get("app_e2e_denominator") or "kernel_time",
+        "threshold_gain_2x_pct": AMDAHL_SKIP_MICRO_THRESHOLD_PCT,
+        "threshold_max_e2e_gain_2x_pct": AMDAHL_SKIP_MICRO_THRESHOLD_PCT if app_wall else None,
         "threshold_share_pct": round((2.0 * (1.0 - 1.0 / (1.0 + AMDAHL_SKIP_MICRO_THRESHOLD_PCT / 100.0))) * 100.0, 4),
         "tag": AMDAHL_SKIP_MICRO_TAG,
         "skipped_micro_count": len(skipped_micro_kernels),
@@ -3240,6 +3266,8 @@ def run_next(
             "kernel_share_pct": top1["kernel_share_pct"],
             "wall_share_pct": top1["wall_share_pct"],
             "max_theoretical_speedup": top1["max_theoretical_speedup"],
+            "max_kernel_gain_2x_pct": top1.get("max_kernel_gain_2x_pct"),
+            "app_e2e_share_pct": top1.get("app_e2e_share_pct"),
             "max_e2e_gain_2x_pct": top1.get("max_e2e_gain_2x_pct"),
             "amdahl_skip_micro": bool(top1.get("amdahl_skip_micro", False)),
             "amdahl_tag": top1.get("amdahl_tag"),
@@ -3395,12 +3423,16 @@ def format_next_action_card(res: Mapping[str, Any]) -> str:
     ag = res.get("amdahl_gate")
     if isinstance(ag, Mapping) and int(ag.get("skipped_micro_count") or 0) > 0:
         sk_list = ag.get("skipped_micro_kernels") or []
+        kernel_only = ag.get("basis") == "kernel_time"
+        scope = "GPU kernel time" if kernel_only else "E2E"
+        share_key = "kernel_share_pct" if kernel_only else "app_e2e_share_pct"
+        gain_key = "max_kernel_gain_2x_pct" if kernel_only else "max_e2e_gain_2x_pct"
         sk_preview = ", ".join(
-            f"{sk['short_name']} ({sk['kernel_share_pct']:.2f}% -> <=+{sk['max_e2e_gain_2x_pct']:.2f}% E2E)"
+            f"{sk['short_name']} ({sk[share_key]:.2f}% -> <=+{sk[gain_key]:.2f}% {scope})"
             for sk in sk_list[:3]
         )
         lines.append(
-            f"Amdahl E2E Gate ({AMDAHL_SKIP_MICRO_TAG}, <3.0% 2x ceiling): {sk_preview} -- "
+            f"Amdahl {scope} Gate ({AMDAHL_SKIP_MICRO_TAG}, <3.0% 2x ceiling): {sk_preview} -- "
             "skip GPU micro-runs; pivot to megakernel fusion, PDL overlap, speculative tau / hybrid suffix drafter, or PCIe offload staging."
         )
     mf_list = res.get("mega_fusion_candidates") or []

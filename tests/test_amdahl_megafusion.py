@@ -139,27 +139,27 @@ class TestAmdahlE2EImpactGate(unittest.TestCase):
 
             by_name = {k["short_name"]: k for k in res["top_kernels"]}
 
-            self.assertAlmostEqual(by_name["heavy_moe_gemm"]["max_e2e_gain_2x_pct"], 73.913, places=2)
+            self.assertAlmostEqual(by_name["heavy_moe_gemm"]["max_kernel_gain_2x_pct"], 73.913, places=2)
             self.assertFalse(by_name["heavy_moe_gemm"]["amdahl_skip_micro"])
             self.assertIsNone(by_name["heavy_moe_gemm"]["amdahl_tag"])
 
-            self.assertAlmostEqual(by_name["borderline_above"]["max_e2e_gain_2x_pct"], 3.0928, places=3)
+            self.assertAlmostEqual(by_name["borderline_above"]["max_kernel_gain_2x_pct"], 3.0928, places=3)
             self.assertFalse(by_name["borderline_above"]["amdahl_skip_micro"])
             self.assertIsNone(by_name["borderline_above"]["amdahl_tag"])
 
-            self.assertAlmostEqual(by_name["micro_mid_4pct"]["max_e2e_gain_2x_pct"], 2.0408, places=3)
+            self.assertAlmostEqual(by_name["micro_mid_4pct"]["max_kernel_gain_2x_pct"], 2.0408, places=3)
             self.assertTrue(by_name["micro_mid_4pct"]["amdahl_skip_micro"])
             self.assertEqual(by_name["micro_mid_4pct"]["amdahl_tag"], "PRIORITY: AMDAHL_SKIP_MICRO")
             self.assertEqual(by_name["micro_mid_4pct"]["priority"], "PRIORITY: AMDAHL_SKIP_MICRO")
             self.assertIn("megakernel fusion", by_name["micro_mid_4pct"]["amdahl_advice"].lower())
 
-            self.assertAlmostEqual(by_name["tiny_2pct"]["max_e2e_gain_2x_pct"], 1.0101, places=3)
+            self.assertAlmostEqual(by_name["tiny_2pct"]["max_kernel_gain_2x_pct"], 1.0101, places=3)
             self.assertTrue(by_name["tiny_2pct"]["amdahl_skip_micro"])
             self.assertEqual(by_name["tiny_2pct"]["amdahl_tag"], "PRIORITY: AMDAHL_SKIP_MICRO")
             self.assertEqual(by_name["tiny_2pct"]["priority"], "PRIORITY: LOW_SHARE_ROTATE")
 
             ag = res["amdahl_gate"]
-            self.assertEqual(ag["threshold_max_e2e_gain_2x_pct"], 3.0)
+            self.assertEqual(ag["threshold_gain_2x_pct"], 3.0)
             self.assertEqual(ag["skipped_micro_count"], 3)
             lever_ids = [lv["id"] for lv in ag["elevated_structural_levers"]]
             self.assertEqual(
