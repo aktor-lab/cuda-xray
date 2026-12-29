@@ -68,3 +68,34 @@ def test_exact_failure_can_be_salvaged_without_kl(tmp_path):
     assert result["winner"] == "baseline"
     assert result["salvage_candidates"][0]["variant"] == "cand"
     assert result["salvage_candidates"][0]["parity"]["kl_delta"] is None
+
+
+@pytest.mark.parametrize("tournament", [False, True])
+def test_exact_and_kl_claims_must_be_consistent(tmp_path, tournament):
+    exact = {"bitwise_match": True, "max_abs": 0, "nonfinite_count": 0, "kl_delta": 0}
+    for bad in ({"max_rel": 1}, {"mismatched_elements": 1}, {"mismatched_elements": False},
+                {"max_rel": float("nan")}, {"bit_exact": False}, {"kl_divergence": 1e-5}):
+        for mode in ("bit_exact", "kl_tol"):
+            assert not screen(tmp_path, mode, {**exact, **bad}, tournament)["ok"], (mode, bad)
+    approximate = {**exact, "bitwise_match": False, "mismatched_elements": 1,
+                   "max_abs": 1e-6, "max_rel": 0.01, "kl_delta": 1e-6}
+    assert screen(tmp_path, "kl_tol", approximate, tournament)["ok"]
+
+
+def test_tournament_keeps_known_bad_cosine_with_partial_diagnostics(tmp_path):
+    base, cand = tmp_path / "base.bin", tmp_path / "cand.bin"
+    base.touch()
+    cand.touch()
+
+    def runner(cmd, **kwargs):
+        payload = dict(median_us=100 if cmd[0] == str(base) else 60, nonfinite_count=0,
+                       bitwise_match=False, max_abs=1)
+        if "N=4" in cmd:
+            payload["cos"] = -1.0
+        return subprocess.CompletedProcess(cmd, 0, json.dumps(payload), "")
+
+    result = run_bench_tournament(baseline=base, variants=[str(cand)], shapes=["N=4", "N=8"],
+                                  run_fn=runner, parity_mode="bit_exact", skip_dev_check=True)
+    row = next(r for r in result["leaderboard"] if r["variant"] == "cand")
+    assert row["parity"]["cos"] is None
+    assert row["status"] == "PARITY_FAIL"

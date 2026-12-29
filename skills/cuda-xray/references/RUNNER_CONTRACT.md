@@ -319,5 +319,9 @@ A positive count or an explicit `parity_ok: false` fails the gate.
   `max_abs <= atol` check. Supply paired buffers to evaluate per-element
   relative tolerances.
 
+In either mode, aliases must agree. An explicit bitwise match conflicts
+with nonzero `max_rel`, `mismatched_elements` or other measured errors.
+KL mode can accept a reported bitwise mismatch within its tolerances.
+
 Incomplete reports cannot win. Optional measurements that are not available
 for every shape are reported as null in the aggregate.

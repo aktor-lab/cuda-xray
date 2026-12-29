@@ -1264,7 +1264,9 @@ def run_bench_tournament(
         telemetry = _parity_telemetry(p_list)
         worst_nonfinite = telemetry["nonfinite_count"]
         worst_kl = telemetry["kl_delta"]
-        worst_cos = telemetry["cos"]
+        # The displayed aggregate is unknown when a shape omitted cosine.
+        # Known bad shapes must still disqualify a salvage recommendation.
+        worst_cos = min((p["cos"] for p in p_list if "cos" in p), default=None)
         measured = ", ".join(f"{key}={value:.5g}" for key, value in telemetry.items() if value is not None)
         all_bw = all(p.get("bitwise_match", True) is not False for p in p_list)
         salvage: dict[str, Any] | None = None

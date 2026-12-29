@@ -1019,6 +1019,8 @@ def _invoke_bench_arm(
             k: obj[k]
             for k in (
                 "max_abs",
+                "max_rel",
+                "mismatched_elements",
                 "rel_l2",
                 "cos",
                 "parity_ok",
@@ -1051,12 +1053,17 @@ def _check_reported_parity(
     flags = [metrics[k] for k in ("bitwise_match", "all_bitwise_equal", "bit_exact") if k in metrics]
     if parity_mode == "bit_exact" and not flags:
         raise ValueError("bit_exact requires an explicit bitwise_match flag")
-    bitwise = bool(flags) and all(flag is True for flag in flags) and ma == 0 and count == 0
+    if any(type(flag) is not bool or flag != flags[0] for flag in flags):
+        raise ValueError("Invalid or contradictory exactness flags")
+    mismatches = metrics.get("mismatched_elements", 0)
+    if type(mismatches) is not int or mismatches < 0:
+        raise ValueError("Invalid runner parity metric: mismatched_elements")
+    bitwise = bool(flags and flags[0])
     kl_values = [number(k) for k in ("kl_delta", "kl_divergence") if k in metrics]
     if parity_mode == "kl_tol" and not kl_values:
         raise ValueError("kl_tol requires kl_delta or kl_divergence")
-    bitwise = (bitwise and metrics.get("rel_l2", 0) == 0 and not any(kl_values)
-               and math.isclose(number("cos", -1.0) if "cos" in metrics else 1.0, 1.0, abs_tol=1e-7))
+    if len(set(kl_values)) > 1:
+        raise ValueError("Contradictory KL measurements")
     ok = metrics.get("parity_ok", True) is True and count == 0 and ma <= atol
     if parity_mode == "bit_exact":
         ok = ok and bitwise
@@ -1069,12 +1076,20 @@ def _check_reported_parity(
     }
     if kl_values:
         result["kl_delta"] = max(kl_values)
-    if "rel_l2" in metrics:
-        result["rel_l2"] = number("rel_l2")
+    if "mismatched_elements" in metrics:
+        result["mismatched_elements"] = mismatches
+    for key in ("rel_l2", "max_rel"):
+        if key in metrics:
+            result[key] = number(key)
     if "cos" in metrics:
         result["cos"] = number("cos", -1.0)
         if result["cos"] > 1.0:
             raise ValueError("Invalid runner parity metric: cos")
+    if bitwise and (
+        count or mismatches or ma or any(kl_values) or result.get("rel_l2") or result.get("max_rel")
+        or not math.isclose(result.get("cos", 1.0), 1.0, abs_tol=1e-7)
+    ):
+        raise ValueError("Reported errors contradict bitwise equality")
     return result
 
 
