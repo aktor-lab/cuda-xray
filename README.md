@@ -81,7 +81,7 @@ CUDA_VISIBLE_DEVICES="" cuda-xray analyze src/cuda_xray/native/cuda_xray_runner.
 
 - **`cuda-xray next <trace.sqlite|.csv|.json>`** — Hierarchical Amdahl priority engine: ranks the #1 bottleneck, classifies it onto a strict 4-tier ladder (`TIER 0 LAUNCH/SYNC` -> `TIER 1 MEMORY/L2` -> `TIER 2 COMPUTE/SPILLS` -> `TIER 3 KNOBS`), emits `STOP_SWEEPING_KNOBS` when `>50%` of time sits in `<=3` kernels, supports `--compare <baseline>`, and prints a compact Agent Action Card.
 - **`cuda-xray dev-check <kernel.cu|.ptx>`** — Fast (`<5s` warm via `~/.cache/cuda-xray/ptx-cache`) zero-ceremony CPU inner-loop check after every edit: register/spill checks (plus `--baseline` regression detection), static Blackwell anti-pattern linter, and auto-gated `verify-sync` -> `GO_TO_GPU` or `FIX_BEFORE_GPU`.
-- **`cuda-xray graduate`** — Strict ship gate ONLY for winning candidates (`>= +3%`): pins commit/PTX/binary SHA-256, checks strict `verify-sync`, ABBA timing, `KL=0.0` parity, and auto-gated `lean-proof gate`.
+- **`cuda-xray graduate`** requires the winning `--binary`, the complete `--pick-json` report and its original `--diff-receipt`. It checks the exact geometric gain against the ABBA samples, rehashes the binary and verifies the linked parity evidence. `race --graduate` supplies these files automatically. These checks detect inconsistent evidence. They do not authenticate its producer or prove which source produced a binary.
 
 ---
 

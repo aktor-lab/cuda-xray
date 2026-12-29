@@ -634,22 +634,17 @@ class TestFlagshipAgentWorkflow(unittest.TestCase):
         p_alu = self.root / "win.ptx"
         p_alu.write_text(PURE_ALU_PTX, encoding="utf-8")
         fake_bin = self.root / "my_engine"
-        fake_bin.write_bytes(b"\x7fELFfakebinary")
+        fake_bin.write_bytes(b"candidate test fixture")
 
         pick_win = self.root / "pick_win.json"
-        pick_win.write_text(json.dumps({
-            "ok": True, "status": "PICKED", "winner_selected": True,
-            "winner_label": "cand", "speedup_pct": 6.4, "rounds": 3, "drift": {"ok": True},
-        }), encoding="utf-8")
         pick_small = self.root / "pick_small.json"
         pick_small.write_text(json.dumps({
             "ok": True, "status": "PICKED", "winner_selected": True,
             "winner_label": "cand", "speedup_pct": 1.1, "rounds": 3, "drift": {"ok": True},
         }), encoding="utf-8")
         diff_ok = self.root / "diff_ok.json"
-        diff_ok.write_text(json.dumps({
-            "ok": True, "parity_passed": True, "bug_category": "NONE", "kl_divergence": 0.0,
-        }), encoding="utf-8")
+        from graduate_support import linked_receipts
+        linked_receipts(fake_bin, "pure_alu_kernel", pick_win, diff_ok)
         diff_kl_bad = self.root / "diff_kl_bad.json"
         diff_kl_bad.write_text(json.dumps({
             "ok": True, "parity_passed": True, "bug_category": "NONE", "kl_divergence": 0.05,

@@ -63,7 +63,7 @@ class TestMethodologyRegressionSuite(unittest.TestCase):
         self.assertEqual(report["cases_passed"], 5, json.dumps(report, indent=2))
         self.assertTrue(report["ok"], json.dumps(report, indent=2))
         self.assertEqual(report["cases"]["case1_salvage_fast_buggy_prefill"]["verdict"], "SALVAGE_CANDIDATE")
-        self.assertEqual(report["cases"]["case2_clean_kl_matched_graduation"]["verdict"], "GRADUATED")
+        self.assertEqual(report["cases"]["case2_clean_kl_matched_graduation"]["verdict"], "BLOCKED_FROM_GRADUATION")
         self.assertEqual(report["cases"]["case3_b12_control_variance_detected"]["graduate_verdict"], "CONTROL_VARIANCE_DETECTED")
         self.assertEqual(report["cases"]["case3_b12_control_variance_detected"]["ablate_verdict"], "CONTROL_VARIANCE_DETECTED")
         self.assertTrue(report["cases"]["case4_multibottleneck_batched_coach"]["batched_screening"])

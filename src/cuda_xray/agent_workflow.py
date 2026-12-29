@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -4392,6 +4393,15 @@ def run_check(
 
 def _extract_speedup_pct(pick_obj: Mapping[str, Any]) -> float | None:
     """Extract numeric speedup percentage from a `pick` JSON receipt (including pick/3 `winner_stats`)."""
+    from .pick import PICK_SCHEMA
+
+    if pick_obj.get("schema") == PICK_SCHEMA:
+        # Match pick's decision statistic. The median and rounded display values
+        # can be on the other side of a graduation threshold.
+        stats = pick_obj.get("winner_stats")
+        gain = stats.get("geom_speedup_pct_exact") if isinstance(stats, dict) else None
+        return float(gain) if type(gain) in (int, float) and -math.inf < gain < math.inf else None
+
     pct_keys = (
         "speedup_pct",
         "geom_speedup_pct",
@@ -4491,6 +4501,79 @@ def _extract_control_samples_from_pick(
         if len(vals) >= 2:
             return vals, None, "baseline_round_us"
     return [], None, "control_samples"
+
+
+def _graduation_binding_errors(
+    pick: dict[str, Any], diff: dict[str, Any], *, binary_sha: str | None,
+    arch: str, entry: str | None, parity_mode: str,
+) -> list[str]:
+    """Link pick/3 to its tested cases and the caller-supplied winner artifact."""
+    from .diff_tester import _verify_diff_evidence
+    from .pick import PICK_SCHEMA, build_palindromic_schedule
+
+    if binary_sha is None:
+        return ["Provide --binary to verify the winning artifact."]
+    if pick.get("schema") != PICK_SCHEMA or not isinstance(diff.get("canonical_manifest"), dict):
+        return ["Expected a pick/3 report and a diff receipt with its canonical manifest."]
+    try:
+        manifest = diff["canonical_manifest"]
+        # The original runners may be ephemeral. Never read arbitrary files from the manifest.
+        valid, issues = _verify_diff_evidence(diff, current_manifest=manifest)
+        if not valid:
+            return issues
+        if pick["diff_receipt_sha256"] != diff["receipt_sha256"] or pick["diff_receipt_digest"] != diff["receipt_digest"]:
+            issues.append("pick references a different diff receipt")
+        for field in ("manifest_sha256", "spec_id", "workload_digest", "shapes_digest", "device",
+                      "observed_device_uuid", "observed_device_name", "observed_device_index", "parity_mode"):
+            if pick[field] != diff[field]:
+                issues.append(f"pick/diff mismatch: {field}")
+        if arch != pick["sm_arch"] or arch != manifest["device"]["sm_arch"]:
+            issues.append("target architecture differs from the measured device")
+        if parity_mode != diff["parity_mode"] or parity_mode != manifest["parity_mode"]:
+            issues.append("parity mode differs from the tested mode")
+
+        labels = [v["label"] for v in manifest["variants"]]
+        winner = pick["winner_label"]
+        if winner not in labels[1:] or winner == labels[0]:
+            return ["winner must be a tested candidate"]
+        candidate = diff["binaries"][winner]
+        if entry and candidate.get("function_name") and candidate["function_name"] != entry:
+            issues.append("tested function differs from the requested entry")
+        if not (binary_sha == pick["winner_binary_sha256"] == pick["variant_hashes"][winner]
+                == candidate["binary_sha256"]):
+            issues.append("--binary SHA-256 differs from the picked or tested winner")
+
+        stats = pick["winner_stats"]
+        if (pick["status"] != "PICKED" or pick["winner_selected"] is not True
+                or pick["cold_l2_verified"] is not True or pick["drift"]["ok"] is not True
+                or stats["multiplicity_adjusted_significant"] is not True
+                or stats != pick["comparisons"][winner]):
+            issues.append("winner statistics, drift or timing evidence do not confirm a win")
+        samples = pick["raw_samples"]
+        rounds = pick["rounds"]
+        width = 2 * len(labels)
+        if type(rounds) is not int or rounds < 2 or rounds * width != len(samples):
+            return ["missing or incomplete ABBA rounds"]
+        schedule = build_palindromic_schedule(labels, rounds, rotate=pick["rotate_schedule"])
+        log_ratios = []
+        for i, order in enumerate(schedule):
+            rows = samples[i * width:(i + 1) * width]
+            if [r["variant"] for r in rows] != order:
+                return ["unexpected ABBA sample order"]
+            times = {labels[0]: 0.0, winner: 0.0}
+            for row in rows:
+                us = row["median_us"]
+                if type(us) not in (float, int) or not 0 < us < math.inf:
+                    return ["invalid ABBA sample duration"]
+                if row["variant"] in times:
+                    times[row["variant"]] += us
+            log_ratios.append(math.log(times[labels[0]] / times[winner]))
+        measured = 100.0 * math.expm1(sum(log_ratios) / rounds)
+        if not math.isclose(measured, stats["geom_speedup_pct_exact"], rel_tol=1e-10, abs_tol=1e-10):
+            issues.append("winner gain differs from the measured ABBA samples")
+        return issues
+    except (KeyError, TypeError, ValueError, IndexError, AttributeError, ArithmeticError) as exc:
+        return [f"Incomplete or malformed receipt evidence: {exc}"]
 
 
 def run_graduate(
@@ -4606,6 +4689,8 @@ def run_graduate(
                 "exit_code": 1,
             }
         pick_obj = json.loads(pp.read_text(encoding="utf-8"))
+        if not isinstance(pick_obj, dict):
+            raise ValueError("pick receipt must be a JSON object")
         pick_ok = pick_obj.get("ok") is True
         winner_ok = bool(
             pick_obj.get("winner_selected") is True
@@ -4617,8 +4702,8 @@ def run_graduate(
         drift_obj = pick_obj.get("drift") if isinstance(pick_obj.get("drift"), Mapping) else {}
         drift_ok = drift_obj.get("ok") is not False
         rounds = pick_obj.get("rounds")
-        rounds_ok = (rounds is None) or (int(rounds) >= 2)
-        gain_ok = (gain_pct is None) or (gain_pct >= float(min_gain_pct))
+        rounds_ok = (rounds is None) or (type(rounds) is int and rounds >= 2)
+        gain_ok = gain_pct is not None and math.isfinite(gain_pct) and gain_pct >= float(min_gain_pct)
 
         from .eviction import audit_pick
         eviction = audit_pick(pick_obj)
@@ -4635,7 +4720,7 @@ def run_graduate(
         if gain_pct is not None and not gain_ok:
             issues.append(f"measured gain +{gain_pct:.2f}% is below graduation threshold +{min_gain_pct:.2f}%")
         if gain_pct is None:
-            warnings.append("pick receipt did not include explicit speedup_pct/speedup field; verified winner flag only.")
+            issues.append("pick receipt lacks a finite measured speedup")
 
         pick_check = {
             "ok": not issues,
@@ -4687,12 +4772,14 @@ def run_graduate(
                 "exit_code": 1,
             }
         diff_obj = json.loads(dp.read_text(encoding="utf-8"))
+        if not isinstance(diff_obj, dict):
+            raise ValueError("diff receipt must be a JSON object")
         d_ok = diff_obj.get("ok") is True
-        p_ok = diff_obj.get("parity_passed") is not False
+        p_ok = diff_obj.get("parity_passed") is True
         bug_cat = diff_obj.get("bug_category")
         bug_ok = bug_cat in (None, "NONE")
         kl_val = _extract_kl_divergence(diff_obj)
-        kl_ok = (kl_val is None) or (not (kl_val != kl_val) and kl_val != float("inf") and kl_val != float("-inf") and kl_val <= eff_max_kl)
+        kl_ok = kl_val is not None and math.isfinite(kl_val) and 0.0 <= kl_val <= eff_max_kl
         raw_bit_exact = diff_obj.get("all_bitwise_equal", diff_obj.get("bitwise_match", diff_obj.get("bit_exact")))
 
         issues = []
@@ -4703,7 +4790,7 @@ def run_graduate(
                 issues.append("parity_passed=false")
             if not bug_ok:
                 issues.append(f"bug_category={bug_cat!r}")
-            if raw_bit_exact is False:
+            if raw_bit_exact is not True:
                 issues.append("bit_exact=false rejected under --parity-mode bit_exact")
             if not kl_ok:
                 issues.append(f"KL divergence {kl_val} exceeds max_kl={eff_max_kl} (bit_exact)")
@@ -4722,7 +4809,7 @@ def run_graduate(
             "ok": not issues,
             "path": str(dp),
             "parity_mode": eff_parity_mode,
-            "parity_passed": diff_obj.get("parity_passed", True),
+            "parity_passed": p_ok,
             "bitwise_match": raw_bit_exact,
             "bug_category": bug_cat,
             "kl_divergence": kl_val,
@@ -4893,6 +4980,18 @@ def run_graduate(
         candidate_label=str(pick_check.get("winner_label") or resolved_entry or entry or src_file.name),
     )
 
+    # Preserve diagnostic outcomes (control variance, salvage, provisional).
+    # A successful graduation additionally requires bound evidence.
+    binding = {"ok": False, "checked": False}
+    if not failed_gates and pick_obj is not None and diff_obj is not None:
+        errors = _graduation_binding_errors(
+            pick_obj, diff_obj, binary_sha=binary_sha, arch=norm_arch,
+            entry=resolved_entry, parity_mode=eff_parity_mode,
+        )
+        binding = {"ok": not errors, "checked": True, "issues": errors}
+        if errors:
+            failed_gates.append({"gate": "receipt_binding", "reason": "; ".join(errors)})
+
     failed_gate_names = {fg.get("gate") for fg in failed_gates}
     if not failed_gates:
         verdict = "GRADUATED"
@@ -4928,6 +5027,7 @@ def run_graduate(
             "binary_sha256": binary_sha,
         },
         "gates": {
+            "receipt_binding": binding,
             "abba_timing": pick_check,
             "parity_kl": diff_check,
             "verify_sync": sync_check,

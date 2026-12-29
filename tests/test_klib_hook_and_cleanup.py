@@ -829,13 +829,14 @@ class TestTwoWayLibraryBridgeAndTips(unittest.TestCase):
                 ".visible .entry my_win() { ret; }\n",
                 encoding="utf-8",
             )
-            pick_p = root / "pick.json"
-            pick_p.write_text(json.dumps({"ok": True, "status": "PICKED", "winner_selected": True, "winner_label": "c", "speedup_pct": 15.0, "rounds": 3, "drift": {"ok": True}}), encoding="utf-8")
-            diff_p = root / "diff.json"
-            diff_p.write_text(json.dumps({"ok": True, "parity_passed": True, "kl_delta": 0.0, "bug_category": "NONE"}), encoding="utf-8")
-            g_off = agent_workflow.run_graduate(ptx_path=ptx, arch="sm_120a", entry="my_win", pick_json=pick_p, diff_receipt=diff_p, env=unconfigured)
-            g_on = agent_workflow.run_graduate(ptx_path=ptx, arch="sm_120a", entry="my_win", pick_json=pick_p, diff_receipt=diff_p, env=configured)
-            g_donor = agent_workflow.run_graduate(ptx_path=ptx, arch="sm_120a", entry="my_win", pick_json=pick_p, diff_receipt=diff_p, donor_id="d1", env=configured)
+            from graduate_support import linked_receipts
+            binary = root / "winner.bin"
+            binary.write_bytes(b"winner")
+            pick_p, diff_p = root / "pick.json", root / "diff.json"
+            linked_receipts(binary, "my_win", pick_p, diff_p)
+            g_off = agent_workflow.run_graduate(ptx_path=ptx, arch="sm_120a", entry="my_win", binary_path=binary, pick_json=pick_p, diff_receipt=diff_p, env=unconfigured)
+            g_on = agent_workflow.run_graduate(ptx_path=ptx, arch="sm_120a", entry="my_win", binary_path=binary, pick_json=pick_p, diff_receipt=diff_p, env=configured)
+            g_donor = agent_workflow.run_graduate(ptx_path=ptx, arch="sm_120a", entry="my_win", binary_path=binary, pick_json=pick_p, diff_receipt=diff_p, donor_id="d1", env=configured)
             self.assertEqual(g_off["verdict"], "GRADUATED")
             self.assertEqual(g_on["verdict"], "GRADUATED")
             self.assertNotIn("cuda-xray library promote", g_off["summary_text"])
@@ -1011,16 +1012,11 @@ class TestTwoWayLibraryBridgeAndTips(unittest.TestCase):
                 ".visible .entry win_k() { ret; }\n",
                 encoding="utf-8",
             )
-            pick_p = root / "pick.json"
-            pick_p.write_text(
-                json.dumps({"ok": True, "status": "PICKED", "winner_selected": True, "winner_label": "c", "speedup_pct": 12.0, "rounds": 3, "drift": {"ok": True}}),
-                encoding="utf-8",
-            )
-            diff_p = root / "diff.json"
-            diff_p.write_text(
-                json.dumps({"ok": True, "parity_passed": True, "kl_delta": 0.0, "bug_category": "NONE"}),
-                encoding="utf-8",
-            )
+            from graduate_support import linked_receipts
+            binary = root / "winner.bin"
+            binary.write_bytes(b"winner")
+            pick_p, diff_p = root / "pick.json", root / "diff.json"
+            linked_receipts(binary, "win_k", pick_p, diff_p)
             out_p = root / "grad_out.json"
             env_cfg = {"HOME": str(cfg_home), "PATH": os.environ.get("PATH", "")}
             with patch.dict(os.environ, env_cfg, clear=True):
@@ -1029,6 +1025,7 @@ class TestTwoWayLibraryBridgeAndTips(unittest.TestCase):
                     "--ptx", str(ptx),
                     "--arch", "sm_120a",
                     "--entry", "win_k",
+                    "--binary", str(binary),
                     "--pick-json", str(pick_p),
                     "--diff-receipt", str(diff_p),
                     "--donor-id", "donor_win_1",

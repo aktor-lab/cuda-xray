@@ -2459,6 +2459,27 @@ def verify_diff_receipt(
     expected_chip: str | None = None,
 ) -> tuple[bool, list[str]]:
     """Verify full receipt integrity and exact canonical manifest agreement (rehashes all on-disk files)."""
+    try:
+        current_manifest = build_canonical_spec_manifest(spec, device=device)
+    except (ValueError, FileNotFoundError) as exc:
+        return False, [f"current spec invalid or artifact unreadable: {exc}"]
+    return _verify_diff_evidence(
+        receipt, current_manifest=current_manifest, require_pick_eligible=require_pick_eligible,
+        allow_tolerance_parity=allow_tolerance_parity, expected_host_isa=expected_host_isa,
+        expected_chip=expected_chip,
+    )
+
+
+def _verify_diff_evidence(
+    receipt: dict[str, Any],
+    *,
+    current_manifest: dict[str, Any],
+    require_pick_eligible: bool = True,
+    allow_tolerance_parity: bool = False,
+    expected_host_isa: str | None = None,
+    expected_chip: str | None = None,
+) -> tuple[bool, list[str]]:
+    """Check case evidence against a manifest without opening paths named by a receipt."""
     errors: list[str] = []
     if not isinstance(receipt, dict):
         return False, ["diff receipt must be a JSON object"]
@@ -2520,13 +2541,6 @@ def verify_diff_receipt(
         r_duuid, r_duuid_err = validate_cuda_uuid(receipt.get("observed_device_uuid"), "observed_device_uuid")
         if r_duuid_err is not None or r_duuid is None:
             errors.append(f"diff receipt invalid/missing {r_duuid_err}")
-
-    # Rebuild canonical manifest from CURRENT spec and rehash ALL on-disk binaries & runner scripts!
-    try:
-        current_manifest = build_canonical_spec_manifest(spec, device=device)
-    except (ValueError, FileNotFoundError) as exc:
-        errors.append(f"current spec invalid or artifact unreadable: {exc}")
-        return False, errors
 
     current_msha = _canonical_digest(current_manifest)
     if receipt.get("manifest_sha256") != current_msha or receipt.get("canonical_manifest") != current_manifest:
