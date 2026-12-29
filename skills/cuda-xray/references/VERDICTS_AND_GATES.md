@@ -54,7 +54,9 @@ Additional standard verdicts:
 - **`--parity-mode kl_tol` (default):** Standard mode for FP16, BF16, FP8, and Tensor Core inference. Accepts candidates when outputs are finite (zero NaN, Inf, or poison canary hits) and KL divergence satisfies `kl_delta <= --max-kl` (default `0.001`).
 - **`--parity-mode bit_exact` (opt-in):** Strict bitwise equality (`max_kl = 0.0`, `atol = 0.0`, `rtol = 0.0`). Use for integer, layout, index, routing, or exact transform kernels.
 
-Telemetry fields always recorded in `kl_tol` mode (never used as automatic hard rejects on their own):
+For a summary-only `race` or tournament, the [runner contract](RUNNER_CONTRACT.md#summary-only-race-and-tournament-runners) also requires measured error, a zero nonfinite count and the existing absolute tolerance check.
+
+Telemetry fields for full comparisons include
 - `bitwise_match` (boolean)
 - `max_abs_diff` / `max_abs`
 - `max_rel_diff` / `max_rel`

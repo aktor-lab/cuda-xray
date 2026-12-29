@@ -29,6 +29,8 @@ from .agent_workflow import run_dev_check
 from .klib_hook import writeback_external_tournament
 from .bench_kernel import (
     _compile_standalone_cu,
+    _check_reported_parity,
+    _parity_telemetry,
     _invoke_bench_arm,
     compute_numeric_parity,
     parse_shapes_spec,
@@ -1206,41 +1208,14 @@ def run_bench_tournament(
                         max_kl=eff_max_kl,
                     )
                 elif v_arm["reported_parity"]:
-                    rp = v_arm["reported_parity"]
-                    ma = float(rp.get("max_abs", 0.0))
-                    rl = float(rp.get("rel_l2", 0.0))
-                    cs = float(rp.get("cos", 1.0))
-                    raw_kl = rp.get("kl_delta", rp.get("kl_divergence"))
-                    rp_kl = float(raw_kl) if raw_kl is not None else 0.0
-                    rp_bit_flag = not any(
-                        rp.get(k) is False for k in ("bitwise_match", "all_bitwise_equal", "bit_exact")
-                    )
-                    rp_bitwise = bool(rp_bit_flag and math.isfinite(ma) and ma == 0.0)
-                    if eff_parity_mode == "bit_exact":
-                        rp_ok = bool(rp.get("parity_ok", True) and rp_bitwise and math.isfinite(rl))
-                    elif eff_parity_mode == "kl_tol":
-                        rp_ok = bool(
-                            rp.get("parity_ok", True)
-                            and math.isfinite(ma)
-                            and ma <= eff_atol
-                            and math.isfinite(rl)
-                            and math.isfinite(rp_kl)
-                            and rp_kl <= eff_max_kl
+                    try:
+                        p_info = _check_reported_parity(
+                            v_arm["reported_parity"], parity_mode=eff_parity_mode,
+                            atol=eff_atol, rtol=eff_rtol, max_kl=eff_max_kl,
                         )
-                    else:
-                        rp_ok = bool(rp.get("parity_ok", True) and math.isfinite(ma) and ma <= eff_atol)
-                    p_info = {
-                        "ok": rp_ok,
-                        "parity_mode": eff_parity_mode,
-                        "bitwise_match": rp_bitwise,
-                        "max_abs": ma,
-                        "rel_l2": rl,
-                        "cos": cs,
-                        "kl_delta": rp_kl,
-                        "max_kl": eff_max_kl,
-                        "atol": eff_atol,
-                        "rtol": eff_rtol,
-                    }
+                    except ValueError as exc:
+                        per_arm_errors[vname] = str(exc)
+                        continue
                 else:
                     p_info = {
                         "ok": False,
@@ -1286,17 +1261,20 @@ def run_bench_tournament(
         p_list = per_arm_parity[vname]
         p_ok = bool(p_list) and all(p["ok"] for p in p_list)
         worst_ma = max((float(p.get("max_abs", 0.0)) for p in p_list), default=0.0)
-        worst_rl = max((float(p.get("rel_l2", 0.0)) for p in p_list), default=0.0)
-        worst_cos = min((float(p.get("cos", 1.0)) for p in p_list), default=1.0)
-        worst_kl = max((float(p.get("kl_delta", 0.0)) for p in p_list), default=0.0)
-        worst_nonfinite = sum(int(p.get("nonfinite_count", 0) or 0) for p in p_list)
+        telemetry = _parity_telemetry(p_list)
+        worst_nonfinite = telemetry["nonfinite_count"]
+        worst_kl = telemetry["kl_delta"]
+        # The displayed aggregate is unknown when a shape omitted cosine.
+        # Known bad shapes must still disqualify a salvage recommendation.
+        worst_cos = min((p["cos"] for p in p_list if "cos" in p), default=None)
+        measured = ", ".join(f"{key}={value:.5g}" for key, value in telemetry.items() if value is not None)
         all_bw = all(p.get("bitwise_match", True) is not False for p in p_list)
         salvage: dict[str, Any] | None = None
         row_status = "PASSED" if p_ok else "PARITY_FAIL"
         rejection_reason: str | None = None
         if not p_ok:
             kl_ok_flag = (
-                bool(math.isfinite(worst_kl) and worst_kl <= eff_max_kl)
+                bool(worst_kl is not None and math.isfinite(worst_kl) and worst_kl <= eff_max_kl)
                 if eff_parity_mode == "kl_tol"
                 else True
             )
@@ -1307,31 +1285,29 @@ def run_bench_tournament(
                 bug_category="NONFINITE" if worst_nonfinite > 0 else "PARITY_FAIL",
                 failure_summary=(
                     f"Tournament parity check failed (mode={eff_parity_mode}, "
-                    f"max_abs={worst_ma:.3e}, rel_l2={worst_rl:.3e}, cos={worst_cos:.6f}, "
-                    f"kl_delta={worst_kl:.3e}, max_kl={eff_max_kl:.3e})"
+                    f"max_abs={worst_ma:.3e}, {measured}, max_kl={eff_max_kl:.3e})"
                 ),
                 candidate_label=vname,
             )
             near_kl_finite = (
                 worst_nonfinite == 0
-                and math.isfinite(worst_cos)
-                and worst_cos >= 0.999
-                and math.isfinite(worst_kl)
-                and worst_kl <= eff_max_kl
+                and (worst_cos is None or worst_cos >= 0.999)
+                and (eff_parity_mode != "kl_tol" or kl_ok_flag)
+                and math.isfinite(worst_ma)
             )
             if salvage_eval.get("is_salvage_candidate") and near_kl_finite:
                 row_status = "SALVAGE_CANDIDATE"
                 salvage = salvage_eval
                 rejection_reason = (
                     f"SALVAGE_CANDIDATE ({sp_pct:+.2f}% standalone / PARITY_FAIL, "
-                    f"mode={eff_parity_mode}, max_abs={worst_ma:.3e}, cos={worst_cos:.6f}, "
-                    f"kl_delta={worst_kl:.3e}, max_kl={eff_max_kl:.3e} -- "
+                    f"mode={eff_parity_mode}, max_abs={worst_ma:.3e}, "
+                    f"{measured}, max_kl={eff_max_kl:.3e} -- "
                     f"preserve branch & isolate first-diff bug before revert)"
                 )
             else:
                 rejection_reason = (
                     f"PARITY_FAIL (mode={eff_parity_mode}, max_abs={worst_ma:.3e}, "
-                    f"kl_delta={worst_kl:.3e}, max_kl={eff_max_kl:.3e})"
+                    f"{measured}, max_kl={eff_max_kl:.3e})"
                 )
         row: dict[str, Any] = {
             "rank": None,
@@ -1346,12 +1322,9 @@ def run_bench_tournament(
                 "ok": p_ok,
                 "parity_mode": eff_parity_mode,
                 "bitwise_match": all_bw,
-                "nonfinite_count": worst_nonfinite,
-                "kl_delta": worst_kl,
+                **telemetry,
                 "max_kl": eff_max_kl,
                 "max_abs": worst_ma,
-                "rel_l2": worst_rl,
-                "cos": worst_cos,
                 "atol": eff_atol,
                 "rtol": eff_rtol,
             },

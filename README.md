@@ -194,6 +194,12 @@ cuda-xray world-model show --file world_model.json
 
 ### Generic Kernel Runner, `diff-test`, `pick` & `llmprobe`
 
+For a race or tournament without paired output buffers, each candidate runner
+must report `max_abs` and an integer `nonfinite_count` for every shape. A pass
+requires zero nonfinite values. For `kl_tol`, include `kl_delta` or
+`kl_divergence`. For `bit_exact`, report `bitwise_match: true` and a zero
+absolute error. A bare `parity_ok: true` is insufficient.
+
 Build the bundled generic CUDA Driver API runner once (CPU-only compile; loads per-variant `.cubin`/`.ptx` kernels declared in `runner_spec.json` and validates specs offline via `--validate-spec`, while `diff-test`/`pick` consume `diff_spec.json`; see both schemas in [`skills/cuda-xray/references/RUNNER_CONTRACT.md`](skills/cuda-xray/references/RUNNER_CONTRACT.md)):
 
 ```bash

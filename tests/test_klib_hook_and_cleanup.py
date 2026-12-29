@@ -602,6 +602,7 @@ class TestKlibPrecisionAndParallelTournament(unittest.TestCase):
                     payload = {
                         "median_us": 86.12,
                         "parity_ok": False,
+                        "nonfinite_count": 0,
                         "bitwise_match": False,
                         "max_abs": 2.0,
                         "rel_l2": 0.00304,
@@ -612,6 +613,7 @@ class TestKlibPrecisionAndParallelTournament(unittest.TestCase):
                     payload = {
                         "median_us": 100.0,
                         "parity_ok": True,
+                        "nonfinite_count": 0,
                         "bitwise_match": True,
                         "max_abs": 0.0,
                         "rel_l2": 0.0,
@@ -869,7 +871,7 @@ class TestTwoWayLibraryBridgeAndTips(unittest.TestCase):
             def _fake_race_run(cmd, **_kwargs):
                 is_cand = "c.bin" in " ".join(str(x) for x in cmd)
                 out = (
-                    {"median_us": 50.0, "parity_ok": False, "max_abs": 1.0, "rel_l2": 0.1, "cos": 0.9}
+                    {"median_us": 50.0, "parity_ok": False, "nonfinite_count": 0, "kl_delta": 0.0, "max_abs": 1.0, "rel_l2": 0.1, "cos": 0.9}
                     if is_cand
                     else {"median_us": 100.0, "parity_ok": True, "max_abs": 0.0, "rel_l2": 0.0, "cos": 1.0}
                 )
@@ -936,6 +938,7 @@ class TestTwoWayLibraryBridgeAndTips(unittest.TestCase):
                 payload = {
                     "median_us": 70.0 if is_cand else 100.0,
                     "parity_ok": True,
+                    "nonfinite_count": 0,
                     "bitwise_match": True,
                     "max_abs": 0.0,
                     "rel_l2": 0.0,
