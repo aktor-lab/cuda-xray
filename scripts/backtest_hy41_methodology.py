@@ -481,8 +481,10 @@ def run_backtest(receipts_dir: Path | None = None) -> dict[str, Any]:
             and "split-plan" in step_cmds
             and "emit-toggle-header" in step_cmds
             and "ablate plan" in step_cmds
-            and "--baseline" in step_cmds
-            and "--merged" in step_cmds
+            and "--next-json" in step_cmds
+            and (("--prefill" in step_cmds and "--baseline" in step_cmds and "--merged" in step_cmds)
+                 if inputs.get("case4_sqlite_path")
+                 else "--merged" not in step_cmds)
             and bool(coach4.get("lean_proof_targets"))
             and "lean-proof" in step_cmds
         )

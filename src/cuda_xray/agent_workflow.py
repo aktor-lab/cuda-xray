@@ -17,6 +17,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shlex
 import sqlite3
 import subprocess
 import sys
@@ -2652,6 +2653,10 @@ def _build_coach_recommendation(
     mega_fusion_candidates: Sequence[Mapping[str, Any]] | None = None,
     roi_ranked: Sequence[Mapping[str, Any]] | None = None,
     trace_path: str | None = None,
+    report_path: str | Path | None = None,
+    window_args: Sequence[str] = (),
+    rank_args: Sequence[str] = (),
+    src_dir: str | Path | None = None,
     prefill_dequant_once: Mapping[str, Any] | None = None,
     sm_underfill_findings: Sequence[Mapping[str, Any]] | None = None,
     drafter_audit: Mapping[str, Any] | None = None,
@@ -2724,7 +2729,22 @@ def _build_coach_recommendation(
     screening_design = _choose_batch_screening_design(len(batch_toggles))
     toggles_csv = ",".join(batch_toggles)
     edited_csv = ",".join(orthogonal_names[:4]) if orthogonal_names else entry_arg
-    trace_arg = str(trace_path or "baseline.sqlite")
+    trace = Path(trace_path or "baseline.sqlite")
+    trace_arg = shlex.quote(str(trace))
+    is_sqlite = trace.suffix.lower() in (".sqlite", ".db", ".sqlite3")
+    prepare: list[str] = []
+    if is_sqlite and not (report_path or window_args or rank_args):
+        split_input = f"--sqlite {trace_arg}"
+    else:
+        # split-plan needs ranked kernels, not the raw CSV or profile JSON.
+        report = shlex.quote(str(report_path or trace.with_name(trace.name + ".next.json")))
+        if not report_path:
+            # A fresh split from raw SQLite cannot replay the inspection window.
+            args = ["inspect", str(trace), *window_args, *rank_args, "--out", str(trace) + ".next.json"]
+            prepare.append(f'CUDA_VISIBLE_DEVICES="" cuda-xray {shlex.join(args)}')
+        split_input = f"--next-json {report}"
+    if src_dir is not None:
+        split_input += " --src-dir " + shlex.quote(str(src_dir))
 
     lean_eligible_targets = [
         kname for kname in (orthogonal_names[:6] or [entry_arg])
@@ -2733,27 +2753,28 @@ def _build_coach_recommendation(
     lean_primary = lean_eligible_targets[0] if lean_eligible_targets else None
     lean_cmd = (
         f'CUDA_VISIBLE_DEVICES="" cuda-xray lean-proof gate --cu {dev_target} '
-        f"--arch {norm_arch} --entry {lean_primary} --graduation --json"
+        f"--arch {norm_arch} --entry {shlex.quote(lean_primary)} --graduation --json"
         if lean_primary
         else None
     )
 
     split_plan_cmd = (
-        f'CUDA_VISIBLE_DEVICES="" cuda-xray split-plan --sqlite {trace_arg} '
+        f'CUDA_VISIBLE_DEVICES="" cuda-xray split-plan {split_input} '
         f"--max-slices {min(len(batch_toggles), 4)} --json"
     )
     emit_toggle_cmd = (
         f'CUDA_VISIBLE_DEVICES="" cuda-xray ablate emit-toggle-header '
         f"--lang cpp --toggles {toggles_csv} --out xray_exp_toggles.h"
     )
-    cpu_check_cmd = f'CUDA_VISIBLE_DEVICES="" cuda-xray check {dev_target} --arch {norm_arch} --entry {entry_arg}'
+    cpu_check_cmd = f'CUDA_VISIBLE_DEVICES="" cuda-xray check {dev_target} --arch {norm_arch} --entry {shlex.quote(entry_arg)}'
     ablate_plan_cmd = (
         f'CUDA_VISIBLE_DEVICES="" cuda-xray ablate plan '
         f"--toggles {toggles_csv} --design {screening_design} --out ablate_plan.json --json"
     )
     attribute_nsys_cmd = (
         f'CUDA_VISIBLE_DEVICES="" cuda-xray inspect --baseline {trace_arg} '
-        f"--merged merged.sqlite --edited-kernels {edited_csv} --json"
+        f"--merged merged.sqlite --edited-kernels {shlex.quote(edited_csv)} --json"
+        + (" " + shlex.join(window_args) if window_args else "")
     )
 
     batch_workflow: dict[str, Any] | None = None
@@ -2774,7 +2795,7 @@ def _build_coach_recommendation(
                 {
                     "step": 1,
                     "name": "bundle_behind_runtime_toggles",
-                    "commands": [split_plan_cmd, emit_toggle_cmd],
+                    "commands": [*prepare, split_plan_cmd, emit_toggle_cmd],
                 },
                 {
                     "step": 2,
@@ -2783,8 +2804,8 @@ def _build_coach_recommendation(
                 },
                 {
                     "step": 3,
-                    "name": "warm_server_ablate_and_1pass_attribute_nsys",
-                    "commands": [ablate_plan_cmd, attribute_nsys_cmd],
+                    "name": "warm_server_ablate_and_1pass_attribute_nsys" if is_sqlite else "warm_server_ablate",
+                    "commands": [ablate_plan_cmd, attribute_nsys_cmd] if is_sqlite else [ablate_plan_cmd],
                 },
             ],
         }
@@ -2829,17 +2850,18 @@ def _build_coach_recommendation(
             if lean_primary
             else ""
         )
+        attribution = " + 1-pass `attribute-nsys` (`inspect --baseline ... --merged ...`)" if is_sqlite else ""
         rationale = (
             f"Multi-bottleneck trace ({len(high_roi_bottlenecks)} high-ROI bottlenecks, {total_orthogonal_count} orthogonal "
             f"candidates on {tier}): bundle orthogonal edits behind runtime toggles (`split-plan` + `emit-toggle-header`), "
-            f"run CPU pre-gate (`check`), then screen together via warm-server `ablate --design {screening_design}` "
-            f"+ 1-pass `attribute-nsys` (`inspect --baseline ... --merged ...`) instead of serial 1-by-1 GPU loops.{lean_tail}"
+            f"run CPU pre-gate (`check`), then screen together via warm-server `ablate plan --design {screening_design}`"
+            f"{attribution}.{lean_tail}"
         )
     elif already_checked:
         verb = "race"
         cmd = (
-            f"cuda-xray race --baseline base_{entry_arg}.cu --candidate cand_{entry_arg}.cu "
-            f"--arch {norm_arch} --entry {entry_arg}"
+            f"cuda-xray race --baseline {shlex.quote(f'base_{entry_arg}.cu')} "
+            f"--candidate {shlex.quote(f'cand_{entry_arg}.cu')} --arch {norm_arch} --entry {shlex.quote(entry_arg)}"
         )
         rationale = (
             f"Single-bottleneck trace and session state shows `{entry_arg}` passed `check`; "
@@ -3140,11 +3162,11 @@ def run_next(
         )
         mapped_source = sm.get("preferred_source_cu") or sm.get("preferred_analyze_target")
 
-    dev_target = mapped_source or "<path/to/kernel.cu>"
+    dev_target = shlex.quote(str(mapped_source or "<path/to/kernel.cu>"))
     entry_arg = top1["base_name"] or top1["short_name"]
     next_cmd = (
         f'CUDA_VISIBLE_DEVICES="" cuda-xray dev-check {dev_target} '
-        f"--arch {norm_arch} --entry {entry_arg}"
+        f"--arch {norm_arch} --entry {shlex.quote(entry_arg)}"
     )
 
     compare_info: dict[str, Any] | None = None
@@ -3162,6 +3184,21 @@ def run_next(
         if base_trace.get("window") is not None:
             compare_info["baseline_window"] = base_trace["window"]
 
+    # Only the shared window options are supported by merged-trace attribution.
+    window_args: list[str] = []
+    for arg, value in (("--nvtx-range", nvtx_range), ("--after-kernel", after_kernel),
+                       ("--min-ts-ms", min_ts_ms), ("--max-ts-ms", max_ts_ms)):
+        if value is not None:
+            window_args.extend((arg, str(value)))
+    if decode_only:
+        window_args.append("--decode-only")
+    rank_args: list[str] = []
+    if chip:
+        rank_args.extend(("--chip", chip))
+    if top_n != 5:
+        rank_args.extend(("--top-n", str(top_n)))
+    if prefill or all_phases:
+        rank_args.append("--prefill" if prefill else "--all-phases")
     coach = _build_coach_recommendation(
         target_kernel=coach_target,
         top1_raw=top1,
@@ -3174,6 +3211,10 @@ def run_next(
         mega_fusion_candidates=mega_fusion_candidates,
         roi_ranked=roi_ranked,
         trace_path=str(tpath),
+        report_path=out_path,
+        window_args=window_args,
+        rank_args=rank_args,
+        src_dir=src_dir,
         prefill_dequant_once=prefill_dequant_once,
         sm_underfill_findings=sm_underfill_findings,
         drafter_audit=drafter_audit,
