@@ -384,6 +384,14 @@ Public hardware verification receipts:
 
 ---
 
+## Contributors
+
+Thanks to the people who have helped harden and improve `cuda-xray`:
+
+- **Zachary Blasczyk ([`@zacharyblasczyk`](https://github.com/zacharyblasczyk))** -- PRs #9-#14: contributor guide, dry-run plan guard, measured parity enforcement, graduate receipt binding, GPU-vs-app Amdahl scope separation, and split-plan input routing.
+
+---
+
 ## License & Attribution
 
 Licensed under the MIT License; see [`LICENSE`](LICENSE).

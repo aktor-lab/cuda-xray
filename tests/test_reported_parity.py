@@ -99,3 +99,22 @@ def test_tournament_keeps_known_bad_cosine_with_partial_diagnostics(tmp_path):
     row = next(r for r in result["leaderboard"] if r["variant"] == "cand")
     assert row["parity"]["cos"] is None
     assert row["status"] == "PARITY_FAIL"
+
+
+def test_reported_parity_cosine_rounding_epsilon(tmp_path):
+    from cuda_xray.bench_kernel import _check_reported_parity
+
+    base_metrics = {"bitwise_match": False, "max_abs": 0.0, "nonfinite_count": 0, "kl_delta": 0.0}
+    for ok_cos in (1.0 + 2e-16, -1.0 - 2e-16, 1.0 + 1e-6, -1.0 - 1e-6):
+        checked = _check_reported_parity(
+            {**base_metrics, "cos": ok_cos}, parity_mode="kl_tol", atol=1e-4, rtol=1e-5, max_kl=1e-3,
+        )
+        assert checked["ok"] is True
+        assert checked["cos"] == ok_cos
+    for bad_cos in (1.01, -1.01, float("nan"), float("inf"), float("-inf")):
+        with pytest.raises(ValueError, match="cos"):
+            _check_reported_parity(
+                {**base_metrics, "cos": bad_cos}, parity_mode="kl_tol", atol=1e-4, rtol=1e-5, max_kl=1e-3,
+            )
+    assert screen(tmp_path, "kl_tol", {**base_metrics, "cos": 1.0 + 2e-16}, False)["ok"] is True
+    assert screen(tmp_path, "kl_tol", {**base_metrics, "cos": 1.01}, False)["ok"] is False

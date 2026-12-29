@@ -1082,9 +1082,11 @@ def _check_reported_parity(
         if key in metrics:
             result[key] = number(key)
     if "cos" in metrics:
-        result["cos"] = number("cos", -1.0)
-        if result["cos"] > 1.0:
+        cos_eps = 1e-6
+        cos_val = number("cos", -1.0 - cos_eps)
+        if cos_val > 1.0 + cos_eps:
             raise ValueError("Invalid runner parity metric: cos")
+        result["cos"] = cos_val
     if bitwise and (
         count or mismatches or ma or any(kl_values) or result.get("rel_l2") or result.get("max_rel")
         or not math.isclose(result.get("cos", 1.0), 1.0, abs_tol=1e-7)

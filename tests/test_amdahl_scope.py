@@ -96,3 +96,51 @@ def test_skip_micro_keeps_checked_target_out_of_race(tmp_path):
     assert report["top_kernels"][0]["amdahl_skip_micro"]
     assert report["coach"]["recommended_verb"] != "race"
     assert "cuda-xray race" not in (report["recommended_next_command"] or "")
+
+
+def test_format_next_action_card_handles_legacy_amdahl_gate_without_basis():
+    from cuda_xray.agent_workflow import format_next_action_card
+
+    legacy_next = {
+        "ok": True,
+        "input_path": "/tmp/legacy_trace.json",
+        "summary": {
+            "gpu_busy_pct": 95.0,
+            "gpu_idle_pct": 5.0,
+            "total_launches": 100,
+            "host_sync_calls": 0,
+            "top3_kernel_share_pct": 96.0,
+            "top3_max_theoretical_speedup": 25.0,
+        },
+        "bottleneck": {
+            "short_name": "main_gemm",
+            "exclusive_ms": 96.0,
+            "kernel_share_pct": 96.0,
+            "calls": 50,
+            "avg_us": 1920.0,
+            "graph_calls": 0,
+            "eager_calls": 50,
+            "max_theoretical_speedup": 25.0,
+        },
+        "tier": "TIER 1 MEMORY/L2",
+        "diagnosis": "Memory bound",
+        "rewrite_hint": "Vectorize loads",
+        "amdahl_gate": {
+            "skipped_micro_count": 2,
+            "skipped_micro_kernels": [
+                {
+                    "short_name": "micro_legacy",
+                    "kernel_share_pct": 4.0,
+                    "max_e2e_gain_2x_pct": 2.0408,
+                },
+                {
+                    "short_name": "micro_no_gain",
+                    "kernel_share_pct": 1.0,
+                },
+            ],
+        },
+    }
+    card = format_next_action_card(legacy_next)
+    assert "Amdahl GPU kernel time Gate (PRIORITY: AMDAHL_SKIP_MICRO" in card
+    assert "micro_legacy (4.00% -> <=+2.04% GPU kernel time)" in card
+    assert "micro_no_gain (1.00% -> n/a GPU kernel time)" in card

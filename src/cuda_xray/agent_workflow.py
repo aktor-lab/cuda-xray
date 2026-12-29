@@ -3483,14 +3483,31 @@ def format_next_action_card(res: Mapping[str, Any]) -> str:
     ag = res.get("amdahl_gate")
     if isinstance(ag, Mapping) and int(ag.get("skipped_micro_count") or 0) > 0:
         sk_list = ag.get("skipped_micro_kernels") or []
-        kernel_only = ag.get("basis") == "kernel_time"
-        scope = ag.get("scope", "E2E")
+        basis = ag.get("basis")
+        kernel_only = basis == "kernel_time" or basis is None
+        scope = ag.get("scope") or ("GPU kernel time" if basis is None else "E2E")
         share_key = "kernel_share_pct" if kernel_only else "app_e2e_share_pct"
         gain_key = "max_kernel_gain_2x_pct" if kernel_only else "max_e2e_gain_2x_pct"
-        sk_preview = ", ".join(
-            f"{sk['short_name']} ({sk[share_key]:.2f}% -> <=+{sk[gain_key]:.2f}% {scope})"
-            for sk in sk_list[:3]
-        )
+        sk_parts = []
+        for sk in sk_list[:3]:
+            share_val = sk.get(share_key)
+            if share_val is None and basis is None:
+                share_val = sk.get("kernel_share_pct")
+            gain_val = sk.get(gain_key)
+            if gain_val is None and basis is None:
+                gain_val = sk.get("max_e2e_gain_2x_pct")
+            share_s = (
+                f"{share_val:.2f}%"
+                if isinstance(share_val, (int, float)) and not isinstance(share_val, bool)
+                else "n/a"
+            )
+            gain_s = (
+                f"<=+{gain_val:.2f}%"
+                if isinstance(gain_val, (int, float)) and not isinstance(gain_val, bool)
+                else "n/a"
+            )
+            sk_parts.append(f"{sk['short_name']} ({share_s} -> {gain_s} {scope})")
+        sk_preview = ", ".join(sk_parts)
         lines.append(
             f"Amdahl {scope} Gate ({AMDAHL_SKIP_MICRO_TAG}, <3.0% 2x ceiling): {sk_preview} -- "
             "skip GPU micro-runs; pivot to megakernel fusion, PDL overlap, speculative tau / hybrid suffix drafter, or PCIe offload staging."
@@ -4642,6 +4659,31 @@ def _slot_evidence_errors(pick: dict[str, Any]) -> list[str]:
     return []
 
 
+def _replay_values_close(expected: Any, actual: Any, *, rel_tol: float = 1e-9, abs_tol: float = 1e-12) -> bool:
+    """Compare replayed pick values with float tolerance while keeping non-float types strict."""
+    if isinstance(expected, bool) or isinstance(actual, bool):
+        return type(expected) is bool and type(actual) is bool and expected == actual
+    if isinstance(expected, int) and isinstance(actual, int):
+        return expected == actual
+    if isinstance(expected, (int, float)) and isinstance(actual, (int, float)):
+        try:
+            finite = math.isfinite(expected) and math.isfinite(actual)
+        except OverflowError:
+            return False
+        return finite and math.isclose(expected, actual, rel_tol=rel_tol, abs_tol=abs_tol)
+    if isinstance(expected, dict) and isinstance(actual, dict):
+        return expected.keys() == actual.keys() and all(
+            _replay_values_close(expected[k], actual[k], rel_tol=rel_tol, abs_tol=abs_tol)
+            for k in expected
+        )
+    if isinstance(expected, list) and isinstance(actual, list):
+        return len(expected) == len(actual) and all(
+            _replay_values_close(a, b, rel_tol=rel_tol, abs_tol=abs_tol)
+            for a, b in zip(expected, actual)
+        )
+    return type(expected) is type(actual) and expected == actual
+
+
 def _replay_pick_errors(pick: dict[str, Any], labels: list[str], hashes: dict[str, str]) -> list[str]:
     """Replay pick/3 using raw iteration samples, never the rounded round summaries."""
     import statistics
@@ -4677,8 +4719,9 @@ def _replay_pick_errors(pick: dict[str, Any], labels: list[str], hashes: dict[st
                 return ["invalid ABBA iteration samples"]
             us = statistics.median(raw)
             reported = row.get("reported_median_us")
-            if (us != row["median_us"] or us != row["recomputed_median_us"]
-                    or (reported is not None and not math.isclose(reported, us, rel_tol=1e-4, abs_tol=1e-6))):
+            if (not _replay_values_close(us, row["median_us"])
+                    or not _replay_values_close(us, row["recomputed_median_us"])
+                    or (reported is not None and not _replay_values_close(reported, us, rel_tol=1e-4, abs_tol=1e-6))):
                 return ["ABBA median differs from the raw iterations"]
             values[label].append(us)
         for label, pair in values.items():
@@ -4687,7 +4730,7 @@ def _replay_pick_errors(pick: dict[str, Any], labels: list[str], hashes: dict[st
         base_slots.extend((first, last))
         within = max(within, abs(last - first) / first * 100.0)
 
-    if pick["per_round_variant_us"] != {k: [round(x, 4) for x in v] for k, v in per_round.items()}:
+    if not _replay_values_close(pick["per_round_variant_us"], {k: [round(x, 4) for x in v] for k, v in per_round.items()}):
         return ["reported round averages differ from the ABBA trials"]
     across = (max(base_slots) - min(base_slots)) / statistics.median(base_slots) * 100.0
     limits = pick["drift"]["thresholds"]
@@ -4699,7 +4742,7 @@ def _replay_pick_errors(pick: dict[str, Any], labels: list[str], hashes: dict[st
         require_hardware_telemetry=True, explicit_clock_drift_limit=pick.get("explicit_clock_drift_limit", False),
         **{k: limits[k] for k in keys},
     )
-    if not drift["ok"] or drift["timing_drift_pct"] != pick["drift"]["timing_drift_pct"]:
+    if not drift["ok"] or not _replay_values_close(drift["timing_drift_pct"], pick["drift"]["timing_drift_pct"]):
         return ["slot measurements do not reproduce a clean drift check"]
 
     # Older pick/3 reports only stored the per-candidate Bonferroni alpha.
@@ -4709,7 +4752,7 @@ def _replay_pick_errors(pick: dict[str, Any], labels: list[str], hashes: dict[st
     winner, stats, comparisons, _ = _select_winner(
         labels, per_round, alpha=alpha, drift_pct=drift["timing_drift_pct"], min_speedup_pct=0.0,
     )
-    if winner != pick["winner_label"] or not stats or comparisons != pick["comparisons"]:
+    if winner != pick["winner_label"] or not stats or not _replay_values_close(comparisons, pick["comparisons"]):
         return ["winner or statistics disagree with the ABBA trials"]
     return []
 
