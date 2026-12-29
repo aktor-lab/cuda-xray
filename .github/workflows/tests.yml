@@ -51,7 +51,7 @@ jobs:
         env:
           PY_VER: ${{ matrix.python-version }}
         run: |
-          uv venv --python "$PY_VER" .venv
+          uv venv --clear --python "$PY_VER" .venv
           uv pip install --python .venv/bin/python pytest -e .
           echo "$PWD/.venv/bin" >> "$GITHUB_PATH"
 
