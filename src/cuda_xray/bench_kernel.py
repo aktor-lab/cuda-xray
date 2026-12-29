@@ -1025,11 +1025,56 @@ def _invoke_bench_arm(
                 "kl_delta",
                 "kl_divergence",
                 "bitwise_match",
+                "all_bitwise_equal",
+                "bit_exact",
                 "nonfinite_count",
             )
-            if k in obj and obj[k] is not None
+            if k in obj
         },
     }
+
+
+def _check_reported_parity(
+    metrics: Mapping[str, Any], *, parity_mode: str, atol: float, rtol: float, max_kl: float,
+) -> dict[str, Any]:
+    """Validate summary-only runners when a pair of output buffers is unavailable."""
+    def number(key: str, minimum: float = 0.0) -> float:
+        value = metrics.get(key)
+        if type(value) not in (int, float) or not minimum <= value < math.inf:
+            raise ValueError(f"Missing or invalid runner parity metric: {key}")
+        return float(value)
+
+    count = metrics.get("nonfinite_count")
+    if type(count) is not int or count < 0:
+        raise ValueError("Missing or invalid runner parity metric: nonfinite_count")
+    ma = number("max_abs")
+    flags = [metrics[k] for k in ("bitwise_match", "all_bitwise_equal", "bit_exact") if k in metrics]
+    if parity_mode == "bit_exact" and not flags:
+        raise ValueError("bit_exact requires an explicit bitwise_match flag")
+    bitwise = bool(flags) and all(flag is True for flag in flags) and ma == 0 and count == 0
+    kl_values = [number(k) for k in ("kl_delta", "kl_divergence") if k in metrics]
+    if parity_mode == "kl_tol" and not kl_values:
+        raise ValueError("kl_tol requires kl_delta or kl_divergence")
+    bitwise = bitwise and metrics.get("rel_l2", 0) == 0 and not any(kl_values)
+    ok = metrics.get("parity_ok", True) is True and count == 0 and ma <= atol
+    if parity_mode == "bit_exact":
+        ok = ok and bitwise
+    if parity_mode == "kl_tol":
+        ok = ok and max(kl_values) <= max_kl
+    result = {
+        "ok": ok, "parity_mode": parity_mode, "elements": None,
+        "nonfinite_count": count, "bitwise_match": bitwise, "max_abs": ma,
+        "max_kl": max_kl, "atol": atol, "rtol": rtol,
+    }
+    if kl_values:
+        result["kl_delta"] = max(kl_values)
+    if "rel_l2" in metrics:
+        result["rel_l2"] = number("rel_l2")
+    if "cos" in metrics:
+        result["cos"] = number("cos", -1.0)
+        if result["cos"] > 1.0:
+            raise ValueError("Invalid runner parity metric: cos")
+    return result
 
 
 def format_bench_kernel_verdict(res: Mapping[str, Any]) -> str:
@@ -1412,49 +1457,10 @@ def run_bench_kernel(
                     )
                     any_parity_checked = True
                 elif c_arm["reported_parity"]:
-                    rp = c_arm["reported_parity"]
-                    ma = float(rp.get("max_abs", 0.0))
-                    rl = float(rp.get("rel_l2", 0.0))
-                    cs = float(rp.get("cos", 1.0))
-                    raw_kl = rp.get("kl_delta", rp.get("kl_divergence"))
-                    rp_kl = float(raw_kl) if raw_kl is not None else 0.0
-                    rp_bit_flag = not any(
-                        rp.get(k) is False for k in ("bitwise_match", "all_bitwise_equal", "bit_exact")
+                    p_info = _check_reported_parity(
+                        c_arm["reported_parity"], parity_mode=eff_parity_mode,
+                        atol=eff_atol, rtol=eff_rtol, max_kl=eff_max_kl,
                     )
-                    rp_bitwise = bool(rp_bit_flag and math.isfinite(ma) and ma == 0.0)
-                    if eff_parity_mode == "bit_exact":
-                        rp_ok = bool(rp.get("parity_ok", True) and rp_bitwise and math.isfinite(rl))
-                    elif eff_parity_mode == "kl_tol":
-                        rp_ok = bool(
-                            rp.get("parity_ok", True)
-                            and math.isfinite(ma)
-                            and ma <= eff_atol
-                            and math.isfinite(rl)
-                            and math.isfinite(rp_kl)
-                            and rp_kl <= eff_max_kl
-                        )
-                    else:
-                        rp_ok = bool(
-                            rp.get("parity_ok", True)
-                            and math.isfinite(ma)
-                            and ma <= eff_atol
-                            and math.isfinite(rl)
-                        )
-                    p_info = {
-                        "ok": rp_ok,
-                        "parity_mode": eff_parity_mode,
-                        "elements": None,
-                        "nonfinite_count": 0,
-                        "mismatched_elements": 0 if rp_ok else 1,
-                        "bitwise_match": rp_bitwise,
-                        "max_abs": ma,
-                        "rel_l2": rl,
-                        "cos": cs,
-                        "kl_delta": rp_kl,
-                        "max_kl": eff_max_kl,
-                        "atol": eff_atol,
-                        "rtol": eff_rtol,
-                    }
                     any_parity_checked = True
                 else:
                     p_info = {
@@ -1526,11 +1532,12 @@ def run_bench_kernel(
         "ok": bool(all_parity_ok and any_parity_checked),
         "parity_mode": eff_parity_mode,
         "bitwise_match": all_bitwise_match,
-        "kl_delta": worst_kl,
+        "nonfinite_count": sum(row["parity"].get("nonfinite_count", 0) for row in per_shape),
+        "kl_delta": worst_kl if all("kl_delta" in row["parity"] for row in per_shape) else None,
         "max_kl": eff_max_kl,
         "max_abs": worst_max_abs,
-        "rel_l2": worst_rel_l2,
-        "cos": worst_cos,
+        "rel_l2": worst_rel_l2 if all("rel_l2" in row["parity"] for row in per_shape) else None,
+        "cos": worst_cos if all("cos" in row["parity"] for row in per_shape) else None,
         "atol": eff_atol,
         "rtol": eff_rtol,
     }

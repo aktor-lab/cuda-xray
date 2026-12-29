@@ -29,6 +29,7 @@ from .agent_workflow import run_dev_check
 from .klib_hook import writeback_external_tournament
 from .bench_kernel import (
     _compile_standalone_cu,
+    _check_reported_parity,
     _invoke_bench_arm,
     compute_numeric_parity,
     parse_shapes_spec,
@@ -1206,41 +1207,14 @@ def run_bench_tournament(
                         max_kl=eff_max_kl,
                     )
                 elif v_arm["reported_parity"]:
-                    rp = v_arm["reported_parity"]
-                    ma = float(rp.get("max_abs", 0.0))
-                    rl = float(rp.get("rel_l2", 0.0))
-                    cs = float(rp.get("cos", 1.0))
-                    raw_kl = rp.get("kl_delta", rp.get("kl_divergence"))
-                    rp_kl = float(raw_kl) if raw_kl is not None else 0.0
-                    rp_bit_flag = not any(
-                        rp.get(k) is False for k in ("bitwise_match", "all_bitwise_equal", "bit_exact")
-                    )
-                    rp_bitwise = bool(rp_bit_flag and math.isfinite(ma) and ma == 0.0)
-                    if eff_parity_mode == "bit_exact":
-                        rp_ok = bool(rp.get("parity_ok", True) and rp_bitwise and math.isfinite(rl))
-                    elif eff_parity_mode == "kl_tol":
-                        rp_ok = bool(
-                            rp.get("parity_ok", True)
-                            and math.isfinite(ma)
-                            and ma <= eff_atol
-                            and math.isfinite(rl)
-                            and math.isfinite(rp_kl)
-                            and rp_kl <= eff_max_kl
+                    try:
+                        p_info = _check_reported_parity(
+                            v_arm["reported_parity"], parity_mode=eff_parity_mode,
+                            atol=eff_atol, rtol=eff_rtol, max_kl=eff_max_kl,
                         )
-                    else:
-                        rp_ok = bool(rp.get("parity_ok", True) and math.isfinite(ma) and ma <= eff_atol)
-                    p_info = {
-                        "ok": rp_ok,
-                        "parity_mode": eff_parity_mode,
-                        "bitwise_match": rp_bitwise,
-                        "max_abs": ma,
-                        "rel_l2": rl,
-                        "cos": cs,
-                        "kl_delta": rp_kl,
-                        "max_kl": eff_max_kl,
-                        "atol": eff_atol,
-                        "rtol": eff_rtol,
-                    }
+                    except ValueError as exc:
+                        per_arm_errors[vname] = str(exc)
+                        continue
                 else:
                     p_info = {
                         "ok": False,
@@ -1314,6 +1288,7 @@ def run_bench_tournament(
             )
             near_kl_finite = (
                 worst_nonfinite == 0
+                and all("cos" in p and "kl_delta" in p for p in p_list)
                 and math.isfinite(worst_cos)
                 and worst_cos >= 0.999
                 and math.isfinite(worst_kl)
@@ -1347,11 +1322,11 @@ def run_bench_tournament(
                 "parity_mode": eff_parity_mode,
                 "bitwise_match": all_bw,
                 "nonfinite_count": worst_nonfinite,
-                "kl_delta": worst_kl,
+                "kl_delta": worst_kl if all("kl_delta" in p for p in p_list) else None,
                 "max_kl": eff_max_kl,
                 "max_abs": worst_ma,
-                "rel_l2": worst_rl,
-                "cos": worst_cos,
+                "rel_l2": worst_rl if all("rel_l2" in p for p in p_list) else None,
+                "cos": worst_cos if all("cos" in p for p in p_list) else None,
                 "atol": eff_atol,
                 "rtol": eff_rtol,
             },
