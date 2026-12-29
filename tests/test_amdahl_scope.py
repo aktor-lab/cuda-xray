@@ -38,3 +38,17 @@ def test_process_wall_and_kernel_shares_have_distinct_ceilings(tmp_path):
     assert row["max_e2e_gain_2x_pct"] == 2.0408
     assert row["amdahl_skip_micro"]
     assert "2.04% E2E" in report["action_card"]
+
+
+def test_zero_exclusive_time_and_unrounded_gate(tmp_path):
+    trace = tmp_path / "edge.json"
+    trace.write_text(json.dumps({"kernels": [
+        {"kernel": "large", "total_us": 941748},
+        {"kernel": "borderline", "total_us": 58252},
+        {"kernel": "overlapped", "total_us": 10000, "exclusive_us": 0},
+    ]}))
+    result = run_next(trace)
+    rows = {r["short_name"]: r for r in result["top_kernels"]}
+    assert rows["overlapped"]["kernel_share_pct"] == 0
+    assert rows["borderline"]["max_kernel_gain_2x_pct"] == 3.0
+    assert rows["borderline"]["amdahl_skip_micro"]
