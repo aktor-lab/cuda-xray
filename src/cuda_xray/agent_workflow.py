@@ -2796,7 +2796,7 @@ def _build_coach_recommendation(
                 },
                 {
                     "step": 3,
-                    "name": "warm_server_ablate_and_1pass_attribute_nsys",
+                    "name": "warm_server_ablate_and_1pass_attribute_nsys" if is_sqlite else "warm_server_ablate",
                     "commands": [ablate_plan_cmd, attribute_nsys_cmd] if is_sqlite else [ablate_plan_cmd],
                 },
             ],
@@ -2842,11 +2842,12 @@ def _build_coach_recommendation(
             if lean_primary
             else ""
         )
+        attribution = " + 1-pass `attribute-nsys` (`inspect --baseline ... --merged ...`)" if is_sqlite else ""
         rationale = (
             f"Multi-bottleneck trace ({len(high_roi_bottlenecks)} high-ROI bottlenecks, {total_orthogonal_count} orthogonal "
             f"candidates on {tier}): bundle orthogonal edits behind runtime toggles (`split-plan` + `emit-toggle-header`), "
-            f"run CPU pre-gate (`check`), then screen together via warm-server `ablate --design {screening_design}` "
-            f"+ 1-pass `attribute-nsys` (`inspect --baseline ... --merged ...`) instead of serial 1-by-1 GPU loops.{lean_tail}"
+            f"run CPU pre-gate (`check`), then screen together via warm-server `ablate plan --design {screening_design}`"
+            f"{attribution}.{lean_tail}"
         )
     elif already_checked:
         verb = "race"

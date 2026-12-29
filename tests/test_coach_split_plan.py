@@ -20,6 +20,8 @@ def test_profile_split_uses_the_saved_ranking(tmp_path):
     assert command[3:5] == ["--next-json", str(report)]
     assert main(command[2:]) == 0
     assert not any("--baseline" in cmd for cmd in steps[2]["commands"])
+    assert "attribute_nsys" not in steps[2]["name"]
+    assert "attribute-nsys" not in result["coach"]["rationale"]
 
 
 def test_csv_split_generates_missing_report(tmp_path):
@@ -33,3 +35,18 @@ def test_csv_split_generates_missing_report(tmp_path):
     assert main(prepare) == 0
     assert split[0] == "split-plan"
     assert main(split) == 0
+
+
+def test_sqlite_split_keeps_a_quoted_path_and_attribution(tmp_path):
+    from test_multi_kernel_experiments import _create_synthetic_nsys_sqlite
+
+    trace = tmp_path / "GPU's trace.sqlite"
+    _create_synthetic_nsys_sqlite(trace, [
+        (i * 1000000, (i + 1) * 1000000, 1, name, name, name)
+        for i, name in enumerate(("gemv_a", "attention_b", "router_c"))
+    ])
+    steps = run_next(trace)["coach"]["batch_workflow"]["steps"]
+    split = shlex.split(steps[0]["commands"][0])[2:]
+    assert split[1:3] == ["--sqlite", str(trace)]
+    assert main(split) == 0
+    assert shlex.split(steps[2]["commands"][1])[3:5] == ["--baseline", str(trace)]
