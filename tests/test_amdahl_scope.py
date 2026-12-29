@@ -52,3 +52,47 @@ def test_zero_exclusive_time_and_unrounded_gate(tmp_path):
     assert rows["overlapped"]["kernel_share_pct"] == 0
     assert rows["borderline"]["max_kernel_gain_2x_pct"] == 3.0
     assert rows["borderline"]["amdahl_skip_micro"]
+
+
+def test_kernel_estimate_is_independent_of_profile_row_limit(tmp_path):
+    from cuda_xray.profiler import parse_nsys_sqlite
+    from test_multi_kernel_experiments import _create_synthetic_nsys_sqlite
+
+    path = tmp_path / "trace.sqlite"
+    _create_synthetic_nsys_sqlite(path, [
+        (i * 4000000, (i + 1) * 4000000, 1, name, name, name)
+        for i, name in enumerate("abcdefgh")
+    ])
+    for limit in (1, 8):
+        timeline = parse_nsys_sqlite(path, top_n=limit, app_wall_us=100000)
+        trace = tmp_path / "profile.json"
+        trace.write_text(json.dumps({"timeline": timeline}))
+        row = run_next(trace)["top_kernels"][0]
+        assert row["kernel_share_pct"] == 12.5
+        assert row["max_kernel_gain_2x_pct"] == 6.6667
+        assert row["max_e2e_gain_2x_pct"] == 2.0408
+
+
+def test_external_wall_time_requires_positive_provenance(tmp_path):
+    metadata = dict(whole_application_e2e_established=True, app_wall_us=100000,
+                    app_e2e_denominator="verified_external_process_wall_receipt_us")
+    for verified, bound in ((True, True), (False, True), (True, False), (False, False)):
+        report = inspect_profile(tmp_path, **metadata, app_wall_receipt_verified=verified,
+                                 provenance_bound=bound)
+        expected = 2.0408 if verified and bound else None
+        assert report["top_kernels"][1]["max_e2e_gain_2x_pct"] == expected
+
+
+def test_skip_micro_keeps_checked_target_out_of_race(tmp_path):
+    state = tmp_path / "state.json"
+    state.write_text(json.dumps({"checked_kernels": {"gemv_a": "GO_TO_GPU"}}))
+    trace = tmp_path / "trace.json"
+    trace.write_text(json.dumps({"timeline": {
+        "top_kernels": [{"kernel": "gemv_a", "total_us": 4000, "calls": 10}],
+        "wall_span_us": 4000, "whole_application_e2e_established": True,
+        "app_wall_us": 100000, "app_e2e_denominator": "same_run_process_wall_us",
+    }}))
+    report = run_next(trace, state_file=state)
+    assert report["top_kernels"][0]["amdahl_skip_micro"]
+    assert report["coach"]["recommended_verb"] != "race"
+    assert "cuda-xray race" not in (report["recommended_next_command"] or "")

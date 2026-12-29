@@ -1177,7 +1177,11 @@ def _load_trace_summary(
         source = metadata.get("app_e2e_denominator")
         if not (
             metadata.get("whole_application_e2e_established") is True
-            and source in ("same_run_process_wall_us", "verified_external_process_wall_receipt_us")
+            and (source == "same_run_process_wall_us" or (
+                source == "verified_external_process_wall_receipt_us"
+                and metadata.get("app_wall_receipt_verified") is True
+                and metadata.get("provenance_bound") is True
+            ))
             and type(app_wall) in (float, int)
             and 0 < app_wall < float("inf")
             and app_wall >= max(wall_us, busy_us)
@@ -2856,6 +2860,14 @@ def _build_coach_recommendation(
             f"run CPU pre-gate (`check`), then screen together via warm-server `ablate --design {screening_design}` "
             f"+ 1-pass `attribute-nsys` (`inspect --baseline ... --merged ...`) instead of serial 1-by-1 GPU loops.{lean_tail}"
         )
+    elif target_kernel.get("amdahl_skip_micro"):
+        # Passing a CPU check does not increase the target's Amdahl ceiling.
+        verb = "inspect"
+        cmd = None
+        rationale = (
+            f"{AMDAHL_SKIP_MICRO_TAG}: {target_kernel['roi_note']} "
+            "Look for a larger bottleneck or a structural change before racing."
+        )
     elif already_checked:
         verb = "race"
         cmd = (
@@ -3003,6 +3015,10 @@ def run_next(
     total_excl_us = sum(float(k.get("exclusive_us") or 0.0) for k in kernels)
     denom_kernel_us = total_crit_us if total_crit_us > 0 else total_excl_us
     gpu_busy_us = float(trace.get("gpu_busy_us") or denom_kernel_us)
+    # A profiler top-N table can omit launches. Normalize its exclusive
+    # times by the union of all kernel intervals, including omitted rows.
+    if trace.get("total_launches", 0) > sum(k["calls"] for k in kernels):
+        denom_kernel_us = max(denom_kernel_us, gpu_busy_us)
     wall_span_us = float(trace.get("wall_span_us") or gpu_busy_us)
     pdl_flagged_kernels = [
         {
