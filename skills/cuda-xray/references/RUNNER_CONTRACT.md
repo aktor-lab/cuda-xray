@@ -304,3 +304,20 @@ When running `cuda-xray replay capture.json -- ./my_replay_harness ...`, emit JS
 | `1` | Runtime / Argument / Lookup Error | Invalid CLI usage, missing input file, `profile` runtime failure, `replay` failure, or `read-pick` cache miss. |
 | `2` | Verification / Telemetry / Gate Failure | `diff-test` mismatch/canary trip, `pick` drift/missing telemetry/stale receipt/under-flushed L2, `toolchain` mismatch, or `analyze` failure. |
 | `3` | Blocked by Admissibility Pre-Gate (`dossier`) | `BLOCK_MISSING_EVIDENCE`, `BLOCK_SOL_SATURATED` (`>= 88%` SOL), `BLOCK_HARD_STOP_ATTEMPTS` (`>= 2` failed structural tries), `BLOCK_AMBIGUOUS_KERNEL`, or `--diagnostic-manual-override`. Even `--force` exits `3`. |
+
+### Summary-only race and tournament runners
+
+When paired output buffers are unavailable, include a finite, nonnegative
+`max_abs` and an integer `nonfinite_count` for every candidate and shape.
+A positive count or an explicit `parity_ok: false` fails the gate.
+
+- `bit_exact` requires an explicit true `bitwise_match`, `all_bitwise_equal`
+  or `bit_exact`. A conflicting flag, nonzero error or KL, or contradictory
+  cosine similarity fails this check.
+- `kl_tol` requires measured `kl_delta` or `kl_divergence` in the range
+  from zero to `max_kl`. This summary path retains the conservative
+  `max_abs <= atol` check. Supply paired buffers to evaluate per-element
+  relative tolerances.
+
+Incomplete reports cannot win. Optional measurements that are not available
+for every shape are reported as null in the aggregate.

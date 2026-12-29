@@ -1055,7 +1055,8 @@ def _check_reported_parity(
     kl_values = [number(k) for k in ("kl_delta", "kl_divergence") if k in metrics]
     if parity_mode == "kl_tol" and not kl_values:
         raise ValueError("kl_tol requires kl_delta or kl_divergence")
-    bitwise = bitwise and metrics.get("rel_l2", 0) == 0 and not any(kl_values)
+    bitwise = (bitwise and metrics.get("rel_l2", 0) == 0 and not any(kl_values)
+               and math.isclose(number("cos", -1.0) if "cos" in metrics else 1.0, 1.0, abs_tol=1e-7))
     ok = metrics.get("parity_ok", True) is True and count == 0 and ma <= atol
     if parity_mode == "bit_exact":
         ok = ok and bitwise
@@ -1075,6 +1076,16 @@ def _check_reported_parity(
         if result["cos"] > 1.0:
             raise ValueError("Invalid runner parity metric: cos")
     return result
+
+
+def _parity_telemetry(rows: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
+    """Report worst diagnostics only when every shape supplied a value."""
+    return {
+        "nonfinite_count": sum(p.get("nonfinite_count", 0) for p in rows),
+        "kl_delta": max(p["kl_delta"] for p in rows) if rows and all("kl_delta" in p for p in rows) else None,
+        "rel_l2": max(p["rel_l2"] for p in rows) if rows and all("rel_l2" in p for p in rows) else None,
+        "cos": min(p["cos"] for p in rows) if rows and all("cos" in p for p in rows) else None,
+    }
 
 
 def format_bench_kernel_verdict(res: Mapping[str, Any]) -> str:
@@ -1407,9 +1418,6 @@ def run_bench_kernel(
     per_shape: list[dict[str, Any]] = []
     ratios: list[float] = []
     worst_max_abs = 0.0
-    worst_rel_l2 = 0.0
-    worst_cos = 1.0
-    worst_kl = 0.0
     all_bitwise_match = True
     all_parity_ok = True
     any_parity_checked = False
@@ -1483,12 +1491,6 @@ def run_bench_kernel(
                     all_bitwise_match = False
                 if isinstance(p_info.get("max_abs"), (int, float)):
                     worst_max_abs = max(worst_max_abs, float(p_info["max_abs"]))
-                if isinstance(p_info.get("rel_l2"), (int, float)):
-                    worst_rel_l2 = max(worst_rel_l2, float(p_info["rel_l2"]))
-                if isinstance(p_info.get("cos"), (int, float)):
-                    worst_cos = min(worst_cos, float(p_info["cos"]))
-                if isinstance(p_info.get("kl_delta"), (int, float)):
-                    worst_kl = max(worst_kl, float(p_info["kl_delta"]))
 
                 per_shape.append({
                     "shape": shp,
@@ -1532,12 +1534,9 @@ def run_bench_kernel(
         "ok": bool(all_parity_ok and any_parity_checked),
         "parity_mode": eff_parity_mode,
         "bitwise_match": all_bitwise_match,
-        "nonfinite_count": sum(row["parity"].get("nonfinite_count", 0) for row in per_shape),
-        "kl_delta": worst_kl if all("kl_delta" in row["parity"] for row in per_shape) else None,
+        **_parity_telemetry([row["parity"] for row in per_shape]),
         "max_kl": eff_max_kl,
         "max_abs": worst_max_abs,
-        "rel_l2": worst_rel_l2 if all("rel_l2" in row["parity"] for row in per_shape) else None,
-        "cos": worst_cos if all("cos" in row["parity"] for row in per_shape) else None,
         "atol": eff_atol,
         "rtol": eff_rtol,
     }

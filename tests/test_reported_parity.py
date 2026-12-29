@@ -53,3 +53,18 @@ def test_reported_parity_is_mode_specific(tmp_path, tournament):
     ):
         result = screen(tmp_path, mode, {**metrics, **extra}, tournament)
         assert result["ok"] is valid, (mode, extra, result)
+
+
+@pytest.mark.parametrize("tournament", [False, True])
+def test_exact_claim_cannot_override_opposite_vectors(tmp_path, tournament):
+    result = screen(tmp_path, "bit_exact", {"bitwise_match": True, "max_abs": 0,
+                    "nonfinite_count": 0, "cos": -1}, tournament)
+    assert result["ok"] is False
+
+
+def test_exact_failure_can_be_salvaged_without_kl(tmp_path):
+    result = screen(tmp_path, "bit_exact", {"bitwise_match": False, "max_abs": 0.01,
+                    "nonfinite_count": 0}, True)
+    assert result["winner"] == "baseline"
+    assert result["salvage_candidates"][0]["variant"] == "cand"
+    assert result["salvage_candidates"][0]["parity"]["kl_delta"] is None
