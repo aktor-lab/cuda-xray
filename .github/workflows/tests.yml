@@ -4,15 +4,28 @@ on:
   push:
     branches:
       - main
+    paths-ignore:
+      - "assets/**"
+      - "LICENSE*"
   pull_request:
+    types: [opened, synchronize, reopened]
+    paths-ignore:
+      - "assets/**"
+      - "LICENSE*"
+  workflow_dispatch:
 
 permissions:
   contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
   test:
     name: Python ${{ matrix.python-version }} (CPU-only)
     runs-on: ubuntu-24.04
+    timeout-minutes: 25
     strategy:
       fail-fast: false
       matrix:
@@ -25,17 +38,22 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
-
-      - name: Set up Python ${{ matrix.python-version }}
-        uses: actions/setup-python@v5
         with:
+          persist-credentials: false
+
+      - name: Set up uv and Python ${{ matrix.python-version }}
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
           python-version: ${{ matrix.python-version }}
 
       - name: Install package and pytest
+        env:
+          PY_VER: ${{ matrix.python-version }}
         run: |
-          python -m pip install --upgrade pip
-          pip install pytest
-          pip install -e .
+          uv venv --python "$PY_VER" .venv
+          uv pip install --python .venv/bin/python pytest -e .
+          echo "$PWD/.venv/bin" >> "$GITHUB_PATH"
 
       - name: Verify CLI and skill launcher
         run: |
