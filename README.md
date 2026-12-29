@@ -361,6 +361,8 @@ CUDA_VISIBLE_DEVICES="" cuda-xray fuzz-spec --op gemv --shapes M=1,N=4096,K=4096
 
 ## Verification & Testing
 
+See [Contributing](CONTRIBUTING.md) for reproducible reports, patch scope, and the CPU checks used in CI.
+
 Run the offline unit test suite (CPU-only, zero GPU queries):
 
 ```bash
