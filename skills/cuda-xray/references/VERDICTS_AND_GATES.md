@@ -47,6 +47,13 @@ Additional standard verdicts:
 
 ---
 
+A successful standalone `graduate` needs the winning `--binary`, the full
+`--pick-json` report and its original `--diff-receipt`. The receipt binding
+gate checks the tested artifact, device and case evidence. It replays the
+paired trials from raw iterations across all candidates, including drift
+and significance checks. Historical summaries may still produce diagnostic
+verdicts. Hashes check consistency without authenticating the producer.
+
 ## 3. Parity Modes & Telemetry Fields
 
 `--parity-mode` controls acceptance across `race`, `race --graduate`, `diff-test`, `ablate`, and `graduate`:

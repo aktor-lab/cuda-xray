@@ -2459,6 +2459,27 @@ def verify_diff_receipt(
     expected_chip: str | None = None,
 ) -> tuple[bool, list[str]]:
     """Verify full receipt integrity and exact canonical manifest agreement (rehashes all on-disk files)."""
+    try:
+        current_manifest = build_canonical_spec_manifest(spec, device=device)
+    except (ValueError, FileNotFoundError) as exc:
+        return False, [f"current spec invalid or artifact unreadable: {exc}"]
+    return _verify_diff_evidence(
+        receipt, current_manifest=current_manifest, require_pick_eligible=require_pick_eligible,
+        allow_tolerance_parity=allow_tolerance_parity, expected_host_isa=expected_host_isa,
+        expected_chip=expected_chip,
+    )
+
+
+def _verify_diff_evidence(
+    receipt: dict[str, Any],
+    *,
+    current_manifest: dict[str, Any],
+    require_pick_eligible: bool = True,
+    allow_tolerance_parity: bool = False,
+    expected_host_isa: str | None = None,
+    expected_chip: str | None = None,
+) -> tuple[bool, list[str]]:
+    """Check case evidence against a manifest without opening paths named by a receipt."""
     errors: list[str] = []
     if not isinstance(receipt, dict):
         return False, ["diff receipt must be a JSON object"]
@@ -2520,13 +2541,6 @@ def verify_diff_receipt(
         r_duuid, r_duuid_err = validate_cuda_uuid(receipt.get("observed_device_uuid"), "observed_device_uuid")
         if r_duuid_err is not None or r_duuid is None:
             errors.append(f"diff receipt invalid/missing {r_duuid_err}")
-
-    # Rebuild canonical manifest from CURRENT spec and rehash ALL on-disk binaries & runner scripts!
-    try:
-        current_manifest = build_canonical_spec_manifest(spec, device=device)
-    except (ValueError, FileNotFoundError) as exc:
-        errors.append(f"current spec invalid or artifact unreadable: {exc}")
-        return False, errors
 
     current_msha = _canonical_digest(current_manifest)
     if receipt.get("manifest_sha256") != current_msha or receipt.get("canonical_manifest") != current_manifest:
@@ -2644,6 +2658,7 @@ def verify_diff_receipt(
     rec_variants = receipt.get("variants")
     derived_overall_ok = False
     derived_all_bitwise = True
+    derived_max_kl = 0.0
     derived_any_nonfinite = False
     inputs_canon_json = json.dumps(current_manifest["inputs"], sort_keys=True, separators=(",", ":"))
     manifest_seed = int(current_manifest["seed"])
@@ -2799,6 +2814,17 @@ def verify_diff_receipt(
                         if not hashes_eq:
                             derived_all_bitwise = False
 
+                    if kl_tol_authorized:
+                        delta = comp.get("kl_delta")
+                        limit = current_manifest["tolerance"].get("max_kl")
+                        if (comp.get("parity_mode") != "kl_tol" or comp.get("max_kl") != limit
+                                or type(limit) not in (int, float) or not 0 <= limit < math.inf
+                                or type(delta) not in (int, float) or not 0 <= delta <= limit):
+                            errors.append(f"diff receipt {ctag} invalid KL telemetry or cap")
+                            c_ok = False
+                        else:
+                            derived_max_kl = max(derived_max_kl, delta)
+
                     # Require finite nonnegative error maxima, and exact 0.0 for bit-exact comparisons!
                     for err_k in ("max_abs_err", "max_rel_err"):
                         ev = comp.get(err_k)
@@ -2853,6 +2879,8 @@ def verify_diff_receipt(
 
     if receipt.get("bug_category") != "NONE":
         errors.append(f"diff receipt bug_category={receipt.get('bug_category')!r} must be 'NONE'")
+    if kl_tol_authorized and receipt.get("kl_delta") != derived_max_kl:
+        errors.append("diff receipt aggregate KL does not match cases")
     if receipt.get("all_bitwise_equal") is not derived_all_bitwise:
         errors.append(
             f"diff receipt all_bitwise_equal={receipt.get('all_bitwise_equal')!r} conflicts with case evidence (derived={derived_all_bitwise})"
@@ -2870,7 +2898,7 @@ def verify_diff_receipt(
             and has_complete_device_id
         )
         derived_tol_eligible = bool(
-            tol_authorized
+            (tol_authorized or kl_tol_authorized)
             and derived_overall_ok
             and (not manifest_allow_nonfinite)
             and (not derived_any_nonfinite)

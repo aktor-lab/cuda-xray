@@ -9,7 +9,7 @@ Cases verified through real cuda-xray code paths:
   1. Fast-but-buggy prefill candidate (`+77.2%` / `5,338.74 tok/s`, parity fail)
      -> MUST emit `SALVAGE_CANDIDATE` (preserve branch + debug steps), NOT `REVERT`.
   2. Clean KL-matched prefill win (`+42.8%` / `4,266.82 tok/s`, `kl_delta=6.9e-5`, `bit_exact=False`)
-     -> MUST emit `GRADUATED` under default `kl_tol` parity mode.
+     -> Passes the KL gate. Historical summaries lack the artifacts required to graduate.
   3. Zero-KL candidate with baseline control self-drift (`77-79` verification rounds)
      -> MUST emit `CONTROL_VARIANCE_DETECTED`, NOT blind discard.
   4. Multi-bottleneck prefill trace -> coach MUST prescribe batched multi-change screening
@@ -347,7 +347,7 @@ def run_backtest(receipts_dir: Path | None = None) -> dict[str, Any]:
         }
 
         # ------------------------------------------------------------------
-        # Case 2: Clean +42.8% (4,267 tok/s) KL-matched win -> GRADUATED under kl_tol default
+        # Case 2: Clean +42.8% (4,267 tok/s) KL-matched win -> parity pass, no unbound graduation
         # ------------------------------------------------------------------
         c2 = inputs["case2_clean_kl_win"]
         c2_gain_pct = round(((c2["candidate_tok_s"] / c2["baseline_tok_s"]) - 1.0) * 100.0, 2)
@@ -379,8 +379,10 @@ def run_backtest(receipts_dir: Path | None = None) -> dict[str, Any]:
             diff_receipt=c2_diff,
         )
         c2_ok = bool(
-            res2.get("verdict") == "GRADUATED"
-            and res2.get("ok") is True
+            res2.get("verdict") == "BLOCKED_FROM_GRADUATION"
+            and res2["gates"]["parity_kl"]["ok"] is True
+            and res2["gates"]["abba_timing"]["ok"] is True
+            and {g["gate"] for g in res2["failed_gates"]} == {"receipt_binding"}
             and res2.get("parity_mode") == "kl_tol"
             and res2.get("gates", {}).get("parity_kl", {}).get("bitwise_match") is False
         )

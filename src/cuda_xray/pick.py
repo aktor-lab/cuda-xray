@@ -1417,6 +1417,61 @@ def _validate_slot_identity(
     return errs, cur_start_s, cur_end_s, cur_ts, recomputed_med, parsed_s, got_dev_sig, telem_provenance_ok, derived_telem_summary
 
 
+def _select_winner(
+    labels: list[str], per_round_variant_us: dict[str, list[float]], *,
+    alpha: float, drift_pct: float, min_speedup_pct: float,
+) -> tuple[str | None, dict[str, Any] | None, dict[str, dict[str, Any]], list[str]]:
+    """Apply the same statistical decision to live trials and replayed receipts."""
+    base_label = labels[0]
+    # Exact log-space paired Student-t CIs + Holm-Bonferroni step-down multiplicity correction across candidates.
+    #    All internal p-value and speedup-margin comparisons use full-precision unrounded floats (`*_exact`);
+    #    simultaneous CIs use conservative Bonferroni alpha (`alpha / m`), while FWER p-value testing uses
+    #    step-down Holm-Bonferroni at family-wise `alpha`.
+    base_rounds = per_round_variant_us[base_label]
+    comparisons: dict[str, dict[str, Any]] = {}
+    cand_pvals: dict[str, float] = {}
+    m_cands = len(labels) - 1
+    eff_alpha = float(alpha) / max(1, m_cands)
+
+    for lbl in labels[1:]:
+        st = paired_speedup_stats(
+            base_rounds,
+            per_round_variant_us[lbl],
+            lower_is_better=True,
+            alpha=eff_alpha,
+            drift_pct=drift_pct,
+            min_pairs=2,
+        )
+        comparisons[lbl] = st
+        cand_pvals[lbl] = float(st["p_value_exact"] if st.get("p_value_exact") is not None else st["p_value"])
+
+    holm = holm_bonferroni_adjust(cand_pvals, alpha=alpha)
+    winner_label: str | None = None
+    winner_stats: dict[str, Any] | None = None
+    best_speedup = 0.0
+    tied_candidates: list[str] = []
+    _tie_eps = 1e-9
+
+    for lbl in labels[1:]:
+        st = comparisons[lbl]
+        st["holm"] = holm[lbl]
+        is_sig = bool(st["ok"] and st["statistically_significant"] and holm[lbl]["holm_significant"])
+        st["multiplicity_adjusted_significant"] = is_sig
+        sp_raw = st.get("geom_speedup_pct_exact")
+        sp = float(sp_raw if sp_raw is not None else (st.get("geom_speedup_pct") or 0.0))
+        if not is_sig or sp <= float(min_speedup_pct):
+            continue
+        if winner_label is None or sp > best_speedup + _tie_eps:
+            best_speedup = sp
+            winner_label = lbl
+            winner_stats = st
+            tied_candidates = [lbl]
+        elif abs(sp - best_speedup) <= _tie_eps:
+            tied_candidates.append(lbl)
+
+    return winner_label, winner_stats, comparisons, tied_candidates
+
+
 def run_pick(
     spec: dict[str, Any],
     *,
@@ -2385,51 +2440,11 @@ def run_pick(
             **({"ncu_memory_counter_note": telem_cfg["ncu_memory_counter_note"]} if telem_cfg.get("ncu_memory_counter_note") else {}),
         })
 
-    # 7. Exact log-space paired Student-t CIs + Holm-Bonferroni step-down multiplicity correction across candidates.
-    #    All internal p-value and speedup-margin comparisons use full-precision unrounded floats (`*_exact`);
-    #    simultaneous CIs use conservative Bonferroni alpha (`alpha / m`), while FWER p-value testing uses
-    #    step-down Holm-Bonferroni at family-wise `alpha`.
-    base_rounds = per_round_variant_us[base_label]
-    comparisons: dict[str, dict[str, Any]] = {}
-    cand_pvals: dict[str, float] = {}
-    m_cands = len(labels) - 1
-    eff_alpha = float(alpha) / max(1, m_cands)
-
-    for lbl in labels[1:]:
-        st = paired_speedup_stats(
-            base_rounds,
-            per_round_variant_us[lbl],
-            lower_is_better=True,
-            alpha=eff_alpha,
-            drift_pct=drift["timing_drift_pct"],
-            min_pairs=2,
-        )
-        comparisons[lbl] = st
-        cand_pvals[lbl] = float(st["p_value_exact"] if st.get("p_value_exact") is not None else st["p_value"])
-
-    holm = holm_bonferroni_adjust(cand_pvals, alpha=alpha)
-    winner_label: str | None = None
-    winner_stats: dict[str, Any] | None = None
-    best_speedup = 0.0
-    tied_candidates: list[str] = []
-    _tie_eps = 1e-9
-
-    for lbl in labels[1:]:
-        st = comparisons[lbl]
-        st["holm"] = holm[lbl]
-        is_sig = bool(st["ok"] and st["statistically_significant"] and holm[lbl]["holm_significant"])
-        st["multiplicity_adjusted_significant"] = is_sig
-        sp_raw = st.get("geom_speedup_pct_exact")
-        sp = float(sp_raw if sp_raw is not None else (st.get("geom_speedup_pct") or 0.0))
-        if not is_sig or sp <= float(min_speedup_pct):
-            continue
-        if winner_label is None or sp > best_speedup + _tie_eps:
-            best_speedup = sp
-            winner_label = lbl
-            winner_stats = st
-            tied_candidates = [lbl]
-        elif abs(sp - best_speedup) <= _tie_eps:
-            tied_candidates.append(lbl)
+    # 7. Compare all candidates using paired trials and multiplicity correction.
+    winner_label, winner_stats, comparisons, tied_candidates = _select_winner(
+        labels, per_round_variant_us, alpha=alpha, drift_pct=drift["timing_drift_pct"],
+        min_speedup_pct=min_speedup_pct,
+    )
 
     # 8. Re-verify receipt & on-disk artifacts RIGHT BEFORE finalizing decision or saving cache (TOCTOU guard!)
     re_ok, re_errs = verify_diff_receipt(
@@ -2611,6 +2626,8 @@ def run_pick(
         "control_variance": control_variance,
         "per_round_variant_us": {k: [round(x, 4) for x in v] for k, v in per_round_variant_us.items()},
         "comparisons": comparisons,
+        "family_alpha": float(alpha),
+        "explicit_clock_drift_limit": max_clock_drift_pct is not None,
         "tie_policy": "first_in_spec_order_among_significant_winners",
         "tied_candidates": list(tied_candidates) if len(tied_candidates) > 1 else [],
         "winner_label": winner_label,

@@ -3394,7 +3394,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_gr.add_argument("--entry", default=None, help="Kernel .entry symbol")
     p_gr.add_argument("--pick-json", default=None, help="Verified ABBA timing receipt JSON (required for GRADUATED)")
     p_gr.add_argument("--diff-receipt", default=None, help="Verified parity/KL=0.0 receipt JSON (required for GRADUATED)")
-    p_gr.add_argument("--binary", default=None, help="Optional compiled binary path to pin SHA-256")
+    p_gr.add_argument("--binary", default=None, help="Winning compiled binary to rehash (required for GRADUATED)")
     p_gr.add_argument("--lean-receipt", default=None, help="Optional PROVED lean-proof check receipt JSON")
     p_gr.add_argument("--min-gain-pct", type=float, default=3.0, help="Minimum measured speedup percentage to graduate (default: 3.0)")
     p_gr.add_argument("--parity-mode", default=DEFAULT_PARITY_MODE, choices=CLI_PARITY_MODES, help="Parity mode: kl_tol (default for FP16/BF16/TC inference) or bit_exact")
