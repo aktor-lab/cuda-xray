@@ -6,7 +6,7 @@ This reference documents `cuda-xray topo-info`, `cuda-xray parallel-plan`, singl
 
 `cuda-xray topo-info` (`cuda-xray-topo/1`) is read-only and never launches CUDA kernels. It correlates:
 
-- `nvidia-smi topo -m` (N×N GPU matrix: `NV1`..`NV18`, `NVB`, `PIX`, `PXB`, `PHB`, `NODE`, `SYS`, `X`, plus NIC/HCA affinity rows and CPU/NUMA affinity).
+- `nvidia-smi topo -m` (NxN GPU matrix: `NV1`..`NV18`, `NVB`, `PIX`, `PXB`, `PHB`, `NODE`, `SYS`, `X`, plus NIC/HCA affinity rows and CPU/NUMA affinity).
 - `nvidia-smi --query-gpu=...` (index, UUID, name, PCI BDF, VRAM, PCIe current/max gen & width, compute capability, MIG mode, compute mode; handles `[N/A]` / `[Not Supported]` cleanly on consumer GPUs, WSL2, and UMA GPUs like GB10).
 - `nvidia-smi nvlink -s` (active/inactive NVLink lanes and aggregate bandwidth).
 - `/sys/bus/pci/devices/<bdf>/{numa_node,current_link_speed,current_link_width,max_link_speed,max_link_width}`, `/sys/kernel/iommu_groups`, `/sys/class/infiniband/<hca>/device/numa_node`.

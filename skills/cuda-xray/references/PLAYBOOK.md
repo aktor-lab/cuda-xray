@@ -8,8 +8,8 @@ Architecture-specific occupancy cliffs, stall-to-transform levers, saturation-ve
 
 | SM Target | Architecture Family | Max Warps / SM | Max Blocks / SM | Max Barriers / SM | SMEM / Block (Opt-In + 1 KiB Rsvd) | Key ISA & Memory Notes |
 |---|---|---:|---:|---:|---|---|
-| `sm_86` | Ampere (RTX 30, RTX A-series, PCIe A40/A16/A10/A2) | 48 | 16 | 16 (no occ cap) | 99 KiB + 1 KiB (100 KiB/SM) | Small 4–6 MiB L2; `cp.async` (`LDGSTS`), FP16/BF16/INT8 `mma.sync`. No FP8/NVFP4/TMA/PDL. |
-| `sm_89` | Ada Lovelace (RTX 40, RTX Ada, PCIe L40S/L40/L4) | 48 | 24 | 24 (no occ cap) | 99 KiB + 1 KiB (100 KiB/SM) | Large 24–96 MiB L2 (pin hot activations/scales); native FP8 `mma.sync.m16n8k32` (`QMMA`). No NVFP4/TMA/PDL. |
+| `sm_86` | Ampere (RTX 30, RTX A-series, PCIe A40/A16/A10/A2) | 48 | 16 | 16 (no occ cap) | 99 KiB + 1 KiB (100 KiB/SM) | Small 4-6 MiB L2; `cp.async` (`LDGSTS`), FP16/BF16/INT8 `mma.sync`. No FP8/NVFP4/TMA/PDL. |
+| `sm_89` | Ada Lovelace (RTX 40, RTX Ada, PCIe L40S/L40/L4) | 48 | 24 | 24 (no occ cap) | 99 KiB + 1 KiB (100 KiB/SM) | Large 24-96 MiB L2 (pin hot activations/scales); native FP8 `mma.sync.m16n8k32` (`QMMA`). No NVFP4/TMA/PDL. |
 | `sm_120` / `sm_120a` | Blackwell (RTX 50, RTX PRO Blackwell, Laptops) | 48 | 24 | 24 (**caps occ**) | 99 KiB + 1 KiB (100 KiB/SM) | FP8 k32 + 1D TMA (`cp.async.bulk.tensor`) + PDL on `sm_120`; block-scaled NVFP4 (`kind::mxf4nvf4`) requires `sm_120a`. No `wgmma`/`tcgen05`/TMEM. |
 | `sm_121` / `sm_121a` | Blackwell GB10 SoC (DGX Spark 128 GB) | 48 | 24 | 24 (**caps occ**) | 99 KiB + 1 KiB (100 KiB/SM) | Same SM ISA as `sm_120*` (48 SMs, 24 MiB L2), but ~273 GB/s unified LPDDR5x. Minimize DRAM bytes aggressively. |
 
@@ -33,7 +33,7 @@ Match the dominant Nsight Compute warp stall (from `profile.json` / `dossier.md`
 | `barrier` | **`__syncthreads` imbalance:** Double-buffer tiles to cut sync frequency per tile, balance work across warps, or warp-specialize producer/consumer (`mbarrier` / named `bar.sync`, watching the CC 12.x 24-barrier cap). |
 | `mio_throttle` | **MIO queue saturated (SMEM/shuffle/special ops):** Widen to `ld.shared.v4` (`LDS.128`), reduce once per tile instead of per element, and move small read-only LUTs to registers or `__constant__`. |
 | `lg_throttle` | **LSU queue full of narrow global ops:** Coalesce to 128-bit `ld.global.nc.v4` or `cp.async.cg` / TMA bulk copies, batch per-thread loads, and eliminate per-element atomics. |
-| `wait` | **Fixed-latency dependency chains:** Keep 2–4 independent accumulators (ILP), interleave MMA issue with memory loads, and unroll the inner K loop. |
+| `wait` | **Fixed-latency dependency chains:** Keep 2-4 independent accumulators (ILP), interleave MMA issue with memory loads, and unroll the inner K loop. |
 | `not_selected` | **Issue-bound (healthy occupancy):** Cut total dynamic instructions (`dp4a`/`mma.sync` vs. scalar, strength-reduce index math). Raising occupancy alone will NOT help. |
 | `math_pipe_throttle` | **FMA / tensor pipe saturated:** Move to wider `mma.sync` (FP16/BF16/INT8 on `sm_86`; native FP8 `m16n8k32` on `sm_89`+; NVFP4 `kind::mxf4nvf4` on `sm_120a`/`sm_121a`) or eliminate redundant dequant/scalar ops. |
 | `sm_underfill` | **Grid < 1 wave of SMs:** Exact split-K or row-split to launch `>= 1` full wave of SMs (or persistent CTAs), gated dynamically by device `sm_count` (e.g., 48 SMs on GB10, 170 on RTX 5090). |

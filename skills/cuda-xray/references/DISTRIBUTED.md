@@ -43,7 +43,7 @@ Inspect local RDMA HCAs, active RoCEv2 Ethernet links, GID v2 entries, PFC/ECN c
 ### Multi-Rank Collective Diagnostics (`analyze-comm`, `comm_diagnostics`)
 
 - **`TINY_COLLECTIVE_FUSION_OPPORTUNITY` (`comm_opt`):** Flags excessive per-step tiny collectives (`<= 4 KiB` or frequent micro-collectives) and advises fusing verification, sampling, or metadata collectives into a single bucketed collective.
-- **`PROXY_WAKEUP_GAP_SUSPECTED` (`comm_opt`):** Flags inter-collective idle gaps (`> 20 ms`) paired with elevated launch/host-wake tail latency, advising spin-hold window tuning (`20–200 ms`) and selective poll-busy mode during long prefill compute spans vs. futex parking during true idle.
+- **`PROXY_WAKEUP_GAP_SUSPECTED` (`comm_opt`):** Flags inter-collective idle gaps (`> 20 ms`) paired with elevated launch/host-wake tail latency, advising spin-hold window tuning (`20-200 ms`) and selective poll-busy mode during long prefill compute spans vs. futex parking during true idle.
 
 ---
 
@@ -81,7 +81,7 @@ Measure or parse offline logs for **NCCL tests** (`nccl-allreduce`, `nccl-allgat
 
 ## 3. Multi-Rank Overlap, Straggler & Clock-Sync Analysis (`analyze-comm`, schema `cuda-xray-comm-analysis/1`)
 
-Computes exact integer-nanosecond half-open `[start, end)` sweep-line interval unions and intersections (`|C ∩ K| / |C|`, exposed comm `|C \ K|`) per rank with strict CUDA device/context/stream isolation, read-only SQLite ingestion (`?mode=ro`, rejecting pending WAL or dropped CUPTI records), victim vs. late-producer straggler attribution (`compute_skew` vs. `host_launch_delay`), and fail-closed cross-rank clock-sync gating.
+Computes exact integer-nanosecond half-open `[start, end)` sweep-line interval unions and intersections (`|C intersect K| / |C|`, exposed comm `|C \ K|`) per rank with strict CUDA device/context/stream isolation, read-only SQLite ingestion (`?mode=ro`, rejecting pending WAL or dropped CUPTI records), victim vs. late-producer straggler attribution (`compute_skew` vs. `host_launch_delay`), and fail-closed cross-rank clock-sync gating.
 
 ```bash
 ./scripts/cuda-xray analyze-comm \
@@ -97,7 +97,7 @@ Computes exact integer-nanosecond half-open `[start, end)` sweep-line interval u
 ```
 
 **Clock-sync gate (`cuda-xray-clock-sync/1`):**
-- Missing receipt, missing dispersion/bracket fields, backward clock steps (`step_detected: true`), pairwise uncertainty `ε_i + ε_j > max_skew_us`, or collective barrier causal inversions (`--barrier-nvtx`) set `authorized_for_dossier: false` and exit `2`.
+- Missing receipt, missing dispersion/bracket fields, backward clock steps (`step_detected: true`), pairwise uncertainty `eps_i + eps_j > max_skew_us`, or collective barrier causal inversions (`--barrier-nvtx`) set `authorized_for_dossier: false` and exit `2`.
 - Rank-local overlap metrics still compute accurately; cross-rank `global_makespan_ms` and `straggler_rank` stay `null` when unverified.
 - `--allow-unverified-skew` returns diagnostic exit `0`, but **never** sets `authorized_for_dossier: true`.
 

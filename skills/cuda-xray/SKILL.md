@@ -1,20 +1,22 @@
 ---
 name: cuda-xray
 description: >-
-  Make local AI, inference engines, distributed RoCEv2/NCCL workloads, and CUDA
-  kernels run faster on NVIDIA GPUs (sm_86, sm_89, sm_120/120a, sm_121/121a).
-  4-stage agent loop (inspect -> check -> race [--graduate] -> ablate) with
-  batched multi-change PB/factorial screening, kl_tol parity default, salvage
-  triage, control-variance protection, Lean 4 + Lachesis pre-gate, and doctor.
+  Profile and optimize inference engines, RoCEv2/NCCL collectives, and CUDA
+  kernels on NVIDIA GPUs (sm_86, sm_89, sm_120a, sm_121a) via the 4-stage loop
+  (inspect -> check -> race -> ablate) with batched factorial/PB screening,
+  kl_tol parity, Lean 4 + Lachesis pre-gate, and doctor. Skip for engine ports,
+  model quantization, or standalone quality/VRAM eval sweeps.
 ---
 
 # CUDA X-Ray: 4-Stage Agent Kernel Optimizer
 
-Use `cuda-xray` (on `$PATH`, or [`./scripts/cuda-xray`](./scripts/cuda-xray)) on **Ampere (`sm_86`)**, **Ada (`sm_89`)**, **Blackwell (`sm_120`/`120a`, RTX PRO 6000 Blackwell)**, and **GB10 (`sm_121`/`121a`)** across **111 SKUs**. Run `CUDA_VISIBLE_DEVICES="" cuda-xray doctor --repo-dir . --json` once on a new host; skip ritual checklists and open `references/` only when triggered.
+Use `cuda-xray` (on `$PATH`, or [`./scripts/cuda-xray`](./scripts/cuda-xray)) on **Ampere (`sm_86`)**, **Ada (`sm_89`)**, **Blackwell (`sm_120`/`120a`, RTX PRO 6000 Blackwell)**, and **GB10 (`sm_121`/`121a`)** across **111 SKUs**. Run `CUDA_VISIBLE_DEVICES=""
+cuda-xray doctor --repo-dir . --json` once on a new host; skip ritual checklists and open `references/` only when triggered.
 
 - **Single-device default:** Optimize `TP=1` on 1 GPU (`parallel-plan`); shard only for VRAM overflow or multi-GPU latency (**1 Worker per GPU**).
 - **Cross-model reuse first:** Check proven patterns and local `experience` lessons before writing from scratch; keep explore rounds `<= 45 min` with `2-3` `nsys` traces per sprint.
-- **2-Tier Verification & Hard Roofline-Stop:** Default parity is `kl_tol` (`max_kl=0.001`; `bit_exact` opt-in). Preserve fast parity-failing wins (`SALVAGE_CANDIDATE`) behind a toggle instead of reverting; `>= 85%` BW stops micro-tuning that kernel only, never fusion, PDL, drafters, or prefill dequant-once.
+- **2-Tier Verification & Hard Roofline-Stop:** Default parity is `kl_tol` (`max_kl=0.001`; `bit_exact` opt-in). Preserve fast parity-failing wins (`SALVAGE_CANDIDATE`) behind a toggle instead of reverting; `>= 85%` BW stops micro-tuning that kernel only,
+  never fusion, PDL, drafters, or prefill dequant-once.
 - **GB10 check:** Never copy `sm_120a` register-tight kernels verbatim to GB10 (`sm_121a`); verify GB10 `sm_121a` on CUDA 13.0 `ptxas -v` (13.1 can hide 4-32 B spills).
 
 ---
@@ -23,7 +25,8 @@ Use `cuda-xray` (on `$PATH`, or [`./scripts/cuda-xray`](./scripts/cuda-xray)) on
 
 ### Stage 1: `inspect` -- Profile & pick your path
 
-Find what actually dominates wall time across decode, prefill (`--prefill`), all phases (`--all-phases`), or 1-pass trace attribution (`--baseline ... --merged ...`). When an external kernel library is configured, `inspect` automatically checks for matching donors on high-priority bottlenecks.
+Find what actually dominates wall time across decode, prefill (`--prefill`), all phases (`--all-phases`), or 1-pass trace attribution (`--baseline ... --merged ...`). When an external kernel library is configured, `inspect` automatically checks for matching
+donors on high-priority bottlenecks.
 
 ```bash
 CUDA_VISIBLE_DEVICES="" cuda-xray inspect decode.sqlite --decode-only \
@@ -47,7 +50,8 @@ CUDA_VISIBLE_DEVICES="" cuda-xray inspect --baseline base.sqlite --merged merged
 
 ### Stage 2: `check` -- `<0.5s` CPU pre-gate
 
-Run on CPU after every edit before touching a GPU. Checks spills, baseline register/spill diffs, divergent barriers, Lachesis `verify-sync` (`--from-ptx`, `verify_sync_gate`), Lean 4 `lean-proof` (auto-skips unprovable FP kernels), and optional cross-arch `--target-arch`. Missing `lean`/`lake`/`evtchk` always warns loudly.
+Run on CPU after every edit before touching a GPU. Checks spills, baseline register/spill diffs, divergent barriers, Lachesis `verify-sync` (`--from-ptx`, `verify_sync_gate`), Lean 4 `lean-proof` (auto-skips unprovable FP kernels), and optional cross-arch
+`--target-arch`. Missing `lean`/`lake`/`evtchk` always warns loudly.
 
 ```bash
 CUDA_VISIBLE_DEVICES="" cuda-xray check kernel.cu --arch sm_120a --entry my_kernel \
@@ -58,7 +62,8 @@ CUDA_VISIBLE_DEVICES="" cuda-xray check kernel.cu --arch sm_120a --target-arch s
 
 ### Stage 3: `race` -- Fast isolated kernel loop & graduation
 
-Use for single-bottleneck sprints. Scaffold a harness, compare 1v1 or batch `--tournament` variants against a shared oracle using `kl_tol` (`max_kl=0.001`) by default (`bit_exact` opt-in for integer/index/layout ops), salvage fast buggy winners (`SALVAGE_CANDIDATE`) by isolating the first diff instead of flat reverting, and run `--graduate` once at sprint end.
+Use for single-bottleneck sprints. Scaffold a harness, compare 1v1 or batch `--tournament` variants against a shared oracle using `kl_tol` (`max_kl=0.001`) by default (`bit_exact` opt-in for integer/index/layout ops), salvage fast buggy winners
+(`SALVAGE_CANDIDATE`) by isolating the first diff instead of flat reverting, and run `--graduate` once at sprint end.
 
 ```bash
 cuda-xray race --scaffold my_kernel --out bench_base.cu
@@ -70,7 +75,8 @@ cuda-xray race --graduate --baseline bench_base.cu --candidate bench_cand.cu --e
 
 ### Stage 4: `ablate` -- Batched multi-change warm-server screening
 
-Screen multiple edits together on one warm server: `factorial` (2-3 factors), `pb` (4-5), `pb-foldover` (6+), or `loo` (verification). Tracks paired latency, acceptance rate (`tau`), throughput, `CONTROL_VARIANCE_DETECTED` (pin seed/depth and run replicated ABBA rather than discarding), and paired comparators (`compare-prefill`, `compare-decode`, `compare-concurrency`, `compare-mixed-prefill`).
+Screen multiple edits together on one warm server: `factorial` (2-3 factors), `pb` (4-5), `pb-foldover` (6+), or `loo` (verification). Tracks paired latency, acceptance rate (`tau`), throughput, `CONTROL_VARIANCE_DETECTED` (pin seed/depth and run replicated
+ABBA rather than discarding), and paired comparators (`compare-prefill`, `compare-decode`, `compare-concurrency`, `compare-mixed-prefill`).
 
 ```bash
 CUDA_VISIBLE_DEVICES="" cuda-xray split-plan --sqlite base.sqlite --max-slices 4 --json

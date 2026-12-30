@@ -1,0 +1,30 @@
+{
+  "name": "cuda-xray",
+  "archetype": "state-machine-optimizer",
+  "ssot_owns": [
+    "4stage_gpu_kernel_optimizer",
+    "kl_tol_parity_default",
+    "lachesis_sync_pregate"
+  ],
+  "public_safe": true,
+  "tests": [
+    "pytest -q",
+    "python3 scripts/eval_skill_routing.py --dry-run"
+  ],
+  "max_lines": 195,
+  "max_bytes": 12000,
+  "max_avg_bpl": 110,
+  "max_line_chars": 320,
+  "max_all_caps": 10,
+  "max_desc_chars": 380,
+  "route_evals": {
+    "positive": [
+      "Profile an nsys sqlite trace, run CPU check on kernel.cu, and race with kl_tol.",
+      "Screen 4 orthogonal optimizations with Plackett-Burman ablation on a warm server."
+    ],
+    "negative": [
+      "Choose which inference engine basis to port a 70B EXL3 model onto.",
+      "Quantize a BF16 model to NVFP4 and write its Hugging Face model card."
+    ]
+  }
+}

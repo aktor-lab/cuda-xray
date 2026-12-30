@@ -11,13 +11,13 @@ Verified offline against CUDA 13.1 `nvcc`/`ptxas`/`cuobjdump`:
 | Source Artifact | Target `sm_120` | Target `sm_120a` | Target `sm_120f` | Target `sm_121` | Target `sm_121a` | Notes |
 |---|---|---|---|---|---|---|
 | `sm_120` PTX | OK | OK | OK | OK | OK | Forward-compatible PTX; rebuild native cubin for certified timing |
-| `sm_120` cubin | OK | OK | — | `WARN` (`CUBIN_MINOR_MISMATCH_RECOMPILE`) | `WARN` (`CUBIN_MINOR_MISMATCH_RECOMPILE`) | Recompile native `sm_121`/`sm_121a` cubin before timing |
+| `sm_120` cubin | OK | OK | -- | `WARN` (`CUBIN_MINOR_MISMATCH_RECOMPILE`) | `WARN` (`CUBIN_MINOR_MISMATCH_RECOMPILE`) | Recompile native `sm_121`/`sm_121a` cubin before timing |
 | `sm_120a` PTX/cubin | **ERROR** (`ARCH_ACCEL_INCOMPATIBLE`) | OK | **ERROR** | **ERROR** | **ERROR** | Accelerated suffix `a` is strictly target-locked |
 | `sm_120f` PTX | OK (`WARN`) | OK (`WARN`) | OK (`WARN`) | OK (`WARN`) | OK (`WARN`) | `FAMILY_PTX_DETECTED`: requires CUDA 13.1+ driver/toolkit & verified build provenance |
 | `sm_121` PTX/cubin | **ERROR** (`ARCH_DOWNGRADE_INCOMPATIBLE`) | **ERROR** | **ERROR** | OK | OK | Minor downgrade `12.1 -> 12.0` is never valid |
 | `sm_121a` PTX/cubin | **ERROR** (`ARCH_ACCEL_INCOMPATIBLE`) | **ERROR** | **ERROR** | **ERROR** | OK | Strictly locked to `sm_121a` |
 
-**Important:** `arch-check` is strictly offline (`runtime_verified: false`). Even when `portable: true`, `requires_target_reverification: true` whenever source and target differ or an artifact/analysis is evaluated — always run `diff-test` and `pick` on the target hardware before trusting timings or winners.
+**Important:** `arch-check` is strictly offline (`runtime_verified: false`). Even when `portable: true`, `requires_target_reverification: true` whenever source and target differ or an artifact/analysis is evaluated -- always run `diff-test` and `pick` on the target hardware before trusting timings or winners.
 
 ---
 
@@ -36,7 +36,7 @@ Cross-host moves between `x86_64` workstations (e.g., RTX 5090 / RTX PRO 6000) a
 
 `arch-check` models architectural shifts using curated SKU specs without touching a GPU:
 
-- **Roofline ridge-point shift (`ROOFLINE_REGIME_FLIP`):** Moving from `rtx_5090` (170 SMs, 1,792 GB/s discrete GDDR7) to `gb10` (48 SMs, 273 GB/s unified LPDDR5X) shifts the ridge point by ~`1.85x` — compute-bound kernels on `rtx_5090` frequently flip to memory-bandwidth-bound on `gb10`.
+- **Roofline ridge-point shift (`ROOFLINE_REGIME_FLIP`):** Moving from `rtx_5090` (170 SMs, 1,792 GB/s discrete GDDR7) to `gb10` (48 SMs, 273 GB/s unified LPDDR5X) shifts the ridge point by ~`1.85x` -- compute-bound kernels on `rtx_5090` frequently flip to memory-bandwidth-bound on `gb10`.
 - **L2 working-set cliff (`L2_WORKING_SET_CLIFF`):** `gb10` L2 capacity is `0.25x` of `rtx_5090` (`l2_capacity_ratio <= 0.5`). Kernels relying on L2 persistence can fall back to LPDDR5X traffic.
 - **Wave quantization (`wave_quantization`):** Models `source_waves`/`source_eff_pct` vs. `target_waves`/`target_eff_pct` from `--grid-ctas` and `--resident-ctas-per-sm` (e.g., 192 CTAs is `56.5%` wave-efficient on 170-SM `rtx_5090` but `100%` on 48-SM `gb10`; 170 CTAs flips the reverse).
 - **Dynamic SMEM feasibility (`INFEASIBLE_LAUNCH_CONFIG`):** Rejects `--dynamic-smem-bytes` exceeding target SMEM per-block limits (`101,376` B on CC 12.x) or non-positive residency/grid values.
