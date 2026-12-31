@@ -1710,8 +1710,16 @@ def query_live_devices(
         "invalid_devices": [],
         "error": None,
     }
-    if cuda_query_cmd:
-        cmd = list(cuda_query_cmd)
+    resolved_cuda_query_cmd = list(cuda_query_cmd) if cuda_query_cmd else None
+    if resolved_cuda_query_cmd is None:
+        # Unified-memory GPUs (e.g. GB10) can report memory.total as [N/A] in nvidia-smi,
+        # where CUDA Runtime total_global_mem_bytes still provides capacity evidence.
+        # Use a prebuilt helper on PATH without invoking nvcc implicitly.
+        auto_runner = shutil.which("cuda_xray_runner")
+        if auto_runner:
+            resolved_cuda_query_cmd = [auto_runner, "--device-info"]
+    if resolved_cuda_query_cmd:
+        cmd = list(resolved_cuda_query_cmd)
         cuda_block["command"] = cmd
         rc, stdout, stderr = run_fn(cmd)
         if rc == 0:
@@ -1810,7 +1818,13 @@ def query_live_devices(
         else:
             cuda_block["error"] = (stderr or stdout).strip() or f"CUDA query helper exited with code {rc}"
     else:
-        cuda_block["error"] = "no CUDA runtime query binary configured (pass --cuda-query-bin <cuda_xray_runner>)"
+        cuda_block["error"] = (
+            "no CUDA runtime query binary configured (pass --cuda-query-bin <cuda_xray_runner>, "
+            "or build src/cuda_xray/native/cuda_xray_runner.cu with "
+            "'nvcc -O3 -arch=<sm_arch> src/cuda_xray/native/cuda_xray_runner.cu -o cuda_xray_runner' "
+            "and put it on PATH; on unified-memory GPUs nvidia-smi may report VRAM [N/A] and "
+            "the CUDA helper supplies total_global_mem_bytes)"
+        )
 
     return {
         "queried": True,
