@@ -9,11 +9,13 @@ import ast
 import contextlib
 import io
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 from cuda_xray.chip_profiles import (
     ARCH_SPECS,
@@ -1353,6 +1355,136 @@ class TestCliOfflineExamplesAndFlags(unittest.TestCase):
         data = json.loads(proc.stdout)
         self.assertEqual(data["curated_reference"]["chip"]["chip_id"], "gb10")
         self.assertFalse(data["live_query"]["queried"])
+
+
+class ChipInfoUnifiedMemoryRunnerDiscoveryTests(unittest.TestCase):
+    """chip-info --live on unified-memory GPUs where nvidia-smi VRAM is [N/A]."""
+
+    @staticmethod
+    def _gb10_cuda_device() -> dict:
+        return {
+            "index": 0,
+            "name": "NVIDIA GB10",
+            "uuid": "GPU-11111111-2222-3333-4444-555555555555",
+            "sm_arch": "sm_121",
+            "compute_capability": "12.1",
+            "sm_count": 48,
+            "l2_cache_bytes": 25165824,
+            "l2_cache_mib": 24.0,
+            "total_global_mem_bytes": 130593996800,
+            "regs_per_multiprocessor": 65536,
+            "max_threads_per_sm": 1536,
+            "shared_mem_per_block_bytes": 49152,
+            "shared_mem_per_block_optin_bytes": 101376,
+            "shared_mem_per_sm_bytes": 102400,
+            "integrated_unified": True,
+            "driver_version": 13000,
+            "runtime_version": 13050,
+        }
+
+    @staticmethod
+    def _gb10_smi_csv() -> str:
+        # Unified memory on this driver mode reports [N/A] for memory.total / memory.used.
+        return "0, NVIDIA GB10, 12.1, 580.196.07, [N/A], 208, [N/A], 5.12, 38\n"
+
+    def test_auto_discovers_runner_on_path_and_preserves_raw_smi_conservatism(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            stub = Path(tmp) / "cuda_xray_runner"
+            stub.write_text("#!/bin/sh\nexit 99\n", encoding="utf-8")
+            stub.chmod(0o755)
+            calls: list[list[str]] = []
+
+            def fake_runner(cmd: list[str]):
+                calls.append(list(cmd))
+                if Path(cmd[0]).name == "nvidia-smi":
+                    return (0, self._gb10_smi_csv(), "")
+                if os.path.realpath(cmd[0]) == os.path.realpath(str(stub)):
+                    self.assertEqual(list(cmd[1:]), ["--device-info"])
+                    return (0, json.dumps({"ok": True, "devices": [self._gb10_cuda_device()]}), "")
+                raise AssertionError(f"unexpected command: {cmd}")
+
+            with mock.patch.dict(os.environ, {"PATH": tmp}):
+                info = build_chip_info(
+                    chip="gb10",
+                    live=True,
+                    nvidia_smi_path="/fake/nvidia-smi",
+                    runner=fake_runner,
+                )
+
+            live = info["live_query"]
+            cq = live["cuda_query"]
+            self.assertTrue(cq["available"], cq.get("error"))
+            self.assertEqual(os.path.realpath(cq["command"][0]), os.path.realpath(str(stub)))
+            self.assertEqual(cq["devices"][0]["profile_resolution"]["status"], "matched")
+            self.assertEqual(cq["devices"][0]["profile_resolution"]["chip_id"], "gb10")
+
+            # Conservative requires_vram policy on nvidia-smi-only records is unchanged.
+            smi_res = live["nvidia_smi"]["devices"][0]["profile_resolution"]
+            self.assertEqual(smi_res["status"], "ambiguous")
+            self.assertFalse(smi_res["matched"])
+            self.assertTrue(live["target_consistency"]["consistent"], live["target_consistency"])
+
+    def test_explicit_cuda_query_cmd_takes_precedence_over_path_discovery(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            stub = Path(tmp) / "cuda_xray_runner"
+            stub.write_text("#!/bin/sh\nexit 99\n", encoding="utf-8")
+            stub.chmod(0o755)
+            explicit = "/opt/custom/cuda_xray_runner"
+
+            def fake_runner(cmd: list[str]):
+                if Path(cmd[0]).name == "nvidia-smi":
+                    return (0, self._gb10_smi_csv(), "")
+                if cmd[0] == explicit:
+                    return (0, json.dumps({"ok": True, "devices": [self._gb10_cuda_device()]}), "")
+                raise AssertionError(f"explicit cuda_query_cmd was not used: {cmd}")
+
+            with mock.patch.dict(os.environ, {"PATH": tmp}):
+                info = build_chip_info(
+                    chip="gb10",
+                    live=True,
+                    nvidia_smi_path="/fake/nvidia-smi",
+                    cuda_query_cmd=[explicit, "--device-info"],
+                    runner=fake_runner,
+                )
+            self.assertEqual(info["live_query"]["cuda_query"]["command"], [explicit, "--device-info"])
+            self.assertTrue(info["live_query"]["cuda_query"]["available"])
+
+    def test_missing_runner_gives_actionable_hint_and_discrete_gpu_control(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            def fake_runner(cmd: list[str]):
+                if Path(cmd[0]).name == "nvidia-smi":
+                    return (0, self._gb10_smi_csv(), "")
+                raise AssertionError(f"no CUDA helper command should run: {cmd}")
+
+            with mock.patch.dict(os.environ, {"PATH": tmp}):
+                info = build_chip_info(
+                    chip="gb10",
+                    live=True,
+                    nvidia_smi_path="/fake/nvidia-smi",
+                    runner=fake_runner,
+                )
+            cq = info["live_query"]["cuda_query"]
+            self.assertFalse(cq["available"])
+            self.assertIn("nvcc", cq["error"])
+            self.assertIn("--cuda-query-bin", cq["error"])
+            self.assertIn("total_global_mem_bytes", cq["error"])
+
+        # Passing control: discrete GPUs with real nvidia-smi VRAM still match via nvidia-smi alone.
+        def smi_only_runner(cmd: list[str]):
+            if Path(cmd[0]).name == "nvidia-smi":
+                return (0, "0, NVIDIA GeForce RTX 5090, 12.0, 580.196.07, 32607, 2500, 14001, 60.0, 40\n", "")
+            raise AssertionError(f"unexpected command: {cmd}")
+
+        with mock.patch.dict(os.environ, {"PATH": ""}):
+            info = build_chip_info(
+                chip="rtx_5090",
+                live=True,
+                nvidia_smi_path="/fake/nvidia-smi",
+                runner=smi_only_runner,
+            )
+        smi_dev = info["live_query"]["nvidia_smi"]["devices"][0]
+        self.assertEqual(smi_dev["profile_resolution"]["status"], "matched")
+        self.assertEqual(smi_dev["profile_resolution"]["chip_id"], "rtx_5090")
 
 
 if __name__ == "__main__":
