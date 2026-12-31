@@ -389,6 +389,7 @@ Public hardware verification receipts:
 Thanks to the people who have helped harden and improve `cuda-xray`:
 
 - **Zachary Blasczyk ([`@zacharyblasczyk`](https://github.com/zacharyblasczyk))** -- PRs #9-#14: contributor guide, dry-run plan guard, measured parity enforcement, graduate receipt binding, GPU-vs-app Amdahl scope separation, and split-plan input routing.
+- **Oleksandr ([`@olekslev`](https://github.com/olekslev))** -- [PR #15](https://github.com/aktor-lab/cuda-xray/pull/15): `chip-info --live` `PATH` auto-discovery of `cuda_xray_runner` for unified-memory GPUs.
 
 ---
 
