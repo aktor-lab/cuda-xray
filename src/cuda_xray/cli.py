@@ -26,6 +26,8 @@ from .agent_workflow import (
 )
 from .analyzer import analyze_file
 from .arch_check import check_arch_portability
+from .pdl_audit import audit_pdl_overlap
+from .ptxas_diff import diff_ptxas_logs, diff_ptxas_toolchains
 from .bench_kernel import (
     generate_bench_scaffold,
     parse_shapes_spec,
@@ -617,8 +619,25 @@ def _cmd_next(args: argparse.Namespace) -> int:
 
 
 def _cmd_inspect(args: argparse.Namespace) -> int:
-    """Unified `cuda-xray inspect` front door for `next` + `attribute-nsys`."""
+    """Unified `cuda-xray inspect` front door for `next`, `attribute-nsys`, and `--pdl` overlap audit."""
     try:
+        if getattr(args, "pdl", False):
+            if not args.target:
+                _emit_error("inspect --pdl requires a trace path (<trace.sqlite|.json>).")
+                return 1
+            res = audit_pdl_overlap(
+                args.target,
+                producer_regex=getattr(args, "pdl_producer", None),
+                consumer_regex=getattr(args, "pdl_consumer", None),
+                min_ts_ms=args.min_ts_ms,
+                max_ts_ms=args.max_ts_ms,
+                out_path=args.out,
+            )
+            if args.as_json:
+                _emit_json(res)
+            else:
+                print(res.get("summary_text") or json.dumps(res, indent=2))
+            return int(res.get("exit_code", 0 if res.get("ok") else 2))
         if getattr(args, "merged", None):
             base_p = getattr(args, "baseline", None) or getattr(args, "target", None)
             if not base_p:
@@ -686,6 +705,90 @@ def _cmd_dev_check(args: argparse.Namespace) -> int:
     return int(res.get("exit_code", 0 if res.get("ok") else 2))
 
 
+def _cmd_pdl_audit(args: argparse.Namespace) -> int:
+    """Standalone metadata-paired PDL producer/consumer GPU timeline overlap auditor."""
+    try:
+        res = audit_pdl_overlap(
+            args.target,
+            producer_regex=args.producer,
+            consumer_regex=args.consumer,
+            min_ts_ms=args.min_ts_ms,
+            max_ts_ms=args.max_ts_ms,
+            out_path=args.out,
+        )
+    except (FileNotFoundError, ValueError) as exc:
+        _emit_error(str(exc))
+        return 1
+    if args.as_json:
+        _emit_json(res)
+    else:
+        print(res.get("summary_text") or json.dumps(res, indent=2))
+    return int(res.get("exit_code", 0 if res.get("ok") else 2))
+
+
+def _cmd_ptxas_diff(args: argparse.Namespace) -> int:
+    """Compare dual ptxas 13.0/13.1 toolchains or verbose logs per kernel (human + JSON)."""
+    try:
+        has_log_a = args.log_a is not None
+        has_log_b = args.log_b is not None
+        if has_log_a or has_log_b:
+            if not (has_log_a and has_log_b):
+                _emit_error("ptxas-diff log mode requires both --log-a/--log-13-0 and --log-b/--log-13-1.")
+                return 1
+            pa = Path(args.log_a)
+            pb = Path(args.log_b)
+            if not pa.is_file():
+                _emit_error(f"ptxas log A not found: {pa}")
+                return 1
+            if not pb.is_file():
+                _emit_error(f"ptxas log B not found: {pb}")
+                return 1
+            res = diff_ptxas_logs(
+                pa.read_text(encoding="utf-8", errors="replace"),
+                pb.read_text(encoding="utf-8", errors="replace"),
+                arch=args.arch,
+                label_a=args.label_a or "cuda-13.0",
+                label_b=args.label_b or "cuda-13.1",
+                block_threads=args.block_threads,
+                dynamic_smem_bytes=args.dynamic_smem_bytes,
+                entry=args.entry,
+                toolchain_a={"log_path": str(pa)},
+                toolchain_b={"log_path": str(pb)},
+                input_path=f"{pa.name} vs {pb.name}",
+                out_path=args.out,
+            )
+        else:
+            if not args.target:
+                _emit_error(
+                    "ptxas-diff requires a .ptx/.cu target file OR both --log-a/--log-13-0 and --log-b/--log-13-1."
+                )
+                return 1
+            res = diff_ptxas_toolchains(
+                args.target,
+                arch=args.arch,
+                ptxas_a=args.ptxas_a,
+                ptxas_b=args.ptxas_b,
+                label_a=args.label_a,
+                label_b=args.label_b,
+                block_threads=args.block_threads,
+                dynamic_smem_bytes=args.dynamic_smem_bytes,
+                entry=args.entry,
+                include_dirs=args.include_dir or [],
+                defines=args.define or [],
+                nvcc_flags=args.nvcc_flag or [],
+                ptxas_flags=args.ptxas_flag or [],
+                out_path=args.out,
+            )
+    except (FileNotFoundError, ValueError) as exc:
+        _emit_error(str(exc))
+        return 1
+    if args.as_json:
+        _emit_json(res)
+    else:
+        print(res.get("summary_text") or json.dumps(res, indent=2))
+    return int(res.get("exit_code", 0 if res.get("ok") else 2))
+
+
 def _cmd_check(args: argparse.Namespace) -> int:
     """Unified `cuda-xray check` front door: fast <0.5s `dev-check` + `verify-sync` + optional `arch-check`."""
     try:
@@ -713,6 +816,10 @@ def _cmd_check(args: argparse.Namespace) -> int:
             timeout_s=args.timeout,
             check_s=args.check_s,
             out_path=args.out,
+            ptxas_13_0=getattr(args, "ptxas_13_0", None),
+            ptxas_13_1=getattr(args, "ptxas_13_1", None),
+            ptxas_log_13_0=getattr(args, "ptxas_log_13_0", None),
+            ptxas_log_13_1=getattr(args, "ptxas_log_13_1", None),
         )
     except (FileNotFoundError, ValueError) as exc:
         _emit_error(str(exc))
@@ -2253,6 +2360,12 @@ def _cmd_arch_check(args: argparse.Namespace) -> int:
         mem_pressure=mem_pressure,
         host_diagnostics=True if args.host_diagnostics else None,
         cuobjdump_path=getattr(args, "cuobjdump", None),
+        ptxas_diff=bool(getattr(args, "ptxas_diff", False)),
+        ptxas_13_0=getattr(args, "ptxas_13_0", None),
+        ptxas_13_1=getattr(args, "ptxas_13_1", None),
+        ptxas_log_13_0=getattr(args, "ptxas_log_13_0", None),
+        ptxas_log_13_1=getattr(args, "ptxas_log_13_1", None),
+        block_threads=int(getattr(args, "block_threads", 256) or 256),
     )
     if args.out:
         Path(args.out).parent.mkdir(parents=True, exist_ok=True)
@@ -3226,6 +3339,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_arch.add_argument("--mem-pressure-json", default=None, help="Optional host memory/cgroup pressure JSON snapshot (e.g. GB10 unified memory)")
     p_arch.add_argument("--host-diagnostics", action="store_true", help="Include read-only host CPU/L3, 64 KiB UVM/buddyinfo, clock-latch, and RTC-sync diagnostics")
     p_arch.add_argument("--cuobjdump", default=None, help="Optional explicit path to cuobjdump binary")
+    p_arch.add_argument("--ptxas-diff", action="store_true", help="Run dual-ptxas 13.0/13.1 spill-clue & register-cliff diff on .ptx/.cu input")
+    p_arch.add_argument("--ptxas-13-0", default=None, help="Explicit path to CUDA 13.0 ptxas binary for dual-ptxas diff")
+    p_arch.add_argument("--ptxas-13-1", default=None, help="Explicit path to CUDA 13.1 ptxas binary for dual-ptxas diff")
+    p_arch.add_argument("--ptxas-log-13-0", default=None, help="Pre-captured CUDA 13.0 ptxas -v verbose log path")
+    p_arch.add_argument("--ptxas-log-13-1", default=None, help="Pre-captured CUDA 13.1 ptxas -v verbose log path")
+    p_arch.add_argument("--block-threads", type=int, default=256, help="Block size for register-cliff occupancy modeling (default: 256)")
     p_arch.add_argument("--out", default=None, help="Write full JSON report to file and print concise summary to stdout")
     p_arch.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON output (default)")
     p_arch.set_defaults(func=_cmd_arch_check)
@@ -3763,6 +3882,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_insp.add_argument("--max-ts-ms", type=float, default=None, help="Upper timestamp bound in trace milliseconds")
     p_insp.add_argument("--state-file", default=None, help="Optional stateful coach session JSON (e.g. .cuda-xray/session_state.json)")
     p_insp.add_argument("--active-bytes-gb", type=float, default=None, help="Optional active step memory footprint in GB for analytical BW roofline")
+    p_insp.add_argument("--pdl", action="store_true", help="Run metadata-paired PDL producer/consumer GPU timeline overlap audit (OVERLAPPED/SERIALIZED/INCONCLUSIVE)")
+    p_insp.add_argument("--pdl-producer", default=None, help="Optional regex filtering PDL producer kernel names (with --pdl)")
+    p_insp.add_argument("--pdl-consumer", default=None, help="Optional regex filtering PDL consumer kernel names (with --pdl)")
     p_insp.add_argument("--out", "--json-out", dest="out", default=None, help="Write full JSON report to file")
     p_insp.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON to stdout instead of Action Card")
     p_insp.set_defaults(func=_cmd_inspect)
@@ -3793,6 +3915,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_chk.add_argument("--state-file", default=None, help="Optional stateful coach session JSON to record check verdict")
     p_chk.add_argument("--timeout", type=float, default=DEFAULT_TIMEOUT_S, help="Timeout in seconds for evtchk (default: 30)")
     p_chk.add_argument("--check-s", type=int, default=DEFAULT_CHECK_S, help="Per-run witness limit for evtchk (default: 5)")
+    p_chk.add_argument("--ptxas-13-0", default=None, help="Optional CUDA 13.0 ptxas binary for dual-ptxas spill-clue diff")
+    p_chk.add_argument("--ptxas-13-1", default=None, help="Optional CUDA 13.1 ptxas binary for dual-ptxas spill-clue diff")
+    p_chk.add_argument("--ptxas-log-13-0", default=None, help="Optional pre-captured CUDA 13.0 ptxas -v verbose log path")
+    p_chk.add_argument("--ptxas-log-13-1", default=None, help="Optional pre-captured CUDA 13.1 ptxas -v verbose log path")
     p_chk.add_argument("--out", default=None, help="Write full JSON report to file")
     p_chk.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON to stdout instead of compact summary")
     p_chk.set_defaults(func=_cmd_check)
@@ -3910,6 +4036,43 @@ def build_parser() -> argparse.ArgumentParser:
     p_lib_tr.add_argument("--json", action="store_true", dest="as_json", help="Emit structured JSON output")
 
     p_lib.set_defaults(func=_cmd_library)
+
+    # v0.7.0 Standalone auditors: `pdl-audit` and `ptxas-diff`
+    p_pdl = sub.add_parser(
+        "pdl-audit",
+        help="Metadata-paired PDL producer/consumer GPU timeline overlap auditor (.sqlite or .json; OVERLAPPED/SERIALIZED/INCONCLUSIVE)",
+    )
+    p_pdl.add_argument("target", help="Path to nsys .sqlite export or structured PDL .json trace")
+    p_pdl.add_argument("--producer", default=None, help="Optional regex filtering producer kernel names")
+    p_pdl.add_argument("--consumer", default=None, help="Optional regex filtering consumer kernel names")
+    p_pdl.add_argument("--min-ts-ms", type=float, default=None, help="Lower timestamp bound in trace milliseconds")
+    p_pdl.add_argument("--max-ts-ms", type=float, default=None, help="Upper timestamp bound in trace milliseconds")
+    p_pdl.add_argument("--out", "--json-out", dest="out", default=None, help="Write full JSON audit report to file")
+    p_pdl.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON to stdout instead of human summary")
+    p_pdl.set_defaults(func=_cmd_pdl_audit)
+
+    p_pxd = sub.add_parser(
+        "ptxas-diff",
+        help="Compare dual ptxas 13.0/13.1 toolchains or verbose logs per kernel (regs, cmem/smem, stack, lmem, spill clues, register cliffs)",
+    )
+    p_pxd.add_argument("target", nargs="?", default=None, help="Path to .ptx or .cu file (omit when using --log-a/--log-b)")
+    p_pxd.add_argument("--arch", default="sm_121a", choices=TARGET_ARCHS, help="Target SM architecture (default: sm_121a)")
+    p_pxd.add_argument("--ptxas-a", "--ptxas-13-0", dest="ptxas_a", default=None, help="Path to baseline/CUDA 13.0 ptxas binary")
+    p_pxd.add_argument("--ptxas-b", "--ptxas-13-1", dest="ptxas_b", default=None, help="Path to candidate/CUDA 13.1 ptxas binary")
+    p_pxd.add_argument("--log-a", "--log-13-0", dest="log_a", default=None, help="Path to baseline/CUDA 13.0 ptxas -v verbose log")
+    p_pxd.add_argument("--log-b", "--log-13-1", dest="log_b", default=None, help="Path to candidate/CUDA 13.1 ptxas -v verbose log")
+    p_pxd.add_argument("--label-a", default=None, help="Display label for toolchain/log A (default: auto or cuda-13.0)")
+    p_pxd.add_argument("--label-b", default=None, help="Display label for toolchain/log B (default: auto or cuda-13.1)")
+    p_pxd.add_argument("--entry", "--kernel", dest="entry", default=None, help="Optional kernel entry symbol or substring filter")
+    p_pxd.add_argument("--block-threads", type=int, default=256, help="Block size for occupancy/register-cliff modeling (default: 256)")
+    p_pxd.add_argument("--dynamic-smem-bytes", type=int, default=0, help="Dynamic shared memory bytes per CTA (default: 0)")
+    p_pxd.add_argument("-I", "--include-dir", action="append", default=[], help="Include directory for .cu compilation")
+    p_pxd.add_argument("-D", "--define", action="append", default=[], help="Preprocessor macro for .cu compilation")
+    p_pxd.add_argument("--nvcc-flag", action="append", default=[], help="Extra nvcc flag for .cu compilation")
+    p_pxd.add_argument("--ptxas-flag", action="append", default=[], help="Extra ptxas flag passed to both toolchains")
+    p_pxd.add_argument("--out", "--json-out", dest="out", default=None, help="Write full JSON diff report to file")
+    p_pxd.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON to stdout instead of human table")
+    p_pxd.set_defaults(func=_cmd_ptxas_diff)
 
     return ap
 

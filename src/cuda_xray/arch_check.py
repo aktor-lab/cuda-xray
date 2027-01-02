@@ -14,6 +14,14 @@ from typing import Any, Callable, Mapping, Sequence
 
 from .chip_profiles import ARCH_SPECS, normalize_arch, resolve_chip_profile
 from . import toolchain as _toolchain
+from .ptxas_diff import (
+    PTXAS_DIFF_SCHEMA,
+    diff_ptxas_logs,
+    diff_ptxas_toolchains,
+    discover_versioned_ptxas,
+    format_ptxas_diff_report,
+    parse_ptxas_version,
+)
 
 ARCH_CHECK_SCHEMA = "cuda-xray-arch-check/1"
 HOST_UMA_DIAGNOSTICS_SCHEMA = "cuda-xray-host-uma-diagnostics/1"
@@ -1076,7 +1084,10 @@ def check_arch_portability(*, input_path=None, entry=None, analyze_json=None, re
                            target_device_uuid=None, grid_ctas=None, resident_ctas_per_sm=None,
                            dynamic_smem_bytes=None, mem_pressure=None, host_diagnostics=None,
                            fallback_ptx_path=None, fallback_cu_path=None,
-                           cuobjdump_path=None, run_fn=None) -> dict:
+                           cuobjdump_path=None, run_fn=None,
+                           ptxas_diff=False, ptxas_13_0=None, ptxas_13_1=None,
+                           ptxas_log_13_0=None, ptxas_log_13_1=None,
+                           block_threads=256) -> dict:
     analysis = _payload(analyze_json) if analyze_json is not None else {}
     source_arch = source_arch or analysis.get("arch")
     src = _hardware(source_chip or source_arch)
@@ -1154,6 +1165,73 @@ def check_arch_portability(*, input_path=None, entry=None, analyze_json=None, re
         host_diag_report = host_diagnostics
     if host_diag_report is not None:
         findings.extend(host_diag_report.get("findings") or [])
+    ptxas_diff_report = None
+    want_ptxas_diff = bool(
+        ptxas_diff
+        or ptxas_13_0 is not None
+        or ptxas_13_1 is not None
+        or ptxas_log_13_0 is not None
+        or ptxas_log_13_1 is not None
+    )
+    if want_ptxas_diff:
+        diff_arch = tgt["arch"] or src["arch"] or "sm_121a"
+        eff_dyn_smem = int(eff_smem) if isinstance(eff_smem, int) and eff_smem >= 0 else 0
+        if ptxas_log_13_0 is not None or ptxas_log_13_1 is not None:
+            if ptxas_log_13_0 is None or ptxas_log_13_1 is None:
+                findings.append(_finding(
+                    "PTXAS_DIFF_INCOMPLETE_LOGS",
+                    "Both ptxas_log_13_0 and ptxas_log_13_1 are required for dual-ptxas verbose log diff.",
+                ))
+            else:
+                txt_a = Path(ptxas_log_13_0).read_text(encoding="utf-8", errors="replace") if Path(str(ptxas_log_13_0)).is_file() else str(ptxas_log_13_0)
+                txt_b = Path(ptxas_log_13_1).read_text(encoding="utf-8", errors="replace") if Path(str(ptxas_log_13_1)).is_file() else str(ptxas_log_13_1)
+                ptxas_diff_report = diff_ptxas_logs(
+                    txt_a,
+                    txt_b,
+                    arch=diff_arch,
+                    label_a="cuda-13.0",
+                    label_b="cuda-13.1",
+                    block_threads=int(block_threads),
+                    dynamic_smem_bytes=eff_dyn_smem,
+                    entry=entry,
+                )
+        elif input_path is not None and Path(input_path).suffix.lower() in (".ptx", ".cu"):
+            ptxas_diff_report = diff_ptxas_toolchains(
+                input_path,
+                arch=diff_arch,
+                ptxas_a=ptxas_13_0,
+                ptxas_b=ptxas_13_1,
+                block_threads=int(block_threads),
+                dynamic_smem_bytes=eff_dyn_smem,
+                entry=entry,
+                run_fn=run_fn,
+            )
+        else:
+            findings.append(_finding(
+                "PTXAS_DIFF_INPUT_REQUIRED",
+                "Dual-ptxas diff requires a .ptx/.cu --input or both --ptxas-log-13-0 and --ptxas-log-13-1.",
+            ))
+        if ptxas_diff_report is not None:
+            for clue in ptxas_diff_report.get("spill_clues") or []:
+                findings.append(_finding(
+                    str(clue.get("code") or "PTXAS_SPILL_CLUE_DIVERGENCE"),
+                    str(clue.get("message") or "Unconfirmed dual-ptxas spill clue; verify via SASS or ncu."),
+                    "WARN",
+                ))
+            for reg in ptxas_diff_report.get("regressions") or []:
+                sev = "ERROR" if reg.get("code") in ("REGISTER_CLIFF_REGRESSION", "OCCUPANCY_REGRESSION", "KERNEL_SET_MISMATCH") else "WARN"
+                findings.append(_finding(
+                    str(reg.get("code") or "PTXAS_REGRESSION"),
+                    str(reg.get("message") or "Dual-ptxas resource regression detected."),
+                    sev,
+                ))
+            if ptxas_diff_report.get("verdict") == "INCONCLUSIVE":
+                for f_item in ptxas_diff_report.get("findings") or []:
+                    findings.append(_finding(
+                        str(f_item.get("code") or "PTXAS_DIFF_INCONCLUSIVE"),
+                        str(f_item.get("message") or "Dual-ptxas diff was inconclusive."),
+                        "ERROR",
+                    ))
     errors = [f["message"] for f in findings if f["severity"] == "ERROR"]
     unavailable = [f"{name}.{key}" for name, obj in (("source", src), ("target", tgt),
                    ("shifts", shifts), ("shifts.wave_quantization", shifts["wave_quantization"]))
@@ -1168,4 +1246,6 @@ def check_arch_portability(*, input_path=None, entry=None, analyze_json=None, re
                unavailable_fields=unavailable, errors=errors)
     if host_diag_report is not None:
         out["host_diagnostics"] = host_diag_report
+    if ptxas_diff_report is not None:
+        out["ptxas_diff"] = ptxas_diff_report
     return out

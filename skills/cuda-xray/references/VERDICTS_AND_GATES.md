@@ -27,6 +27,8 @@ Authoritative lookup table for verdict tokens, detector flags, exit codes, parit
 | `EVTCHK_NOT_FOUND` | `check`, `dev-check`, `doctor` | Lachesis `evtchk` binary was not found. Emitted loudly so skipped sync model-checking is never mistaken for a green pass. |
 
 Additional standard verdicts:
+- `OVERLAPPED` / `SERIALIZED` / `INCONCLUSIVE`: Metadata-paired PDL timeline overlap verdicts from `inspect --pdl` (`0 us` observed overlap is valid `SERIALIZED`, exit `0`; missing/ambiguous timestamps or pairing fail closed as `INCONCLUSIVE`, exit `2`).
+- `CLEAN` / `IMPROVED` / `SPILL_CLUE` / `REGRESSION`: Dual-`ptxas` 13.0/13.1 diff verdicts (`check --ptxas-13-0` / `arch-check --ptxas-diff`); compiler spill divergences are always labeled unconfirmed clues (`confirmed_runtime_spills: false`) pending SASS (`LDL`/`STL`) or `ncu` local-memory confirmation.
 - `GO_TO_GPU`: CPU pre-gate (`check` / `dev-check`) passed with zero blockers.
 - `FIX_BEFORE_GPU`: CPU pre-gate blocked due to spills, register/spill regression, barrier/sync issue, or cross-arch mismatch.
 - `KEEP` / `REVERT`: Standalone `race` outcome when parity passes (or fails below salvage thresholds).

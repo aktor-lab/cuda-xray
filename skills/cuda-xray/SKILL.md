@@ -36,6 +36,7 @@ CUDA_VISIBLE_DEVICES="" cuda-xray inspect prefill.sqlite --prefill \
   --prefill-tokens 2048 --active-params-b 20.0 --json
 CUDA_VISIBLE_DEVICES="" cuda-xray inspect --baseline base.sqlite --merged merged.sqlite \
   --edited-kernels k1,k2 --decode-only --json
+CUDA_VISIBLE_DEVICES="" cuda-xray inspect trace.sqlite --pdl --json
 ```
 
 **4-Tier Ladder:**
@@ -58,6 +59,7 @@ CUDA_VISIBLE_DEVICES="" cuda-xray check kernel.cu --arch sm_120a --entry my_kern
   --baseline prev_check.json --state-file .cuda-xray/session_state.json --nvcc-flag "-O3"
 CUDA_VISIBLE_DEVICES="" cuda-xray lean-proof gate --cu kernel.cu --arch sm_120a --entry my_kernel --graduation --json
 CUDA_VISIBLE_DEVICES="" cuda-xray check kernel.cu --arch sm_120a --target-arch sm_121a --entry my_kernel
+CUDA_VISIBLE_DEVICES="" cuda-xray check kernel.cu --arch sm_121a --ptxas-13-0 /usr/local/cuda-13.0/bin/ptxas --entry my_kernel
 ```
 
 ### Stage 3: `race` -- Fast isolated kernel loop & graduation

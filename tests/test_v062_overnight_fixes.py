@@ -112,7 +112,7 @@ def _create_min_nsys_sqlite(path: Path, kernel_rows: list[tuple[str, int, int, i
 
 class TestV062Version(unittest.TestCase):
     def test_version_is_062(self) -> None:
-        self.assertEqual(cuda_xray.__version__, "0.6.2")
+        self.assertEqual(cuda_xray.__version__, "0.7.0")
 
 
 class TestV062AblateAssertActive(unittest.TestCase):

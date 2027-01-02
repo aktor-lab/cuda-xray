@@ -3960,6 +3960,10 @@ def run_dev_check(
     out_path: str | Path | None = None,
     env: Mapping[str, str] | None = None,
     run_fn: Callable[..., Any] | None = None,
+    ptxas_13_0: str | Path | None = None,
+    ptxas_13_1: str | Path | None = None,
+    ptxas_log_13_0: str | Path | None = None,
+    ptxas_log_13_1: str | Path | None = None,
 ) -> dict[str, Any]:
     """Fast CPU-only inner-loop check (`cuda-xray dev-check`) -> `GO_TO_GPU` or `FIX_BEFORE_GPU`."""
     t0 = time.perf_counter()
@@ -4381,6 +4385,10 @@ def run_check(
     out_path: str | Path | None = None,
     env: Mapping[str, str] | None = None,
     run_fn: Callable[..., Any] | None = None,
+    ptxas_13_0: str | Path | None = None,
+    ptxas_13_1: str | Path | None = None,
+    ptxas_log_13_0: str | Path | None = None,
+    ptxas_log_13_1: str | Path | None = None,
 ) -> dict[str, Any]:
     """Unified CPU pre-gate (`cuda-xray check`): fast `<0.5s` `dev-check` + `verify-sync` + optional `arch-check`."""
     res = run_dev_check(
@@ -4435,6 +4443,74 @@ def run_check(
             res["ok"] = False
             res["exit_code"] = 2
 
+    ptxas_diff_res: dict[str, Any] | None = None
+    if res.get("verdict") != "INVALID_INPUT" and any(
+        x is not None for x in (ptxas_13_0, ptxas_13_1, ptxas_log_13_0, ptxas_log_13_1)
+    ):
+        from .ptxas_diff import diff_ptxas_logs, diff_ptxas_toolchains
+
+        diff_arch = target_arch or res.get("arch") or arch or "sm_121a"
+        if ptxas_log_13_0 is not None or ptxas_log_13_1 is not None:
+            if ptxas_log_13_0 is None or ptxas_log_13_1 is None:
+                res.setdefault("blockers", []).append({
+                    "code": "PTXAS_DIFF_INCOMPLETE_LOGS",
+                    "severity": "ERROR",
+                    "message": "Both --ptxas-log-13-0 and --ptxas-log-13-1 are required for dual-ptxas log diff.",
+                })
+                res["verdict"] = "FIX_BEFORE_GPU"
+                res["ok"] = False
+                res["exit_code"] = 2
+            else:
+                txt_a = Path(ptxas_log_13_0).read_text(encoding="utf-8", errors="replace") if Path(str(ptxas_log_13_0)).is_file() else str(ptxas_log_13_0)
+                txt_b = Path(ptxas_log_13_1).read_text(encoding="utf-8", errors="replace") if Path(str(ptxas_log_13_1)).is_file() else str(ptxas_log_13_1)
+                ptxas_diff_res = diff_ptxas_logs(
+                    txt_a,
+                    txt_b,
+                    arch=diff_arch,
+                    block_threads=block_threads,
+                    dynamic_smem_bytes=dynamic_smem_bytes,
+                    entry=entry,
+                )
+        else:
+            ptxas_diff_res = diff_ptxas_toolchains(
+                Path(target_path),
+                arch=diff_arch,
+                ptxas_a=ptxas_13_0,
+                ptxas_b=ptxas_13_1,
+                block_threads=block_threads,
+                dynamic_smem_bytes=dynamic_smem_bytes,
+                entry=entry,
+                include_dirs=include_dirs,
+                defines=defines,
+                nvcc_flags=nvcc_flags,
+                env=env,
+                run_fn=run_fn,
+            )
+        if ptxas_diff_res is not None:
+            res["ptxas_diff"] = ptxas_diff_res
+            for clue in ptxas_diff_res.get("spill_clues") or []:
+                res.setdefault("warnings", []).append({
+                    "code": str(clue.get("code") or "PTXAS_SPILL_CLUE"),
+                    "severity": "WARN",
+                    "message": str(clue.get("message") or "Unconfirmed dual-ptxas spill clue; verify via SASS or ncu."),
+                })
+            for reg in ptxas_diff_res.get("regressions") or []:
+                if reg.get("code") in ("REGISTER_CLIFF_REGRESSION", "OCCUPANCY_REGRESSION"):
+                    res.setdefault("warnings", []).append({
+                        "code": str(reg["code"]),
+                        "severity": "WARN",
+                        "message": str(reg.get("message") or "Dual-ptxas occupancy/cliff regression."),
+                    })
+            if ptxas_diff_res.get("verdict") == "INCONCLUSIVE":
+                res.setdefault("warnings", []).append({
+                    "code": "PTXAS_DIFF_INCONCLUSIVE",
+                    "severity": "WARN",
+                    "message": "; ".join(
+                        str(f.get("message") or f.get("code"))
+                        for f in (ptxas_diff_res.get("findings") or [])
+                    ) or "Dual-ptxas diff was inconclusive.",
+                })
+
     if state_file is not None and res.get("verdict") in ("GO_TO_GPU", "FIX_BEFORE_GPU"):
         st = _load_session_state(state_file)
         k_key = str(entry or res.get("short_name") or res.get("kernel") or "")
@@ -4462,6 +4538,14 @@ def run_check(
         res["summary_text"] += (
             f"\nArch-Check ({target_chip or target_arch}): "
             f"{'PASS' if arch_check_res.get('ok') else 'FAIL'} (verdict={ac_verdict})"
+        )
+    if ptxas_diff_res is not None:
+        ps = ptxas_diff_res.get("summary") or {}
+        res["summary_text"] += (
+            f"\nDual-ptxas Diff ({ptxas_diff_res.get('arch')}): verdict={ptxas_diff_res.get('verdict')} "
+            f"(clues={ps.get('kernels_with_spill_clues', 0)}, "
+            f"hidden_in_b={ps.get('kernels_with_hidden_spill_clues', 0)}, "
+            f"cliffs={ps.get('kernels_with_register_cliff_regressions', 0)}; unconfirmed compiler clues)"
         )
     if res.get("recommended_next_command"):
         res["summary_text"] += f"\nRECOMMENDED_NEXT_COMMAND: {res['recommended_next_command']}"

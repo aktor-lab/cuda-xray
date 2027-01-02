@@ -66,6 +66,11 @@ CUDA_VISIBLE_DEVICES="" ./scripts/cuda-xray arch-check \
 CUDA_VISIBLE_DEVICES="" ./scripts/cuda-xray arch-check \
   --target-chip gb10 \
   --mem-pressure-json artifacts/mem_pressure.json
+
+# 4. Run dual-ptxas 13.0/13.1 spill-clue & register-cliff diff on sm_121a
+CUDA_VISIBLE_DEVICES="" ./scripts/cuda-xray arch-check \
+  --input build/kernel.ptx --target-arch sm_121a \
+  --ptxas-diff --ptxas-13-0 /usr/local/cuda-13.0/bin/ptxas --ptxas-13-1 /usr/local/cuda-13.1/bin/ptxas
 ```
 
 ---

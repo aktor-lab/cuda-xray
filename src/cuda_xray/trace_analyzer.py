@@ -16,6 +16,15 @@ from typing import Any, Sequence
 from .analyzer import demangle_short_name
 from .chip_profiles import ChipProfile, base_arch, normalize_arch, resolve_chip_profile
 from .dossier import extract_kernel_source, extract_unqualified_kernel_base
+from .pdl_audit import (
+    PDL_AUDIT_SCHEMA,
+    VERDICT_INCONCLUSIVE as PDL_VERDICT_INCONCLUSIVE,
+    VERDICT_OVERLAPPED as PDL_VERDICT_OVERLAPPED,
+    VERDICT_SERIALIZED as PDL_VERDICT_SERIALIZED,
+    audit_pdl_overlap,
+    audit_pdl_records,
+    format_pdl_audit_report,
+)
 from .profiler import parse_nsys_sqlite, parse_nsys_timeline, read_text_maybe_gz
 
 SCHEMA = "cuda-xray-trace-analysis/1"
